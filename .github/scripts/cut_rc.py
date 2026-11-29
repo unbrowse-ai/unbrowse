@@ -166,7 +166,7 @@ def cut(args, out=print):
     if source_digest.of(commit, cwd=repo) != digest:
         raise Refused("the public tree's node, browser or SDKs differ from core's, so core's bench verdict would not "
                       "stand for it: nothing was pushed")
-    if base and git(repo, "rev-parse", f"{base}^{{tree}}") == tree:
+    if args.cmd == "sync" and base and git(repo, "rev-parse", f"{base}^{{tree}}") == tree:
         out(f"PUBLIC_SYNC_NONE public {args.public_base} already holds core {sha[:9]}'s public tree")
         return 0
     marker = (f"core={branch}@{sha[:12]} public={branch}@{commit[:12]} src={digest} tree={tree}"

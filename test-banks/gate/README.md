@@ -51,8 +51,9 @@ Where it runs:
   (`start-rounds.sh`), every task whose verdict measured nothing or is not the floor's, with its twin (`run_gate.py
   again`, then `prepare --again`); the second verdict counts. One job then judges every shard together with
   `promotion_gate.py check --top1k-only` and keeps `gate-1k-<tree>` (results, `meta.json`, `rereads.json`, verdict),
-  and the same files as `gate-1k-src-<digest>`, keyed by the source digest of the node, the browser and the SDKs
-  (`.github/scripts/source_digest.py`), so public's release finds core's verdict across repositories.
+  in core. The cross-repository record `gate-1k-src-<digest>` contains the task IDs, outcomes, answer hashes and
+  identifiers public needs to evaluate the gate. Its source digest covers the node, browser and SDKs
+  (`.github/scripts/source_digest.py`). Core retains the raw answers and explanations for hand rereads.
   `gate-1k.yml` runs it on every push to a release branch (25 shards; `.github/scripts/cut_rc.py rc X.Y` is what
   pushes one), and promotion-gate.sh reads it before a tag ships. A release candidate's npm `next` publish does not
   wait for it (checks_green `--skip-workflow "Gate 1k"`); the tag does. The rule (Lewis, 25 Nov 2026): rates, not every task. Refused when fewer are right than on the floor, when the

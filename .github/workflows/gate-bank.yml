@@ -683,8 +683,8 @@ jobs:
 
   # top1k: every shard's results as one, scored, and judged by the release gate (promotion_gate.py check --top1k-only:
   # the rates rule against test-banks/gate/promoted-1k.json; a shard that did not run leaves its tasks not measured,
-  # which refuses). Kept as `gate-1k-<tree>`, and as `gate-1k-src-<digest>` (source_digest.py: the node, the browser
-  # and the SDKs' tree ids), the one promotion-gate.sh reads, in core and from public alike (UNB-307: public's tree
+  # which refuses). Kept as `gate-1k-<tree>`, with a minimal promotion record as `gate-1k-src-<digest>`
+  # (source_digest.py: the node, the browser and the SDKs' tree ids), which promotion-gate.sh reads (UNB-307: public's tree
   # never equals core's, its node, browser and SDKs do). A run of another build's node (node_ref) is kept under a name
   # of its own and never under a digest, so it never stands for this source.
   top1k:
@@ -745,7 +745,6 @@ jobs:
           { echo "### The release gate on the bench, tree \`$tree\`"; cat "$out/verdict.md"; } >> "$GITHUB_STEP_SUMMARY"
           [ -z "$NODE_REF" ] && name="gate-1k-$tree" || name="gate-1k-$tree-node-$NODE_REF"
           echo "name=$name" >> "$GITHUB_ENV"
-          [ -z "$NODE_REF" ] && echo "src_name=gate-1k-src-$src" >> "$GITHUB_ENV"
           echo "source digest $src"
           [ "$status" = 0 ] && echo "GATE_1K_OK tree=${tree::12}"
           [ "$status" = 0 ] || echo "::error title=Gate 1k refused::$(grep -m1 -o 'PROMOTION_REFUSED.*' "$out/verdict.md" || echo "the gate exited $status")"
@@ -761,16 +760,21 @@ jobs:
             ${{ runner.temp }}/top1k/rereads.json
             ${{ runner.temp }}/top1k/verdict.md
           retention-days: 90
+      - name: Prepare the cross-repository promotion record
+        if: ${{ !cancelled() && env.name != '' && env.NODE_REF == '' }}
+        run: |
+          out="$RUNNER_TEMP/top1k"
+          python3 -I .github/scripts/promotion_gate.py export-1k-promotion --top1k-results "$out/results.jsonl" \
+            --top1k-meta "$out/meta.json" --out "$out"
+          echo "src_name=gate-1k-src-$(python3 -I .github/scripts/source_digest.py HEAD)" >> "$GITHUB_ENV"
       - if: ${{ !cancelled() && env.src_name != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ env.src_name }}
           path: |
-            ${{ runner.temp }}/top1k/results.jsonl
-            ${{ runner.temp }}/top1k/score.md
-            ${{ runner.temp }}/top1k/meta.json
-            ${{ runner.temp }}/top1k/rereads.json
-            ${{ runner.temp }}/top1k/verdict.md
+            ${{ runner.temp }}/top1k/promotion-results.jsonl
+            ${{ runner.temp }}/top1k/promotion-meta.json
+          if-no-files-found: error
           retention-days: 90
 
   # The run's numbers to the test dashboard (UNB-250): dashboard-post.yml. Never turns the run red. Called from QA, QA

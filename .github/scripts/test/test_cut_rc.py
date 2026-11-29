@@ -156,6 +156,19 @@ class CuttingAReleaseCandidateRunsThe1kBench(unittest.TestCase):
             self.assertEqual(set(s.heads(s.core_remote)), {"staging"})
             self.assertEqual(s.heads(s.public_remote), {"staging": s.public_staging})
 
+    def test_a_candidate_can_be_cut_after_public_staging_has_synced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s = Sites(tmp)
+            self.assertEqual(s.cut("sync", "--no-pr")[0], 0)
+            public = s.tmp / "public-work"
+            git(public, "fetch", str(s.public_remote), "sync/core-staging")
+            git(public, "push", str(s.public_remote), "FETCH_HEAD:refs/heads/staging")
+            code, out = s.cut("rc", "13.2")
+            self.assertEqual(code, 0, out)
+            self.assertIn("RC_CUT core=release/13.2@", out)
+            self.assertEqual(s.heads(s.core_remote)["release/13.2"], s.sha)
+            self.assertIn("release/13.2", s.heads(s.public_remote))
+
     def test_a_release_line_is_cut_once_and_only_from_staging(self):
         with tempfile.TemporaryDirectory() as tmp:
             s = Sites(tmp)
@@ -175,6 +188,7 @@ class CuttingAReleaseCandidateRunsThe1kBench(unittest.TestCase):
         glob = lambda p: re.fullmatch(re.escape(p).replace(r"\*\*", ".*").replace(r"\*", "[^/]*"), "release/13.2")
         self.assertTrue(any(glob(p) for p in patterns), patterns)
         self.assertEqual(doc["jobs"]["bench"]["with"]["scope"], "top1k")
+        self.assertEqual(doc["jobs"]["bench"]["if"], "github.repository == 'unbrowse-ai/unbrowse-core'")
 
     def test_the_sync_takes_the_same_build_and_clean(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -330,6 +344,38 @@ class ThePromotionGateFindsCoresVerdict(unittest.TestCase):
         self.assertNotEqual(d, source_digest.digest({**trees, "unbrowse-sdk": "f" * 40}))
         self.assertNotEqual(d, source_digest.digest({k: v for k, v in trees.items() if k != "unbrowse-sdk"}))
 
+    def test_only_promotion_data_leaves_core(self):
+        case = {"site": "example.com"}
+        rows = [
+            {"id": "top1k:example.com", "outcome": "right", "answer": "private answer",
+             "judge": {"why": "private notes"}, "fail_reason": "private reason"},
+            {"id": "top1k:example.com#warm", "outcome": "infra", "answer": "private response"},
+            {"id": "top1k:example.com#warm", "outcome": "honest_fail", "fail_reason": "private reason"},
+        ]
+        meta = {"runner": "private runner", "source": "c" * 64, "tree": "b" * 40, "node_ref": None}
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = pathlib.Path(tmp)
+            (paths / "results.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+            (paths / "meta.json").write_text(json.dumps(meta))
+            (paths / "sites.json").write_text(json.dumps({"cases": [case]}))
+            promotion_gate.main(["export-1k-promotion", "--top1k-results", str(paths / "results.jsonl"),
+                                 "--top1k-meta", str(paths / "meta.json"), "--top1k-sites", str(paths / "sites.json"),
+                                 "--out", tmp])
+            exported_results = paths / "promotion-results.jsonl"
+            exported_meta = paths / "promotion-meta.json"
+            for file in (exported_results, exported_meta):
+                self.assertNotIn("private", file.read_text())
+            self.assertEqual([set(row) for row in map(json.loads, exported_results.read_text().splitlines())],
+                             [{"id", "outcome", "answer_sha"}] * len(rows))
+            floor = {"runner": meta["runner"], "right": 2, "verdicts": {row["id"]: "right" for row in rows}}
+            ids = promotion_gate.top1k_ids([case])
+            raw = promotion_gate.check_top1k(ids, promotion_gate.load_attempts(paths / "results.jsonl"), floor, meta)
+            exported = promotion_gate.check_top1k(ids, promotion_gate.load_attempts(exported_results), floor,
+                                                  json.loads(exported_meta.read_text()))
+            self.assertEqual(raw[:2], exported[:2])
+            self.assertEqual(raw[2][0]["answer_sha"], exported[2][0]["answer_sha"])
+            self.assertEqual(exported[2][0]["why"], "")
+
     TREES = {"unbrowse-node": "1" * 40, "unbrowse-browser": "2" * 40, "unbrowse-sdk": "3" * 40}
 
     def stand_in_gh(self, tmp):
@@ -338,15 +384,16 @@ class ThePromotionGateFindsCoresVerdict(unittest.TestCase):
         listing = "".join(f"{k}\t{v}\n" for k, v in self.TREES.items()) + "docs\t" + "4" * 40 + "\n"
         art = tmp / "art.zip"
         with zipfile.ZipFile(art, "w") as z:
-            z.writestr("results.jsonl", "")
-            z.writestr("meta.json", "{}")
+            z.writestr("promotion-results.jsonl", "")
+            z.writestr("promotion-meta.json", json.dumps({"source": digest}))
+            z.writestr("results.jsonl", "private raw result")
         log = tmp / "gh.log"
         log.write_text("")
         fake = tmp / "bin" / "gh"
         fake.parent.mkdir()
         fake.write_text(f"""#!{sys.executable}
 import os, sys
-args = sys.argv[1:]
+args = [arg for arg in sys.argv[1:] if arg != "--paginate"]
 open({str(log)!r}, "a").write(os.environ.get("GH_TOKEN", "") + " " + " ".join(args) + "\\n")
 url = args[1] if len(args) > 1 else ""
 if "/git/commits/" in url:
@@ -374,10 +421,13 @@ elif url.endswith("/zip") and "/77/" in url:
                    "GH_TOKEN": "public", "CORE_TOKEN": core_token, "SHA": "8" * 40, "CORE": step["env"]["CORE"]}
             work = tmp / "job"
             work.mkdir()
+            env["RUNNER_TEMP"] = str(work)
             bench = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=work, env=env, capture_output=True, text=True)
             self.assertEqual(bench.returncode, 0, bench.stdout + bench.stderr)
             self.assertEqual((work / "bench/digest").read_text().strip(), digest,
                              "the job's inline sum is source_digest.py's: core and public compute one digest")
+            self.assertFalse((work / "bench/results.jsonl").exists(), "only the promotion record reaches public")
+            self.assertFalse((work / "bench/gate-1k.zip").exists(), "the original archive is never uploaded")
             out = tmp / "out"
             out.mkdir()
             (out / "clean.txt").write_text("PUBLIC_CLEAN_OK tree=" + "9" * 40 + " files=3 findings=0\n")
@@ -391,6 +441,8 @@ elif url.endswith("/zip") and "/77/" in url:
         job, r, log, digest = self.release_then_gate("core-read")
         self.assertEqual(job["environment"], "release")
         self.assertIn(f"core-read api repos/unbrowse-ai/unbrowse-core/actions/artifacts?name=gate-1k-src-{digest}", log)
+        self.assertIn('.workflow_run.head_repository_id == .workflow_run.repository_id', log)
+        self.assertIn('startswith("release/")', log)
         self.assertNotIn("public api repos/unbrowse-ai/unbrowse-core", log, "core is read with the read-only token only")
         self.assertIn(f"read artifact gate-1k-src-{digest} (unbrowse-ai/unbrowse-core, by the core-bench job)",
                       r.stdout, r.stdout + r.stderr)
