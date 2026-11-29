@@ -106,6 +106,45 @@ run has a version npm hasn't seen. A tag releases only from a commit on `main` w
 ships is what pre-production ran. No release is below 13.0.0, because npm already has `unbrowse@12.5.0`. A prerelease's
 programs (the dmgs among them) are its run's artifacts; only a tag makes a GitHub release.
 
+**Cutting a release candidate, and syncing public (UNB-307).** Lewis, 27 Nov 2026: "make cutting a release candidate
+for unbrowse run the 1k benchmark", the bench in core ("Core, same source"), and "it should go through a cleaning phase
+before going public to ensure no secrets or hidden information is shared". One command, from a core checkout:
+
+```sh
+python3 -I .github/scripts/cut_rc.py rc 13.2 --dry-run   # builds and cleans, pushes nothing: RC_CUT_DRY …
+python3 -I .github/scripts/cut_rc.py rc 13.2             # RC_CUT core=release/13.2@<sha> public=release/13.2@<commit> src=<digest> tree=<tree>
+```
+
+It takes an approved staging commit (default: core's staging tip; `--sha` for another, which must be on staging),
+builds its public tree (core's tree less `.github/public-tree-exclude`, public's own `.github/public-tree-keep` files
+as public staging holds them) as one commit on public staging with no core history, and runs the cleaning phase on
+exactly that commit, its message and the change list it carries. Only on `PUBLIC_CLEAN_OK` does it push core's
+`release/X.Y` (Gate 1k starts there: the bench below) and then public's `release/X.Y` (public's CI and release run
+there, to npm `next`). It refuses a line already cut on either side, and it never pushes public `main` or a tag.
+Every ordinary sync takes the same build and clean: `cut_rc.py sync`, which public-sync.yml runs on every push to
+staging (the `sync/core-staging` pull request into public staging). No sync to public is made by hand again.
+
+**The cleaning phase** (`.github/scripts/public_clean.py`), fail closed: each finding prints as `file:line rule: why`
+with its value redacted (only its length), and the run ends `PUBLIC_CLEAN_OK tree=<id> files=<n> findings=0` or
+`PUBLIC_CLEAN_FAIL findings=<n>` (exit 1). It refuses: a secret (gitleaks 8.30.1, pinned by sha256 and with its config
+fixed so a tree's `.gitleaks.toml` or `.gitleaksignore` can't silence it, plus `.github/public-clean-rules`' shapes for
+the tokens this organisation holds: GitHub, npm, model keys, Cloudflare, AWS, PEM keys, JWTs, Privy/ChatGPT OAuth,
+wallet keys and words, signing keys); a credential file (`.env`, `*.key`, `*.p12`, `credentials*.json`, SSH keys); an
+unmasked Cookie, Set-Cookie, Authorization, x-api-key or bearer value in recorded data (fixtures, recorded runs, HARs,
+JSON lines; mask with `‹masked›`; a made-up value such as `sid=abc` passes, one with a real token's length and spread
+refuses); hidden information (home folders, personal emails and mobiles, `*.ts.net` hosts, a password in a URL to a
+real host, a local MCP address with its token, the owner's config paths, Linear links, hub ids, and core's private
+names list `.github/public-tree-forbidden`: clients, people, the owner's account, hub ports, his machines' tailnet
+addresses); a link to a path left out; and a file it can't read (it opens PDFs, gzip and zip; other archives and
+submodules refuse). Binaries are read as their printable strings and listed, with every file over 1 MB. Kept, by
+Lewis's default: ticket ids (UNB-n) and repository names. Gone: hub programme and run ids, memory ids, Linear links,
+meeting and person notes. One allowlist, `.github/public-clean-allow.json`: each entry one file (no folder, no
+wildcard), the one rule it silences, the reason and who approved it; today's 40 entries are made-up test values,
+Anvil's published development keys, TLS and passkey test keys, and captcha tokens pages hand every visitor, each read
+by hand. A leak must pass three times to land: the cut (or sync), every pull request into staging, main or a release
+branch in both repositories (pr-check.yml's `Cleaning phase (public tree)`), and release.yml's `version` job on every
+channel, whose record the promotion gate reads.
+
 To ship from the public release repository:
 
 1. Verify the public release repository's variables and `release` environment against the intended network (§1).
@@ -128,7 +167,16 @@ last promoted build had right, holds no confident wrong answer, and passes at le
 (`test-banks/gate/promoted.json`, the floor). release.yml's `version` job runs it before anything is built
 (`.github/scripts/promotion-gate.sh`), reading the artifacts CI kept for that tree when the release branch was pushed:
 `coverage-summary-<tree>` (coverage.yml), `gate-bank-full-<tree>` (gate-bank.yml, the whole bank, a few hours on
-macOS) and `gate-1k-<tree>` (gate-1k.yml, the top 1,000 sites, below). A pull request into `main` shows the same verdict (promotion-gate.yml). When it refuses it names each rule
+macOS) and the bench on the top 1,000 sites (gate-1k.yml, below), which runs in core only and is read from
+unbrowse-core as `gate-1k-src-<digest>`: the source digest (`.github/scripts/source_digest.py`) of the node, the
+browser and the SDKs, whose git tree ids public shares with core byte for byte, so public's tag finds core's verdict
+though public's whole tree never equals core's. Public reads it with `CORE_ARTIFACTS_READ_TOKEN`, a fine-grained
+token with Actions: read on unbrowse-ai/unbrowse-core alone, in public's repository secrets (no model credential is
+ever in public). It also reads the cleaning phase's record, `PUBLIC_CLEAN_OK` for exactly the tree it ships. A missing
+artifact, token or record is UNMEASURED and refuses. A release candidate (`release/X.Y`, npm `next`) is not held by the
+bench: its checks_green skips `Gate 1k` by name (`--skip-workflow`), every other check stays green-required (UNB-248),
+and the tag waits for the verdict. A pull request into `main` shows the same verdict (promotion-gate.yml; it holds no
+secret, so in public its bench reads UNMEASURED and the tag's own gate is the one that counts). When it refuses it names each rule
 unmet; nothing ships until the release branch meets them. A changed task verdict is re-read by hand, one site at a
 time, and recorded in `test-banks/gate/rereads.json` before it is called a regression or cleared. After a release goes
 out, record its bank run as the new floor in a pull request: `python3 .github/scripts/promotion_gate.py record
@@ -141,8 +189,9 @@ slice's logic over `test-banks/popular-sites/top-1000.json`, cold and warm: 2,00
 with scope `top1k`, 25 shards side by side), all on one pinned kind of runner (`vars.GATE_1K_RUNNER`, else
 `macos-15`). Each shard then runs once more, on fresh nodes, every task whose verdict measured
 nothing (infra, error) or is not the floor's, with its twin; the second verdict is the one counted. The last job
-reads every shard together and keeps `gate-1k-<tree>` (results, `meta.json`: where it ran and which shards; `rereads.json`;
-the verdict), which promotion-gate.sh reads beside the other two. The rule is Lewis's, rates not every task: it refuses
+reads every shard together and keeps `gate-1k-<tree>` and the same files as `gate-1k-src-<digest>` (results,
+`meta.json`: where it ran, which shards and the source digest; `rereads.json`; the verdict), the one promotion-gate.sh
+reads beside the other two. A run of another build's node (`node_ref`) is never kept under a digest. The rule is Lewis's, rates not every task: it refuses
 when fewer tasks are right than on the floor, or the confidently wrong rate (over every answer the judge read) is above
 the floor's, and it refuses as not measured a task with no result (a shard that did not run), one still infra or error
 after its run again, a changed verdict never run again, a run on another kind of runner than the floor's, or no floor.

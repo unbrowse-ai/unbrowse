@@ -69,7 +69,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 -I .github/scripts/checks_green.py sha --repo "$GITHUB_REPOSITORY" --sha "$HEAD_SHA" --event push --wait 10800
-      # The tree of the release branch, which is what the squash-merge into main ships and the tag releases.
+      # The cleaning phase on what this would ship (UNB-307): public's own head commit, or in core the public tree of
+      # this merge. Its record is read by the gate below; a refusal is the gate's to report.
+      - name: The tree is clean for public
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/promotion"
+          if [ "$GITHUB_REPOSITORY" = unbrowse-ai/unbrowse ]; then
+            git fetch -q --depth=1 origin "$HEAD_SHA" && rev=$HEAD_SHA && of=""
+          else
+            rev=HEAD && of=--public-of
+          fi
+          python3 -I .github/scripts/public_clean.py commit "$rev" $of --record "$RUNNER_TEMP/promotion/clean.txt" || true
+      # The tree of the release branch, which is what the squash-merge into main ships and the tag releases. No secret
+      # on a pull request (test_workflow_security.py), so in public, where the bench is read from core with
+      # CORE_ARTIFACTS_READ_TOKEN, this shows it UNMEASURED; the tag's own gate (release.yml) reads it.
       - env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}

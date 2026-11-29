@@ -1,0 +1,245 @@
+{
+ "_": "The cleaning phase's one allowlist (.github/scripts/public_clean.py): each entry names one file, the one rule it silences there, why, and who approved it. No folder, no wildcard. A new entry is a reviewed decision, never a way to green.",
+ "entries": [
+  {
+   "path": ".github/qa/checklist.md",
+   "rule": "secret:gitleaks:generic-api-key",
+   "reason": "the QA journey's sample value for an auth field; it is no credential",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": ".github/qa/mcp-journey.json",
+   "rule": "secret:gitleaks:generic-api-key",
+   "reason": "the QA journey's sample value for an auth field; it is no credential",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "antithesis/chain/entrypoint.sh",
+   "rule": "secret:gitleaks:generic-api-key",
+   "reason": "Anvil's published default development key (the 'test test ... junk' accounts): it holds nothing on any real chain",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "antithesis/config/docker-compose.yaml",
+   "rule": "secret:gitleaks:generic-api-key",
+   "reason": "Anvil's published default development key (the 'test test ... junk' accounts): it holds nothing on any real chain",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "scripts/xray/test_harness.py",
+   "rule": "secret:gitleaks:generic-api-key",
+   "reason": "a made-up token in a unit test",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "scripts/xray/test_route_graph.py",
+   "rule": "secret:gitleaks:generic-api-key",
+   "reason": "a made-up token in a unit test",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "scripts/xray/test_wiring.py",
+   "rule": "secret:gitleaks:generic-api-key",
+   "reason": "a made-up token in a unit test",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-browser/cli/src/main.rs",
+   "rule": "hidden:url-credential",
+   "reason": "a proxy-address parsing test: the user and password are made up",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-browser/cli/tests/fixtures/tls/install.key",
+   "rule": "file:key",
+   "reason": "a TLS key made for this test fixture; it signs nothing outside the test",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-browser/cli/tests/fixtures/tls/install.key",
+   "rule": "secret:private-key",
+   "reason": "a TLS key made for this test fixture; it signs nothing outside the test",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-browser/cli/tests/fixtures/tls/server-a.key",
+   "rule": "file:key",
+   "reason": "a TLS key made for this test fixture; it signs nothing outside the test",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-browser/cli/tests/fixtures/tls/server-a.key",
+   "rule": "secret:private-key",
+   "reason": "a TLS key made for this test fixture; it signs nothing outside the test",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-browser/cli/tests/fixtures/tls/server-b.key",
+   "rule": "file:key",
+   "reason": "a TLS key made for this test fixture; it signs nothing outside the test",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-browser/cli/tests/fixtures/tls/server-b.key",
+   "rule": "secret:private-key",
+   "reason": "a TLS key made for this test fixture; it signs nothing outside the test",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-node/app/src/learn.rs",
+   "rule": "secret:gitleaks:generic-api-key",
+   "reason": "a made-up token in a unit test (some shaped like a captcha response, which a page hands any visitor)",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-node/app/src/learn/checked.rs",
+   "rule": "secret:gitleaks:generic-api-key",
+   "reason": "a made-up token in a unit test",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-node/app/src/learn/links.rs",
+   "rule": "secret:gitleaks:generic-api-key",
+   "reason": "a made-up token in a unit test",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-node/app/src/learn/sighted.rs",
+   "rule": "secret:gitleaks:generic-api-key",
+   "reason": "a made-up token in a unit test",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-node/app/src/passkey.rs",
+   "rule": "secret:private-key",
+   "reason": "a P-256 key generated for the passkey tests; it guards no account",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-node/app/src/passkey_cov_tests.rs",
+   "rule": "secret:private-key",
+   "reason": "a P-256 key generated for the passkey tests; it guards no account",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-node/app/src/recipe.rs",
+   "rule": "secret:gitleaks:generic-api-key",
+   "reason": "a made-up token in a unit test",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-node/app/src/session_held.rs",
+   "rule": "secret:gitleaks:generic-api-key",
+   "reason": "a made-up token in a unit test",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-node/app/src/session_held.rs",
+   "rule": "secret:jwt",
+   "reason": "a test JWT, signed with a made-up key, standing for a site's session in a unit test",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-node/app/tests/fixtures/checks/a-shops-check-frame.html",
+   "rule": "secret:gitleaks:generic-api-key",
+   "reason": "a captcha token or site key a challenge page hands every visitor, kept as recorded; it expires in minutes and is no credential of ours",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-node/app/tests/fixtures/checks/a-shops-check-page.html",
+   "rule": "secret:gitleaks:generic-api-key",
+   "reason": "a captcha token or site key a challenge page hands every visitor, kept as recorded; it expires in minutes and is no credential of ours",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-node/crates/core/tests/leftovers.rs",
+   "rule": "secret:gitleaks:generic-api-key",
+   "reason": "a made-up token in a unit test",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-node/crates/learn/src/client.rs",
+   "rule": "secret:gitleaks:generic-api-key",
+   "reason": "a made-up token in a unit test",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-node/crates/learn/src/graph.rs",
+   "rule": "secret:gitleaks:generic-api-key",
+   "reason": "a made-up token in a unit test (some shaped like a captcha response, which a page hands any visitor)",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-node/crates/learn/src/graph.rs",
+   "rule": "secret:jwt",
+   "reason": "a test JWT, signed with a made-up key, standing for a site's session in a unit test",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-node/crates/learn/src/lab/call.rs",
+   "rule": "secret:gitleaks:generic-api-key",
+   "reason": "a made-up token in a unit test",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-node/crates/learn/src/provenance.rs",
+   "rule": "secret:gitleaks:generic-api-key",
+   "reason": "a made-up token in a unit test",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-node/crates/learn/src/signing.rs",
+   "rule": "secret:gitleaks:generic-api-key",
+   "reason": "a made-up token in a unit test",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-node/crates/learn/src/slots.rs",
+   "rule": "secret:gitleaks:generic-api-key",
+   "reason": "a made-up token in a unit test",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-node/crates/learn/src/trace.rs",
+   "rule": "secret:gitleaks:generic-api-key",
+   "reason": "a made-up token in a unit test",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-node/crates/learn/tests/common/shop.rs",
+   "rule": "secret:gitleaks:generic-api-key",
+   "reason": "a made-up token in a unit test",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-rpc/gate.mjs",
+   "rule": "secret:gitleaks:generic-api-key",
+   "reason": "Anvil's published default development key (the 'test test ... junk' accounts): it holds nothing on any real chain",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-rpc/test/drip.test.mjs",
+   "rule": "secret:gitleaks:generic-api-key",
+   "reason": "Anvil's published default development key (the 'test test ... junk' accounts): it holds nothing on any real chain",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-rpc/test/gate.test.mjs",
+   "rule": "secret:gitleaks:generic-api-key",
+   "reason": "Anvil's published default development key (the 'test test ... junk' accounts): it holds nothing on any real chain",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-telemetry/schema.json",
+   "rule": "secret:gitleaks:generic-api-key",
+   "reason": "a redaction example: the schema shows a made-up token being masked",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  },
+  {
+   "path": "unbrowse-telemetry/schema.json",
+   "rule": "secret:jwt",
+   "reason": "a test JWT, signed with a made-up key, standing for a site's session in a unit test",
+   "approved_by": "Lewis, by merging the UNB-307 pull request (each entry read by Claude on 29 Nov 2026)"
+  }
+ ]
+}

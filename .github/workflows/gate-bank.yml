@@ -23,8 +23,9 @@
 #                         (vars.GATE_1K_RUNNER, else macos-15), the kind the floor was taken on;
 #                         each shard runs once more every task whose verdict measured nothing or is not the floor's
 #                         (test-banks/gate/promoted-1k.json), on fresh nodes; the last job reads every shard together
-#                         with promotion_gate.py and keeps `gate-1k-<tree>` (results, meta.json, rereads.json, verdict),
-#                         the artifact the promotion gate reads. Red when it refuses: fewer right than the floor, a
+#                         with promotion_gate.py and keeps `gate-1k-<tree>` (results, meta.json, rereads.json, verdict)
+#                         and the same as `gate-1k-src-<source digest>`, the one the promotion gate reads (in public
+#                         too, across repositories: .github/scripts/source_digest.py). Red when it refuses: fewer right than the floor, a
 #                         higher confidently wrong rate, or a task not measured (a shard that did not run counts so).
 #
 # No pull request starts it. A ready pull request into staging from a branch of this repository runs the same slice
@@ -682,8 +683,10 @@ jobs:
 
   # top1k: every shard's results as one, scored, and judged by the release gate (promotion_gate.py check --top1k-only:
   # the rates rule against test-banks/gate/promoted-1k.json; a shard that did not run leaves its tasks not measured,
-  # which refuses). Kept as `gate-1k-<tree>`, the artifact promotion-gate.sh reads; a run of another build's node
-  # (node_ref) is kept under a name of its own, so it never stands for this tree.
+  # which refuses). Kept as `gate-1k-<tree>`, and as `gate-1k-src-<digest>` (source_digest.py: the node, the browser
+  # and the SDKs' tree ids), the one promotion-gate.sh reads, in core and from public alike (UNB-307: public's tree
+  # never equals core's, its node, browser and SDKs do). A run of another build's node (node_ref) is kept under a name
+  # of its own and never under a digest, so it never stands for this source.
   top1k:
     needs: [place, bank]
     if: ${{ !cancelled() && needs.place.outputs.scope == 'top1k' }}
@@ -725,10 +728,13 @@ jobs:
       - name: The gate's verdict on every shard
         run: |
           out="$RUNNER_TEMP/top1k"
+          src=$(python3 -I .github/scripts/source_digest.py HEAD)
+          export src
           python3 -I -c '
           import json, os, sys
           shards = json.loads(os.environ.get("SHARDS") or "[]")
           json.dump({"runner": os.environ.get("RUNNER_KIND") or None, "tree": os.environ["tree"], "commit": os.environ["GITHUB_SHA"],
+                     "source": os.environ["src"],
                      "node_ref": os.environ.get("NODE_REF") or None, "run": os.environ.get("GITHUB_RUN_ID"),
                      "shards": shards[0]["n"] if shards else None, "ran": [s["i"] for s in shards],
                      "sites": int(os.environ["SITES"]) if os.environ.get("SITES") else None}, open(sys.argv[1], "w"), indent=1)
@@ -739,6 +745,8 @@ jobs:
           { echo "### The release gate on the bench, tree \`$tree\`"; cat "$out/verdict.md"; } >> "$GITHUB_STEP_SUMMARY"
           [ -z "$NODE_REF" ] && name="gate-1k-$tree" || name="gate-1k-$tree-node-$NODE_REF"
           echo "name=$name" >> "$GITHUB_ENV"
+          [ -z "$NODE_REF" ] && echo "src_name=gate-1k-src-$src" >> "$GITHUB_ENV"
+          echo "source digest $src"
           [ "$status" = 0 ] && echo "GATE_1K_OK tree=${tree::12}"
           [ "$status" = 0 ] || echo "::error title=Gate 1k refused::$(grep -m1 -o 'PROMOTION_REFUSED.*' "$out/verdict.md" || echo "the gate exited $status")"
           exit "$status"
@@ -746,6 +754,17 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ env.name }}
+          path: |
+            ${{ runner.temp }}/top1k/results.jsonl
+            ${{ runner.temp }}/top1k/score.md
+            ${{ runner.temp }}/top1k/meta.json
+            ${{ runner.temp }}/top1k/rereads.json
+            ${{ runner.temp }}/top1k/verdict.md
+          retention-days: 90
+      - if: ${{ !cancelled() && env.src_name != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.src_name }}
           path: |
             ${{ runner.temp }}/top1k/results.jsonl
             ${{ runner.temp }}/top1k/score.md

@@ -118,8 +118,20 @@ Three kinds of branch, each taking changes by squash-merged pull request alone, 
 Nothing is branched from `main` and nothing flows back from it.
 
 - **Day to day.** Branch from `staging`, open a pull request into it, squash-merge it once CI passes.
-- **Cutting a release.** When `staging` is ready, push `release/X.Y` from it (the next minor: `release/13.19` after
-  `v13.18.x`). From then on it takes fixes alone.
+- **Cutting a release.** When `staging` is ready, cut it with the one command (UNB-307), never by a hand push:
+
+  ```sh
+  python3 -I .github/scripts/cut_rc.py rc X.Y --dry-run      # build and clean only: PUBLIC_CLEAN_OK, RC_CUT_DRY
+  python3 -I .github/scripts/cut_rc.py rc X.Y [--sha <staging commit>]
+  ```
+
+  It builds the public tree of that staging commit (core's tree less `.github/public-tree-exclude`) as one commit on
+  public staging with no core history, runs the cleaning phase on exactly that commit and its message
+  (`.github/scripts/public_clean.py`: secrets, captured sessions, hidden information), and only on `PUBLIC_CLEAN_OK`
+  pushes core's `release/X.Y` (where Gate 1k, the bench on the top 1,000 sites, starts) and then public's. It ends on
+  `RC_CUT core=… public=… src=<digest>`. A refusal (`PUBLIC_CLEAN_FAIL`, `CUT_REFUSED`) pushes nothing. The version is
+  the next minor (`release/13.19` after `v13.18.x`); from then on the branch takes fixes alone. Ordinary syncs of
+  public staging take the same path (`cut_rc.py sync`, run by public-sync.yml on every push to staging).
 - **A fix during a release.** Branch from `release/X.Y` and open a pull request back into it. Once it is merged,
   cherry-pick its commit onto `staging` in a pull request of its own, titled `fix: … (from release/X.Y)`. The release
   isn't done until every fix is back on `staging`, or the bug comes back in the next one.
