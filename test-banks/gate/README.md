@@ -43,15 +43,19 @@ Where it runs:
   pull request, `.github/qa/passed_on_pr.py`, UNB-166), the whole bank nightly and on every push to a
   release branch (the run the promotion gate reads, artifact `gate-bank-full-<tree>`), either by hand. No pull request
   starts it, because a workflow that holds a model's credential takes no pull-request trigger.
-- The Deck's hub (routine "UNB-208 task slice"): `deck-slice.sh` on each new head of a pull request into staging, the
+- The Deck's hub (routine "UNB-208 task slice"): `deck-slice.sh` (core's alone: it names the Deck's own hub, so the
+  public tree leaves it out) on each new head of a pull request into staging, the
   status `unb-208/task-slice`. Making that status required in branch protection is Lewis's call.
 - `.github/workflows/gate-bank.yml`, scope `top1k` (UNB-307): the bench in `shards` jobs side by side on one pinned kind
   of runner, each keeping `gate-bank-top1k-<tree>-<i>of<n>`. Each shard runs once more, on fresh nodes
   (`start-rounds.sh`), every task whose verdict measured nothing or is not the floor's, with its twin (`run_gate.py
   again`, then `prepare --again`); the second verdict counts. One job then judges every shard together with
-  `promotion_gate.py check --top1k-only` and keeps `gate-1k-<tree>` (results, `meta.json`, `rereads.json`, verdict).
-  `gate-1k.yml` runs it on every push to a release branch (25 shards), and promotion-gate.sh reads it before a release
-  ships. The rule (Lewis, 25 Nov 2026): rates, not every task. Refused when fewer are right than on the floor, when the
+  `promotion_gate.py check --top1k-only` and keeps `gate-1k-<tree>` (results, `meta.json`, `rereads.json`, verdict),
+  and the same files as `gate-1k-src-<digest>`, keyed by the source digest of the node, the browser and the SDKs
+  (`.github/scripts/source_digest.py`), so public's release finds core's verdict across repositories.
+  `gate-1k.yml` runs it on every push to a release branch (25 shards; `.github/scripts/cut_rc.py rc X.Y` is what
+  pushes one), and promotion-gate.sh reads it before a tag ships. A release candidate's npm `next` publish does not
+  wait for it (checks_green `--skip-workflow "Gate 1k"`); the tag does. The rule (Lewis, 25 Nov 2026): rates, not every task. Refused when fewer are right than on the floor, when the
   confidently wrong rate is above the floor's, or when the run did not measure every task (a skipped shard, a task still
   infra or error after its run again, a changed verdict never run again, another kind of runner than the floor's).
 - `.github/workflows/promotion-gate.yml`: on every pull request, the gate's tests and its refusal of the 17 November

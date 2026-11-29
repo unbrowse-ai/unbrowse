@@ -230,6 +230,7 @@ class EveryPullRequestIsJudgedOnTheBank(unittest.TestCase):
         self.assertEqual({i for i in ids if verdicts.get(i) not in ("right", "set_aside")}, set(), "each slice task is right or set aside on the reference")
         self.assertGreaterEqual(sum(1 for i in ids if verdicts.get(i) == "right"), 6, "the reference got at least six slice tasks right")
 
+    @unittest.skipUnless((BANK / "deck-slice.sh").is_file(), "deck-slice.sh is core's alone (.github/public-tree-exclude)")
     def test_the_deck_runs_the_slice_on_every_pull_request_head_into_staging_and_says_so_on_it(self):
         sh = (BANK / "deck-slice.sh").read_text(encoding="utf-8")
         self.assertIn("CTX=unb-208/task-slice", sh)

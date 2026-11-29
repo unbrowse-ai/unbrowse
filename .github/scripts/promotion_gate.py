@@ -787,8 +787,31 @@ def _load_json(path, default=None):
         return json.load(f)
 
 
+CLEAN_OK = re.compile(r"^PUBLIC_CLEAN_OK tree=([0-9a-f]{40}) files=(\d+) findings=0$", re.MULTILINE)
+
+
+def check_clean(record_text, tree=None):
+    """The cleaning phase's record for the tree that ships (public_clean.py, UNB-307): (lines, problems). No record, a
+    refusal, or a record for another tree is a refusal: nothing reaches public without its clean."""
+    if record_text is None:
+        return [], ["the cleaning phase: no record: UNMEASURED"]
+    m = CLEAN_OK.search(record_text)
+    if not m:
+        fail = re.search(r"^PUBLIC_CLEAN_FAIL findings=(\d+)$", record_text, re.MULTILINE)
+        return [], [f"the cleaning phase refused this tree ({fail.group(1)} findings)" if fail else
+                    "the cleaning phase: the record has no PUBLIC_CLEAN_OK: UNMEASURED"]
+    if tree and m.group(1) != tree:
+        return [], [f"the cleaning phase: the record is for tree {m.group(1)[:12]}, not {tree[:12]}"]
+    return [f"the cleaning phase: PUBLIC_CLEAN_OK tree {m.group(1)[:12]}, {m.group(2)} files"], []
+
+
 def cmd_check(a):
     lines, problems = [], []
+    if a.clean_record:
+        text = open(a.clean_record, encoding="utf-8").read() if os.path.exists(a.clean_record) else None
+        cl, cp = check_clean(text, a.clean_tree)
+        lines += cl
+        problems += cp
     if not a.tasks_only and not a.top1k_only:
         summary = _load_json(a.coverage)
         if summary is None:
@@ -931,6 +954,8 @@ def main(argv=None):
     k.add_argument("--tasks-only", action="store_true")
     k.add_argument("--md")
     k.add_argument("--top1k-only", action="store_true", help="judge the bench alone")
+    k.add_argument("--clean-record", help="public_clean.py's record for the tree that ships; required when given")
+    k.add_argument("--clean-tree", help="the tree id that record must name")
     r1 = sub.add_parser("record-1k")
     r1.add_argument("--build", required=True)
     r1.add_argument("--out", required=True)

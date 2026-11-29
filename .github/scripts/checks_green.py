@@ -5,12 +5,15 @@ On 23-24 Nov 2026 ten pull requests merged into staging with checks failed, canc
 organisation is on GitHub's free plan, so branch protection and rulesets answer 403 and nothing on GitHub refuses a red
 merge. The gates live in the path a commit takes after the merge instead, where no agent or tool can skip them:
 
-    checks_green.py sha --repo R --sha S [--event push] [--skip-run ID] [--wait SECONDS]
+    checks_green.py sha --repo R --sha S [--event push] [--skip-run ID] [--skip-workflow NAME] [--wait SECONDS]
         The workflow runs this commit's own pushes started (a push to staging, a release branch, main or a tag), each
         workflow's latest. Waits up to SECONDS for the ones still running. Exit 0 only when every one passed (success,
         skipped or neutral) and at least one ran; 1 otherwise, naming each run that did not. The runs another
         workflow's `workflow_run` hangs on the same commit (another pull request's review, the release itself) are not
-        this commit's checks and are not read.
+        this commit's checks and are not read. --skip-workflow leaves out every run of that workflow by name: a
+        release candidate (release.yml's preproduction channel) is not held by the bench on the top 1,000 sites
+        (`Gate 1k`, two hours and more), which gates the tag instead (Lewis, 25 Nov 2026; UNB-307). Every other
+        workflow stays green-required (UNB-248).
 
     checks_green.py red-merge --pr-json F --message F [--ignore-workflow NAME] --body F
         Whether a pull request merged into staging while any check on its head was failed, cancelled or still running
@@ -76,11 +79,12 @@ def from_rollup(rollup: list[dict], ignore_workflows: set[str]) -> list[dict]:
     return latest(items)
 
 
-def from_runs(runs: list[dict], skip_runs: set[str]) -> list[dict]:
-    """Workflow runs (`actions/runs?head_sha=`), each workflow's latest, the caller's own run left out."""
+def from_runs(runs: list[dict], skip_runs: set[str], skip_workflows: set[str] = frozenset()) -> list[dict]:
+    """Workflow runs (`actions/runs?head_sha=`), each workflow's latest, the caller's own run and any workflow named in
+    skip_workflows left out."""
     items = []
     for r in runs or []:
-        if str(r.get("id")) in skip_runs:
+        if str(r.get("id")) in skip_runs or (r.get("name") or "") in skip_workflows:
             continue
         items.append({"workflow": r.get("name") or "", "name": r.get("name") or "", "url": r.get("html_url") or "",
                       "state": reading(r.get("status"), r.get("conclusion")),
@@ -165,8 +169,11 @@ def write(path: str | None, text: str) -> None:
 def sha_main(a: argparse.Namespace) -> int:
     deadline = time.time() + a.wait
     skip = set(a.skip_run or [])
+    skip_workflows = set(a.skip_workflow or [])
+    if skip_workflows:
+        print(f"not waited on, by name: {', '.join(sorted(skip_workflows))}", flush=True)
     while True:
-        items = from_runs(gh_runs(a.repo, a.sha, a.event), skip)
+        items = from_runs(gh_runs(a.repo, a.sha, a.event), skip, skip_workflows)
         running = [i for i in items if i["state"] == "running"]
         if not running or time.time() >= deadline:
             break
@@ -211,6 +218,7 @@ def main(argv: list[str]) -> int:
     s.add_argument("--sha", required=True)
     s.add_argument("--event", default="push")
     s.add_argument("--skip-run", action="append")
+    s.add_argument("--skip-workflow", action="append", help="a workflow, by name, whose runs are not read")
     s.add_argument("--wait", type=int, default=0)
     s.add_argument("--interval", type=int, default=30)
     r = sub.add_parser("red-merge")

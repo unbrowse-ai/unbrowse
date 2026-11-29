@@ -998,24 +998,41 @@ class WorkflowSecurityTest(unittest.TestCase):
         triggers = _triggers(doc)
         self.assertEqual(set(triggers), {"pull_request"}, "no push, dispatch, schedule or comment starts it")
         pr = triggers["pull_request"] or {}
-        self.assertEqual(pr.get("branches"), ["staging", "main"])
+        self.assertEqual(pr.get("branches"), ["staging", "main", "release/**"])
         self.assertEqual(set(pr.get("types") or []), {"opened", "reopened", "synchronize", "ready_for_review"})
         self.assertTrue(doc["concurrency"]["cancel-in-progress"])
         self.assertIn("github.event.pull_request.number", doc["concurrency"]["group"])
         jobs = doc["jobs"]
-        self.assertEqual(set(jobs), {"scope", "check", "coverage", "verdict"})
+        self.assertEqual(set(jobs), {"scope", "check", "coverage", "clean", "verdict"})
         # A draft is the point: no job waits for ready, so nothing is held back for want of a credential.
-        for name in ("scope", "coverage"):
+        for name in ("scope", "coverage", "clean"):
             self.assertNotIn("if", jobs[name], f"job {name} is skipped for some pull requests")
         self.assertIn("needs.scope.result != 'success' || needs.scope.outputs.qa == 'true'", jobs["check"]["if"])
         self.assertNotIn("draft", jobs["check"]["if"])
         self.assertEqual(jobs["verdict"]["if"], "always()")
-        self.assertEqual(jobs["verdict"]["needs"], ["scope", "check", "coverage"])
+        self.assertEqual(jobs["verdict"]["needs"], ["scope", "check", "coverage", "clean"])
         run = jobs["verdict"]["steps"][-1]["run"]
-        self.assertIn("length == 3", run)
+        self.assertIn("length == 4", run)
+        self.assertIn('.clean.result == "success"', run)
+        self.assertIn("public_clean.py commit HEAD", str(jobs["clean"]))
         self.assertIn('all(.value.result == "success")', run)
         self.assertIn('.scope.result == "success" and .coverage.result == "success"', run)
         self.assertIn("PR_CHECK_OK", run.splitlines()[-1], "the marker prints last, after both results were read")
+
+    # UNB-307: the read-only token public's release reads core's bench verdict with. It stays in one step, release.yml's
+    # core-bench job (no repository script beside it: check_signing_jobs.py), next to no model credential, and never in
+    # a workflow a pull request starts.
+    def test_the_core_artifacts_token_reaches_only_the_promotion_gate_steps(self):
+        found = []
+        for path in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
+            doc = yaml.safe_load(path.read_text())
+            for name, job in (doc.get("jobs") or {}).items():
+                for step in job.get("steps", []) or []:
+                    if "CORE_ARTIFACTS_READ_TOKEN" in str(step):
+                        found.append((path.name, name, step.get("name") or step.get("run", "")[:40]))
+                        self.assertNotRegex(str(step), r"OPENCODE|ANTHROPIC|CLAUDE_CODE_OAUTH|OPENAI|CHATGPT",
+                                            f"{path.name}:{name} puts a model credential beside the token")
+        self.assertEqual([f[:2] for f in found], [("release.yml", "core-bench")], found)
 
     def test_pr_check_holds_no_credential(self):
         text = PR_CHECK.read_text()
