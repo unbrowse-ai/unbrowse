@@ -81,13 +81,13 @@ jobs:
 
   # Public's tag reads core's bench verdict (UNB-307): the bench on the top 1,000 sites runs in core alone, kept as
   # `gate-1k-src-<source digest>`. CORE_ARTIFACTS_READ_TOKEN (a fine-grained token with Actions: read on
-  # unbrowse-ai/unbrowse-core alone, in public's `release` environment) is held by this job only, and nothing of the
+  # unbrowse-ai/unbrowse-core alone, in public's `release` environment) is held by this tag job only, and nothing of the
   # repository runs beside it: the digest is worked out inline, the same sum as .github/scripts/source_digest.py
   # (test_cut_rc.py holds the two to one answer), and the artifact is passed on to the version job as data. No model
   # credential is ever in public. A missing token or artifact leaves the bench UNMEASURED, which the gate refuses.
   core-bench:
     name: Core's bench verdict
-    if: github.repository == 'unbrowse-ai/unbrowse' && (startsWith(github.ref, 'refs/tags/v') || inputs.dry_run == true)
+    if: github.repository == 'unbrowse-ai/unbrowse' && startsWith(github.ref, 'refs/tags/v')
     runs-on: sengi-basic-2-ubuntu-2404
     environment: release
     permissions:
@@ -110,12 +110,21 @@ jobs:
             echo "::warning::CORE_ARTIFACTS_READ_TOKEN is not set in the release environment: the bench is UNMEASURED and the gate refuses"
             exit 0
           fi
-          id=$(GH_TOKEN=$CORE_TOKEN gh api "repos/$CORE/actions/artifacts?name=gate-1k-src-$src&per_page=20" --jq '[.artifacts[] | select(.expired | not)][0].id // empty' || true)
+          id=$(GH_TOKEN=$CORE_TOKEN gh api --paginate "repos/$CORE/actions/artifacts?name=gate-1k-src-$src&per_page=100" \
+            --jq '.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id and ((.workflow_run.head_branch // "") | startswith("release/"))) | .id' |
+            sed -n '1p')
           if [ -z "$id" ]; then
             echo "no gate-1k-src-$src in $CORE: the bench is UNMEASURED"
             exit 0
           fi
-          GH_TOKEN=$CORE_TOKEN gh api "repos/$CORE/actions/artifacts/$id/zip" > bench/gate-1k.zip
+          GH_TOKEN=$CORE_TOKEN gh api "repos/$CORE/actions/artifacts/$id/zip" > "$RUNNER_TEMP/core-verdict.zip"
+          # Older artifacts may include the model's raw output. Only relay the promotion record fields exported by core.
+          for file in promotion-results.jsonl promotion-meta.json; do
+            unzip -p "$RUNNER_TEMP/core-verdict.zip" "$file" > "bench/$file" || {
+              echo "::error::core artifact lacks its promotion record: the bench is UNMEASURED"
+              exit 1
+            }
+          done
           echo "read gate-1k-src-$src ($CORE, $id)"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

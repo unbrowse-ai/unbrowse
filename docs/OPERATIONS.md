@@ -171,8 +171,8 @@ macOS) and the bench on the top 1,000 sites (gate-1k.yml, below), which runs in 
 unbrowse-core as `gate-1k-src-<digest>`: the source digest (`.github/scripts/source_digest.py`) of the node, the
 browser and the SDKs, whose git tree ids public shares with core byte for byte, so public's tag finds core's verdict
 though public's whole tree never equals core's. Public reads it with `CORE_ARTIFACTS_READ_TOKEN`, a fine-grained
-token with Actions: read on unbrowse-ai/unbrowse-core alone, in public's repository secrets (no model credential is
-ever in public). It also reads the cleaning phase's record, `PUBLIC_CLEAN_OK` for exactly the tree it ships. A missing
+token with Actions: read on unbrowse-ai/unbrowse-core alone, in public's `release` environment. Only the public tag
+job reads it. It also reads the cleaning phase's record, `PUBLIC_CLEAN_OK` for exactly the tree it ships. A missing
 artifact, token or record is UNMEASURED and refuses. A release candidate (`release/X.Y`, npm `next`) is not held by the
 bench: its checks_green skips `Gate 1k` by name (`--skip-workflow`), every other check stays green-required (UNB-248),
 and the tag waits for the verdict. A pull request into `main` shows the same verdict (promotion-gate.yml; it holds no
@@ -189,9 +189,12 @@ slice's logic over `test-banks/popular-sites/top-1000.json`, cold and warm: 2,00
 with scope `top1k`, 25 shards side by side), all on one pinned kind of runner (`vars.GATE_1K_RUNNER`, else
 `macos-15`). Each shard then runs once more, on fresh nodes, every task whose verdict measured
 nothing (infra, error) or is not the floor's, with its twin; the second verdict is the one counted. The last job
-reads every shard together and keeps `gate-1k-<tree>` and the same files as `gate-1k-src-<digest>` (results,
-`meta.json`: where it ran, which shards and the source digest; `rereads.json`; the verdict), the one promotion-gate.sh
-reads beside the other two. A run of another build's node (`node_ref`) is never kept under a digest. The rule is Lewis's, rates not every task: it refuses
+reads every shard together and keeps the full results and reread details in core as `gate-1k-<tree>`.
+The cross-repository `gate-1k-src-<digest>` export contains task IDs, verdicts, answer hashes, source and tree IDs,
+and a hash of the runner kind. `promotion-gate.sh` reads that record beside the other two artifacts. Lewis can use
+the full artifact in core for hand rereads. A run of another build's node (`node_ref`) is never kept under a digest.
+Promotion reads records from core's release branches.
+The rule is Lewis's, rates not every task: it refuses
 when fewer tasks are right than on the floor, or the confidently wrong rate (over every answer the judge read) is above
 the floor's, and it refuses as not measured a task with no result (a shard that did not run), one still infra or error
 after its run again, a changed verdict never run again, a run on another kind of runner than the floor's, or no floor.

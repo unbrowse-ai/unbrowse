@@ -28,13 +28,13 @@ src=$(gh api "repos/$GITHUB_REPOSITORY/git/trees/$tree" --jq '.tree[] | select(.
   python3 -I .github/scripts/source_digest.py --listing -)
 echo "source digest of $tree: $src"
 
-fetch() { # fetch <repo> <artifact name> <token>
+fetch() { # fetch <repo> <artifact name> <token> [jq selector]
   if [ -z "$3" ]; then
     echo "no token to read $1's artifacts: $2 is UNMEASURED"
     return 0
   fi
-  id=$(GH_TOKEN=$3 gh api "repos/$1/actions/artifacts?name=$2&per_page=20" \
-    --jq '[.artifacts[] | select(.expired | not)][0].id // empty' || true)
+  id=$(GH_TOKEN=$3 gh api "repos/$1/actions/artifacts?name=$2&per_page=100" \
+    --jq "${4:-[.artifacts[] | select(.expired | not)][0].id // empty}" || true)
   if [ -z "$id" ]; then
     echo "no artifact $2 in $1: its part is UNMEASURED"
     return 0
@@ -48,10 +48,13 @@ for name in "coverage-summary-$tree" "gate-bank-full-$tree"; do
   fetch "$GITHUB_REPOSITORY" "$name" "${GH_TOKEN:-}"
 done
 if [ "$GITHUB_REPOSITORY" = "$core" ]; then
-  fetch "$core" "gate-1k-src-$src" "${GH_TOKEN:-}"
-elif [ -n "${CORE_BENCH_DIR:-}" ] && [ -s "$CORE_BENCH_DIR/gate-1k.zip" ] && [ "$(cat "$CORE_BENCH_DIR/digest")" = "$src" ]; then
+  fetch "$core" "gate-1k-src-$src" "${GH_TOKEN:-}" \
+    '[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id and ((.workflow_run.head_branch // "") | startswith("release/")))][0].id // empty'
+elif [ -n "${CORE_BENCH_DIR:-}" ] && [ -f "$CORE_BENCH_DIR/promotion-results.jsonl" ] &&
+  [ -s "$CORE_BENCH_DIR/promotion-meta.json" ] && [ "$(cat "$CORE_BENCH_DIR/digest")" = "$src" ]; then
   # release.yml's core-bench job read it from core with the read-only token and handed it on as data.
-  unzip -o -q "$CORE_BENCH_DIR/gate-1k.zip" -d "$dir/gate-1k-src-$src"
+  mkdir -p "$dir/gate-1k-src-$src"
+  cp "$CORE_BENCH_DIR/promotion-results.jsonl" "$CORE_BENCH_DIR/promotion-meta.json" "$dir/gate-1k-src-$src/"
   echo "read artifact gate-1k-src-$src ($core, by the core-bench job)"
 else
   echo "no gate-1k-src-$src from $core (the core-bench job read none, or for another source): the bench is UNMEASURED"
@@ -63,8 +66,9 @@ clean_tree=""
 python3 -I .github/scripts/promotion_gate.py check \
   --coverage "$dir/coverage-summary-$tree/coverage-summary.json" \
   --bank-results "$dir/gate-bank-full-$tree/results.jsonl" \
-  --top1k-results "$dir/gate-1k-src-$src/results.jsonl" \
-  --top1k-meta "$dir/gate-1k-src-$src/meta.json" \
+  --top1k-results "$dir/gate-1k-src-$src/promotion-results.jsonl" \
+  --top1k-meta "$dir/gate-1k-src-$src/promotion-meta.json" \
+  --top1k-source "$src" \
   --top1k-rereads "$dir/rereads.json" \
   --clean-record "$dir/clean.txt" $clean_tree \
   --md "$dir/verdict.md"

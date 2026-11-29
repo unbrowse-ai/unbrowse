@@ -954,8 +954,9 @@ class TheBenchCommands(unittest.TestCase):
         sh = (ROOT / ".github/scripts/promotion-gate.sh").read_text()
         # Read by source, from core, so public's tree finds core's verdict (UNB-307).
         self.assertIn('fetch "$core" "gate-1k-src-$src"', sh)
-        self.assertIn('--top1k-results "$dir/gate-1k-src-$src/results.jsonl"', sh)
-        self.assertIn('--top1k-meta "$dir/gate-1k-src-$src/meta.json"', sh)
+        self.assertIn('--top1k-results "$dir/gate-1k-src-$src/promotion-results.jsonl"', sh)
+        self.assertIn('--top1k-meta "$dir/gate-1k-src-$src/promotion-meta.json"', sh)
+        self.assertIn('--top1k-source "$src"', sh)
         self.assertIn('--clean-record "$dir/clean.txt"', sh)
 
 
