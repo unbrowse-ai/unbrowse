@@ -2,7 +2,7 @@
 # The promotion gate on the tree about to ship (UNB-208): fetches what CI measured on that tree and asks
 # promotion_gate.py whether it may go to public.
 #
-#   promotion-gate.sh <tree> <folder>
+#   promotion-gate.sh <tree> <folder> [--pre-tag]
 #
 # Reads three artifacts by name: `coverage-summary-<tree>` (coverage.yml, on the push of the release branch) and
 # `gate-bank-full-<tree>` (gate-bank.yml, the whole bank on that push), both of this repository, and the bench on the
@@ -21,12 +21,13 @@ set -eu
 
 tree=$1
 dir=$2
+stage=${3:-}
+case "$stage:$GITHUB_REPOSITORY" in
+  :* | --pre-tag:unbrowse-ai/unbrowse) ;;
+  *) echo "unknown promotion stage" >&2; exit 2 ;;
+esac
 mkdir -p "$dir"
 core=${CORE_REPOSITORY:-unbrowse-ai/unbrowse-core}
-# The source digest of <tree>, from its top-level listing (the checkout may not hold the tree: promotion-gate.yml).
-src=$(gh api "repos/$GITHUB_REPOSITORY/git/trees/$tree" --jq '.tree[] | select(.type == "tree") | "\(.path)\t\(.sha)"' |
-  python3 -I .github/scripts/source_digest.py --listing -)
-echo "source digest of $tree: $src"
 
 fetch() { # fetch <repo> <artifact name> <token> [jq selector]
   if [ -z "$3" ]; then
@@ -47,28 +48,32 @@ fetch() { # fetch <repo> <artifact name> <token> [jq selector]
 for name in "coverage-summary-$tree" "gate-bank-full-$tree"; do
   fetch "$GITHUB_REPOSITORY" "$name" "${GH_TOKEN:-}"
 done
-if [ "$GITHUB_REPOSITORY" = "$core" ]; then
-  fetch "$core" "gate-1k-src-$src" "${GH_TOKEN:-}" \
-    '[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id and ((.workflow_run.head_branch // "") | startswith("release/")))][0].id // empty'
-elif [ -n "${CORE_BENCH_DIR:-}" ] && [ -f "$CORE_BENCH_DIR/promotion-results.jsonl" ] &&
-  [ -s "$CORE_BENCH_DIR/promotion-meta.json" ] && [ "$(cat "$CORE_BENCH_DIR/digest")" = "$src" ]; then
-  # release.yml's core-bench job read it from core with the read-only token and handed it on as data.
-  mkdir -p "$dir/gate-1k-src-$src"
-  cp "$CORE_BENCH_DIR/promotion-results.jsonl" "$CORE_BENCH_DIR/promotion-meta.json" "$dir/gate-1k-src-$src/"
-  echo "read artifact gate-1k-src-$src ($core, by the core-bench job)"
-else
-  echo "no gate-1k-src-$src from $core (the core-bench job read none, or for another source): the bench is UNMEASURED"
-fi
-
-clean_tree=""
-[ "$GITHUB_REPOSITORY" = "$core" ] || clean_tree="--clean-tree $tree"
-# shellcheck disable=SC2086
-python3 -I .github/scripts/promotion_gate.py check \
+set -- \
   --coverage "$dir/coverage-summary-$tree/coverage-summary.json" \
   --bank-results "$dir/gate-bank-full-$tree/results.jsonl" \
-  --top1k-results "$dir/gate-1k-src-$src/promotion-results.jsonl" \
-  --top1k-meta "$dir/gate-1k-src-$src/promotion-meta.json" \
-  --top1k-source "$src" \
-  --top1k-rereads "$dir/rereads.json" \
-  --clean-record "$dir/clean.txt" $clean_tree \
+  --clean-record "$dir/clean.txt" \
   --md "$dir/verdict.md"
+[ "$GITHUB_REPOSITORY" = "$core" ] || set -- "$@" --clean-tree "$tree"
+if [ "$stage" = --pre-tag ]; then
+  echo "public's tag checks core's benchmark at publication"
+else
+  # The checkout may not hold the tree (promotion-gate.yml).
+  src=$(gh api "repos/$GITHUB_REPOSITORY/git/trees/$tree" --jq '.tree[] | select(.type == "tree") | "\(.path)\t\(.sha)"' |
+    python3 -I .github/scripts/source_digest.py --listing -)
+  echo "source digest of $tree: $src"
+  if [ "$GITHUB_REPOSITORY" = "$core" ]; then
+    fetch "$core" "gate-1k-src-$src" "${GH_TOKEN:-}" \
+      '[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id and ((.workflow_run.head_branch // "") | startswith("release/")))][0].id // empty'
+  elif [ -n "${CORE_BENCH_DIR:-}" ] && [ -f "$CORE_BENCH_DIR/promotion-results.jsonl" ] &&
+    [ -s "$CORE_BENCH_DIR/promotion-meta.json" ] && [ "$(cat "$CORE_BENCH_DIR/digest")" = "$src" ]; then
+    # release.yml's core-bench job read it from core with the read-only token and handed it on as data.
+    mkdir -p "$dir/gate-1k-src-$src"
+    cp "$CORE_BENCH_DIR/promotion-results.jsonl" "$CORE_BENCH_DIR/promotion-meta.json" "$dir/gate-1k-src-$src/"
+    echo "read artifact gate-1k-src-$src ($core, by the core-bench job)"
+  else
+    echo "no gate-1k-src-$src from $core (the core-bench job read none, or for another source): the bench is UNMEASURED"
+  fi
+  set -- "$@" --top1k-results "$dir/gate-1k-src-$src/promotion-results.jsonl" \
+    --top1k-meta "$dir/gate-1k-src-$src/promotion-meta.json" --top1k-source "$src" --top1k-rereads "$dir/rereads.json"
+fi
+python3 -I .github/scripts/promotion_gate.py check "$@"
