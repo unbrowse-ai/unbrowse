@@ -409,7 +409,7 @@ elif url.endswith("/zip") and "/77/" in url:
         fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
         return fake.parent, log, digest
 
-    def release_then_gate(self, core_token):
+    def release_then_gate(self, core_token, *gate_args):
         """release.yml's core-bench step, then promotion-gate.sh with what it handed on, as public runs them."""
         doc = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
         job = doc["jobs"]["core-bench"]
@@ -433,7 +433,8 @@ elif url.endswith("/zip") and "/77/" in url:
             (out / "clean.txt").write_text("PUBLIC_CLEAN_OK tree=" + "9" * 40 + " files=3 findings=0\n")
             gate_env = {**env, "CORE_BENCH_DIR": str(work / "bench")}
             gate_env.pop("CORE_TOKEN")
-            r = subprocess.run(["sh", str(ROOT / ".github/scripts/promotion-gate.sh"), "9" * 40, str(out)], cwd=ROOT,
+            r = subprocess.run(["sh", str(ROOT / ".github/scripts/promotion-gate.sh"), "9" * 40, str(out),
+                                *gate_args], cwd=ROOT,
                                env=gate_env, capture_output=True, text=True)
             return job, r, log.read_text(), digest
 
@@ -453,6 +454,17 @@ elif url.endswith("/zip") and "/77/" in url:
         self.assertNotEqual(r.returncode, 0)
         self.assertIn(f"no gate-1k-src-{digest} from unbrowse-ai/unbrowse-core", r.stdout)
         self.assertNotIn("unbrowse-core/actions", log)
+
+    def test_a_public_main_pull_request_checks_everything_the_tag_does_except_the_core_bench(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/promotion-gate.yml").read_text())
+        release = workflow["jobs"]["release"]["steps"][-1]["run"]
+        self.assertIn('= unbrowse-ai/unbrowse ] && stage=--pre-tag', release)
+        _, got, calls, _ = self.release_then_gate("", "--pre-tag")
+        self.assertNotIn("bench: no results", got.stdout)
+        self.assertIn("coverage-summary-", calls)
+        self.assertIn("gate-bank-full-", calls)
+        self.assertIn("the cleaning phase: PUBLIC_CLEAN_OK", got.stdout)
+        self.assertNotEqual(got.returncode, 0, "the existing gates still refuse on missing evidence")
 
     def test_the_gate_refuses_without_a_clean_record_for_the_tree_it_ships(self):
         tree = "a" * 40

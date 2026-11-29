@@ -3,8 +3,8 @@
 #   harness   the gate and the bank's runner, tested with a stand-in model and made-up numbers; then the gate is run
 #             on staging as measured on 17 Nov 2026 (programme 887958 step 1) and must refuse it, naming each part
 #   release   a pull request into main ships a release: every check the release branch's head ran is green, then the
-#             gate's verdict on its tree, from the coverage, the whole task bank and the bench on the top 1,000 sites
-#             (gate-1k.yml, UNB-307) CI kept for it (the same checks release.yml makes before a tag publishes)
+#             gate's verdict on that tree: coverage, whole task bank and the clean record. Core also checks the
+#             bench on the top 1,000 sites here; public checks core's bench at the tag in release.yml.
 #
 # The task bank itself runs in gate-bank.yml, where the model's credential is; no pull request can start it.
 name: Promotion gate
@@ -82,15 +82,16 @@ jobs:
             rev=HEAD && of=--public-of
           fi
           python3 -I .github/scripts/public_clean.py commit "$rev" $of --record "$RUNNER_TEMP/promotion/clean.txt" || true
-      # The tree of the release branch, which is what the squash-merge into main ships and the tag releases. No secret
-      # on a pull request (test_workflow_security.py), so in public, where the bench is read from core with
-      # CORE_ARTIFACTS_READ_TOKEN, this shows it UNMEASURED; the tag's own gate (release.yml) reads it.
+      # The tree of the release branch, which is what the squash-merge into main ships and the tag releases.
+      # The public tag's gate reads the core benchmark. This PR check remains credential-free.
       - env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$HEAD_SHA" --jq .tree.sha)
           status=0
-          sh .github/scripts/promotion-gate.sh "$tree" "$RUNNER_TEMP/promotion" || status=$?
+          stage=""
+          [ "$GITHUB_REPOSITORY" = unbrowse-ai/unbrowse ] && stage=--pre-tag
+          sh .github/scripts/promotion-gate.sh "$tree" "$RUNNER_TEMP/promotion" ${stage:+"$stage"} || status=$?
           cat "$RUNNER_TEMP/promotion/verdict.md" >> "$GITHUB_STEP_SUMMARY"
           exit "$status"

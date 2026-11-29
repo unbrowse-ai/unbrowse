@@ -175,8 +175,8 @@ token with Actions: read on unbrowse-ai/unbrowse-core alone, in public's `releas
 job reads it. It also reads the cleaning phase's record, `PUBLIC_CLEAN_OK` for exactly the tree it ships. A missing
 artifact, token or record is UNMEASURED and refuses. A release candidate (`release/X.Y`, npm `next`) is not held by the
 bench: its checks_green skips `Gate 1k` by name (`--skip-workflow`), every other check stays green-required (UNB-248),
-and the tag waits for the verdict. A pull request into `main` shows the same verdict (promotion-gate.yml; it holds no
-secret, so in public its bench reads UNMEASURED and the tag's own gate is the one that counts). When it refuses it names each rule
+and the tag waits for the verdict. Public's credential-free pull request check into `main` checks coverage, the whole
+task bank and the clean record. The tag checks core's benchmark in addition. When the gate refuses it names each rule
 unmet; nothing ships until the release branch meets them. A changed task verdict is re-read by hand, one site at a
 time, and recorded in `test-banks/gate/rereads.json` before it is called a regression or cleared. After a release goes
 out, record its bank run as the new floor in a pull request: `python3 .github/scripts/promotion_gate.py record
