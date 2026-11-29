@@ -1,0 +1,29 @@
+# What the cleaning phase refuses in anything bound for the public repository (.github/scripts/public_clean.py), by its
+# shape: one `id<TAB>regular expression<TAB>why barred` a line. Every rule here is a property, not a name, so the list
+# is public and the public repository's own pull request check runs it too. Names to keep private (clients, people's
+# folders, the owner's account) are in .github/public-tree-forbidden, which never leaves core. Case-sensitive unless
+# the pattern says (?i).
+#
+# Tokens of the services this organisation holds.
+secret:github-token	\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}\b|\bgithub_pat_[A-Za-z0-9_]{60,}	a GitHub token gives write access to the organisation's repositories
+secret:npm-token	\bnpm_[A-Za-z0-9]{36}\b	an npm token publishes packages as the organisation
+secret:npm-auth	(?<![A-Za-z0-9_])_auth(?:Token)?\s*=\s*(?![$<{])\S{8,}	an npm registry credential in an .npmrc
+secret:model-key	\bsk-(?:ant-|or-v1-|proj-|svcacct-)?[A-Za-z0-9_-]{32,}	an OpenAI, OpenRouter or Anthropic key spends the organisation's model credit
+secret:aws-key	\b(?:AKIA|ASIA)[0-9A-Z]{16}\b	an AWS access key
+secret:cloudflare-token	(?i)(?:cloudflare|cf)[_-]?(?:api)?[_-]?(?:token|key)["']?\s*[:=]\s*["']?[A-Za-z0-9_-]{40}\b	a Cloudflare API token deploys and reads the organisation's workers
+secret:private-key	-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----	a private key in PEM: TLS, signing or SSH
+secret:jwt	\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{16,}	a signed token (JWT) is a session or an API credential
+secret:oauth-credential	(?i)(?:privy|chatgpt|openai)[_-]?(?:app[_-]?secret|client[_-]?secret|refresh[_-]?token|access[_-]?token|credential[_-]?key)["']?\s*[:=]\s*["']?[A-Za-z0-9._~+/=-]{24,}	a Privy or ChatGPT OAuth credential
+secret:wallet-key	(?i)(?:private[_-]?key|priv[_-]?key|signer[_-]?key|deployer[_-]?key|wallet[_-]?key|mnemonic|seed[_-]?phrase)["']?\s*[:=]\s*["']?(?:0x)?[0-9a-f]{64}\b	a wallet's private key moves its funds
+secret:mnemonic	(?i)(?:mnemonic|seed[_-]?phrase|recovery[_-]?phrase)["']?\s*[:=]\s*["']?(?:[a-z]{3,8} ){11,23}[a-z]{3,8}\b	a wallet's recovery words move its funds
+secret:signing-key	(?i)(?:minisign|cosign|signify|updates?[_-]?signing|release[_-]?signing)[_-]?(?:secret|private)?[_-]?key["']?\s*[:=]\s*["']?[A-Za-z0-9+/=]{40,}	a release signing key signs what users install
+secret:scanner-silenced	gitleaks[:]allow	a line that tells the secret scanner to look away
+# Information that is the owner's, not the product's.
+hidden:home-folder	(?<![\w.:/~}>)%$-])/(?:home|Users)/(?!(?:runner|user|users|ubuntu|me|you|someone|name|example|admin|Shared|USER|USERNAME|owner|node|agent|unbrowse[\w-]*|alice\w*|bob\w*)\b)[a-z][a-z0-9._-]{1,31}(?=/|\b)	a person's home folder names a machine and its owner
+hidden:personal-email	(?i)\b(?!(?:user|you|your[._-]?name|name|example|me|someone|test|foo|bar|john[._-]?doe|jane[._-]?doe|alice|bob)@)[a-z0-9._%+-]+@(?:gmail|googlemail|hotmail|outlook|live|yahoo|icloud|me|proton|protonmail|pm)\.(?:com|me|ch)\b	a personal email address
+hidden:phone	(?<![\w+])\+(?:65 ?[89]\d{3} ?\d{4}|1 ?\(?[2-9]\d{2}\)? ?(?!555)\d{3}[ -]?\d{4}|44 ?7\d{3} ?\d{6}|61 ?4\d{2} ?\d{3} ?\d{3})(?!\d)	a person's mobile number
+hidden:tailnet-host	\b[a-z0-9-]+\.[a-z0-9-]+\.ts\.net\b	a machine on a private Tailscale network, by its name
+hidden:local-mcp-token	(?:127\.0\.0\.1|localhost):\d{2,5}/mcp/[A-Za-z0-9_-]{20,}	a local MCP address with its access token in the path
+hidden:owner-config	~/\.(?:config/(?:openrouter|daemon-hub|gitea|gh)|zshenv|unbrowse-secrets)\b	a path to the owner's own credentials on his machines
+hidden:linear-url	(?i)\blinear\.app/[a-z0-9-]+/(?:issue|project|view)/	a link into the private Linear workspace
+hidden:hub-id	(?i)\b(?:hub[ _-]?(?:programme|program|run)|programme|run_id|HUB_RUN_ID)[\s:=#"']+[0-9a-f]{32}\b	an id of the owner's private agent hub

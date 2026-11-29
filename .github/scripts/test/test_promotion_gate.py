@@ -952,9 +952,12 @@ class TheBenchCommands(unittest.TestCase):
 
     def test_the_release_reads_the_bench_with_coverage_and_the_bank(self):
         sh = (ROOT / ".github/scripts/promotion-gate.sh").read_text()
-        self.assertIn('"gate-1k-$tree"', sh)
-        self.assertIn('--top1k-results "$dir/gate-1k-$tree/results.jsonl"', sh)
-        self.assertIn('--top1k-meta "$dir/gate-1k-$tree/meta.json"', sh)
+        # Read by source, from core, so public's tree finds core's verdict (UNB-307).
+        self.assertIn('fetch "$core" "gate-1k-src-$src"', sh)
+        self.assertIn('--top1k-results "$dir/gate-1k-src-$src/promotion-results.jsonl"', sh)
+        self.assertIn('--top1k-meta "$dir/gate-1k-src-$src/promotion-meta.json"', sh)
+        self.assertIn('--top1k-source "$src"', sh)
+        self.assertIn('--clean-record "$dir/clean.txt"', sh)
 
 
 class TheBaselineDryRun(unittest.TestCase):

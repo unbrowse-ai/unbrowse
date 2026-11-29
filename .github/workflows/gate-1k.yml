@@ -33,6 +33,7 @@ permissions: {}
 jobs:
   bench:
     name: Gate 1k
+    if: github.repository == 'unbrowse-ai/unbrowse-core'
     # actions: read is for gate-bank.yml's resume and dashboard jobs; a called workflow's jobs may ask no more than the
     # caller gives.
     permissions:

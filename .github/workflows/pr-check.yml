@@ -1,4 +1,4 @@
-# The pull request check that holds no credential (UNB-235). Every pull request into staging or main, draft or ready,
+# The pull request check that holds no credential (UNB-235). Every pull request into staging, main or release/**,
 # on its merge commit, on each push: the checks below need no model, no secret and no write permission, so they run
 # on a draft and would run on a fork's pull request too (forking is off on this private repository, 21 Nov 2026), and
 # most breakage shows here, minutes after a push, before any agent is asked.
@@ -10,18 +10,22 @@
 #                         job's, step for step (test_workflow_security.py fails when the two part).
 #   Journey coverage      qa.yml's journey coverage: every journey in .github/qa/journeys.json has a QA step or a
 #                         waiver a person can check (journey_coverage.py), the same steps as qa.yml's `coverage` job.
-#   PR check (no credential)  green only when both passed; prints PR_CHECK_OK.
+#   Cleaning phase        .github/scripts/public_clean.py on the merge commit's tree (in core, the public tree it would
+#                         make) and the pull request's title and body: no secret, captured session or hidden
+#                         information (UNB-307). The same cleaner runs when an RC is cut and before a release ships, so
+#                         a leak must pass three times to land.
+#   PR check (no credential)  green only when all passed; prints PR_CHECK_OK.
 #
 # What it may not do, held by test_workflow_security.py: name a secret or an environment, hold a write permission,
 # save a cache (it restores staging's; nothing a pull request builds reaches another run), talk to GitHub, check out
-# anything but the merge commit, or run on one of Lewis's own machines (every job is on a Blacksmith machine).
+# anything but the merge commit, or run on one of Lewis's own machines (every job is on a hosted machine: Sengi for Linux, GitHub's macos-15 for macOS).
 # The Claude credential stays in pr-agent-checks.yml (a ready pull request from a branch of this repository) and in
 # qa.yml (a push, nightly, by hand); the split is written out in qa.yml's header.
 name: PR check (no credential)
 
 on:
   pull_request:
-    branches: [staging, main]
+    branches: [staging, main, "release/**"]
     types: [opened, reopened, synchronize, ready_for_review]
 
 # A newer push to the same pull request cancels the older run.
@@ -34,7 +38,7 @@ permissions: {}
 jobs:
   scope:
     name: What this change reaches (PR check)
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: sengi-basic-2-ubuntu-2404
     timeout-minutes: 5
     permissions:
       contents: read
@@ -64,7 +68,7 @@ jobs:
     name: MCP check (no model)
     needs: scope
     if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true') }}
-    runs-on: blacksmith-6vcpu-macos-latest
+    runs-on: macos-15
     timeout-minutes: 45
     permissions:
       contents: read
@@ -239,7 +243,7 @@ jobs:
   # Journey coverage, as qa.yml's `coverage` job runs it: no model, no build, no secret.
   coverage:
     name: Journey coverage
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: sengi-basic-2-ubuntu-2404
     timeout-minutes: 5
     permissions:
       contents: read
@@ -257,11 +261,36 @@ jobs:
         run: |
           { echo "## Journey coverage"; echo; cat "$RUNNER_TEMP/coverage/coverage.md" 2>/dev/null || echo "**Journey coverage: didn't finish.** See its step's log."; } >> "$GITHUB_STEP_SUMMARY"
 
+  # The cleaning phase (UNB-307), as cut_rc.py and release.yml run it: fail closed, every finding redacted. No secret:
+  # the secret scanner is fetched from its release and checked against its pinned sha256.
+  clean:
+    name: Cleaning phase (public tree)
+    runs-on: sengi-basic-2-ubuntu-2404
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Nothing secret or hidden goes public
+        run: |
+          python3 -I -c 'import json, os, sys
+          pr = json.load(open(os.environ["GITHUB_EVENT_PATH"])).get("pull_request") or {}
+          open(sys.argv[1], "w").write((pr.get("title") or "") + "\n\n" + (pr.get("body") or ""))' "$RUNNER_TEMP/body.md"
+          of=""
+          [ "$GITHUB_REPOSITORY" = unbrowse-ai/unbrowse ] || of=--public-of
+          python3 -I .github/scripts/public_clean.py commit HEAD $of --body "$RUNNER_TEMP/body.md" --record "$RUNNER_TEMP/clean.txt"
+      - name: Summary
+        if: always()
+        run: |
+          { echo "## Cleaning phase"; echo; echo '```'; tail -n 40 "$RUNNER_TEMP/clean.txt" 2>/dev/null || echo "didn't finish: see its step's log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
   verdict:
     name: PR check (no credential)
-    needs: [scope, check, coverage]
+    needs: [scope, check, coverage, clean]
     if: always()
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: sengi-basic-2-ubuntu-2404
     timeout-minutes: 5
     permissions: {}
     steps:
@@ -274,10 +303,10 @@ jobs:
         run: |
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           if [ "$QA_SCOPE" = false ]; then
-            echo "$RESULTS" | jq -e 'length == 3 and .scope.result == "success" and .coverage.result == "success" and (.check.result == "skipped" or .check.result == "success")' > /dev/null || { echo "::error::A check did not pass: see the jobs above"; exit 1; }
-            checks="journey-coverage(mcp-scoped)"
+            echo "$RESULTS" | jq -e 'length == 4 and .scope.result == "success" and .coverage.result == "success" and .clean.result == "success" and (.check.result == "skipped" or .check.result == "success")' > /dev/null || { echo "::error::A check did not pass: see the jobs above"; exit 1; }
+            checks="journey-coverage(mcp-scoped),clean"
           else
-            echo "$RESULTS" | jq -e 'length == 3 and (to_entries | all(.value.result == "success"))' > /dev/null || { echo "::error::A check did not pass: see the jobs above"; exit 1; }
-            checks="mcp,journey-coverage"
+            echo "$RESULTS" | jq -e 'length == 4 and (to_entries | all(.value.result == "success"))' > /dev/null || { echo "::error::A check did not pass: see the jobs above"; exit 1; }
+            checks="mcp,journey-coverage,clean"
           fi
           echo "PR_CHECK_OK checks=$checks draft=$DRAFT sha=${SHA:0:8}"

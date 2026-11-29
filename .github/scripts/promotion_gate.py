@@ -73,6 +73,7 @@ import gzip
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import sys
 import time
@@ -687,7 +688,8 @@ def check_top1k(ids, attempts, floor, meta):
         if verdicts.get(tid) == "right" and len(runs) > 1 and first != "right" and \
                 last not in ("right", "set_aside") + NOT_MEASURED:
             res = runs[-1]
-            rereads.append({"id": tid, "floor": "right", "first": first, "again": last, "answer_sha": answer_sha(res),
+            rereads.append({"id": tid, "floor": "right", "first": first, "again": last,
+                            "answer_sha": res.get("answer_sha") or answer_sha(res),
                             "why": str((res.get("judge") or {}).get("why") or res.get("fail_reason") or "")[:300]})
     stats = top1k_counts(final)
     stats["not_run"], stats["not_rerun"], stats["rereads"] = len(missing), len(unrerun), len(rereads)
@@ -713,12 +715,15 @@ def check_top1k(ids, attempts, floor, meta):
     if unmeasured_floor:
         problems.append(f"bench: floor has {unmeasured_floor} of {len(ids)} tasks missing or unmeasured")
         return problems, stats, rereads
-    if not meta.get("runner"):
+    runner = meta.get("runner")
+    runner_hash = meta.get("runner_sha256")
+    floor_runner = floor.get("runner")
+    if not runner and not runner_hash:
         problems.append("bench: NOT MEASURED: the run does not say which runner it ran on (meta.json), so it cannot be "
                         "held to a floor")
-    elif meta["runner"] != floor.get("runner"):
-        problems.append(f"bench: NOT MEASURED against this floor: the run ran on {meta['runner']}, the floor on "
-                        f"{floor.get('runner')} (a site walls one kind of address and not another)")
+    elif (runner != floor_runner if runner else runner_hash != hashlib.sha256((floor_runner or "").encode()).hexdigest()):
+        problems.append(f"bench: NOT MEASURED against this floor: the run ran on {runner or 'a different runner kind'}, "
+                        f"the floor on {floor_runner} (a site walls one kind of address and not another)")
     if stats["right"] < floor["right"]:
         problems.append(f"bench: {stats['right']} right is below the floor's {floor['right']} ({floor.get('build')})")
     rate, floor_rate = _rate(stats["confidently_wrong"], stats["answered"]), \
@@ -738,12 +743,15 @@ def _top1k(a):
         return [], [f"bench: no results at {a.top1k_results}: UNMEASURED"]
     floor = _load_json(a.top1k_floor, {}) or {}
     meta = _load_json(a.top1k_meta, {}) or {}
+    if a.top1k_source and meta.get("source") != a.top1k_source:
+        return [], ["bench: artifact source does not match the release: UNMEASURED"]
     problems, stats, rereads = check_top1k(ids, load_attempts(a.top1k_results), floor, meta)
     if a.top1k_rereads:
         with open(a.top1k_rereads, "w") as f:
             json.dump(rereads, f, indent=1)
             f.write("\n")
-    lines = [f"bench, the top {len(cases)} sites ({len(ids)} tasks; run on {meta.get('runner') or 'UNMEASURED'}, tree "
+    runner_display = meta.get("runner") or ("a fingerprinted runner kind" if meta.get("runner_sha256") else "UNMEASURED")
+    lines = [f"bench, the top {len(cases)} sites ({len(ids)} tasks; run on {runner_display}, tree "
              f"{str(meta.get('tree') or '?')[:12]}; floor {floor.get('build') or 'none'}: right {floor.get('right')}, "
              f"confidently wrong {floor.get('confidently_wrong')} of {floor.get('answered')} answered, on "
              f"{floor.get('runner')}):",
@@ -752,6 +760,29 @@ def _top1k(a):
         lines.append(f"  right on the floor, still not right after the run again (re-read by hand, "
                      f"{a.top1k_rereads or 'rereads.json'}): " + ", ".join(r["id"] for r in rereads))
     return lines, problems
+
+
+def cmd_export_1k_promotion(a):
+    """Write the fixed fields the public gate needs. Keep model replies, explanations and raw runner labels in core."""
+    ids = top1k_ids(_load_json(a.top1k_sites)["cases"])
+    attempts = load_attempts(a.top1k_results)
+    meta = _load_json(a.top1k_meta)
+    if (meta.get("node_ref") or not meta.get("runner") or not re.fullmatch(r"[a-f0-9]{64}", meta.get("source", ""))
+            or not re.fullmatch(r"[a-f0-9]{40}", meta.get("tree", ""))):
+        raise SystemExit("export-1k-promotion: candidate metadata missing or invalid")
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    with (out / "promotion-results.jsonl").open("w") as f:
+        for tid in ids:
+            for row in attempts.get(tid, []):
+                outcome = row["outcome"]
+                if outcome not in COUNTED_IN_ORDER:
+                    raise SystemExit("export-1k-promotion: unknown task outcome")
+                f.write(json.dumps({"id": tid, "outcome": outcome, "answer_sha": answer_sha(row)}) + "\n")
+    published = {"tree": meta["tree"], "source": meta["source"],
+                 "runner_sha256": hashlib.sha256(meta["runner"].encode()).hexdigest()}
+    (out / "promotion-meta.json").write_text(json.dumps(published) + "\n")
+    return 0
 
 
 def cmd_record_1k(a):
@@ -787,8 +818,31 @@ def _load_json(path, default=None):
         return json.load(f)
 
 
+CLEAN_OK = re.compile(r"^PUBLIC_CLEAN_OK tree=([0-9a-f]{40}) files=(\d+) findings=0$", re.MULTILINE)
+
+
+def check_clean(record_text, tree=None):
+    """The cleaning phase's record for the tree that ships (public_clean.py, UNB-307): (lines, problems). No record, a
+    refusal, or a record for another tree is a refusal: nothing reaches public without its clean."""
+    if record_text is None:
+        return [], ["the cleaning phase: no record: UNMEASURED"]
+    m = CLEAN_OK.search(record_text)
+    if not m:
+        fail = re.search(r"^PUBLIC_CLEAN_FAIL findings=(\d+)$", record_text, re.MULTILINE)
+        return [], [f"the cleaning phase refused this tree ({fail.group(1)} findings)" if fail else
+                    "the cleaning phase: the record has no PUBLIC_CLEAN_OK: UNMEASURED"]
+    if tree and m.group(1) != tree:
+        return [], [f"the cleaning phase: the record is for tree {m.group(1)[:12]}, not {tree[:12]}"]
+    return [f"the cleaning phase: PUBLIC_CLEAN_OK tree {m.group(1)[:12]}, {m.group(2)} files"], []
+
+
 def cmd_check(a):
     lines, problems = [], []
+    if a.clean_record:
+        text = open(a.clean_record, encoding="utf-8").read() if os.path.exists(a.clean_record) else None
+        cl, cp = check_clean(text, a.clean_tree)
+        lines += cl
+        problems += cp
     if not a.tasks_only and not a.top1k_only:
         summary = _load_json(a.coverage)
         if summary is None:
@@ -931,12 +985,17 @@ def main(argv=None):
     k.add_argument("--tasks-only", action="store_true")
     k.add_argument("--md")
     k.add_argument("--top1k-only", action="store_true", help="judge the bench alone")
+    k.add_argument("--clean-record", help="public_clean.py's record for the tree that ships; required when given")
+    k.add_argument("--clean-tree", help="the tree id that record must name")
+    k.add_argument("--top1k-source", help="require this source digest in the bench metadata")
     r1 = sub.add_parser("record-1k")
     r1.add_argument("--build", required=True)
     r1.add_argument("--out", required=True)
-    for p in (k, r1):
-        p.add_argument("--top1k-results", required=p is r1, help="the bench run's results.jsonl (gate-1k-<tree>)")
-        p.add_argument("--top1k-meta", required=p is r1, help="the bench run's meta.json: where it ran, on which tree")
+    e = sub.add_parser("export-1k-promotion")
+    e.add_argument("--out", required=True)
+    for p in (k, r1, e):
+        p.add_argument("--top1k-results", required=p is not k, help="the bench run's results.jsonl")
+        p.add_argument("--top1k-meta", required=p is not k, help="the bench run's metadata")
         p.add_argument("--top1k-sites", default=TOP1K_SITES)
     k.add_argument("--top1k-floor", default=TOP1K_FLOOR)
     k.add_argument("--top1k-rereads", help="write the regressions that survived their run again here")
@@ -957,7 +1016,7 @@ def main(argv=None):
     t.add_argument("--md")
     a = ap.parse_args(argv)
     return {"coverage": cmd_coverage, "check": cmd_check, "record": cmd_record, "ratchet": cmd_ratchet,
-            "record-1k": cmd_record_1k}[a.cmd](a)
+            "record-1k": cmd_record_1k, "export-1k-promotion": cmd_export_1k_promotion}[a.cmd](a)
 
 
 if __name__ == "__main__":

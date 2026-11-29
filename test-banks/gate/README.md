@@ -9,7 +9,7 @@ scratch node's MCP with a real model as the client and as the judge.
 | `bank.json` | The full bank: seven Steve found wrong or empty on staging on 24 Nov 2026 (UNB-300; each marked `known`, expected to fail, until it is right: then the gate refuses until the mark is off), three searches on the staging criteria's own sites (lazada.sg, carousell.sg, ticketmaster.com; the judge reads each answer for five results with name, price or date, and link), 75 from the unbrowse6 coverage bank (unbrowse6 8b7ff88, not deferred, a deterministic check, passed at least once, no wall expected) and one per site of the Lundy nightly set (13). The pick rule is in `pick_rule`; Lewis approves the bank. |
 | `prompt.md`, `judge.md` | What the client is asked (the unbrowse6 harness prompt) and what the judge is asked. `judge-warm.md` is added for a warm twin asked a new value (judged against its cold answer), `judge-warm-read.md` for a warm twin asking the same read again. |
 | `../popular-sites/top-1000.json` as `--bank` | The bench (UNB-307): the top 1,000 Tranco sites (UNB-260's list, not rebuilt), made into 2,000 tasks by one rule for every site (`run_gate.py bench_tasks`; `run_gate.py tasks --bank ../popular-sites/top-1000.json` counts them). A search case (346; its url takes `{q}`): the cold task asks its goal with its first value, the warm twin with its second, judged against the cold answer, browserless or it fails. A read case (654): the cold task reads the front page's main content, the warm twin asks the same read again, answered by the route the cold ask learned, no browser. Each task keeps its case's `tranco_rank` and `url_source`; each check (at least three results, or front-page items, each with its title) is one the judge applies from the case alone. |
-| `run_gate.py` | Starts the two model runs per task and writes down what they said; it decides nothing. `run` does it all in one process (a person's machine); `prepare`, `judges` and `collect` split it for CI, where the model's credential sits in steps that run no script of this repository. `score` prints a table; `left` counts what is not run yet. |
+| `run_gate.py` | Starts the two model runs per task and writes down what they said; it decides nothing. `run` does it all in one process (a person's machine); `prepare`, `warm-args`, `judges` and `collect` split it for CI, where the model's credential sits in steps that run no script of this repository. `warm-args` runs between the cold and warm waves: it writes each warm run naming the routes its cold ask saved, read from that ask's own replies, so the warm client is told them rather than left to infer them. `score` prints a table; `left` counts what is not run yet. |
 | `deck-slice.sh` | The slice on a pull request into staging, run on the Deck by its hub on the Deck's own Claude login (no model key in a pull_request workflow): it builds the head, runs the slice with this folder's harness taken from staging (never the pull request's) and posts the commit status `unb-208/task-slice`. |
 | `fixtures/hand-audits-2026-11-18.json` | The seven answers the checks called confidently wrong on 17-18 Nov, with what a person found on each site; the bank's checks must agree with them (`test_run_gate.py`). |
 | `slice.json` | The 20 tasks selected for PR and staging CI: 12 cold tasks, five browserless warm tasks, and three fresh-account reads on public practice sites. It records prior verdicts where measured and marks the remaining cases `new`. |
@@ -43,15 +43,20 @@ Where it runs:
   pull request, `.github/qa/passed_on_pr.py`, UNB-166), the whole bank nightly and on every push to a
   release branch (the run the promotion gate reads, artifact `gate-bank-full-<tree>`), either by hand. No pull request
   starts it, because a workflow that holds a model's credential takes no pull-request trigger.
-- The Deck's hub (routine "UNB-208 task slice"): `deck-slice.sh` on each new head of a pull request into staging, the
+- The Deck's hub (routine "UNB-208 task slice"): `deck-slice.sh` (core's alone: it names the Deck's own hub, so the
+  public tree leaves it out) on each new head of a pull request into staging, the
   status `unb-208/task-slice`. Making that status required in branch protection is Lewis's call.
 - `.github/workflows/gate-bank.yml`, scope `top1k` (UNB-307): the bench in `shards` jobs side by side on one pinned kind
   of runner, each keeping `gate-bank-top1k-<tree>-<i>of<n>`. Each shard runs once more, on fresh nodes
   (`start-rounds.sh`), every task whose verdict measured nothing or is not the floor's, with its twin (`run_gate.py
   again`, then `prepare --again`); the second verdict counts. One job then judges every shard together with
-  `promotion_gate.py check --top1k-only` and keeps `gate-1k-<tree>` (results, `meta.json`, `rereads.json`, verdict).
-  `gate-1k.yml` runs it on every push to a release branch (25 shards), and promotion-gate.sh reads it before a release
-  ships. The rule (Lewis, 25 Nov 2026): rates, not every task. Refused when fewer are right than on the floor, when the
+  `promotion_gate.py check --top1k-only` and keeps `gate-1k-<tree>` (results, `meta.json`, `rereads.json`, verdict),
+  in core. The cross-repository record `gate-1k-src-<digest>` contains the task IDs, outcomes, answer hashes and
+  identifiers public needs to evaluate the gate. Its source digest covers the node, browser and SDKs
+  (`.github/scripts/source_digest.py`). Core retains the raw answers and explanations for hand rereads.
+  `gate-1k.yml` runs it on every push to a release branch (25 shards; `.github/scripts/cut_rc.py rc X.Y` is what
+  pushes one), and promotion-gate.sh reads it before a tag ships. A release candidate's npm `next` publish does not
+  wait for it (checks_green `--skip-workflow "Gate 1k"`); the tag does. The rule (Lewis, 25 Nov 2026): rates, not every task. Refused when fewer are right than on the floor, when the
   confidently wrong rate is above the floor's, or when the run did not measure every task (a skipped shard, a task still
   infra or error after its run again, a changed verdict never run again, another kind of runner than the floor's).
 - `.github/workflows/promotion-gate.yml`: on every pull request, the gate's tests and its refusal of the 17 November

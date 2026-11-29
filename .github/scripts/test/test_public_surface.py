@@ -80,7 +80,8 @@ class PublicSurface(unittest.TestCase):
     def test_the_names_to_keep_out_are_never_in_the_public_tree_themselves(self):
         # 27 Nov 2026: the list sat in public_tree.py and its test, and a sync pull request published it.
         self.assertIn(".github/public-tree-forbidden", public_tree.excluded(ROOT))
-        self.assertTrue(public_tree.forbidden(ROOT), "core holds the list, so the check reads names")
+        if (ROOT / ".github/workflows/public-sync.yml").is_file():  # core, which syncs; the public tree has no list
+            self.assertTrue(public_tree.forbidden(ROOT), "core holds the list, so the check reads names")
         for name in (".github/scripts/public_tree.py", ".github/scripts/test/test_public_surface.py"):
             text = (ROOT / name).read_text()
             for pattern in public_tree.forbidden(ROOT):

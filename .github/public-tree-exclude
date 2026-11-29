@@ -17,6 +17,9 @@ docs/CI-AGENTS.md
 docs/HARNESS.md
 docs/PERFORMANCE.md
 
+# The Deck's own slice runner: it names the owner's hub on that machine (the cleaning phase, UNB-307).
+test-banks/gate/deck-slice.sh
+
 # The sync itself runs only here, and the names it keeps out are private too.
 .github/workflows/public-sync.yml
 .github/public-tree-forbidden

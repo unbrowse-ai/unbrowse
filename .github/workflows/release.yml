@@ -1,6 +1,6 @@
 # Every job here runs on a fresh machine, never on the local runner pool (UNB-166): the pool runs pull-request code
-# and shares a cargo cache across jobs, so nothing built or signed for users runs there. Blacksmith gives each job a
-# fresh VM (UNB-224). The publishing jobs run on GitHub's own machines, because npm's trusted publishing works from
+# and shares a cargo cache across jobs, so nothing built or signed for users runs there. Sengi (Linux x64)
+# and GitHub (macOS, Windows, arm64) give each job a fresh VM that ends with it. The publishing jobs run on GitHub's own machines, because npm's trusted publishing works from
 # cloud-hosted runners only. There is no Intel Mac build (UNB-224, 22 Nov 2026): Apple silicon only.
 #
 # The programs for every machine (the Mac app on Apple silicon, Linux on x64 and arm64, Windows on x64), the installers
@@ -65,7 +65,7 @@ jobs:
       github.repository == 'unbrowse-ai/unbrowse' && toJSON(github.event.repository.private) == 'false' &&
       github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: sengi-basic-2-ubuntu-2404
     permissions:
       actions: write
     steps:
@@ -79,20 +79,76 @@ jobs:
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::CI did not provide a commit SHA'; exit 1; }
           gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$SOURCE_REF" -f sha="$SOURCE_SHA"
 
+  # Public's tag reads core's bench verdict (UNB-307): the bench on the top 1,000 sites runs in core alone, kept as
+  # `gate-1k-src-<source digest>`. CORE_ARTIFACTS_READ_TOKEN (a fine-grained token with Actions: read on
+  # unbrowse-ai/unbrowse-core alone, in public's `release` environment) is held by this tag job only, and nothing of the
+  # repository runs beside it: the digest is worked out inline, the same sum as .github/scripts/source_digest.py
+  # (test_cut_rc.py holds the two to one answer), and the artifact is passed on to the version job as data. No model
+  # credential is ever in public. A missing token or artifact leaves the bench UNMEASURED, which the gate refuses.
+  core-bench:
+    name: Core's bench verdict
+    if: github.repository == 'unbrowse-ai/unbrowse' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: sengi-basic-2-ubuntu-2404
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - name: Read gate-1k-src-<digest> from unbrowse-core
+        env:
+          CORE_TOKEN: ${{ secrets.CORE_ARTIFACTS_READ_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          CORE: unbrowse-ai/unbrowse-core
+        run: |
+          mkdir -p bench
+          tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$SHA" --jq .tree.sha)
+          gh api "repos/$GITHUB_REPOSITORY/git/trees/$tree" --jq '.tree[] | select(.type == "tree") | "\(.path)\t\(.sha)"' > listing.txt
+          src=$(for p in unbrowse-browser unbrowse-node unbrowse-sdk; do t=$(awk -F '\t' -v p="$p" '$1 == p {print $2}' listing.txt); printf '%s\t%s\n' "$p" "${t:--}"; done | sha256sum | cut -d ' ' -f 1)
+          echo "$src" > bench/digest
+          echo "source digest of $tree: $src"
+          if [ -z "$CORE_TOKEN" ]; then
+            echo "::warning::CORE_ARTIFACTS_READ_TOKEN is not set in the release environment: the bench is UNMEASURED and the gate refuses"
+            exit 0
+          fi
+          id=$(GH_TOKEN=$CORE_TOKEN gh api --paginate "repos/$CORE/actions/artifacts?name=gate-1k-src-$src&per_page=100" \
+            --jq '.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id and ((.workflow_run.head_branch // "") | startswith("release/"))) | .id' |
+            sed -n '1p')
+          if [ -z "$id" ]; then
+            echo "no gate-1k-src-$src in $CORE: the bench is UNMEASURED"
+            exit 0
+          fi
+          GH_TOKEN=$CORE_TOKEN gh api "repos/$CORE/actions/artifacts/$id/zip" > "$RUNNER_TEMP/core-verdict.zip"
+          # Older artifacts may include the model's raw output. Only relay the promotion record fields exported by core.
+          for file in promotion-results.jsonl promotion-meta.json; do
+            unzip -p "$RUNNER_TEMP/core-verdict.zip" "$file" > "bench/$file" || {
+              echo "::error::core artifact lacks its promotion record: the bench is UNMEASURED"
+              exit 1
+            }
+          done
+          echo "read gate-1k-src-$src ($CORE, $id)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: core-bench
+          path: bench/
+          retention-days: 30
+
   version:
+    needs: core-bench
     permissions:
       contents: read
       # The promotion gate reads the coverage and task-bank artifacts CI kept for the tree it ships.
       actions: read
     name: Version
     # Core builds a successful CI push directly. Public branch releases arrive by dispatch on the source ref, and
-    # public tags arrive by push. release-version.sh refuses refs outside the release branches and tags.
+    # public tags arrive by push. release-version.sh refuses refs outside the release branches and tags. Core's bench
+    # verdict (core-bench) is read first where it applies, and skipped elsewhere.
     if: >-
+      !cancelled() && (needs.core-bench.result == 'success' || needs.core-bench.result == 'skipped') && (
       github.event_name == 'workflow_dispatch' && inputs.next_to == '' || github.event_name == 'push' ||
       github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
-      (github.repository != 'unbrowse-ai/unbrowse' || toJSON(github.event.repository.private) != 'false')
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+      (github.repository != 'unbrowse-ai/unbrowse' || toJSON(github.event.repository.private) != 'false'))
+    runs-on: sengi-basic-2-ubuntu-2404
     outputs:
       version: ${{ steps.free.outputs.version }}
       sha: ${{ steps.next.outputs.sha }}
@@ -131,17 +187,22 @@ jobs:
       # Nothing ships from a commit whose own checks are not all green (UNB-248): every workflow its pushes started (CI,
       # Coverage, QA, the promotion gate's harness, …), each one's latest run, waited on while it runs. CI passing is
       # what starts this on staging and a release branch, and it was the only thing read: on 23-24 Nov 2026 merges with
-      # red and cancelled checks went out. A dry run reads it and goes on.
+      # red and cancelled checks went out. A dry run reads it and goes on. A release candidate (preproduction) is not
+      # held by the bench on the top 1,000 sites (Gate 1k, hours long): it gates the tag, through the promotion gate
+      # below (Lewis, 25 Nov 2026; UNB-307). Every other workflow stays green-required.
       - name: Every check on this commit is green
         if: steps.next.outputs.version != ''
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ steps.next.outputs.sha }}
           DRY_RUN: ${{ inputs.dry_run == true }}
+          CHANNEL: ${{ steps.next.outputs.channel }}
         run: |
           status=0
+          skip=""
+          [ "$CHANNEL" = preproduction ] && skip="Gate 1k"
           python3 -I .github/scripts/checks_green.py sha --repo "$GITHUB_REPOSITORY" --sha "$SHA" --event push \
-            --skip-run "$GITHUB_RUN_ID" --wait 3600 || status=$?
+            --skip-run "$GITHUB_RUN_ID" ${skip:+--skip-workflow "$skip"} --wait 3600 || status=$?
           if [ "$status" != 0 ]; then
             [ "$DRY_RUN" = true ] || { echo "::error::nothing is released from ${SHA:0:12}: its checks are not all green (above)"; exit 1; }
             echo "::warning::a dry run: ${SHA:0:12}'s checks are not all green (above)"
@@ -170,10 +231,29 @@ jobs:
       # no confident wrong answer and no fewer passes than the floor, and the bench on the top 1,000 sites (gate-1k.yml,
       # UNB-307) with no fewer right and no higher confidently wrong rate than its floor, every task measured. A tag stops here when it isn't met, each rule
       # named. A dry run reads the gate and goes on; staging and release branches don't reach public, so they skip it.
+      # In public, the bench is core's: `gate-1k-src-<source digest>`, read by the core-bench job above and handed here
+      # as data (CORE_BENCH_DIR). Missing token or artifact is UNMEASURED, which refuses.
+      #
+      # The cleaning phase (UNB-307) runs on every channel and is never skipped: the tree this ships, as public holds
+      # it (in core, the public tree of this commit), refuses on any secret, captured session or hidden information.
+      # Its PUBLIC_CLEAN_OK record is what the promotion gate reads.
+      - name: The tree is clean for public
+        if: steps.next.outputs.version != ''
+        run: |
+          mkdir -p "$RUNNER_TEMP/promotion"
+          of=""
+          [ "$GITHUB_REPOSITORY" = unbrowse-ai/unbrowse ] || of=--public-of
+          python3 -I .github/scripts/public_clean.py commit HEAD $of --record "$RUNNER_TEMP/promotion/clean.txt"
+      - if: needs.core-bench.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: core-bench
+          path: ${{ runner.temp }}/core-bench
       - name: The promotion gate
         if: steps.next.outputs.version != '' && (steps.next.outputs.channel == 'production' || inputs.dry_run == true)
         env:
           GH_TOKEN: ${{ github.token }}
+          CORE_BENCH_DIR: ${{ runner.temp }}/core-bench
           CHANNEL: ${{ steps.next.outputs.channel }}
           DRY_RUN: ${{ inputs.dry_run == true }}
         run: |
@@ -199,11 +279,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { platform: darwin-arm64, runner: blacksmith-6vcpu-macos-15 }
+          - { platform: darwin-arm64, runner: macos-15 }
           # Ubuntu 22.04's glibc (2.35) is the oldest a Linux machine needs; the wheels are tagged for it.
-          - { platform: linux-x64, runner: blacksmith-4vcpu-ubuntu-2204 }
-          - { platform: linux-arm64, runner: blacksmith-4vcpu-ubuntu-2204-arm }
-          - { platform: win32-x64, runner: blacksmith-4vcpu-windows-2025 }
+          - { platform: linux-x64, runner: sengi-premium-4-ubuntu-2404 }
+          - { platform: linux-arm64, runner: ubuntu-22.04-arm }
+          - { platform: win32-x64, runner: windows-2025 }
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
@@ -321,7 +401,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { platform: darwin-arm64, runner: blacksmith-6vcpu-macos-15 }
+          - { platform: darwin-arm64, runner: macos-15 }
     runs-on: ${{ matrix.runner }}
     environment: release
     steps:
@@ -422,7 +502,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { platform: darwin-arm64, runner: blacksmith-6vcpu-macos-15 }
+          - { platform: darwin-arm64, runner: macos-15 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
@@ -451,7 +531,7 @@ jobs:
       programs: ${{ steps.programs.outputs.programs }}
     needs: [version, programs, mac-sign, mac-install]
     if: needs.version.outputs.version != ''
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: sengi-basic-2-ubuntu-2404
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -503,7 +583,7 @@ jobs:
       installers: ${{ steps.files.outputs.installers }}
     needs: [version, platforms]
     if: needs.version.outputs.version != '' && (needs.version.outputs.channel == 'production' || inputs.dry_run == true)
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: sengi-basic-2-ubuntu-2404
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -556,7 +636,7 @@ jobs:
 
   # The release key signs the manifest here and nowhere else. The job installs nothing and runs nothing a package
   # registry gave it: the checkout of the signing script and the node's trusted key, the manifest, and the runner's own
-  # Node with its built-in crypto. Its runner is a fresh Blacksmith VM for this job, so no earlier step of another job can
+  # Node with its built-in crypto. Its runner is a fresh Sengi VM for this job, so no earlier step of another job can
   # be waiting on it to read the key. The key is a secret of the `release` environment, and the job refuses any ref but
   # the three that release.
   sign-manifest:
@@ -565,7 +645,7 @@ jobs:
     name: Sign the manifest
     needs: [version, platforms]
     if: needs.version.outputs.version != ''
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: sengi-basic-2-ubuntu-2404
     environment: release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -606,7 +686,7 @@ jobs:
       files: ${{ steps.hashes.outputs.files }}
     needs: [version, platforms, sign-manifest]
     if: needs.version.outputs.version != ''
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: sengi-basic-2-ubuntu-2404
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -662,7 +742,7 @@ jobs:
     name: Sign package hashes
     needs: [version, sdks]
     if: needs.version.outputs.version != ''
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: sengi-basic-2-ubuntu-2404
     environment: release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -696,7 +776,7 @@ jobs:
     needs: [version, sdks, sign-artifacts, platforms]
     # A staging build goes to npm's `staging` tag alone: no node updates to it.
     if: needs.version.outputs.version != '' && needs.version.outputs.channel != 'staging'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: sengi-basic-2-ubuntu-2404
     environment: release
     outputs:
       targets_changed: ${{ steps.sign.outputs.targets_changed }}
@@ -770,7 +850,7 @@ jobs:
     name: Co-sign changed targets
     needs: [version, sign-updates, sdks, sign-artifacts]
     if: needs.sign-updates.outputs.cosign_required == 'true'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: sengi-basic-2-ubuntu-2404
     environment: targets-cosign
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -814,7 +894,7 @@ jobs:
     outputs:
       updates: ${{ steps.updates.outputs.updates }}
     if: always() && needs.version.outputs.version != '' && needs.version.outputs.channel != 'staging' && needs.sdks.result == 'success' && needs.sign-updates.result == 'success' && needs.sign-updates.outputs.published == 'true' && (needs.cosign-updates.result == 'success' || needs.cosign-updates.result == 'skipped')
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: sengi-basic-2-ubuntu-2404
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -857,7 +937,7 @@ jobs:
     name: Release
     needs: [version, programs, platforms, installers, installer-device-test, sdks, pack-updates, sign-artifacts, npm]
     if: ${{ !cancelled() && !failure() && needs.npm.result == 'success' && needs.version.outputs.channel == 'production' && inputs.dry_run != true }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: sengi-basic-2-ubuntu-2404
     permissions:
       contents: write
     env:
