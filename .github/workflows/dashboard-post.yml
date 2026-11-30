@@ -29,7 +29,7 @@ permissions: {}
 jobs:
   post:
     name: Dashboard
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 10
     permissions:
       actions: read

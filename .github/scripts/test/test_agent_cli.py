@@ -363,7 +363,8 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertEqual(got.returncode, 0, got.stderr)
             cfg = json.loads((d / "config.json").read_text())
             self.assertEqual(cfg["mcp"], {"servers": {"unbrowse": {"type": "local", "command": ["/x/unb", "mcp"],
-                                                                   "environment": {"K": "V"}, "enabled": True}}})
+                                                                   "environment": {"K": "V"}, "enabled": True,
+                                                                   "timeout": 30000}}})
 
     def test_the_stream_carries_the_tool_events_and_the_init_the_readers_need(self):
         """run_gate.py, tool_choice.py and skill_trigger.py read Claude-shaped events: assistant tool_use, user
@@ -569,6 +570,20 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertEqual(got.returncode, 0, got.stderr)
             self.assertEqual((d / "home.txt").read_text(), os.environ["HOME"])
             self.assertEqual(disabled.read_text(), "0")
+
+    def test_gate_cli_does_not_run_in_the_checkout(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d).resolve()
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            (d / "AGENTS.md").write_text("Use an unrelated project skill.\n")
+            env = self.env(d, AGENT_EMPTY_WORKSPACE="1")
+            got = run(env, ["-p", "x", "--output-format", "json", "--strict-mcp-config"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            child = pathlib.Path((d / "cwd.txt").read_text().strip()).resolve()
+            self.assertNotEqual(child, d, "the gate must keep project instructions out of the agent's cwd")
+            self.assertFalse(child.exists(), "the isolated workspace is removed when the agent exits")
+            workflow = (SCRIPT.parents[1] / "workflows" / "gate-bank.yml").read_text()
+            self.assertIn('AGENT_EMPTY_WORKSPACE: "1"', workflow)
 
     def test_runs_side_by_side_on_a_cold_store_all_start(self):
         """opencode 2.4.1 sets up its data store on its first start; a second start on the same cold store meanwhile

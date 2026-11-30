@@ -107,7 +107,7 @@ class BuildOnce(unittest.TestCase):
         self.assertRegex(gate.split("\njobs:\n", 1)[0], r"(?m)^      build_digest:\n(?:        .*\n)*?        default: \"\"\n")
         steps = jobs(gate)["bank"]["steps"]
         self.assertEqual(unpacks_checked(steps, "qa-node-build", "${{ inputs.build_digest }}"), [])
-        given, built = "if: ${{ inputs.build_digest }}", "if: ${{ !inputs.build_digest"
+        given, built = "inputs.build_digest && runner.os == 'Linux'", "!inputs.build_digest || runner.os != 'Linux'"
         for step in steps:
             body = code(step)
             if "qa-node-build" in body or "tar -xf" in body:

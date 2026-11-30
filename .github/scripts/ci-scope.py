@@ -4,6 +4,7 @@ coverage.yml, job `scope`).
 
 Reads the changed paths, one per line, on stdin (a renamed file's old path is a changed path too) and writes one
 `<job>=true|false` line per long job, for $GITHUB_OUTPUT, then the reason for each on stderr.
+`--jobs` limits both streams to the jobs in the calling workflow.
 
 Two kinds of job. The settlement and window jobs read a closed set of folders, each named below with what reads it,
 so they run when a file in that set changed. The Rust jobs (engine, node, elsewhere) read across the repository
@@ -57,7 +58,7 @@ TABLE = (
     ("unbrowse-settlement/", CONTRACTS),
     # The Antithesis harness reads the contracts' ABIs, and builds the node with features of its own.
     ("antithesis/", {"settlement"} | RUST),
-    # The papers are checked by a short job; nothing long reads them.
+    # No long job reads the papers.
     ("papers/", set()),
 )
 
@@ -160,6 +161,7 @@ def main(argv=None):
     parser.add_argument("--qa", action="store_true",
                         help="print `qa=true|false` for whether pull-request QA jobs need to run")
     parser.add_argument("--event", help="github.event_name")
+    parser.add_argument("--jobs", nargs="+", choices=JOBS, help="report only these jobs")
     parser.add_argument("--complete", choices=("true", "false"), default="true",
                         help="false when the list of changed files may have been cut short: every job runs")
     parser.add_argument("--passed", metavar="FOLDER",
@@ -180,6 +182,8 @@ def main(argv=None):
         print(f"qa: {'runs' if runs else 'left out'}, {why}", file=sys.stderr)
         return
     for job, (runs, why) in scope(paths, args.event, passes(args.passed) if args.passed else None).items():
+        if args.jobs and job not in args.jobs:
+            continue
         print(f"{job}={'true' if runs else 'false'}")
         print(f"{job}: {'runs' if runs else 'left out'}, {why}", file=sys.stderr)
 

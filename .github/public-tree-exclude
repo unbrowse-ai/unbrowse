@@ -6,6 +6,11 @@
 # The smart contracts stay private, in a repo of their own (UNB-158, Lewis 2026-11-17).
 unbrowse-settlement/
 
+# The node in a browser tab is a private repo of its own, held here as a submodule (Lewis 2026-11-29): its pointer
+# and the submodule list would name a repo the public can't clone.
+unbrowse-tab
+.gitmodules
+
 # Internal ledgers and the agents' and CI's process docs (Lewis 2026-11-27: "scrub public repo on CI for unnecessary
 # docs like REQUIREMENTS.md").
 docs/REQUIREMENTS.md

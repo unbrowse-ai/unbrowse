@@ -2206,6 +2206,31 @@ fn a_folder_moves_on_when_its_settlement_changes() {
     assert_eq!(record.settlement, Address::repeat_byte(2), "and the folder says whose it is now");
 }
 
+#[test]
+fn another_tests_live_chain_cannot_move_the_deployment_folder() {
+    let home = store::scratch_home("parallel-chain-folder");
+    let expected = home.join("devnet");
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (read_tx, read_rx) = std::sync::mpsc::channel();
+    let other = std::thread::spawn(move || {
+        store::scratch_home("parallel-live-chain");
+        set_live(Some(Live {
+            net: &arc::ARC_TESTNET,
+            rpc: arc::ARC_TESTNET.rpc.parse().unwrap(),
+        }));
+        ready_tx.send(dir()).unwrap();
+        let _ = read_rx.recv();
+        forget_live();
+    });
+    let live_folder = ready_rx.recv().unwrap();
+    let actual = dir();
+    read_tx.send(()).unwrap();
+    other.join().unwrap();
+
+    assert!(live_folder.ends_with(arc::ARC_TESTNET.name));
+    assert_eq!(actual, expected, "another test must not change this test's chain folder");
+}
+
 /// A receipt line written before a folder recorded its deployment (a node that ran before the record was kept) is
 /// never signed into the voucher of the deployment it records next: lines another Settlement already paid would be
 /// paid again from this one's deposit.

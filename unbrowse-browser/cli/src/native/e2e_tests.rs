@@ -4697,133 +4697,66 @@ async fn e2e_state_management() {
 #[tokio::test]
 #[ignore]
 async fn e2e_save_state_cross_domain() {
+    let (origin_a, server_a) = start_raw_http_server(html_response("<p>A</p>")).await;
+    let (loopback_b, server_b) = start_raw_http_server(html_response("<p>B</p>")).await;
+    // Cookies are scoped to hosts, so two ports on the same IP would be insufficient.
+    let origin_b = loopback_b.replacen("127.0.0.1", "localhost", 1);
+    let fixtures = [
+        (&origin_a, "127.0.0.1", "cookie_a", "value_a", "key_a"),
+        (&origin_b, "localhost", "cookie_b", "value_b", "key_b"),
+    ];
     let mut state = DaemonState::new();
-
-    // Launch
-    let resp = execute_command(
-        &json!({ "id": "1", "action": "launch", "headless": true }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
-
-    // Navigate to domain A and set cookie + localStorage
-    let resp = execute_command(
-        &json!({ "id": "2", "action": "navigate", "url": "https://httpbin.org/html" }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
-
-    let resp = execute_command(
-        &json!({
-            "id": "3", "action": "cookies_set",
-            "name": "domainA_cookie", "value": "from_httpbin"
-        }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
-
-    let resp = execute_command(
-        &json!({
-            "id": "4", "action": "storage_set",
-            "type": "local", "key": "domainA_key", "value": "domainA_val"
-        }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
-
-    // Navigate to domain B and set cookie + localStorage
-    let resp = execute_command(
-        &json!({ "id": "5", "action": "navigate", "url": "https://example.com" }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
-
-    let resp = execute_command(
-        &json!({
-            "id": "6", "action": "cookies_set",
-            "name": "domainB_cookie", "value": "from_example"
-        }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
-
-    let resp = execute_command(
-        &json!({
-            "id": "7", "action": "storage_set",
-            "type": "local", "key": "domainB_key", "value": "domainB_val"
-        }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
-
-    // Save state (currently on example.com)
-    let tmp_state = std::env::temp_dir()
-        .join("agent-browser-e2e-cross-domain-state.json")
-        .to_string_lossy()
-        .to_string();
-    let resp = execute_command(
-        &json!({ "id": "8", "action": "state_save", "path": &tmp_state }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
-
-    // Read and verify saved state
-    let saved = std::fs::read_to_string(&tmp_state).expect("State file should exist");
-    let state_data: serde_json::Value = serde_json::from_str(&saved).unwrap();
-
-    // Verify BOTH domain cookies are present
-    let cookies = state_data["cookies"].as_array().unwrap();
-    let has_domain_a = cookies.iter().any(|c| c["name"] == "domainA_cookie");
-    let has_domain_b = cookies.iter().any(|c| c["name"] == "domainB_cookie");
-    assert!(
-        has_domain_a,
-        "Should include cross-domain cookie from httpbin.org: {:?}",
-        cookies
+    assert_success(
+        &exec(
+            &json!({"id": "1", "action": "launch", "headless": true}),
+            &mut state,
+        )
+        .await,
     );
-    assert!(
-        has_domain_b,
-        "Should include cookie from example.com: {:?}",
-        cookies
-    );
+    for (origin, _, cookie, value, key) in fixtures {
+        for command in [
+            json!({"id": "2", "action": "navigate", "url": origin}),
+            json!({"id": "3", "action": "cookies_set", "name": cookie, "value": value}),
+            json!({"id": "4", "action": "storage_set", "type": "local", "key": key, "value": value}),
+        ] {
+            assert_success(&exec(&command, &mut state).await);
+        }
+    }
 
-    // Verify BOTH origins' localStorage are present
-    let origins = state_data["origins"].as_array().unwrap();
-    let has_origin_a = origins.iter().any(|o| {
-        o["origin"].as_str().is_some_and(|s| s.contains("httpbin"))
-            && o["localStorage"]
-                .as_array()
-                .is_some_and(|ls| ls.iter().any(|e| e["name"] == "domainA_key"))
-    });
-    let has_origin_b = origins.iter().any(|o| {
-        o["origin"].as_str().is_some_and(|s| s.contains("example"))
-            && o["localStorage"]
-                .as_array()
-                .is_some_and(|ls| ls.iter().any(|e| e["name"] == "domainB_key"))
-    });
-    assert!(
-        has_origin_a,
-        "Should include localStorage from httpbin.org origin: {:?}",
-        origins
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    assert_success(
+        &exec(
+            &json!({"id": "5", "action": "state_save", "path": path}),
+            &mut state,
+        )
+        .await,
     );
-    assert!(
-        has_origin_b,
-        "Should include localStorage from example.com origin: {:?}",
-        origins
-    );
+    assert_success(&exec(&json!({"id": "6", "action": "close"}), &mut state).await);
+    server_a.abort();
+    server_b.abort();
 
-    // Clean up
-    let _ = std::fs::remove_file(&tmp_state);
-
-    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
-    assert_success(&resp);
+    let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let cookies = saved["cookies"].as_array().unwrap();
+    let origins = saved["origins"].as_array().unwrap();
+    for (origin, host, cookie, value, key) in fixtures {
+        assert!(
+            cookies
+                .iter()
+                .any(|c| c["domain"] == host && c["name"] == cookie && c["value"] == value),
+            "missing {cookie} for {host}"
+        );
+        let stored = origins
+            .iter()
+            .find(|entry| entry["origin"] == origin.as_str())
+            .and_then(|entry| entry["localStorage"].as_array());
+        assert!(
+            stored.is_some_and(|items| items
+                .iter()
+                .any(|item| item["name"] == key && item["value"] == value)),
+            "missing {key} in local storage for {origin}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

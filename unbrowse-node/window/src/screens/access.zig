@@ -131,7 +131,7 @@ fn sites(a: *App, c: *ui.Context) void {
     look.panelBody(c);
     const b = look.pad(c);
     defer b.end();
-    look.body(c, "Name a site you're signed in to in Chrome, Brave, Edge or another Chromium browser. Unbrowse copies that one site's sign-in, so your agents work there as you.");
+    look.body(c, "Name a site you're signed in to in Chrome, Brave, or Edge. Unbrowse copies that one site's sign-in, so your agents work there as you.");
     {
         const r = ui.div(c).row().wFull().gap(8).itemsCenter();
         defer r.end();

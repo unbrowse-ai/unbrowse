@@ -145,19 +145,19 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
             number("per_payment"), number("per_day"), said("card"),
             // The site as the limit is kept, its registrable domain, which covers every host under it: not the text sent.
             a.get("site").and_then(Value::as_str).and_then(|s| crate::vault::limit_site(s).ok()).unwrap_or_else(|| "?".into()).chars().take(120).collect::<String>())),
-        "agent_set_cap" => Some(format!("Something on this computer is asking Unbrowse to let agent key {} spend up to {} USDC an epoch. {only}", number("index"), number("cap_usdc"))),
+        "agent_set_cap" => Some(format!("Something on this computer is asking Unbrowse to let agent key {} spend up to ${} a day. {only}", number("index"), number("cap_usdc"))),
         // Connecting a client hands it the node's first agent: its token goes into the owner-only grant that
         // `unb mcp --agent first` reads. Asked only when that grant isn't there yet, and not while the root key sits in a
         // plain file this user can read anyway (as `hand_out_token` does).
         "agent_connect" => connect_needs_yes().map(|agent| {
             let names: Vec<String> = a.get("clients").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(|id| crate::connect::Client::from_id(id).map(|c| c.name().to_string()).unwrap_or_else(|| id.chars().take(40).collect())).collect();
             format!(
-                "Something on this computer is asking Unbrowse to connect {} to this node as the agent \"{agent}\", so it can browse and spend within that agent's limit. {only}",
+                "Something on this computer is asking Unbrowse to connect {} to Unbrowse as \"{agent}\", so it can browse and spend within that app's daily limit. {only}",
                 if names.is_empty() { "an MCP client".to_string() } else { names.join(", ") }
             )
         }),
         "agent_create" => Some(format!(
-            "Something on this computer is asking Unbrowse to make a new agent key, \"{}\", that may spend up to {} USDC an epoch for {} days, and to hand back its token. {only}",
+            "Something on this computer is asking Unbrowse to make a new agent key, \"{}\", that may spend up to ${} a day for {} days, and to hand back its token. {only}",
             said("name").chars().take(60).collect::<String>(),
             number(if a.get("cap_usdc").is_some_and(|v| !v.is_null()) { "cap_usdc" } else { "cap_unb" }),
             number("days")
@@ -209,16 +209,16 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
         )),
         // Letting the owner SDK approve card payments is a yes given once for many payments; going back asks nothing.
         "payment_approver" if a.get("approver").and_then(Value::as_str) == Some("sdk") => Some(format!(
-            "Something on this computer is asking Unbrowse to let a program holding the owner token approve card payments without this dialog: one that asks you on another device, such as the daemon hub's Telegram bot. Each payment is still asked and logged, one at a time, but any program running as you on this computer could then approve one an agent waits on. `unbrowse-node vault card approver dialog` turns it off. {only}"
+            "Something on this computer is asking Unbrowse to let a program holding the owner token approve card payments without this dialog: one that asks you on another device. Each payment is still asked and logged, one at a time, but any program running as you on this computer could then approve one an agent waits on. `unbrowse-node vault card approver dialog` turns it off. {only}"
         )),
         // Letting a device away from the machine answer sign-in and code asks is asked once; turning it off asks nothing.
         // A remote key lets an agent anywhere use this node through the gateway, browser and logins included.
         "remote_key_create" => Some(format!(
-            "Something on this computer is asking Unbrowse to make a remote key: whoever holds it can use this node from anywhere through its gateway, browser and logins included, spending up to {} USDC a day for {} days. {only}",
+            "Something on this computer is asking Unbrowse to make a remote key: whoever holds it can use this node from anywhere through its gateway, browser and logins included, spending up to ${} a day for {} days. {only}",
             crate::remote::KEY_CAP_USDC, crate::remote::KEY_DAYS
         )),
         "remote_answers" if a.get("on").and_then(Value::as_bool) == Some(true) => Some(format!(
-            "Something on this computer is asking Unbrowse to let a program holding the owner token answer agents' sign-in and code asks from another device, such as the daemon hub's Telegram bot: a code you send there is typed into the page, never shown to the agent. Any program running as you on this computer could then answer an ask that waits. `remote_answers` off turns it back. {only}"
+            "Something on this computer is asking Unbrowse to let a program holding the owner token answer agents' sign-in and code asks from another device: a code you send there is typed into the page, never shown to the agent. Any program running as you on this computer could then answer an ask that waits. `remote_answers` off turns it back. {only}"
         )),
         // The two commands that set what `save_settings` asks about one at a time ask the same.
         "bounty_auto" if a.get("on").and_then(Value::as_bool) == Some(true) && !store::load_settings().bounty_auto => {

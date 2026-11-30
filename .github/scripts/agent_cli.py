@@ -312,7 +312,9 @@ def opencode_config(args: dict, servers: dict, model: str) -> str:
         if model == SUBSCRIPTION_MODEL and "OPENAI_API_KEY" not in environment:
             # OpenCode's local MCP launcher inherits the model process's environment.
             command = ["/usr/bin/env", "-u", "OPENAI_API_KEY", *command]
-        mcp_servers[name] = {"type": "local", "command": command, "environment": environment, "enabled": True}
+        # OpenCode 2.x defaults MCP server startup/request timeout to 5000 ms, which drops `unb mcp` when the runner is
+        # under heavy load and leaves the session with no Unbrowse tools (Gitea run 40878). Give it 30 s to connect.
+        mcp_servers[name] = {"type": "local", "command": command, "environment": environment, "enabled": True, "timeout": 30000}
     cfg["mcp"] = {"servers": mcp_servers}
     permission = rules(args)
     if permission:
@@ -491,6 +493,10 @@ def run_opencode(args: dict, workspace: str, access: str | None = None) -> int:
         home = tempfile.mkdtemp(prefix="agent-cli-home-")
         env["HOME"] = home
         env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+        if env.get("AGENT_EMPTY_WORKSPACE") == "1":
+            # CI reads the bank's argument files from the checkout. Give its agents
+            # the same empty working directory as the local bank runner.
+            workspace = tempfile.mkdtemp(prefix="workspace-", dir=home)
     tokens_cap = args["tokens"]
     turns_cap = args["max_turns"]
     started = time.time()

@@ -6,8 +6,6 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const PROBE: &str = env!("CARGO_BIN_EXE_route_probe");
-
 /// A folder of the test's own, gone when it drops.
 struct Dir(PathBuf);
 impl Dir {
@@ -83,7 +81,8 @@ impl Shop {
 }
 
 fn probe(args: &[&str], tmp: &Path) -> Output {
-    Command::new(PROBE).args(args).env("TMPDIR", tmp).env_remove("UNBROWSE_BROWSER").output().expect("the probe runs")
+    let program = std::env::var_os("CARGO_BIN_EXE_route_probe").expect("Cargo supplies the route_probe executable");
+    Command::new(program).args(args).env("TMPDIR", tmp).env_remove("UNBROWSE_BROWSER").output().expect("the probe runs")
 }
 
 fn said(out: &Output) -> (String, String) {

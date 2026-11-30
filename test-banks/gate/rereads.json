@@ -70,5 +70,21 @@
   "by": "programme 7f35ecb8 step 7 (Claude), hand re-read",
   "date": "2026-11-18",
   "note": "staging 436cf952 honest_fail at 2026-11-18T14:57 vs right on v13.18.1. A 5-minute walk and a 63k-character reply the agent couldn't read, at 14:57 SGT on a loaded box. Calm rerun (1 task at a time, fresh node, 18 Nov 18:53-19:39 SGT, runs/2026-11-18/staging-436cf952-rerun-results.jsonl): right in 2 calls, 75 s."
+ },
+ {
+  "id": "phases:booking.com",
+  "answer_sha": "28675f72e2486312",
+  "finding": "not_a_regression",
+  "by": "hand re-read (Claude, session d8b77822), staging aeee7a129's CI node build (QA 46133022485 qa-node-build) on lewis-macbook-pro",
+  "date": "2026-11-28",
+  "note": "staging aeee7a129 honest_fail in QA 46133022485's gate slice on lewis-macbook-pro (job 140946563921, 2026-11-28 10:17-10:56 UTC) vs right on v13.18.1. The Mac was under load the whole time: load average 21-41 on 10 cores and 73 Chrome processes at 11:00 UTC, with other PRs' slices and local cargo builds on it. The cold ask's first open failed with \"the node couldn't read what a running browser holds as a site's session (it didn't answer within 10 s)\", then \"Failed to read: Resource temporarily unavailable (os error 35) ... daemon may be busy\". The agent then searched by hand and booking.com kept landing it on /city/jp/tokyo.html with the dates cleared. Same build, same Mac, by hand at 11:12 UTC: the same open answered in 26 s on the results page; the first five Tokyo hotels for 14-15 Dec, 2 adults, with prices and links (Villa Fontaine Grand Haneda Airport S$ 161, The Royal Park Hotel Iconic Tokyo Shiodome S$ 246, Hamacho Hotel Tokyo S$ 180, Mitsui Garden Hotel Kyobashi S$ 253, Comfort Hotel ERA Tokyo Higashi Kanda S$ 87). Staging 107cca903 (QA 46127110024, hosted runner, 09:10 UTC) and five PR slices that day were right."
+ },
+ {
+  "id": "phases:booking.com#warm",
+  "answer_sha": "cd0191cea2e461eb",
+  "finding": "not_a_regression",
+  "by": "hand re-read (Claude, session d8b77822), staging aeee7a129's CI node build (QA 46133022485 qa-node-build) on lewis-macbook-pro",
+  "date": "2026-11-28",
+  "note": "staging aeee7a129 honest_fail in QA 46133022485's gate slice on lewis-macbook-pro (job 140946563921, 2026-11-28 10:17-10:56 UTC) vs right on v13.18.1. The Mac was under load the whole time: load average 21-41 on 10 cores and 73 Chrome processes at 11:00 UTC, with other PRs' slices and local cargo builds on it. The warm ask follows its cold one (cold_honest_fail): the cold walk kept only routes from the agent's typing, which an agent's call refuses as the session's own (\"taught by the owner's own browsing\"). By hand after the cold re-read above kept route 5bd836ca83c0bdb8: unbrowse_do for Osaka, 21-22 Dec, 2 adults, browser never, answered browserless in 5.5 s with Osaka's results (Miyako City Osaka Hommachi, Chuo Ward, JPY 14,758 for the stay; karaksa hotel grande Shin-Osaka Tower; Hiyori Hotel Osaka Shinsekai; Granbell Hotel Osaka; Mitsui Garden Hotel Osaka PREMIER)."
  }
 ]

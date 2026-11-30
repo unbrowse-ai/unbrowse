@@ -7,6 +7,7 @@
   "main": "src/worker.js",
   "compatibility_date": "2026-10-12",
   "workers_dev": false,
+  "ai": { "binding": "AI" },
   // The custom domain makes the DNS record and certificate; the zone route is what answers. The zone's catch-all
   // `*.unbrowse.ai/*` route (another Worker) wins over a custom domain, and only a more specific route wins over it.
   "routes": [{ "pattern": "rpc.unbrowse.ai", "custom_domain": true }, { "pattern": "rpc.unbrowse.ai/*", "zone_name": "unbrowse.ai" }],

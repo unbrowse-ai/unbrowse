@@ -1524,7 +1524,10 @@ fn main() {
     // Handle install separately
     if clean.first().map(|s| s.as_str()) == Some("install") {
         let with_deps = args.iter().any(|a| a == "--with-deps" || a == "-d");
-        run_install(with_deps);
+        let prefer_cache = flags::before_end_of_options(&clean)
+            .iter()
+            .any(|a| a == "--prefer-cache");
+        run_install(with_deps, prefer_cache);
         return;
     }
 

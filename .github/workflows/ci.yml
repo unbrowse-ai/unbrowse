@@ -1,13 +1,13 @@
-# Runners (UNB-166): Linux jobs run on the local pool's [self-hosted, linux, x64] slots (podman containers on the
-# Steam Machine); any free slot takes any job. macOS jobs run where the repository variable MAC_RUNNER says, as a JSON
-# list: `gh variable set MAC_RUNNER -b '["self-hosted","macos","arm64"]'` sends them to the pool's Mac slots (Lewis's
-# Macs). While it is unset they run on blacksmith-6vcpu-macos-latest: on 21 Nov 2026 the pool had no Mac slot (the
-# MacBook was off the tailnet), so every macOS job (Node, Window, QA, Bank, Gate bank, PR agent checks) waited for a
-# runner that did not exist and no CI run could finish.
-# Windows has no local machine and runs on GitHub's windows-2025. No fork's pull request reaches a pool slot: every
-# pool job opens its `if` with the same-repository guard (test_workflow_security.py).
-# Every part of the repository, built and tested. The node and its window are tested on macOS,
-# and built on Linux and Windows too, where they are released as well; everything else runs on Linux.
+# Runners: pull requests run on Gitea, on Lewis's two machines by system (Lewis, 30 Nov 2026). Linux jobs go to the
+# Steam Machine's runner slots, which take the sengi-* labels (sengi-premium-* only slots 1 and 2, with 4 CPUs each;
+# sengi-basic-2 all four); macOS jobs go to Lewis's Mac, which takes macos-15. Neither machine runs Windows, so no job
+# names windows-2025 (test_ci_on_our_machines.py). A step
+# that has to know it is on the local pool (the Steam Machine's [self-hosted, linux, x64] slots, runners named
+# steam-machine-N) asks the runner's name: Sengi's names are random, so `self-hosted` alone cannot tell the two apart.
+# No fork's pull request reaches a pool slot: every pool job opens its `if` with the same-repository guard
+# (test_workflow_security.py).
+# Every part of the repository a pull request needs, built and tested. The node and its window are tested on macOS,
+# and built on Linux too; everything else runs on Linux.
 name: CI
 
 on:
@@ -29,22 +29,17 @@ jobs:
   # and says, in this job's summary, why each runs or is left out. A push, a manual run, a change to .github/, or a
   # list of changed files GitHub can't give in full runs every job, and a long job runs if this one fails. The short
   # jobs don't wait for it.
-  # The contracts' tests and the route-coin spec read a closed set of files (ci-scope.py, READS), and were 49% of a
-  # push's Linux minutes with no failure in 1,064 spec jobs and 3 in 253 forge jobs (17 to 21 Nov 2026, UNB-166). Each
-  # records a pass under the hash of the files it read; a push or pull request whose files have that hash is told so
-  # here and leaves the job out. A manual run runs both whatever is on record.
+  # The contracts' forge tests, the route-coin Quint spec and the papers' byte-copy check are not pull-request checks
+  # (Lewis, 30 Nov 2026): they were about 106 of a Gitea run's 184 runner-minutes (run 40713). ci-scope.py still says
+  # whether a change reaches them, for coverage.yml.
   scope:
     permissions:
       contents: read
       pull-requests: read
     name: What this change reaches
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     outputs:
-      settlement: ${{ steps.scope.outputs.settlement }}
-      spec: ${{ steps.scope.outputs.spec }}
-      settlement-key: ${{ steps.keys.outputs.settlement-key }}
-      spec-key: ${{ steps.keys.outputs.spec-key }}
       engine: ${{ steps.scope.outputs.engine }}
       node: ${{ steps.scope.outputs.node }}
       elsewhere: ${{ steps.scope.outputs.elsewhere }}
@@ -58,25 +53,8 @@ jobs:
       # Local runner pool (UNB-166): installs what a hosted image gave the job, if the pool's image lacks it.
       # Skipped on hosted runners.
       - name: Tools the local runner may lack
-        if: runner.environment == 'self-hosted' && !startsWith(runner.name, 'blacksmith-')
+        if: startsWith(runner.name, 'steam-machine')
         run: dpkg -s gh > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq gh > /dev/null; }
-      # The checkout holds every folder's listing (only file contents are left out), which is all a key is made of.
-      # No key, no pass looked up: the jobs run.
-      - id: keys
-        continue-on-error: true
-        run: python3 -I .github/scripts/ci-scope.py --keys >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: steps.keys.outputs.settlement-key != '' && github.event_name != 'workflow_dispatch'
-        continue-on-error: true
-        with:
-          path: passed/settlement
-          key: passed-settlement-${{ steps.keys.outputs.settlement-key }}
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: steps.keys.outputs.spec-key != '' && github.event_name != 'workflow_dispatch'
-        continue-on-error: true
-        with:
-          path: passed/spec
-          key: passed-spec-${{ steps.keys.outputs.spec-key }}
       - id: scope
         env:
           GH_TOKEN: ${{ github.token }}
@@ -95,21 +73,21 @@ jobs:
             [ "$(grep -c '^f ' listed.txt || true)" -ge "$CHANGED" ] || complete=false
             cut -c3- listed.txt > changed.txt
           fi
-          python3 -I .github/scripts/ci-scope.py --event "$EVENT" --complete "$complete" --passed passed < changed.txt 2> why.txt >> "$GITHUB_OUTPUT"
+          python3 -I .github/scripts/ci-scope.py --event "$EVENT" --complete "$complete" \
+            --jobs engine node elsewhere window < changed.txt 2> why.txt >> "$GITHUB_OUTPUT"
           cat why.txt
           { echo "### What this change reaches"; sed 's/^/- /' why.txt; } >> "$GITHUB_STEP_SUMMARY"
 
-  papers:
+  scripts:
     permissions:
       contents: read
-    # papers/ is a byte copy of unbrowse-papers' built files; this fails on a hand edit or a file it doesn't map.
-    # Also every test of the workflows' own scripts (.github/scripts/test), once, on every push and pull request:
+    # Every test of the workflows' own scripts (.github/scripts/test), once, on every push and pull request:
     # release-check.yml ran the folder for a pull request that changed a workflow or a script, while this job and
     # promotion-gate.yml ran six of the same files by name (UNB-166). release.yml holds the signing keys and has no
     # trigger a pull request can fire, so no pull request's code ever runs in it.
-    name: Papers are copies
+    name: Workflow and script checks
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -124,7 +102,7 @@ jobs:
       # Local runner pool (UNB-166): installs what a hosted image gave the job, if the pool's image lacks it.
       # Skipped on hosted runners.
       - name: Tools the local runner may lack
-        if: runner.environment == 'self-hosted' && !startsWith(runner.name, 'blacksmith-')
+        if: startsWith(runner.name, 'steam-machine')
         run: dpkg -s python3-yaml > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml > /dev/null; }
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -158,19 +136,13 @@ jobs:
       # inventory, cases, shards and report, on tables, no network.
       - name: The site benchmarks' own tests
         run: python3 -m unittest discover -s test-banks/popular-sites -p 'test_*_sites.py' -v
-      - run: python3 -I papers/sync.py check
-      # Every number core hard-codes equals papers/params.toml (papers/params-map.json says where each one lives).
-      # Report-only until the contracts follow spec §84 and §85: it fails today on the retired priced bond, the domain
-      # deposits priced off it and the credit-finality window. Drop continue-on-error when it prints PARAMS_CHECK_PASSED.
-      - run: python3 -I papers/params_check.py
-        continue-on-error: true
 
   sdk-typescript:
     permissions:
       contents: read
     name: SDK (TypeScript)
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat
     defaults:
       run:
         working-directory: unbrowse-sdk/typescript
@@ -202,7 +174,7 @@ jobs:
       contents: read
     name: Short checks
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -287,7 +259,7 @@ jobs:
       contents: read
     name: SDK (Python ${{ matrix.python }})
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     strategy:
       matrix:
         python: ["3.9.25", "3.13.18"]
@@ -325,7 +297,7 @@ jobs:
     # tests run once (UNB-166). It runs for what coverage.yml doesn't see: a push to main, a manual run, and a pull
     # request into any other branch.
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.engine == 'true') && !((github.event_name == 'push' && github.ref != 'refs/heads/main') || (github.event_name == 'pull_request' && (github.base_ref == 'staging' || github.base_ref == 'main' || startsWith(github.base_ref, 'release/'))))) }}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: boat
     # One part since the fork's module became a subset of the CLI's own run (#773): the second half ran
     # `cargo test -- "unbrowse::"`, tests the step "Test the CLI" already runs. The matrix stays for the check's name.
     strategy:
@@ -343,7 +315,7 @@ jobs:
       # Local runner pool (UNB-166): installs what a hosted image gave the job, if the pool's image lacks it. Each
       # workspace's target/ lives in the pool's shared cache, so rust-cache is skipped there. Skipped on hosted runners.
       - name: Tools and cargo cache on the local runner pool
-        if: runner.environment == 'self-hosted' && !startsWith(runner.name, 'blacksmith-')
+        if: startsWith(runner.name, 'steam-machine')
         run: |
           dpkg -s build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null; }
           for w in unbrowse-node/crates/browser unbrowse-browser/cli; do
@@ -354,7 +326,7 @@ jobs:
         with:
           toolchain: 1.99.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: (runner.environment != 'self-hosted' || startsWith(runner.name, 'blacksmith-'))
+        if: ${{ !startsWith(runner.name, 'steam-machine') }}
         with:
           workspaces: |
             unbrowse-node/crates/browser -> target
@@ -368,7 +340,17 @@ jobs:
       # that, so they run here, one at a time. A walk that can't start its browser fails (UNB-208).
       - name: Test the engine's walks in a real browser
         working-directory: unbrowse-node/crates/browser
-        run: cargo test --locked -- --ignored --test-threads=1 --skip windows_process
+        env:
+          BROWSER_TEST_RUNNER: ${{ runner.name }}
+        run: |
+          if [[ "$BROWSER_TEST_RUNNER" == steam-machine-gitea* ]]; then
+            # Keep the browser profiles on the job container's filesystem. The shared runner
+            # data drive delayed Chrome's debugger beyond its startup limit in Gitea run 40639.
+            browser_test_tmp=$(mktemp -d "$HOME/.unbrowse-engine-test.XXXXXX")
+            trap 'rm -rf -- "$browser_test_tmp"' EXIT
+            export TMPDIR="$browser_test_tmp"
+          fi
+          cargo test --locked -- --ignored --test-threads=1 --skip windows_process
       # Upstream's own suite, as upstream runs it, plus the fork's module (`cli/src/native/unbrowse/`). What the node
       # needs of the browser in a real one (the capture log, a secret named, a replay) is the node job's learn_shop
       # and replay_shop tests.
@@ -400,7 +382,7 @@ jobs:
     name: Node
     needs: scope
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.node == 'true')) }}
-    runs-on: blacksmith-6vcpu-macos-latest
+    runs-on: boat-large
     defaults:
       run:
         working-directory: unbrowse-node
@@ -439,18 +421,27 @@ jobs:
           key: agent-browser-chrome-${{ runner.os }}-${{ hashFiles('unbrowse-browser/cli/Cargo.lock') }}
           restore-keys: agent-browser-chrome-${{ runner.os }}-
       # The learner's end-to-end tests drive the real browser through a test shop; without a build they fail, never
-      # skip. The browser fetches Chrome for Testing when the runner has no Chrome.
+      # skip. Reuse Chrome for Testing from the cache or install it when missing.
       - name: Build the browser
         working-directory: unbrowse-browser/cli
-        run: cargo build --locked && ./target/debug/agent-browser install
+        run: cargo build --locked && ./target/debug/agent-browser install --prefer-cache
       - run: cargo test --workspace --locked
       # The owner's live view of a page, in a real browser (UNB-208 W03): it follows the page to another site.
       - name: Test the live view, in a real browser
         run: cargo test --locked -p unbrowse-node-app --bin unbrowse-node -- --ignored --test-threads=1 the_live_view_follows_the_page_to_another_site
       # Agents as an OS user of their own, for real: the user is made, reads none of the owner's secrets, runs a
-      # program with its own token, and is removed (scripts/agent-user-e2e.sh).
+      # program with its own token, and is removed (scripts/agent-user-e2e.sh). It needs passwordless sudo, which a
+      # throwaway hosted Mac has and the owner's own Mac (Gitea's runner while GitHub refuses this repository's runs)
+      # does not: there it is not run, said as a warning and in the summary (Lewis, 29 Nov 2026: "Skip it there,
+      # loudly"). Builds on Linux runs the Linux version either way (test_agent_user_step.py).
       - name: Agents' OS user, end to end
-        run: cargo build --locked -p unbrowse-node-app --bins && sh scripts/agent-user-e2e.sh target/debug/unbrowse-node
+        run: |
+          if ! sudo -n true 2> /dev/null; then
+            echo "::warning::The agents' OS user test (scripts/agent-user-e2e.sh) was NOT RUN: this Mac's sudo asks for a password, and the test makes a real user, so it runs only on a throwaway machine. Builds on Linux ran the Linux version."
+            echo "- Agents' OS user (macOS): NOT RUN, no passwordless sudo on this runner (the owner's own Mac)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          cargo build --locked -p unbrowse-node-app --bins && sh scripts/agent-user-e2e.sh target/debug/unbrowse-node
       # `unb connect` on a machine the hosted Unbrowse set up, for real: a fresh node leaves the v1 key's
       # ~/.unbrowse/config.json byte-identical, and connect shows, checks against the node, replaces and undoes, with no
       # token on a command line (scripts/connect-e2e.sh).
@@ -475,7 +466,7 @@ jobs:
     name: Node lint (clippy)
     needs: scope
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.node == 'true')) }}
-    runs-on: blacksmith-6vcpu-macos-latest
+    runs-on: boat-large
     timeout-minutes: 30
     defaults:
       run:
@@ -531,7 +522,7 @@ jobs:
     name: Lint fixed on the branch
     needs: lint
     if: ${{ always() && needs.lint.result == 'failure' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -568,23 +559,21 @@ jobs:
           gh workflow run ci.yml --repo "$REPO" --ref "$BRANCH"
           say "Clippy's fixes are on $BRANCH as $(git rev-parse --short HEAD); CI runs on it again."
 
-  # The node, the browser and the window build on Linux and Windows as they are released there, and the node finds
-  # the machine's browsers the way that system keeps them.
+  # The node, the browser and the window build on Linux, and the node finds the machine's browsers the way Linux keeps
+  # them. The Windows row left with Lewis's 30 Nov 2026 move to his two machines: no runner of ours takes windows-2025.
   elsewhere:
     permissions:
       contents: read
     name: Builds on ${{ matrix.os }}
     needs: scope
-    # A Windows build runs about 6 minutes (median of the 15 pull requests before 22 Nov 2026); with no limit, a step
-    # that never returns held a paid Windows machine for GitHub's 6 hours (staging push of 72a44a5b, 22 Nov 2026).
+    # With no limit, a step that never returns held a machine for 6 hours (staging push of 72a44a5b, 22 Nov 2026).
     timeout-minutes: 45
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.elsewhere == 'true')) }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: Linux, runner: blacksmith-4vcpu-ubuntu-2204 }
-          - { os: Windows, runner: blacksmith-4vcpu-windows-2025 }
+          - { os: Linux, runner: boat }
     runs-on: ${{ matrix.runner }}
     env:
       AGENT_BROWSER_NO_SANDBOX: "1"
@@ -598,7 +587,7 @@ jobs:
       # Local runner pool (UNB-166): installs what a hosted image gave the job, if the pool's image lacks it. Each
       # workspace's target/ lives in the pool's shared cache, so rust-cache is skipped there. Skipped on hosted runners.
       - name: Tools and cargo cache on the local runner pool
-        if: runner.environment == 'self-hosted' && !startsWith(runner.name, 'blacksmith-')
+        if: startsWith(runner.name, 'steam-machine')
         run: |
           dpkg -s build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null; }
           for w in unbrowse-node unbrowse-browser/cli; do
@@ -617,7 +606,7 @@ jobs:
         working-directory: unbrowse-node
         run: sh scripts/apply-tls-patch.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: (runner.environment != 'self-hosted' || startsWith(runner.name, 'blacksmith-'))
+        if: ${{ !startsWith(runner.name, 'steam-machine') }}
         with:
           workspaces: |
             unbrowse-node -> target
@@ -637,36 +626,12 @@ jobs:
       - name: Find the browsers
         working-directory: unbrowse-node
         run: cargo test --locked -p unbrowse-node-app --bin unbrowse-node browsers
-      # The engine drives the machine's own Chrome on Windows, and its browser goes with the launch: on 22 Nov 2026 the
-      # system Chrome 157 never answered the engine's debugger pipe on a Windows 11 machine (UNB-277). The runner's Chrome
-      # is installed first where the image has none.
-      - name: The engine drives the runner's Chrome
-        if: matrix.os == 'Windows'
-        # It sat here for hours on 22 Nov 2026 (the staging push of 72a44a5b and pull request 828): a debugger test that
-        # never answers fails at 15 minutes instead.
-        timeout-minutes: 15
-        working-directory: unbrowse-node/crates/browser
-        run: |
-          chrome="/c/Program Files/Google/Chrome/Application/chrome.exe"
-          [ -f "$chrome" ] || choco install googlechrome -y --no-progress --ignore-checksums
-          # The version is read from the file: on Windows `chrome.exe --version` prints nothing and starts Chrome, which
-          # never exits, so the step waited out its 15 minutes on staging cfb2625f (run 45042377439) before any test ran.
-          powershell -NoProfile -Command "(Get-Item '$(cygpath -w "$chrome")').VersionInfo.ProductVersion"
-          cargo test --locked --test system_chrome_debugger -- --ignored --nocapture
-          cargo test --locked --lib -- --ignored --nocapture a_real_chrome_on_a_port
-          # Whether a process is alive, asked of Windows itself: the unit tests elsewhere run on macOS and Linux only.
-          cargo test --locked --lib -- --nocapture a_live_launchers_record_is_kept_on_every_system a_process_is_alive_until_it_has_gone
       # Agents as an OS user of their own, for real: the user is made, reads none of the owner's secrets, runs a
       # program with its own token, and is removed.
       - name: Agents' OS user, end to end
         if: matrix.os == 'Linux'
         working-directory: unbrowse-node
         run: sh scripts/agent-user-e2e.sh target/debug/unbrowse-node
-      - name: Agents' OS user, end to end
-        if: matrix.os == 'Windows'
-        working-directory: unbrowse-node
-        shell: powershell
-        run: ./scripts/agent-user-e2e.ps1 target/debug/unbrowse-node.exe
       - name: Build the browser
         working-directory: unbrowse-browser/cli
         run: cargo build --locked
@@ -680,7 +645,7 @@ jobs:
     name: Window (nanoui)
     needs: scope
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.window == 'true')) }}
-    runs-on: blacksmith-6vcpu-macos-latest
+    runs-on: boat
     defaults:
       run:
         working-directory: unbrowse-node/window
@@ -698,132 +663,3 @@ jobs:
         run: if command -v python3 >/dev/null; then python3 -I "$GITHUB_WORKSPACE/.github/scripts/patch_zig_std.py"; else python -I "$GITHUB_WORKSPACE/.github/scripts/patch_zig_std.py"; fi
       - run: zig build test
       - run: zig build
-
-  settlement:
-    # The contracts' sources are private (`.github/public-tree-exclude`): the public unbrowse-ai/unbrowse carries none.
-    permissions:
-      contents: read
-    name: Settlement contracts
-    needs: scope
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && github.repository == 'unbrowse-ai/unbrowse-core' && (needs.scope.result != 'success' || needs.scope.outputs.settlement == 'true')) }}
-    # forge test is CPU-bound (fuzz and invariant runs, one contract per core): 478 s on staging push 44914154818 and
-    # 888 s on dispatch 44948604489 with 2 cores, the longest job of a push that reaches the contracts (UNB-235).
-    runs-on: blacksmith-8vcpu-ubuntu-2404
-    env:
-      FOUNDRY_VERSION: v1.8.5
-    defaults:
-      run:
-        working-directory: unbrowse-settlement
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: foundry-rs/foundry-toolchain@82dee4ba654bd2146511f85f0d013af94670c4de # v1.4.0
-        with:
-          version: ${{ env.FOUNDRY_VERSION }}
-      # Compiling the contracts (via-IR, one solc process) is half this job: about 10 of its 21 minutes on staging
-      # 40c12c79. The build is kept for exactly the files forge reads and this forge, so a run whose contracts, tests,
-      # scripts and libraries are unchanged compiles nothing ("No files changed, compilation skipped") and runs every
-      # test on the same bytes a fresh build makes. No partial match is restored: any change builds from nothing.
-      # The key is git's own blob hashes of those files. hashFiles read every one of them from the work tree (1,142 in
-      # lib alone) and passed GitHub's 120-second limit on a loaded local runner; the same content gives the same key.
-      - name: Key of the files forge reads
-        id: forge-key
-        working-directory: .
-        run: |
-          key=$(git ls-tree -r HEAD unbrowse-settlement/foundry.toml unbrowse-settlement/src unbrowse-settlement/test \
-            unbrowse-settlement/script unbrowse-settlement/lib | sha256sum | cut -c1-64)
-          echo "key=$key" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            unbrowse-settlement/out
-            unbrowse-settlement/cache
-          key: forge-${{ runner.os }}-${{ env.FOUNDRY_VERSION }}-${{ steps.forge-key.outputs.key }}
-      - run: forge test
-      # What the node holds a live network to (`chain/conform.rs`) is what these sources compile to.
-      - run: forge build && python3 script/runtime-manifest.py --check
-      # The artifacts the node embeds and deploys from are this build's, not an older one's.
-      - run: python3 script/artifacts.py --check
-      # The antithesis harness reads the ABIs the node embeds; a read they no longer allow fails only in an
-      # Antithesis run, where it used to be logged as a skipped round.
-      - name: Antithesis harness reads match the embedded ABIs
-        working-directory: .
-        run: python3 -I antithesis/test/check_contract_reads.py
-      # Every step above passed on these files: recorded under their key, so the scope job of a later run that reads
-      # the same files leaves this job out. The fuzz and invariant tests draw fresh seeds each run; left out here, they
-      # get them every night instead (fresh-seeds.yml).
-      - name: Record the pass
-        if: needs.scope.outputs.settlement-key != ''
-        working-directory: .
-        run: mkdir -p passed/settlement && echo "run $GITHUB_RUN_ID of $GITHUB_SHA" > passed/settlement/run
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: needs.scope.outputs.settlement-key != ''
-        with:
-          path: passed/settlement
-          key: passed-settlement-${{ needs.scope.outputs.settlement-key }}
-
-  coins-spec:
-    # The Quint spec of the route-coin contracts (unbrowse-settlement/spec/coins): the invariants every switch holds
-    # hold, each finding is still found, every reachability witness is reached, and the trace fixtures are the ones the
-    # spec makes now. check.sh's five sections are independent and ran one after another for about 51 minutes
-    # (8, 17, 12, 2 and 12 on staging 40c12c79), so each runs in a job of its own; together they make the same quint
-    # runs, and "Route-coin spec" below passes only when every part did.
-    # The contracts' sources are private (`.github/public-tree-exclude`): the public unbrowse-ai/unbrowse carries none.
-    # check.sh runs fixed seeds, so the same files give the same lines: once they passed, the scope job leaves every
-    # part out until one of them changes.
-    name: Route-coin spec, part ${{ matrix.part }}${{ matrix.shard != '1/1' && format(' ({0})', matrix.shard) || '' }}
-    needs: scope
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && github.repository == 'unbrowse-ai/unbrowse-core' && (needs.scope.result != 'success' || needs.scope.outputs.spec == 'true')) }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        # The fixtures ride with the short section 4. Section 2 (60 runs, 20 minutes in one job on staging 549788a0)
-        # runs as three shards of its rows (check.sh SHARD), so no part is the run's longest wait (UNB-235).
-        part: [1, 3, 4, 5]
-        shard: ['1/1']
-        include:
-          - { part: 2, shard: '1/3' }
-          - { part: 2, shard: '2/3' }
-          - { part: 2, shard: '3/3' }
-    defaults:
-      run:
-        working-directory: unbrowse-settlement
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 22
-      - run: npm i -g @informalsystems/quint@0.33.1
-      - run: SECTIONS=${{ matrix.part }} SHARD=${{ matrix.shard }} SAMPLES=2000 STEPS=20 spec/coins/check.sh
-      - if: matrix.part == 4
-        run: spec/coins/traces.sh && git diff --exit-code -- test/coins/fixtures/quint
-
-  coins-spec-all:
-    # The one check that says the whole spec passed, under the name it always had. Skipped means no part was asked to
-    # run (a pull request the contracts' files don't reach, or files that already passed); a part that failed or was
-    # cancelled fails it. When every part passed, the pass is recorded under the key of the files the spec reads.
-    name: Route-coin spec
-    needs: [scope, coins-spec]
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && github.repository == 'unbrowse-ai/unbrowse-core') }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
-    permissions: {}
-    steps:
-      - env:
-          RESULT: ${{ needs.coins-spec.result }}
-        run: |
-          echo "the parts: $RESULT"
-          case $RESULT in success | skipped) ;; *) exit 1 ;; esac
-      - name: Record the pass
-        if: needs.coins-spec.result == 'success' && needs.scope.outputs.spec-key != ''
-        run: mkdir -p passed/spec && echo "run $GITHUB_RUN_ID of $GITHUB_SHA" > passed/spec/run
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: needs.coins-spec.result == 'success' && needs.scope.outputs.spec-key != ''
-        with:
-          path: passed/spec
-          key: passed-spec-${{ needs.scope.outputs.spec-key }}
