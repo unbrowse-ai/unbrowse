@@ -14,9 +14,9 @@ on:
         type: string
         required: true
       mode:
-        description: "build (non-Mac platforms -> draft release), publish (pack + npm + finalize release), or all"
+        description: "build, win32-and-publish, publish, or all"
         type: choice
-        options: [build, publish, all]
+        options: [build, win32-and-publish, publish, all]
         default: build
 
 permissions: {}
@@ -175,7 +175,7 @@ jobs:
             "installers/unbrowse_arm64.deb"
 
   build-win32-x64:
-    if: inputs.mode == 'build' || inputs.mode == 'all'
+    if: inputs.mode == 'build' || inputs.mode == 'win32-and-publish' || inputs.mode == 'all'
     name: Boat Build (win32-x64 cross)
     runs-on: boat-large
     permissions:
@@ -191,10 +191,10 @@ jobs:
         with:
           ref: ${{ inputs.sha }}
           persist-credentials: false
-      - name: Install clang, lld, nasm, nsis, and cargo-xwin
+      - name: Install clang, lld, nasm, nsis, p7zip-full, and cargo-xwin
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang lld llvm nasm cmake perl nsis zip unzip
+          sudo apt-get install -y -qq clang lld llvm nasm cmake perl nsis p7zip-full zip unzip
           curl -fsSL https://github.com/rust-cross/cargo-xwin/releases/download/v0.18.6/cargo-xwin-v0.18.6.x86_64-unknown-linux-musl.tar.gz | tar -xz -C /usr/local/bin
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -245,7 +245,7 @@ jobs:
             "installers/Unbrowse-windows-x64-setup.exe"
 
   publish:
-    if: always() && !cancelled() && (inputs.mode == 'publish' || (inputs.mode == 'all' && needs.build-linux-x64.result == 'success' && needs.build-linux-arm64.result == 'success' && needs.build-win32-x64.result == 'success'))
+    if: always() && !cancelled() && (inputs.mode == 'publish' || (inputs.mode == 'win32-and-publish' && needs.build-win32-x64.result == 'success') || (inputs.mode == 'all' && needs.build-linux-x64.result == 'success' && needs.build-linux-arm64.result == 'success' && needs.build-win32-x64.result == 'success'))
     needs: [build-linux-x64, build-linux-arm64, build-win32-x64]
     name: Boat Pack, Publish npm & Finalize GitHub Release
     runs-on: boat-small
