@@ -8,13 +8,17 @@ on:
     branches: [main, "release/**"]
     types: [opened, edited, synchronize, reopened]
 
+concurrency:
+  group: main-source-guard-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 permissions: {}
 
 jobs:
   guard:
     name: Only release branches may merge into main
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.base_ref == 'main') }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     steps:
       - env:
           HEAD: ${{ github.head_ref }}
@@ -27,7 +31,7 @@ jobs:
   fixes-only:
     name: A release branch takes fixes alone
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (startsWith(github.base_ref, 'release/')) }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     steps:
       - env:
           TITLE: ${{ github.event.pull_request.title }}

@@ -3703,7 +3703,7 @@ Examples:
             r##"
 agent-browser install - Install browser binaries
 
-Usage: agent-browser install [--with-deps]
+Usage: agent-browser install [--with-deps] [--prefer-cache]
 
 Downloads and installs browser binaries required for automation.
 
@@ -3716,6 +3716,7 @@ and stops before making a network request.
 Options:
   -d, --with-deps      Also install Linux system dependencies. The package manager runs
                        directly as root; non-root uses sudo.
+  --prefer-cache       Use a cached Chrome for Testing binary if one is available.
 
 Examples:
   agent-browser install

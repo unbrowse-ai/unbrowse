@@ -202,3 +202,60 @@ fn a_page_whose_only_call_an_agent_judged_wrong_is_handed_over_with_the_judgemen
     assert!(r["route_failed"]["error"].as_str().is_some_and(|e| e.contains("an agent judged its answer wrong for this page")), "{r}");
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// A read route whose address template matches the asked URL by path input (`fits`) is reused even when neither goal
+/// carries structured field nouns (e.g. "price", "rating") and the item label changed between the two goals.
+#[test]
+fn page_routes_matches_fitting_path_input_route_without_field_words() {
+    let route: store::Route = serde_json::from_value(json!({
+        "id": "path-template-read",
+        "site": "tracker.example",
+        "what": "Current live status of item AB101 (North to South): scheduled or active, and its departure time",
+        "method": "GET",
+        "path": "/data/items/{path[2]}",
+        "root": "https://tracker.example/data/items/ab101",
+        "inputs": [{ "name": "items", "secret": false, "default": "ab101" }],
+        "steps": 1,
+        "browser_assisted": false,
+        "walk_without_fragment": true,
+        "read_by": crate::store::ReadBy::current(),
+        "write": false,
+        "provisional": false,
+        "learned_at": 0,
+        "graph": {
+            "provisional": false,
+            "steps": [{
+                "exchange": 0,
+                "method": "GET",
+                "status": 200,
+                "url": "https://tracker.example/data/items/{path[2]}",
+                "needs_browser": false,
+                "reads_page": true,
+                "fields": [{ "loc": { "in": "path", "key": 2 }, "class": "input", "name": "items", "secret": false, "default": "ab101" }]
+            }]
+        }
+    }))
+    .unwrap();
+    let routes = vec![route.clone()];
+    let matched = page_routes(
+        &routes,
+        "Current live status of item AB102 (South to North): scheduled or active, and its departure time",
+        "https://tracker.example/data/items/ab102",
+    );
+    assert_eq!(matched.len(), 1, "fitting path-input read route should match reworded read goal");
+    assert_eq!(matched[0].id, route.id);
+    assert!(
+        page_routes(&routes, "Current live status of item AB102", "https://tracker.example/data/other/ab102").is_empty(),
+        "a different path shape must not match"
+    );
+    assert!(
+        page_routes(&routes, "book item AB102", "https://tracker.example/data/items/ab102").is_empty(),
+        "a write goal must not match"
+    );
+    let mut arrival = route.clone();
+    arrival.what = "Current flight arrival status".into();
+    assert!(
+        page_routes(&[arrival], "Current flight departure status", "https://tracker.example/data/items/ab102").is_empty(),
+        "distinct read sub-goals (arrival vs departure) must not match"
+    );
+}

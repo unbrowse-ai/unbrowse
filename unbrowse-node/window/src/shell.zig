@@ -236,11 +236,19 @@ fn topbar(a: *App, c: *ui.Context) void {
 
 fn banners(a: *App, c: *ui.Context) void {
     if (a.store.conn == .down) {
-        const found = if (a.store.net) |n| n.found.load(.acquire) else false;
-        const how = if (found) "This window found the node already running, so it waits for it to come back rather than start a second one" else "The window started unbrowse-node and keeps trying";
-        _ = kit.alert(c, .{ .status = .warning, .title = "Unbrowse isn't answering on this Mac", .description = c.print("Nothing answers on 127.0.0.1:{d}. {s}; agents need it running.", .{ a.port(), how }) });
+        if (!a.advanced()) {
+            _ = kit.alert(c, .{ .status = .warning, .title = "Unbrowse is starting up…", .description = "Hang tight while Unbrowse finishes starting in the background." });
+        } else {
+            const found = if (a.store.net) |n| n.found.load(.acquire) else false;
+            const how = if (found) "This window found the node already running, so it waits for it to come back rather than start a second one" else "The window started unbrowse-node and keeps trying";
+            _ = kit.alert(c, .{ .status = .warning, .title = "Unbrowse isn't answering on this Mac", .description = c.print("Nothing answers on 127.0.0.1:{d}. {s}; agents need it running.", .{ a.port(), how }) });
+        }
     } else if (a.store.keychain) {
-        _ = kit.alert(c, .{ .status = .info, .title = "Waiting for Keychain access: allow Unbrowse in the macOS dialog.", .description = "The node needs its key for the wallet, agent keys and passwords. Routes, activity and settings work meanwhile." });
+        if (!a.advanced()) {
+            _ = kit.alert(c, .{ .status = .info, .title = "Allow Unbrowse in the macOS Keychain dialog so it can access your saved logins.", .description = "Your saved logins and cards stay safely on your computer." });
+        } else {
+            _ = kit.alert(c, .{ .status = .info, .title = "Waiting for Keychain access: allow Unbrowse in the macOS dialog.", .description = "The node needs its key for the wallet, agent keys and passwords. Routes, activity and settings work meanwhile." });
+        }
     }
     // The last action's failure, on whichever screen pressed it. A dialog shows its own.
     if (a.err.len > 0 and !a.dialog_open) look.failText(c, a.err.get());

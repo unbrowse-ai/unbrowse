@@ -1,0 +1,24 @@
+{
+  "claim": "walk::addresses_in accepts multi-mint retried captures when every mint segment is individually whole and rejects if any segment is incomplete",
+  "test": [
+    "cargo",
+    "test",
+    "--release",
+    "--manifest-path",
+    "unbrowse-node/Cargo.toml",
+    "-p",
+    "unbrowse-learn",
+    "a_retried_walk_with_whole_mint_segments_keeps_its_address_record"
+  ],
+  "inputs": [
+    "unbrowse-node/crates/learn/src/walk.rs",
+    "unbrowse-node/app/src/learn.rs"
+  ],
+  "role": "source",
+  "against": "05f1e959",
+  "qualified": {
+    "at": "2026-12-01T00:44:46.038460+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}

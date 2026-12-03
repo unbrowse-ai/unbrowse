@@ -250,13 +250,8 @@ fn a_page_shaped_environment_is_judged_as_the_minimal_one_is() {
 /// it is none promptly.
 #[test]
 fn an_agent_that_runs_past_its_budget_is_killed_and_says_nothing() {
-    // The only reader of the budget is `run_agent`; the guard keeps two runs from naming it at once.
-    static BUDGET: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _turn = BUDGET.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::set_var("UNBROWSE_GENERATE_MS", "300");
     let started = std::time::Instant::now();
-    let said = run_agent("sleep 30; echo too late", "evidence");
-    std::env::remove_var("UNBROWSE_GENERATE_MS");
+    let said = run_agent_with_budget("exec sleep 30", "evidence", std::time::Duration::from_millis(300));
     assert_eq!(said, None);
     assert!(started.elapsed() < std::time::Duration::from_secs(20), "killed at the budget, not waited for: {:?}", started.elapsed());
 }

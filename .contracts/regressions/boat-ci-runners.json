@@ -1,0 +1,20 @@
+{
+  "claim": "Every Linux x64 workflow job and Linux fallback runs on Boat (boat-small, boat, boat-large, boat-xlarge), with no Sengi or Blacksmith runners remaining",
+  "test": [
+    "python3",
+    ".github/scripts/test/test_workflow_security.py",
+    "-k",
+    "test_linux_x64_runs_on_boat"
+  ],
+  "inputs": [
+    ".github/workflows/*.yml",
+    ".github/actionlint.yaml",
+    ".github/scripts/place_jobs.py"
+  ],
+  "qualified": {
+    "at": "2026-11-30T15:06:22.870176+00:00",
+    "by": "control",
+    "control": "python3 -c 'import pathlib; p=pathlib.Path(\".github/workflows/ci.yml\"); p.write_text(p.read_text().replace(\"runs-on: boat-small\", \"runs-on: sengi-basic-2-ubuntu-2404\", 1))'",
+    "exit": 1
+  }
+}

@@ -818,6 +818,47 @@ fn a_value_the_graph_holds_the_input_inside_carries_the_callers_word_not_the_own
     assert!(bare.callable_by_an_agent().expect_err("no input held there").contains("still carries what they typed"));
 }
 
+/// A caller's typed word held inside a query parameter value (e.g. `query=%28restitution%29` where the site wrapped
+/// the word in parentheses) must be scrubbed from `step.url` as well as `step.fields` so an agent's call is not
+/// refused for carrying what was typed.
+#[test]
+fn callable_by_an_agent_scrubs_held_query_value_from_step_url() {
+    let _home = store::scratch_home("owners-own-held-query-url");
+    let private = "restitution";
+    let fixed = json!({ "loc": { "in": "query", "key": "query" }, "class": "constant", "value": format!("({private})") });
+    let mut step = step_of("GET", &format!("https://archive.example/search?query=%28{private}%29&method=boolean"), json!([fixed]));
+    step["held"] = json!([{ "loc": { "in": "query", "key": "query" }, "input": "q", "sits": private, "written": "plain" }]);
+    let mut r = owners_route("held-query-url", 1, private, json!([step]));
+    r.root = "https://archive.example/form/search.html".into();
+    r.read_by = Some(store::ReadBy::current());
+    r.walk_without_fragment = true;
+    r.page_made = Some(Vec::new());
+    let runs = r.callable_by_an_agent().expect("held query value should be scrubbed from step.url too");
+    let sent = serde_json::to_string(&runs.graph).unwrap();
+    assert!(!sent.contains(private), "the typed word must not remain in step.url or fields: {sent}");
+    let s = &runs.graph.steps[0];
+    let at = s.fields.iter().find_map(|f| match &f.class { unbrowse_learn::graph::Class::Constant { value, .. } => Some(value.clone()), _ => None }).unwrap();
+    assert_eq!(unbrowse_learn::graph::swapped(&at, &s.held[0].sits, "estoppel"), "(estoppel)");
+
+    // Whole-occurrence scrubbing: "(archive) AND archived" replaces only standalone "archive", preserving "archived".
+    let word = "archive";
+    let fixed2 = json!({ "loc": { "in": "query", "key": "query" }, "class": "constant", "value": format!("({word}) AND archived") });
+    let mut step2 = step_of("GET", &format!("https://records.example/search?query=%28{word}%29+AND+archived"), json!([fixed2]));
+    step2["held"] = json!([{ "loc": { "in": "query", "key": "query" }, "input": "q", "sits": word, "written": "plain" }]);
+    let mut r2 = owners_route("held-query-url-whole", 1, word, json!([step2]));
+    r2.root = "https://records.example/form/search.html".into();
+    r2.read_by = Some(store::ReadBy::current());
+    r2.walk_without_fragment = true;
+    r2.page_made = Some(Vec::new());
+    let runs2 = r2.callable_by_an_agent().expect("whole-word held query value should scrub cleanly");
+    let s2 = &runs2.graph.steps[0];
+    let at2 = s2.fields.iter().find_map(|f| match &f.class { unbrowse_learn::graph::Class::Constant { value, .. } => Some(value.clone()), _ => None }).unwrap();
+    assert_eq!(at2, "({q}) AND archived", "must not corrupt substring 'archived' in field");
+    assert_eq!(unbrowse_learn::graph::swapped(&at2, &s2.held[0].sits, "estoppel"), "(estoppel) AND archived");
+    assert!(s2.url.contains("archived"), "must preserve 'archived' in step.url: {}", s2.url);
+    assert!(!s2.url.contains("{q}d"), "must not corrupt 'archived' into '{{q}}d' in step.url: {}", s2.url);
+}
+
 /// What the owner's session gave a page is found however the route keeps it, by the one reader of "carries"
 /// (`trace::carries_written`): base64 in a fixed body value is refused to an agent's call and isn't listed for sharing;
 /// and a value inside what the signing sandbox runs with (the route's kept page, its scripts, the answers it replays)
@@ -2185,7 +2226,7 @@ fn a_route_deaf_to_the_word_the_goal_spells_is_not_learned() {
 fn a_value_that_never_reaches_the_answer_is_said() {
     let mut route = route("deaf", "shop.example", "search shop", &[]);
     let input = |name: &str, default: &str| unbrowse_learn::Field { loc: unbrowse_learn::Loc::Query(name.into()), class: unbrowse_learn::Class::Input { name: name.into(), secret: false, default: Some(default.into()), optional: false } };
-    let step = |exchange, fields: Vec<unbrowse_learn::Field>| unbrowse_learn::Step {
+    let step = |exchange, fields: Vec<unbrowse_learn::Field>| unbrowse_learn::Step { lifetime: None,
         page_signed: false,
         page_producers: Vec::new(),
         exchange, method: "GET".into(), status: 200, url: "https://shop.example/a".into(), fields, body: None, response_shape: None,
@@ -4696,9 +4737,14 @@ fn an_ask_id_collects_its_kept_answer() {
     let (unknown, _) = do_over_mcp(&rt, &node, &headers, 5, json!({ "ask": "ask_0000000000000000" }));
     assert_eq!((unknown["outcome"].as_str(), unknown["outcome_from"].as_str()), (Some("bad_request"), Some("ask")), "{unknown}");
     assert!(unknown["error"].as_str().unwrap().contains("5 minutes"), "{unknown}");
-    super::asks::forget_kept(std::time::Instant::now() + super::asks::KEPT);
-    let (gone, _) = do_over_mcp(&rt, &node, &headers, 6, json!({ "ask": id }));
+    let (fresh, _) = do_over_mcp(&rt, &node, &headers, 6, json!({ "goal": "count the items", "url": page, "wait_ms": 3000 }));
+    assert_eq!(fresh["outcome"], "answered", "{fresh}");
+    let fresh_id = fresh["ask"].as_str().expect("the fresh ask");
+    super::asks::tests::age_kept_answer(&id);
+    let (gone, _) = do_over_mcp(&rt, &node, &headers, 7, json!({ "ask": id }));
     assert_eq!(gone["outcome"], "bad_request", "let go after KEPT: {gone}");
+    let (kept, _) = do_over_mcp(&rt, &node, &headers, 8, json!({ "ask": fresh_id }));
+    assert_eq!(kept["result"], fresh["result"], "a fresh answer stays collectible: {kept}");
     assert_eq!(super::asks::KEPT, std::time::Duration::from_secs(300));
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -6378,6 +6424,50 @@ fn a_browser_step_on_a_node_with_no_browser_says_what_it_lacks_and_asks_nobody()
     assert!(!said.is_empty());
     assert!(!crate::hands::asks().iter().any(|x| x.site.contains("shop.example")), "nothing waits on the owner");
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_window_connecting_after_an_ask_hears_it_once() {
+    use futures_util::StreamExt;
+    use std::time::Duration;
+    let home = store::scratch_home("window-after-ask");
+    let (rt, mut node, _) = agent_node(&home);
+    Arc::get_mut(&mut node).unwrap().events = Events(tokio::sync::broadcast::channel(2).0);
+    let site = "owner-reconnect.example";
+    rt.block_on(async {
+        let (ready, waiting) = tokio::sync::oneshot::channel();
+        let asking = tokio::spawn(crate::hands::ask_alone(site, None, "Please sign in", "qa", Duration::from_secs(10), |ask| {
+            let _ = ready.send(ask.clone());
+        }));
+        let ask = waiting.await.unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer test-owner-token".parse().unwrap());
+        let door = super::window::Door { node: node.clone(), owner: Arc::new("test-owner-token".into()) };
+        let response = super::window::owner_events(State(door), headers, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut events = response.into_body().into_data_stream().filter_map(|chunk| {
+            let event = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
+            std::future::ready(event.contains(site).then_some(event))
+        });
+        let event = tokio::time::timeout(Duration::from_secs(2), events.next()).await.unwrap().unwrap();
+        assert!(event.contains("event: hands") && event.contains(&ask.id) && event.contains("Please sign in"), "{event}");
+
+        node.events.emit("hands", json!({ "kind": "ask", "site": site, "ask": ask }));
+        node.events.emit("hands", json!({ "kind": "lapsed", "site": site }));
+        let event = tokio::time::timeout(Duration::from_secs(2), events.next()).await.unwrap().unwrap();
+        assert!(event.contains("lapsed"), "{event}");
+        assert_eq!(crate::hands::answer(site, crate::hands::Answer::Done), 1);
+        assert_eq!(asking.await.unwrap(), Some(crate::hands::Answer::Done));
+
+        for sequence in 0..3 {
+            node.events.emit("activity", json!({ "sequence": sequence }));
+        }
+        node.events.emit("hands", json!({ "kind": "taken", "site": site }));
+        drop(node);
+        let event = tokio::time::timeout(Duration::from_secs(2), events.next()).await.unwrap().unwrap();
+        assert!(event.contains("taken"), "{event}");
+        assert!(tokio::time::timeout(Duration::from_secs(2), events.next()).await.unwrap().is_none());
+    });
 }
 
 /// An agent's ask of the owner, which may wait minutes on a person, is answered within the caller's wait (`wait_ms`):

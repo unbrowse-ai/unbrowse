@@ -17,6 +17,15 @@ found=0
 
 for c in $(git rev-list --first-parent -n 30 "$commit"); do
   tree=$(git rev-parse "$c^{tree}")
+  if [ -n "${CI_ARTIFACTS_URL:-}" ] && \
+     python3 -I .github/scripts/ci_artifact.py get --scope summary --name "coverage-summary-$tree" --path "$dir/$c" >/dev/null 2>&1 && \
+     [ -f "$dir/$c/coverage-summary.json" ]; then
+    echo "staging summary for $c (r2 summary)" >&2
+    echo "$dir/$c/coverage-summary.json"
+    found=$((found + 1))
+    [ "$found" -lt 5 ] || break
+    continue
+  fi
   id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=coverage-summary-$tree&per_page=20" \
     --jq '[.artifacts[] | select(.expired | not)][0].id // empty')
   [ -n "$id" ] || continue

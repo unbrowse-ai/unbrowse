@@ -51,10 +51,14 @@ pub fn set_aside_index() -> PathBuf {
         .join("set-aside")
 }
 
-/// The newest Chrome in the cache, if one is installed: the engines's own
-/// downloaded build (`chrome-*` version directories).
+/// The newest runnable Chrome for Testing in the first cache that has one.
 pub fn find_installed_chrome() -> Option<PathBuf> {
-    browsers_dirs_here().iter().find_map(|d| installed_chrome_in(d))
+    let dirs = browsers_dirs_here();
+    let found = dirs.iter().find_map(|dir| installed_chrome_in(dir));
+    if std::env::var_os("AGENT_BROWSER_DEBUG").is_some() {
+        eprintln!("[chrome-search] cache directories {dirs:?}, selected {found:?}");
+    }
+    found
 }
 
 /// The newest Chrome for Testing in one browsers folder.
@@ -62,8 +66,17 @@ pub fn installed_chrome_in(browsers_dir: &Path) -> Option<PathBuf> {
     if !browsers_dir.exists() {
         return None;
     }
-    let mut versions: Vec<_> = fs::read_dir(browsers_dir)
-        .ok()?
+    let entries = match fs::read_dir(browsers_dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            eprintln!(
+                "Warning: cannot read Chrome cache directory {}: {error}",
+                browsers_dir.display()
+            );
+            return None;
+        }
+    };
+    let mut versions: Vec<_> = entries
         .filter_map(|e| e.ok())
         .filter(|e| {
             e.file_name()
@@ -74,32 +87,63 @@ pub fn installed_chrome_in(browsers_dir: &Path) -> Option<PathBuf> {
     // Newest version first, by number: the directory name's text would put
     // `.85` above `.264`.
     versions.sort_by(|a, b| {
-        version_order(&b.file_name().to_string_lossy(), &a.file_name().to_string_lossy())
+        version_order(
+            &b.file_name().to_string_lossy(),
+            &a.file_name().to_string_lossy(),
+        )
     });
-    for entry in versions {
-        let base = entry.path();
-        let candidate = if cfg!(target_os = "macos") {
-            base.join("Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing")
-        } else if cfg!(target_os = "windows") {
-            base.join("chrome.exe")
-        } else {
-            base.join("chrome")
-        };
-        if candidate.exists() {
-            return Some(candidate);
-        }
-        // Fall back to any executable named like Chrome inside the version dir.
-        if let Ok(inner) = fs::read_dir(&base) {
-            for f in inner.filter_map(|e| e.ok()) {
-                let p = f.path();
-                let name = f.file_name().to_string_lossy().to_string();
-                if name.contains("hrome") && p.is_file() {
-                    return Some(p);
-                }
-            }
-        }
+    versions
+        .into_iter()
+        .find_map(|entry| chrome_binary_in_dir(&entry.path()))
+}
+
+/// Find the runnable Chrome in one version folder, including unflattened Chrome for Testing archives.
+pub fn chrome_binary_in_dir(dir: &Path) -> Option<PathBuf> {
+    let candidates: &[&str] = if cfg!(target_os = "macos") {
+        &[
+            "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+            "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+            "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+            "Google Chrome for Testing",
+            "Google Chrome",
+            "Chrome",
+        ]
+    } else if cfg!(target_os = "windows") {
+        &["chrome.exe", "chrome-win64/chrome.exe"]
+    } else {
+        &[
+            "chrome",
+            "chrome-linux64/chrome",
+            "google-chrome",
+            "google-chrome-stable",
+            "Chrome",
+        ]
+    };
+    candidates
+        .iter()
+        .map(|path| dir.join(path))
+        .find(|path| can_execute(path))
+}
+
+fn can_execute(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
     }
-    None
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: the path is NUL-terminated and its storage outlives the call.
+        unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 #[cfg(test)]
@@ -118,6 +162,35 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_cache_skips_chrome_the_current_user_cannot_execute() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let cache = tempfile::tempdir().unwrap();
+        let older = cache.path().join("chrome-158.0.0.99").join(chrome_name());
+        let newer = cache.path().join("chrome-158.0.0.100").join(chrome_name());
+        let helper = cache.path().join("chrome-158.0.0.100/chrome_crashpad_handler");
+        for (path, mode) in [(&older, 0o755), (&newer, 0o644), (&helper, 0o755)] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        assert_eq!(
+            installed_chrome_in(cache.path()),
+            Some(older.clone()),
+            "an executable helper cannot stand in for Chrome"
+        );
+
+        if unsafe { libc::geteuid() } != 0 {
+            std::fs::set_permissions(&newer, std::fs::Permissions::from_mode(0o655)).unwrap();
+            assert_eq!(installed_chrome_in(cache.path()), Some(older));
+        }
+
+        std::fs::set_permissions(&newer, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(installed_chrome_in(cache.path()), Some(newer));
+    }
+
     // Windows under a service, runas or a hub: USERPROFILE (the CLI's home) is not the account's profile folder.
     // The CLI downloads into the first; the engine must find it there.
     #[test]
@@ -131,6 +204,11 @@ mod tests {
         let exe = dirs[0].join("chrome-157.0.8103.79").join(chrome_name());
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::write(&exe, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let found = dirs.iter().find_map(|d| installed_chrome_in(d));
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(found, Some(exe));

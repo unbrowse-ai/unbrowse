@@ -144,7 +144,7 @@ fn main() -> ExitCode {
         };
     }
     let Ok(token) = std::env::var("UNBROWSE_AGENT_TOKEN") else {
-        eprintln!("set UNBROWSE_AGENT_TOKEN, or run `unbrowse connect`: add an agent in the Unbrowse app (Money, Agents) to get its setup");
+        eprintln!("set UNBROWSE_AGENT_TOKEN, or run `unbrowse connect`: add an agent in the Unbrowse app (Agents) to get its setup");
         return ExitCode::from(2);
     };
     if let Some(why) = text_on_command_line(&args) {
@@ -847,7 +847,7 @@ fn connect(base: &str, args: &[String]) -> ExitCode {
     match ask(base, &token, Req::Get("/v1/whoami".into(), None)) {
         Ok(v) if v.get("error").is_none() => eprintln!("{which} is live on the node: {}", v.get("agent").and_then(Value::as_str).unwrap_or("unnamed")),
         Ok(_) => {
-            eprintln!("{which} isn't live on the node. The node makes your first agent itself; for another one, or one you removed, add an agent in the Unbrowse app (Money, Agents), then run this again.");
+            eprintln!("{which} isn't live on the node. The node makes your first agent itself; for another one, or one you removed, add an agent in the Unbrowse app (Agents), then run this again.");
             return ExitCode::FAILURE;
         }
         Err(e) => {
@@ -1098,6 +1098,9 @@ fn own_named(program: &str, args: &[String]) -> Option<ExitCode> {
     if named(program) && matches!(word, "help" | "--help" | "-h") {
         return Some(own_usage());
     }
+    if named(program) && word == "--help-all" {
+        return Some(own_usage_all());
+    }
     match args.first().map(String::as_str) {
         Some("app") => Some(open_app()),
         Some("start") => Some(run_node(&args[1..])),
@@ -1109,8 +1112,23 @@ fn own_named(program: &str, args: &[String]) -> Option<ExitCode> {
     }
 }
 
-/// What `unbrowse` alone says: the words it answers itself, and where the rest go.
+/// What `unbrowse` alone says: the core Simple Mode commands, with `--help-all` for developer and protocol commands.
 fn own_usage() -> ExitCode {
+    println!(
+        "usage: unbrowse <command>\n\n\
+         Commands:\n\
+         \x20 app      Open the Unbrowse desktop app\n\
+         \x20 connect  Connect your AI apps (Claude, Cursor, ChatGPT, and more)\n\
+         \x20 status   Check whether Unbrowse is running\n\
+         \x20 sign-in  Sign in to your Unbrowse account\n\
+         \x20 update   Check for and install updates\n\n\
+         Run 'unbrowse --help-all' for developer and protocol commands."
+    );
+    ExitCode::SUCCESS
+}
+
+/// Full usage for `unbrowse --help-all`.
+fn own_usage_all() -> ExitCode {
     println!(
         "usage: unbrowse app | unbrowse start [--from <tag>] | unbrowse install [--skill] [--commands] [--dry-run] | unbrowse skill [dir] | unbrowse where\n\
          \x20      unbrowse do <goal> [--url <page>] | unbrowse browse <command…> | unbrowse search [words] | unbrowse call <id> [name=value …]\n\

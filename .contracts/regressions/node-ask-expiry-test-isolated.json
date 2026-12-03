@@ -1,0 +1,19 @@
+{
+  "claim": "The ask retention test expires its own finished answer and leaves a fresh answer collectible through MCP.",
+  "test": [
+    "sh",
+    "-c",
+    "cd unbrowse-node && cargo test --locked -p unbrowse-node-app --bin unbrowse-node api::tests::an_ask_id_collects_its_kept_answer -- --exact"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/api/asks.rs"
+  ],
+  "verifier_inputs": [
+    "unbrowse-node/app/src/api/tests.rs"
+  ],
+  "qualified": {
+    "at": "2026-11-29T11:49:19.357288+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}

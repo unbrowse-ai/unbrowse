@@ -1,0 +1,19 @@
+{
+  "claim": "Offline Chrome install rejects a cached executable without Unix execute permission and accepts the same file with execute permission",
+  "test": [
+    "sh",
+    "-c",
+    "cd unbrowse-browser/cli && cargo test --locked --test install_cli -- --exact install_prefers_cached_chrome_without_access_to_the_manifest"
+  ],
+  "inputs": [
+    "unbrowse-browser/cli/src/install.rs"
+  ],
+  "verifier_inputs": [
+    "unbrowse-browser/cli/tests/install_cli.rs"
+  ],
+  "qualified": {
+    "at": "2026-11-29T14:28:14.790190+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}
