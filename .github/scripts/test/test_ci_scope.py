@@ -2,6 +2,7 @@
 says it can't read the change; everything else runs."""
 import importlib.util
 import io
+import os
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 import subprocess
@@ -80,9 +81,11 @@ class ScopeTest(unittest.TestCase):
     def test_every_long_job_in_ci_yml_is_gated_with_a_fallback(self):
         jobs = yaml.safe_load(CI.read_text())["jobs"]
         outputs = jobs["scope"]["outputs"]
-        self.assertEqual(set(outputs), set(module.JOBS) | {f"{job}-key" for job in module.READS})
+        # The contracts' tests and the spec left pull-request CI (Lewis, 30 Nov 2026): ci-scope.py still answers for
+        # them, for coverage.yml, and ci.yml reads the rest.
+        self.assertEqual(set(outputs), set(module.JOBS) - {"settlement", "spec"})
         gated = {name: job for name, job in jobs.items() if "needs.scope" in str(job.get("if", ""))}
-        self.assertEqual(set(gated), {"settlement", "coins-spec", "engine", "node", "lint", "elsewhere", "window"})
+        self.assertEqual(set(gated), {"engine", "node", "lint", "elsewhere", "window"})
         # The node's lint runs exactly when its tests do (UNB-235: beside them, not before them).
         self.assertEqual(gated["lint"]["if"], gated["node"]["if"])
         for name, job in gated.items():
@@ -90,8 +93,24 @@ class ScopeTest(unittest.TestCase):
             # A scope job that failed runs the long job rather than leaving it out.
             self.assertIn("needs.scope.result != 'success'", job["if"], name)
             self.assertIn("!cancelled()", job["if"], name)
-        self.assertIn("needs.scope.outputs.spec == 'true'", jobs["coins-spec"]["if"])
-        self.assertIn("needs.scope.outputs.settlement == 'true'", jobs["settlement"]["if"])
+
+    def test_ci_dispatch_reports_only_its_own_scope_outputs(self):
+        scope_job = yaml.safe_load(CI.read_text())["jobs"]["scope"]
+        step = next(step for step in scope_job["steps"] if step.get("id") == "scope")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / ".github/scripts/ci-scope.py"
+            script.parent.mkdir(parents=True)
+            script.symlink_to(SCRIPT.resolve())
+            outputs = root / "outputs"
+            summary = root / "summary"
+            subprocess.run(["bash", "-e", "-c", step["run"]], cwd=root, check=True,
+                           env={**os.environ, "EVENT": "workflow_dispatch", "GITHUB_OUTPUT": str(outputs),
+                                "GITHUB_STEP_SUMMARY": str(summary)}, capture_output=True, text=True)
+            expected = set(scope_job["outputs"])
+            self.assertEqual(set(outputs.read_text().splitlines()), {f"{job}=true" for job in expected})
+            summary_jobs = {line[2:].split(":", 1)[0] for line in summary.read_text().splitlines()[1:]}
+            self.assertEqual(summary_jobs, expected)
 
     def test_every_part_of_coverage_yml_is_gated_with_a_fallback(self):
         jobs = yaml.safe_load(COVERAGE.read_text())["jobs"]
@@ -199,21 +218,38 @@ class PassedTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 module.key("spec", tmp)
 
-    def test_ci_yml_records_a_pass_only_after_the_job_passed_and_reads_none_on_a_manual_run(self):
+    def test_ci_yml_reads_and_records_no_pass_now_the_jobs_that_kept_them_left(self):
         jobs = yaml.safe_load(CI.read_text())["jobs"]
-        restores = [s for s in jobs["scope"]["steps"] if "actions/cache/restore@" in str(s.get("uses", ""))]
-        self.assertEqual({s["with"]["key"] for s in restores},
-                         {"passed-settlement-${{ steps.keys.outputs.settlement-key }}", "passed-spec-${{ steps.keys.outputs.spec-key }}"})
-        for step in restores:
-            self.assertIn("github.event_name != 'workflow_dispatch'", step["if"])
-        # The save is the job's last step, so GitHub skips it when any step before it failed; no `always()` on it.
-        for name, key in (("settlement", "settlement"), ("coins-spec-all", "spec")):
-            last = jobs[name]["steps"][-1]
-            self.assertIn("actions/cache/save@", last["uses"], name)
-            self.assertEqual(last["with"], {"path": f"passed/{key}", "key": f"passed-{key}-${{{{ needs.scope.outputs.{key}-key }}}}"}, name)
-            self.assertNotIn("always()", str(last.get("if", "")), name)
-            self.assertNotIn("failure()", str(last.get("if", "")), name)
-        self.assertIn("needs.coins-spec.result == 'success'", jobs["coins-spec-all"]["steps"][-1]["if"])
+        caches = [s for job in jobs.values() for s in job.get("steps", []) if "passed/" in str(s.get("with", {}).get("path", ""))]
+        self.assertEqual(caches, [])
+        self.assertNotIn("--passed", "\n".join(str(s.get("run", "")) for s in jobs["scope"]["steps"]))
+
+class QaScopeTest(unittest.TestCase):
+    def test_non_runtime_folders_only_skip_pr_qa(self):
+        for paths in (["docs/README.md"], ["papers/params.toml", "unbrowse-settlement/src/Pool.sol"],
+                      ["unbrowse-dashboard/app.ts", "unbrowse-telemetry/schema.json", "unbrowse-rpc/index.ts", "antithesis/Dockerfile"]):
+            runs_qa, _ = module.qa_scope(paths, "pull_request")
+            self.assertFalse(runs_qa, paths)
+
+    def test_any_runtime_skill_workflow_or_unknown_file_runs_pr_qa(self):
+        for path in ("unbrowse-node/app/src/main.rs", "unbrowse-browser/cli/src/main.rs", "unbrowse-node/window/src/main.zig",
+                     "skills/unbrowse/SKILL.md", "unbrowse-sdk/typescript/src/index.ts", ".github/workflows/pr-check.yml",
+                     ".github/qa/mcp_check.py", "test-banks/gate/slice.json", "AGENTS.md", "new-folder/file.txt"):
+            runs_qa, _ = module.qa_scope(["docs/README.md", path], "pull_request")
+            self.assertTrue(runs_qa, path)
+
+    def test_empty_incomplete_or_non_pr_runs_qa(self):
+        self.assertTrue(module.qa_scope([], "pull_request")[0])
+        for event in ("push", "workflow_dispatch", "schedule"):
+            self.assertTrue(module.qa_scope(["docs/README.md"], event)[0], event)
+        out = io.StringIO()
+        with patch.object(sys, "stdin", io.StringIO("docs/README.md\n")), redirect_stdout(out), redirect_stderr(io.StringIO()):
+            module.main(["--event", "pull_request", "--complete", "false", "--qa"])
+        self.assertEqual(out.getvalue().strip(), "qa=true")
+        out = io.StringIO()
+        with patch.object(sys, "stdin", io.StringIO("docs/README.md\n")), redirect_stdout(out), redirect_stderr(io.StringIO()):
+            module.main(["--event", "pull_request", "--complete", "true", "--qa"])
+        self.assertEqual(out.getvalue().strip(), "qa=false")
 
 
 if __name__ == "__main__":

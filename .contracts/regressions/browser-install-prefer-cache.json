@@ -1,0 +1,20 @@
+{
+  "claim": "CI can prefer its cached Chrome for Testing when the manifest is unreachable, and setup still fails if the cache is empty.",
+  "test": [
+    "sh",
+    "-c",
+    "cd unbrowse-browser/cli && cargo test --locked --test install_cli -- --exact install_prefers_cached_chrome_without_access_to_the_manifest"
+  ],
+  "inputs": [
+    "unbrowse-browser/cli/src/install.rs",
+    "unbrowse-browser/cli/src/main.rs"
+  ],
+  "verifier_inputs": [
+    "unbrowse-browser/cli/tests/install_cli.rs"
+  ],
+  "qualified": {
+    "at": "2026-11-29T12:10:52.801528+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}

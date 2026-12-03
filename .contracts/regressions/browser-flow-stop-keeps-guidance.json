@@ -1,0 +1,28 @@
+{
+  "claim": "A structured browser flow stop keeps its actionable guidance when a flow name or diagnostic mentions a timeout.",
+  "test": [
+    "env",
+    "CARGO_INCREMENTAL=0",
+    "CARGO_PROFILE_TEST_DEBUG=0",
+    "CARGO_BUILD_JOBS=3",
+    "CARGO_TARGET_DIR=unbrowse-node/target",
+    "cargo",
+    "test",
+    "--locked",
+    "--manifest-path",
+    "unbrowse-browser/cli/Cargo.toml",
+    "--bin",
+    "agent-browser",
+    "native::actions::tests::a_denied_request_that_needed_a_stripped_credential_says_so"
+  ],
+  "inputs": [
+    "unbrowse-browser/cli/src/native/actions.rs",
+    "unbrowse-browser/cli/src/native/flow/outcome.rs"
+  ],
+  "verifier_inputs": [],
+  "qualified": {
+    "at": "2026-11-29T10:57:54.999857+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}

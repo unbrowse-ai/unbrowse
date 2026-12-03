@@ -1,0 +1,20 @@
+{
+  "claim": "The slice and full benchmark give their agents empty working directories and keep repository skill instructions outside the run.",
+  "test": [
+    "python3",
+    ".github/scripts/test/test_agent_cli.py",
+    "OpencodeTwoIsTheCliCIInstalls.test_gate_cli_does_not_run_in_the_checkout"
+  ],
+  "inputs": [
+    ".github/scripts/agent_cli.py",
+    ".github/workflows/gate-bank.yml"
+  ],
+  "verifier_inputs": [
+    ".github/scripts/test/test_agent_cli.py"
+  ],
+  "qualified": {
+    "at": "2026-11-29T11:08:51.667439+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

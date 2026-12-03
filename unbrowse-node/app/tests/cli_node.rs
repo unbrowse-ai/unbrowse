@@ -16,8 +16,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// The node program these tests run.
-const NODE: &str = env!("CARGO_BIN_EXE_unbrowse-node");
+/// The node built for this run. The test binary may be reused across checkout directories.
+fn node_program() -> String {
+    std::env::var("CARGO_BIN_EXE_unbrowse-node").expect("Cargo supplies the node executable")
+}
 
 /// The line the node prints once it holds its port (and again each time a restart starts it over).
 const LISTENING: &str = "agents and the window reach this node at 127.0.0.1:";
@@ -39,7 +41,7 @@ fn free_port() -> u16 {
 /// `unbrowse-node <args>` set up to run in `home` on `port`: no browser, no chain, no telemetry, no reports, no update
 /// registry, so nothing leaves the machine and nothing outside the home is read.
 fn command(home: &Path, port: u16, args: &[&str]) -> Command {
-    let mut cmd = Command::new(NODE);
+    let mut cmd = Command::new(node_program());
     cmd.args(args)
         .env_remove("UNBROWSE_FROM")
         .env("UNBROWSE_HOME", home)
@@ -185,13 +187,14 @@ fn listeners(port: u16) -> Vec<u32> {
 /// The pids of processes that run `unbrowse-node` in `home`, whatever started them.
 fn nodes_of(home: &Path) -> Vec<u32> {
     let want = format!("UNBROWSE_HOME={}", home.display());
+    let node = node_program();
     let mut pids = Vec::new();
     for entry in std::fs::read_dir("/proc").unwrap().flatten() {
         let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
         let Ok(env) = std::fs::read(entry.path().join("environ")) else { continue };
         let ours = env.split(|b| *b == 0).any(|v| v == want.as_bytes());
         let program = std::fs::read_link(entry.path().join("exe")).ok();
-        if ours && program.is_some_and(|p| p == Path::new(NODE)) {
+        if ours && program.is_some_and(|p| p == Path::new(&node)) {
             pids.push(pid);
         }
     }
@@ -295,7 +298,7 @@ fn the_process_that_answers_on_the_port_is_the_one_started() {
     let home = home("is-the-node");
     let node = Running::start(&home, &[], &[]);
     assert_eq!(listeners(node.port), [node.child.id()], "the started process holds the port");
-    assert_eq!(std::fs::read_link(format!("/proc/{}/exe", node.child.id())).unwrap(), Path::new(NODE));
+    assert_eq!(std::fs::read_link(format!("/proc/{}/exe", node.child.id())).unwrap(), Path::new(&node_program()));
     assert_eq!(nodes_of(&home), [node.child.id()], "no second node process in this home");
     assert!(children_of(node.child.id()).is_empty(), "no daemon or launcher beneath it: {:?}", children_of(node.child.id()));
     let (pid, port) = (node.child.id(), node.port);
@@ -682,7 +685,7 @@ fn token_of(node: &Running) -> String {
 /// `unb <args>` as an agent runs it: against the node at `port` with `token` (none when `None`), in `home`, with `stdin`
 /// typed to it.
 fn unb(home: &Path, port: u16, token: Option<&str>, args: &[&str], stdin: &str) -> Ran {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_unb"));
+    let mut cmd = Command::new(std::env::var_os("CARGO_BIN_EXE_unb").expect("Cargo supplies the unb executable"));
     cmd.args(args)
         .env("UNBROWSE_HOME", home)
         .env("HOME", home)
@@ -1141,7 +1144,7 @@ fn connect_beside_a_running_node_proves_the_agent_live_and_says_when_claude_is_m
     let _ = token_of(&node);
     let nothing = home.join("no-tools");
     std::fs::create_dir_all(&nothing).unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_unb"));
+    let mut cmd = Command::new(std::env::var_os("CARGO_BIN_EXE_unb").expect("Cargo supplies the unb executable"));
     cmd.args(["connect", "--yes"])
         .env("UNBROWSE_HOME", &home)
         .env("HOME", &home)
@@ -1173,7 +1176,8 @@ struct OnTerminal {
 
 impl OnTerminal {
     fn start(home: &Path, port: u16, args: &[&str]) -> OnTerminal {
-        let line = std::iter::once(NODE).chain(args.iter().copied()).collect::<Vec<_>>().join(" ");
+        let program = node_program();
+        let line = std::iter::once(program.as_str()).chain(args.iter().copied()).collect::<Vec<_>>().join(" ");
         let cmd = command(home, port, &[]);
         let mut child = Command::new("script")
             .args(["-q", "-e", "-c", &line, "/dev/null"])

@@ -1,0 +1,19 @@
+{
+  "claim": "A benchmark answer stays eligible for judging when its only discovery call returns the installed Unbrowse UI descriptor and it actually calls the node. Resource reads and foreign descriptors fail.",
+  "test": [
+    "sh",
+    ".contracts/verify_unbrowse_ui_discovery.sh"
+  ],
+  "inputs": [
+    "test-banks/gate/run_gate.py",
+    "test-banks/gate/test_run_gate.py"
+  ],
+  "verifier_inputs": [
+    ".contracts/verify_unbrowse_ui_discovery.sh"
+  ],
+  "qualified": {
+    "at": "2026-11-29T15:42:41.107422+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

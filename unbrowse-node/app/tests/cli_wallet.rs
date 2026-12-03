@@ -19,9 +19,13 @@ fn home(name: &str) -> PathBuf {
     d
 }
 
+fn node_program() -> std::ffi::OsString {
+    std::env::var_os("CARGO_BIN_EXE_unbrowse-node").expect("Cargo supplies the node executable")
+}
+
 /// Runs `unbrowse-node <args>` in `home` on the devnet, whose chain isn't running, with `path` as its PATH when given.
 fn node(home: &Path, args: &[&str], path: Option<&Path>) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_unbrowse-node"));
+    let mut cmd = Command::new(node_program());
     cmd.args(args).env("UNBROWSE_HOME", home).env("UNBROWSE_CHAIN", "devnet").env("UNBROWSE_DEVNET_PORT", "1");
     if let Some(p) = path {
         cmd.env("PATH", p);
@@ -117,7 +121,7 @@ fn restore_takes_twelve_seed_words_from_stdin() {
     use std::io::Write;
     let h = home("restore-seed");
     let words = "test test test test test test test test test test test junk";
-    let mut child = Command::new(env!("CARGO_BIN_EXE_unbrowse-node"))
+    let mut child = Command::new(node_program())
         .args(["wallet", "restore"])
         .env("UNBROWSE_HOME", &h)
         .env("UNBROWSE_CHAIN", "devnet")

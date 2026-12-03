@@ -739,6 +739,7 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     } else if route.fetched.is_some() && !r.ok {
         share::drop_cached(node, &route).await;
     }
+    super::judge::note_agent_call(a.index, &route, r.ok);
     if let (Some(u), Some(f)) = (&paying, &route.fetched) {
         store::log_activity(&store::Activity {
             at: store::now(),

@@ -10,12 +10,12 @@
 //!   that call's line has been claimed as a counting line (the contract refuses it before then, and a refused try costs
 //!   nothing: it is asked as a call first). On the agent's no the node never asks about that entry again.
 //! - **After a deadline**, with the steps on or off: the owner's own bounties are settled, the share of each used entry
-//!   that had no coin at settle is released to the owner (`bounty_release`), and what is the owner's is taken back
-//!   (`bounty_settle`, `bounty_refund`), its own UNB, so an owner who switched the steps off loses nothing to
-//!   waiting. With the steps on, the share of each settled bounty that the use of an entry this wallet lists earned is
-//!   released by use (`bounty_release`), which buys that entry's coin, half staked for this wallet. A bounty never
-//!   launches a coin: an entry that had no coin when the bounty was settled gives its share to the poster, so the node
-//!   leaves it alone and spends no gas on it (`bounty_coin_at_settle`).
+//!   that can no longer take it (left the site, lost its contributor, or delisted while uncoined) is released to the
+//!   owner (`bounty_release`), and what is the owner's is taken back (`bounty_settle`, `bounty_refund`), its own UNB,
+//!   so an owner who switched the steps off loses nothing to waiting. With the steps on, the share of each settled
+//!   bounty that the use of an entry this wallet lists earned is released by use (`bounty_release`), launching the
+//!   entry's coin if it has none yet or buying its trading coin, half staked for this wallet
+//!   (`decide.bounty-launches-coin`).
 //!
 //! - **A line to confirm by (`coin.bounty-confirm`)**, with the steps on or off: confirming needs the poster's own paid,
 //!   counting line on the entry since the bounty was posted (`CoinBounties.NotUsedByPoster`). A call to another
@@ -252,7 +252,7 @@ pub async fn tick(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), on: bool)
                     ms: None,
                     unb: None,
                     tx: None,
-                    note: Some(format!("Its coin wasn't trading when you allowed it, so no price cap was kept: it {}", chain::NEEDS_HAND)),
+                    note: Some(format!("Its coin was still in its snipe window when you allowed it, so no price cap was kept: it {}", chain::NEEDS_HAND)),
                 });
             }
             continue;
@@ -289,14 +289,16 @@ pub async fn tick(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), on: bool)
         if settled_now {
             done.settled.push(b.id);
         }
-        // An entry with no coin at the settle gives its share to the poster once released (red L-3): the poster's own
-        // pass sends that release, so the share is taken back with the rest and never waits for someone else. One
-        // already released is refused as a call, which costs nothing.
+        // An entry that left the site, lost its contributor, or was delisted while uncoined gives its share to the
+        // poster once released (red L-3): the poster's own pass sends that release, so the share is taken back with the
+        // rest and never waits for someone else. One already released is refused as a call, which costs nothing.
         let mut freed = false;
         if (b.settled || settled_now) && b.amount > 0.0 {
             if let Ok(used) = chain::bounty_used_entries(chain_, b.id).await {
                 for (entry, _) in used {
-                    if coin_at_settle(chain_, b.id, &entry).await == Some(false) && chain::bounty_release_by_use(chain_, keys, b.id, entry).await.is_ok() {
+                    if chain::bounty_entry_unreleasable(chain_, b.id, entry).await == Ok(true)
+                        && chain::bounty_release_by_use(chain_, keys, b.id, entry).await.is_ok()
+                    {
                         done.released.push((b.id, entry));
                         freed = true;
                     }
@@ -316,12 +318,14 @@ pub async fn tick(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), on: bool)
                 if memory.released.contains(&k) || chain::entry_by_hash(chain_, entry).await.ok().flatten().map(|(c, _)| c) != Some(me) {
                     continue;
                 }
-                // With no coin at the settle the release would only hand the share to the poster: none is sent.
-                if coin_at_settle(chain_, b.id, &entry).await != Some(true) {
+                // Skip an entry that can no longer take its share (delisted without a coin, etc.): releasing would only
+                // hand the share to the poster.
+                if chain::bounty_entry_unreleasable(chain_, b.id, entry).await != Ok(false) {
                     continue;
                 }
-                // A release refused now (the price isn't steady, or nothing fills at the limit) is tried again on a
-                // later pass, and so is one that left part of the share unfilled: only a share wholly spent is done.
+                // A release refused now (a trading coin's price isn't steady, or nothing fills at the limit) is tried
+                // again on a later pass, and so is one that left part of the share unfilled: only a share wholly spent
+                // is done. An uncoined live entry launches directly (`decide.bounty-launches-coin`).
                 if chain::bounty_release_by_use(chain_, keys, b.id, entry).await.is_ok() {
                     if !chain::bounty_share_left(chain_, b.id, entry).await.unwrap_or(true) {
                         edit(me, |m| m.released.insert(k.clone()))?;
@@ -332,18 +336,6 @@ pub async fn tick(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), on: bool)
         }
     }
     Ok(Some((board, done)))
-}
-
-/// Whether settled bounty `id` found `entry`'s coin launched when it was settled; None, logged, when the chain can't
-/// say (a deployment older than this build has no `coinAtSettle`), and then the share is left alone.
-async fn coin_at_settle(chain_: &chain::Chain, id: u64, entry: &FixedBytes<32>) -> Option<bool> {
-    match chain::bounty_coin_at_settle(chain_, id, *entry).await {
-        Ok(had) => Some(had),
-        Err(e) => {
-            eprintln!("bounties: can't tell whether entry {entry:#x} had a coin when bounty #{id} was settled, so its share is left alone: {e}");
-            None
-        }
-    }
 }
 
 /// The background loop's pass (`claim_loop`): at most every few minutes, sooner when kicked.

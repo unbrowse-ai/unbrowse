@@ -1,0 +1,19 @@
+{
+  "claim": "Gitea PR CI runs every job on the Steam Machine or Lewis's Mac, and runs no Settlement contracts, Route-coin spec or papers-copy check, while keeping the workflow and script checks",
+  "test": [
+    "python3",
+    ".github/scripts/test/test_ci_on_our_machines.py"
+  ],
+  "inputs": [
+    ".github/workflows/ci.yml",
+    ".github/scripts/test/test_ci_on_our_machines.py"
+  ],
+  "verifier_inputs": [
+    ".github/scripts/test/test_ci_on_our_machines.py"
+  ],
+  "qualified": {
+    "at": "2026-11-30T04:55:31.552246+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

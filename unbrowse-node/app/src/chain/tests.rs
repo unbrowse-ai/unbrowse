@@ -336,6 +336,50 @@ fn a_buffer_the_repayment_would_swallow_sends_no_batch() {
     assert!(batch_pays(U256::from(at_18 + 1), 20 * gwei, 18));
 }
 
+/// Lundy, 2 December 2026, on the 13.22 RC on Arc mainnet: an idle node sent "Noted the v4 pool's price"
+/// (`V4UnbPool.poke`) about every 75 seconds, around 0.0017 USDC each, about 2 USD a day, with nothing to do. The pool's
+/// mean is read only by a write that swaps through it (the burn batch, a bounty's settle, a parked coin buy), so a node
+/// samples only when one of its own writes is ready and the mean is what refused it. A day of passes 75 seconds apart on
+/// Arc's blocks, with this epoch's batch already run or a buffer too small to pay it, samples nothing.
+#[test]
+fn an_idle_node_pays_to_note_the_pool_price_every_75_seconds() {
+    const SAMPLE_BLOCKS: u64 = 112; // `V4UnbPool.SAMPLE_BLOCKS`: an eighth of its 900-block window
+    let day = 170_400u64; // arc-mainnet.json's `epoch_blocks`
+    let pass = day * 75 / 86_400; // a claim pass every 75 seconds, in blocks
+    let me = Address::from([7u8; 20]);
+    let gwei = 1_000_000_000;
+    let samples_in_a_day = |batch_due: bool, buffer: u64| {
+        let (mut last, mut sent, mut b) = (0u64, 0u32, 0u64);
+        while b < day {
+            let turn = b % day >= burn_offset(me, day);
+            let pays = batch_pays(U256::from(buffer), 20 * gwei, 6);
+            let s = PoolSampling { writing: batch_due && turn && pays, refused: false, mean_holds: false, sample_due: b - last >= SAMPLE_BLOCKS };
+            if samples_pool(s) {
+                last = b;
+                sent += 1;
+            }
+            b += pass;
+        }
+        sent
+    };
+    let ran = samples_in_a_day(false, 1_000_000);
+    assert_eq!(ran, 0, "this epoch's batch has run and nothing reads the mean, yet an idle node sent {ran} samples in a day");
+    let small = samples_in_a_day(true, 5_000);
+    assert_eq!(small, 0, "a buffer the repayment would swallow sends no batch, yet {small} samples went in a day");
+    // The one time a node samples: its write is ready, refused, and the mean is why. Until a sample is due, it waits.
+    let ready = PoolSampling { writing: true, refused: true, mean_holds: true, sample_due: true };
+    assert!(samples_pool(ready), "the batch on its turn, held back by a mean the price has left");
+    assert!(!samples_pool(PoolSampling { sample_due: false, ..ready }), "a sample was taken under an eighth of a window ago");
+    assert!(!samples_pool(PoolSampling { refused: false, ..ready }), "the batch runs: its own swap samples the pool");
+    assert!(!samples_pool(PoolSampling { mean_holds: false, ..ready }), "refused for something a sample can't change (no liquidity, the swap's impact)");
+    assert!(!samples_pool(PoolSampling { writing: false, ..ready }), "nothing of this node's to send");
+    let q = |x: u64| Some(U256::from(x));
+    assert!(mean_holds(q(0), q(5)), "a price now and no steady quote: the mean holds it");
+    assert!(!mean_holds(q(4), q(5)), "a steady quote: nothing holds it");
+    assert!(!mean_holds(q(0), q(0)), "no price at all: no liquidity, which a sample can't add");
+    assert!(!mean_holds(None, q(5)), "the stand-in pool's quotes never wait on samples");
+}
+
 #[test]
 fn nodes_spread_their_burn_batches_over_the_first_half_of_an_epoch() {
     let day = 86_400;
@@ -1958,6 +2002,41 @@ async fn a_failed_line_is_never_claimed_on_a_local_chain() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A burn batch is due and its buffer pays it, but a price pushed past the pool's mean holds it back: the pool still
+/// quotes a price now and no steady one. The node sends no batch and nothing swaps, and it samples only a pool that
+/// takes samples: the stand-in notes every change of its own price and has no `sampleDue`, so nothing is sampled
+/// either (UNB-355). `cargo test -p unbrowse-node-app the_pools_mean_holds -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn a_burn_batch_the_pools_mean_holds_back_is_not_sent() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, keys) = payer_on_a_devnet("mean-holds", 0.5, 1).await;
+    let d = chain.deployed().unwrap();
+    let p = ProviderBuilder::new().connect_http(url());
+    let s = LeanSettlement::new(d.settlement, &p);
+    let epoch = current_epoch(&chain).await.unwrap();
+    for _ in 0..4 {
+        add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0, 1_000.0).unwrap();
+    }
+    claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
+    let buffer = s.burnBuffer().call().await.unwrap();
+    assert!(batch_pays(buffer, 0, d.usdc_decimals), "the claim's burn share is in the buffer: {buffer}");
+    // A tenth of the pool's USDC buys UNB: the price now is past the mean of the window before it by far more than the
+    // drift a steady quote allows.
+    faucet(&chain, &keys, 100_000.0).await.unwrap();
+    let pp = as_signer(owner_signer(&keys).unwrap()).await.unwrap();
+    let push = d.usdc_units(POOL_SEED as f64 / 10.0);
+    USDC::new(d.usdc, &pp).approve(d.pool, push).send().await.unwrap().get_receipt().await.unwrap();
+    UnbPool::new(d.pool, &pp).swapUsdcForUnb(push, U256::ZERO, owner_address(&keys).unwrap()).send().await.unwrap().get_receipt().await.unwrap();
+    let pool = UnbPool::new(d.pool, &p);
+    let one = d.usdc_units(1.0);
+    assert!(mean_holds(pool.steadyQuoteUnbOut(one).call().await.ok(), pool.quoteUnbOut(one).call().await.ok()), "the push left the pool's mean behind its price");
+    assert!(burn_batch(&chain, &keys, ClaimWhen::Now).await.unwrap().is_none(), "the mean holds the batch back");
+    assert_eq!(s.burnBuffer().call().await.unwrap(), buffer, "nothing swapped");
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A node set to a network whose RPC isn't answering waits on that network: its lines, its folder and its RPC are that
 /// network's, never the devnet's, while it waits.
 #[tokio::test(flavor = "multi_thread")]
@@ -2113,7 +2192,7 @@ async fn a_poster_pays_once_to_confirm_on_a_local_chain() {
     claim(&chain, &poster, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
     assert!(bounty_last_counted(&chain, entry, me).await.unwrap() > bounty_show(&chain, &poster, posted.id).await.unwrap().posted_at);
     assert_eq!(due().await, None, "claimed after the post, it counts");
-    // A bounty never launches a coin: the lister launches, and the confirmation waits out the snipe window.
+    // When the lister has already launched its coin, confirmation still waits out the snipe window.
     coins::launch(&chain, &lister, entry, 10.0).await.expect("the lister launches");
     let window = CoinFetch::new(chain.deployed().unwrap().coins.coin_fetch, &p).WINDOW().call().await.unwrap().to::<u64>();
     let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (window + 1,)).await.unwrap();
@@ -2204,6 +2283,31 @@ fn a_folder_moves_on_when_its_settlement_changes() {
     assert!(!kept.exists(), "another Settlement");
     let record: Deployment = store::read_json_opt(&dir().join("deployment.json"), &unbrowse_files::DEPLOYMENT).unwrap();
     assert_eq!(record.settlement, Address::repeat_byte(2), "and the folder says whose it is now");
+}
+
+#[test]
+fn another_tests_live_chain_cannot_move_the_deployment_folder() {
+    let home = store::scratch_home("parallel-chain-folder");
+    let expected = home.join("devnet");
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (read_tx, read_rx) = std::sync::mpsc::channel();
+    let other = std::thread::spawn(move || {
+        store::scratch_home("parallel-live-chain");
+        set_live(Some(Live {
+            net: &arc::ARC_TESTNET,
+            rpc: arc::ARC_TESTNET.rpc.parse().unwrap(),
+        }));
+        ready_tx.send(dir()).unwrap();
+        let _ = read_rx.recv();
+        forget_live();
+    });
+    let live_folder = ready_rx.recv().unwrap();
+    let actual = dir();
+    read_tx.send(()).unwrap();
+    other.join().unwrap();
+
+    assert!(live_folder.ends_with(arc::ARC_TESTNET.name));
+    assert_eq!(actual, expected, "another test must not change this test's chain folder");
 }
 
 /// A receipt line written before a folder recorded its deployment (a node that ran before the record was kept) is
@@ -2829,10 +2933,29 @@ async fn the_listings_first_buy_launches_and_stakes_one_percent_of_the_wallets_u
     let (lister, e) = credited_lister(&chain, &payer, "route-f", 10_000.0).await;
     let me = owner_address(&lister).unwrap();
     let unb = UNB::new(d.unb, &p);
-    let held = unb.balanceOf(me).call().await.unwrap();
+    let usdc = USDC::new(d.usdc, &p);
+    let held_unb = unb.balanceOf(me).call().await.unwrap();
+    let held_usdc = usdc.balanceOf(me).call().await.unwrap();
+    let one_usdc = d.usdc_units(1.0);
+    let unb_per_usdc = UnbPool::new(d.pool, &p).steadyQuoteUnbOut(one_usdc).call().await.unwrap();
+    let expected = coins::plan_auto_stake(coins::AutoStakeInputs {
+        held_unb,
+        wallet_usdc: held_usdc,
+        gas_reserve_usdc: U256::ZERO,
+        unb_per_usdc,
+        one_usdc,
+        min_swap_usdc: d.usdc_units(coins::MIN_AUTO_SWAP_USDC),
+        bps: 100,
+    });
     let sent = coins::launch_listed(&chain, &lister).await.expect("launched");
     assert_eq!(sent.len(), 2, "the launch and the stake: {sent:?}");
-    assert_eq!(held - unb.balanceOf(me).call().await.unwrap(), coins::first_buy_units(held, 100), "1% of what the wallet held, exactly");
+    let after_unb = unb.balanceOf(me).call().await.unwrap();
+    let after_usdc = usdc.balanceOf(me).call().await.unwrap();
+    assert_eq!(held_usdc - after_usdc, expected.swap_usdc, "swapped exact USDC shortfall if any");
+    if expected.swap_usdc.is_zero() {
+        assert_eq!(held_unb - after_unb, expected.spend_unb, "1% of spendable wallet balance, exactly");
+    }
+    assert_eq!(usdc.allowance(me, d.pool).call().await.unwrap(), U256::ZERO, "no USDC pool allowance outlives the swap");
     let coin = RouteCoins::new(d.coins.route_coins, &p).coinOf(e).call().await.unwrap();
     assert_eq!(coin, coins::coin_address(d.coins.route_coins, d.coins.route_coin_implementation, e));
     let b = coins::first_buys();
@@ -2897,14 +3020,16 @@ async fn the_listings_first_buy_that_may_still_land_is_not_sent_again() {
     let p = ProviderBuilder::new().connect_http(url());
     let (lister, e) = credited_lister(&chain, &payer, "route-o", 10_000.0).await;
     let me = owner_address(&lister).unwrap();
+    let ls = as_signer(owner_signer(&lister).unwrap()).await.unwrap();
+    let usdc_bal = USDC::new(d.usdc, &p).balanceOf(me).call().await.unwrap();
+    if !usdc_bal.is_zero() {
+        USDC::new(d.usdc, &ls).transfer(deployer().unwrap().address(), usdc_bal).send().await.unwrap().get_receipt().await.unwrap();
+    }
     let unb = UNB::new(d.unb, &p);
     let held = unb.balanceOf(me).call().await.unwrap();
     let units = coins::first_buy_units(held, store::COIN_DEV_BUY_BPS);
     // Its allowance set ahead, as a launch's is in `a_launch_that_may_still_land`: the write held up is the launch.
-    {
-        let ls = as_signer(owner_signer(&lister).unwrap()).await.unwrap();
-        approve(&ls, &d, d.coins.route_coins, d.unb, me, units).await.unwrap();
-    }
+    approve(&ls, &d, d.coins.route_coins, d.unb, me, units).await.unwrap();
     stop_mining(&p).await;
     assert!(tokio::time::timeout(GIVES_UP, coins::launch_listed(&chain, &lister)).await.is_err(), "the launch waits to be mined");
     let again = tokio::time::timeout(GIVES_UP, coins::launch_listed(&chain, &lister)).await;
@@ -2918,6 +3043,129 @@ async fn the_listings_first_buy_that_may_still_land_is_not_sent_again() {
     let b = coins::first_buys();
     assert!(b.len() == 1 && b[0].launch_tx.as_deref().is_some_and(|t| !t.is_empty()) && b[0].stake_tx.is_some(), "{b:?}");
     assert_eq!(UNB::new(coin, &p).balanceOf(me).call().await.unwrap(), U256::ZERO, "what it bought is staked");
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// End-to-end devnet test for `decide.list-launch-and-use-to-own`:
+/// 1. A USDC-only lister (0 UNB, $500 USDC) shows its listing, auto-swaps 1% USDC -> UNB, launches the coin, and stakes
+///    it with 0 leftover allowance.
+/// 2. A USDC-only caller (0 UNB, $500 USDC) feedback-stakes 1% (`feedback_stake`, `coin.use-to-own`) after verifying
+///    the route, and calling `feedback_stake` a second time for the same route sends 0 writes (once-per-route guard).
+/// `cargo test -p unbrowse-node-app usdc_only_list_launch_and_feedback_stake -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn usdc_only_list_launch_and_feedback_stake_on_a_local_chain() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, _payer) = payer_on_a_devnet("usdc-auto-stake", 0.01, 1).await;
+    let d = chain.deployed().unwrap();
+    let p = ProviderBuilder::new().connect_http(url());
+    let dp = as_signer(deployer().unwrap()).await.unwrap();
+
+    // 0. Empty show_listings is a clean no-op, and a pending unmined show blocks settle_pending_show until its nonce is superseded or tx lands.
+    let lister = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&lister).unwrap();
+    let l_addr = owner_address(&lister).unwrap();
+    assert!(show_listings(&chain, &lister, &[]).await.unwrap().is_none());
+    let fake_entry = FixedBytes::repeat_byte(0x77);
+    let fake_tx = FixedBytes::repeat_byte(0x88);
+    note_pending_show_for_test(fake_entry, l_addr, 0, fake_tx);
+    assert!(settle_pending_show(&chain, fake_entry).await.is_err(), "unmined show at current nonce blocks delist");
+    // 1. USDC-only lister (0 UNB, $500 USDC): list_entry posts root + Listings.show, then launch_listed auto-swaps
+    //    USDC -> UNB, launches the route coin, and stakes it immediately with no prior paid claim!
+    USDC::new(d.usdc, &dp).faucet(l_addr, d.usdc_units(500.0)).send().await.unwrap().get_receipt().await.unwrap();
+    assert_eq!(UNB::new(d.unb, &p).balanceOf(l_addr).call().await.unwrap(), U256::ZERO);
+    list_entry(&chain, &lister, "route-usdc", "shop.example", "Search items").await.unwrap();
+    // `list_entry` signed a real transaction at nonce 0, recorded in `fake_entry.others` and proven against its block.
+    assert!(settle_pending_show(&chain, fake_entry).await.is_ok(), "proven replacement at same nonce clears stale pending show");
+    // Without a proven replacement in `others`, an advanced nonce NEVER clears a pending show on one RPC's word.
+    let unproved_entry = FixedBytes::repeat_byte(0x76);
+    note_pending_show_for_test(unproved_entry, l_addr, 0, fake_tx);
+    assert!(settle_pending_show(&chain, unproved_entry).await.is_err(), "bare advanced nonce never clears pending show");
+    let entry = test_entry("route-usdc");
+    assert!(crate::listing::entries_for_route(&chain, "route-usdc").contains(&entry));
+    let sent = coins::launch_listed(&chain, &lister).await.expect("USDC-only auto-swap + launch + stake");
+    assert_eq!(sent.len(), 2, "launch and stake went on without any prior UNB or paid claim: {sent:?}");
+    // A pending show whose own transaction landed is proven against its finalized block and cleared.
+    let landed_tx: FixedBytes<32> = sent[0].parse().unwrap();
+    let landed_entry = FixedBytes::repeat_byte(0x75);
+    note_pending_show_for_test(landed_entry, l_addr, 1, landed_tx);
+    assert!(settle_pending_show(&chain, landed_entry).await.is_ok(), "proven receipt clears pending show");
+    let coin = RouteCoins::new(d.coins.route_coins, &p).coinOf(entry).call().await.unwrap();
+    assert_ne!(coin, Address::ZERO, "coin launched from USDC-only wallet");
+    assert_eq!(USDC::new(d.usdc, &p).allowance(l_addr, d.pool).call().await.unwrap(), U256::ZERO, "zero leftover pool allowance");
+    let l_lots = CoinStakes::new(d.coins.coin_stakes, &p).lotsOf(coin, l_addr).call().await.unwrap();
+    assert!(l_lots.iter().any(|l| !l.earning.is_zero() || !l.pending.is_zero()), "lister's launch coins are staked");
+
+    // 1b. A delisted credited entry never triggers a USDC -> UNB swap on launch_listed.
+    list_entry(&chain, &lister, "route-delisted", "shop.example", "Removed items").await.unwrap();
+    delist_entry(&chain, &lister, test_entry("route-delisted"), "Removed items").await.unwrap();
+    let l_nonce = p.get_transaction_count(l_addr).await.unwrap();
+    assert!(coins::launch_listed(&chain, &lister).await.unwrap().is_empty(), "delisted entry launches nothing");
+    assert_eq!(p.get_transaction_count(l_addr).await.unwrap(), l_nonce, "no swap sent for a delisted entry");
+
+    // 2. USDC-only caller (0 UNB, $500 USDC): feedback_stake auto-swaps 1% USDC -> UNB, buys, and stakes once per route.
+    let caller = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&caller).unwrap();
+    let c_addr = owner_address(&caller).unwrap();
+    // Guard checks before funding: bps == 0, unlaunched entry, and empty wallet all skip cleanly.
+    let orig = store::load_settings();
+    store::save_settings(&store::Settings { coin_feedback_stake_bps: 0, ..orig.clone() }).unwrap();
+    assert!(coins::feedback_stake(&chain, &caller, entry, None).await.unwrap().is_none(), "disabled when bps == 0");
+    store::save_settings(&orig).unwrap();
+    assert!(coins::feedback_stake(&chain, &caller, FixedBytes::repeat_byte(0x99), None).await.unwrap().is_none(), "unlaunched entry skipped");
+    assert!(coins::feedback_stake(&chain, &caller, entry, None).await.unwrap().is_none(), "empty wallet skips feedback stake");
+    assert!(coins::feedback_stake(&chain, &caller, entry, Some((1, 0.0))).await.unwrap().is_none(), "zero daily cap skips feedback stake");
+
+    USDC::new(d.usdc, &dp).faucet(c_addr, d.usdc_units(500.0)).send().await.unwrap().get_receipt().await.unwrap();
+    // Ungranted agent (on-chain cap == 0) cannot feedback-stake even with a higher local cap.
+    assert!(coins::feedback_stake(&chain, &caller, entry, Some((1, 50.0))).await.unwrap().is_none(), "ungranted agent on-chain cap 0 blocks feedback stake");
+    authorize(&chain, &caller, 1, 50.0, 0).await.unwrap();
+    assert!(coins::feedback_stake(&chain, &caller, entry, Some((1, 0.01))).await.unwrap().is_none(), "dust daily cap skips swap and stake");
+    let first = coins::feedback_stake(&chain, &caller, entry, Some((1, 50.0))).await.expect("feedback stake").expect("staked");
+    assert!(!first.tx.is_empty());
+    let c_lots = CoinStakes::new(d.coins.coin_stakes, &p).lotsOf(coin, c_addr).call().await.unwrap();
+    assert!(c_lots.iter().any(|l| !l.earning.is_zero() || !l.pending.is_zero()), "caller's feedback coins are staked");
+    assert_eq!(USDC::new(d.usdc, &p).allowance(c_addr, d.pool).call().await.unwrap(), U256::ZERO, "zero leftover pool allowance");
+    // Once-per-route guard: in-memory set, on-disk file, and on-chain lotsOf (even if disk file is missing) send 0 writes.
+    let nonce_before = p.get_transaction_count(c_addr).await.unwrap();
+    assert!(coins::feedback_stake(&chain, &caller, entry, Some((1, 50.0))).await.unwrap().is_none(), "never stakes twice for the same route");
+    coins::clear_feedback_staked();
+    assert!(coins::feedback_stake(&chain, &caller, entry, Some((1, 50.0))).await.unwrap().is_none(), "on-disk record blocks repeat stake after restart");
+    let _ = std::fs::remove_file(dir().join("coin-feedback-buys.json"));
+    coins::clear_feedback_staked();
+    assert!(coins::feedback_stake(&chain, &caller, entry, Some((1, 50.0))).await.unwrap().is_none(), "on-chain lotsOf blocks repeat stake even without disk record");
+    assert_eq!(p.get_transaction_count(c_addr).await.unwrap(), nonce_before, "zero writes on repeat verdict right");
+
+    // 3. Background pass (`launch_listed`) cleans up stale pre-send records, stakes pending feedback buys without a
+    //    second `right` verdict, and marks already-staked records done without re-staking.
+    let caller2 = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&caller2).unwrap();
+    let c2_addr = owner_address(&caller2).unwrap();
+    USDC::new(d.usdc, &dp).faucet(c2_addr, d.usdc_units(10.0)).send().await.unwrap().get_receipt().await.unwrap();
+    UNB::new(d.unb, &dp).faucet(c2_addr, unb_units(50.0)).send().await.unwrap().get_receipt().await.unwrap();
+    coins::buy(&chain, &caller2, entry, 10.0).await.expect("bought coins for pending feedback retry");
+    let c2_held = coins::RouteCoin::new(coin, &p).balanceOf(c2_addr).call().await.unwrap();
+    coins::clear_feedback_staked();
+    coins::note_feedback_started_for_test(d.coins.coin_stakes, coin, c2_addr, entry, 3600);
+    assert!(coins::launch_listed(&chain, &caller2).await.unwrap().is_empty(), "pre-send start record with no receipt never stakes unrelated coins");
+    coins::clear_feedback_staked();
+    coins::note_feedback_bought_for_test(d.coins.coin_stakes, coin, c2_addr, entry, 3600, c2_held);
+    let retried = coins::launch_listed(&chain, &caller2).await.expect("background pass stakes pending feedback buy");
+    assert_eq!(retried.len(), 1, "pending feedback buy staked on background pass: {retried:?}");
+    let c2_lots = CoinStakes::new(d.coins.coin_stakes, &p).lotsOf(coin, c2_addr).call().await.unwrap();
+    assert!(c2_lots.iter().any(|l| !l.earning.is_zero() || !l.pending.is_zero()), "caller2 pending feedback coins are now staked");
+    coins::clear_feedback_staked();
+    coins::note_feedback_bought_for_test(d.coins.coin_stakes, coin, c2_addr, entry, 3600, c2_held);
+    assert!(coins::launch_listed(&chain, &caller2).await.unwrap().is_empty(), "already-staked coin is marked done on-chain and not staked a second time");
+    // 4. A wallet whose feedback buy already landed (`bought: Some`) but holds 0 coins never buys a second time.
+    let caller3 = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&caller3).unwrap();
+    let c3_addr = owner_address(&caller3).unwrap();
+    coins::clear_feedback_staked();
+    coins::note_feedback_bought_for_test(d.coins.coin_stakes, coin, c3_addr, entry, 3600, unb_units(5.0));
+    assert!(coins::feedback_stake(&chain, &caller3, entry, None).await.unwrap().is_none(), "already-bought coin with 0 held never re-buys");
+    assert!(coins::launch_listed(&chain, &caller3).await.unwrap().is_empty(), "background pass marks empty already-bought record done");
     drop(chain);
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -2956,6 +3204,21 @@ async fn a_coin_is_launched_bought_by_a_fetch_staked_and_ranked_on_a_local_chain
     let launched = coins::launch(&chain, &lister, entry, 1_000.0).await.expect("the lister launches its coin");
     let coin: Address = launched.coin.parse().unwrap();
     assert!(launched.amount.is_some());
+    // While the coin is younger than the fetch's window (`!steadyPrice`), a paid fetch parks its buy. Retrying
+    // `complete_own_buys` samples the coin once for that window and sends zero further pokes inside it; once the window
+    // passes, `complete_own_buys` completes the parked buy and an idle pass after sends zero writes.
+    pay(true).await.expect("claimed while coin is young");
+    let payer_addr = owner_address(&payer).unwrap();
+    let nonce_before = p.get_transaction_count(payer_addr).await.unwrap();
+    assert!(coins::complete_own_buys(&chain, &payer).await.unwrap().is_empty(), "young coin still waits out its window");
+    assert_eq!(p.get_transaction_count(payer_addr).await.unwrap(), nonce_before + 1, "one CoinFetch.poke sample when !steadyPrice holds a parked buy");
+    assert!(coins::complete_own_buys(&chain, &payer).await.unwrap().is_empty(), "still waiting out the same window");
+    assert_eq!(p.get_transaction_count(payer_addr).await.unwrap(), nonce_before + 1, "no second CoinFetch.poke inside the same window");
+    advance_day(&chain).await.unwrap();
+    assert_eq!(coins::complete_own_buys(&chain, &payer).await.unwrap().len(), 1, "parked buy completes once the coin is steady");
+    let nonce_idle = p.get_transaction_count(payer_addr).await.unwrap();
+    assert!(coins::complete_own_buys(&chain, &payer).await.unwrap().is_empty());
+    assert_eq!(p.get_transaction_count(payer_addr).await.unwrap(), nonce_idle, "an idle pass holding the coin sends zero writes");
     advance_day(&chain).await.unwrap();
 
     // The payer's next paid call, served by the lister: the fetch buys the coin for the payer and stakes it, checked.
@@ -3030,12 +3293,13 @@ async fn a_coin_is_launched_bought_by_a_fetch_staked_and_ranked_on_a_local_chain
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// A bounty end to end on a devnet: posted for a site as a limit order, confirmed by its poster for an entry of that site
-/// once its own paid call on the entry was claimed as a counting line and the entry's coin is launched (refused before
-/// either, with nothing spent: a bounty never launches a coin), which buys the entry's coin with the bounty and stakes
-/// half for the lister and half for the poster, never twice; and a second bounty, unconfirmed, settled after its
-/// deadline and released by the use another wallet made of the site: the entry with a coin buys it, the entry with none
-/// gives its share to the poster, and the rest is taken back. `cargo test -p unbrowse-node-app a_bounty_is_posted -- --ignored --nocapture`
+/// A bounty end to end on a devnet: posted for a site as a limit order, confirmed by its poster for an uncoined live
+/// entry of that site once its own paid call on the entry was claimed as a counting line (refused before the line, with
+/// nothing spent), which launches the entry's coin atomically at opening reserves (untaxed, `decide.bounty-launches-coin`)
+/// and stakes half for the lister and half for the poster, never twice; and a second bounty, unconfirmed, settled after
+/// its deadline and released by the use another wallet made of the site: the entry with a coin buys it, a live uncoined
+/// entry launches its coin atomically, a delisted uncoined entry gives its share to the poster, and the rest is taken
+/// back. `cargo test -p unbrowse-node-app a_bounty_is_posted -- --ignored --nocapture`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Anvil"]
 async fn a_bounty_is_posted_confirmed_released_by_use_and_refunded_on_a_local_chain() {
@@ -3061,31 +3325,26 @@ async fn a_bounty_is_posted_confirmed_released_by_use_and_refunded_on_a_local_ch
     add_network_receipt(0, epoch, entry, Some(b_addr), 0.01, true, 0.0, 100.0, 1_000.0).unwrap();
     claim(&chain, &poster, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
     let rc = RouteCoins::new(d.coins.route_coins, &p);
-    assert!(bounty_confirm(&chain, &poster, 0, entry, None).await.unwrap_err().contains("can't be confirmed"), "no coin yet: a bounty never launches one");
-    assert_eq!(rc.coinOf(entry).call().await.unwrap(), Address::ZERO, "nothing launched");
-    // The lister launches its coin, and the snipe window passes.
-    coins::launch(&chain, &lister, entry, 10.0).await.expect("the lister launches");
-    let coin = rc.coinOf(entry).call().await.unwrap();
-    assert_ne!(coin, Address::ZERO);
-    let window = CoinFetch::new(d.coins.coin_fetch, &p).WINDOW().call().await.unwrap().to::<u64>();
-    let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (window + 1,)).await.unwrap();
-    let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+    assert_eq!(rc.coinOf(entry).call().await.unwrap(), Address::ZERO, "uncoined before confirm");
+    // Confirming an uncoined live entry launches its coin atomically at opening reserves (untaxed).
     let amount = coins::CoinBounties::new(d.coins.coin_bounties, &p).bountyOf(U256::ZERO).call().await.unwrap().amount;
-    let done = bounty_confirm(&chain, &poster, 0, entry, None).await.expect("confirmed");
+    let virtual_unb = rc.VIRTUAL_UNB().call().await.unwrap();
+    let supply = rc.SUPPLY().call().await.unwrap();
+    let fee_bps = rc.TRADE_FEE_BPS().call().await.unwrap();
+    let expected_cap = max_cost(amount, quote_opening_buy(virtual_unb, supply, amount, fee_bps));
+    assert_eq!(bounty_confirm_cap(&chain, 0, entry).await.unwrap(), Some(expected_cap), "opening-curve cap when uncoined");
+    let done = bounty_confirm(&chain, &poster, 0, entry, None).await.expect("confirmed and launched");
     assert_eq!(done.id, 0);
-    assert_eq!(rc.coinOf(entry).call().await.unwrap(), coin, "the confirmation bought the lister's coin");
-    // What the node sent as the most it pays a coin: the curve's quote for the whole bounty, read the block before the
-    // confirmation, with the trade slippage (`max_cost`; red L-2).
+    let coin = rc.coinOf(entry).call().await.unwrap();
+    assert_ne!(coin, Address::ZERO, "the confirmation launched the entry's coin");
+    // What the node sent as the most it pays a coin: the opening-curve quote for the whole bounty with the trade slippage.
     {
         use alloy::consensus::Transaction as _;
         use alloy::sol_types::SolCall;
         let h: alloy::primitives::B256 = done.tx.parse().unwrap();
         let sent = p.get_transaction_by_hash(h).await.unwrap().expect("the confirmation");
         let call = coins::CoinBounties::confirmCall::abi_decode(sent.input()).unwrap();
-        let at = p.get_transaction_receipt(h).await.unwrap().expect("mined").block_number.unwrap() - 1;
-        let quoted = rc.quoteBuy(coin, amount).block(alloy::eips::BlockId::number(at)).call().await.unwrap().coinsOut;
-        assert!(quoted > U256::ZERO);
-        assert_eq!(call.maxCost, max_cost(amount, quoted), "the quote with the trade slippage");
+        assert_eq!(call.maxCost, expected_cap, "the opening quote with the trade slippage");
     }
     for (who, keys) in [("poster", &poster), ("lister", &lister)] {
         let h = coins::holdings(&chain, keys).await.unwrap();
@@ -3096,9 +3355,12 @@ async fn a_bounty_is_posted_confirmed_released_by_use_and_refunded_on_a_local_ch
     assert_eq!(bounty_show(&chain, &poster, 0).await.unwrap().state, "confirmed");
 
     // A second bounty, open an hour, unconfirmed: another wallet's counting lines on the site release a share by use,
-    // on the entry with a coin and on a second entry of the site with none.
+    // on the entry with a coin, a second live entry of the site with none (which launches on releaseByUse), and a third
+    // uncoined entry delisted before release (whose share returns to the poster).
     list_entry(&chain, &lister, "route-c", "news.example", "Search news, again").await.unwrap();
+    list_entry(&chain, &lister, "route-d", "news.example", "Search news, delisted").await.unwrap();
     let coinless = test_entry("route-c");
+    let delisted = test_entry("route-d");
     bounty_post(&chain, &poster, "news.example", 300.0, None, 3_600).await.expect("posted");
     let other = unbrowse_core::MemoryStore::default();
     unbrowse_core::load_or_create(&other).unwrap();
@@ -3108,7 +3370,9 @@ async fn a_bounty_is_posted_confirmed_released_by_use_and_refunded_on_a_local_ch
     let epoch = current_epoch(&chain).await.unwrap();
     add_network_receipt(1, epoch, entry, Some(b_addr), 0.01, true, 0.0, 100.0, 100.0).unwrap();
     add_network_receipt(1, epoch, coinless, Some(b_addr), 0.01, true, 0.01, 100.0, 100.0).unwrap();
+    add_network_receipt(1, epoch, delisted, Some(b_addr), 0.01, true, 0.02, 100.0, 100.0).unwrap();
     claim(&chain, &other, 1, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
+    delist_entry(&chain, &lister, delisted, "Search news, delisted").await.unwrap();
     assert!(bounty_settle(&chain, &poster, 1).await.is_err(), "not before its deadline");
     advance_day(&chain).await.unwrap();
     bounty_settle(&chain, &poster, 1).await.expect("settled after its deadline");
@@ -3117,33 +3381,35 @@ async fn a_bounty_is_posted_confirmed_released_by_use_and_refunded_on_a_local_ch
     assert!(settled.reserved <= 300.0);
     let mut used: Vec<_> = bounty_used_entries(&chain, 1).await.unwrap().iter().map(|(e, _)| *e).collect();
     used.sort();
-    let mut want = vec![entry, coinless];
+    let mut want = vec![entry, coinless, delisted];
     want.sort();
     assert_eq!(used, want);
     let cb = coins::CoinBounties::new(d.coins.coin_bounties, &p);
     let staked_before = CoinStakes::new(d.coins.coin_stakes, &p).totalStaked(coin).call().await.unwrap();
-    // The lister's own node, with the bounty steps on, releases its entry with a coin and skips the one with none: no
-    // release, so no gas, and no share handed to the poster (Amit, 14 Nov).
-    let nonce = p.get_transaction_count(b_addr).await.unwrap();
+    // The lister's own node, with the bounty steps on, releases both its coined entry and its uncoined live entry
+    // (launching the coinless entry's coin atomically, `decide.bounty-launches-coin`), and skips the delisted uncoined one.
     let (_, done) = crate::autobounty::tick(&chain, &lister, true).await.unwrap().expect("a board");
-    assert_eq!(done.released, vec![(1, entry)], "only the entry with a coin is released");
-    assert!(!cb.releasedFor(U256::from(1u8), coinless).call().await.unwrap(), "the coinless entry's share is untouched");
-    assert_eq!(p.get_transaction_count(b_addr).await.unwrap(), nonce + 1, "one write: the release of the entry with a coin");
+    assert!(done.released.contains(&(1, entry)) && done.released.contains(&(1, coinless)), "live entries released: {done:?}");
+    assert!(!done.released.contains(&(1, delisted)), "delisted uncoined entry skipped by lister: {done:?}");
+    assert!(cb.releasedFor(U256::from(1u8), coinless).call().await.unwrap(), "the coinless entry was released");
+    assert!(!cb.releasedFor(U256::from(1u8), delisted).call().await.unwrap(), "delisted entry waits for poster");
+    let launched_coin = rc.coinOf(coinless).call().await.unwrap();
+    assert_ne!(launched_coin, Address::ZERO, "releaseByUse launched the coinless entry's coin");
+    assert_eq!(rc.coinOf(delisted).call().await.unwrap(), Address::ZERO, "delisted entry stayed uncoined");
     assert!(CoinStakes::new(d.coins.coin_stakes, &p).totalStaked(coin).call().await.unwrap() > staked_before, "the share bought the entry's coin");
+    assert!(CoinStakes::new(d.coins.coin_stakes, &p).totalStaked(launched_coin).call().await.unwrap() > U256::ZERO, "the launched coin was staked");
     assert!(bounty_release_by_use(&chain, &lister, 1, entry).await.is_err(), "once per entry");
-    // The poster's own pass, steps on or off, releases its bounty's coinless entry, whose share is the poster's, and then
-    // takes back everything that is its own (red L-3): nothing waits for someone to release that share by hand.
+    // The poster's own pass, steps on or off, releases the delisted uncoined entry's share to itself and takes back the rest.
     let unb = UNB::new(d.unb, &p);
     let before = unb.balanceOf(me).call().await.unwrap();
     let held = unb.balanceOf(d.coins.coin_bounties).call().await.unwrap();
     assert!(bounty_show(&chain, &poster, 1).await.unwrap().refundable > 0.0, "what use didn't reserve is the poster's");
     let (_, done) = crate::autobounty::tick(&chain, &poster, false).await.unwrap().expect("a board");
+    assert!(done.released.contains(&(1, delisted)), "delisted uncoined share released to poster: {done:?}");
     assert!(done.refunded.contains(&1), "taken back: {done:?}");
-    assert!(cb.releasedFor(U256::from(1u8), coinless).call().await.unwrap(), "the poster's pass released the coinless entry");
-    assert_eq!(rc.coinOf(coinless).call().await.unwrap(), Address::ZERO, "a release never launches a coin");
-    // In units, as the contract has it: the views' whole UNB is a float and rounds.
-    let left = cb.shareLeftOf(U256::from(1u8), entry).call().await.unwrap();
-    assert_eq!(unb.balanceOf(d.coins.coin_bounties).call().await.unwrap(), left, "the bounties hold only what the entry with a coin may still fill");
+    assert_eq!(rc.coinOf(delisted).call().await.unwrap(), Address::ZERO, "delisted entry never launched a coin");
+    let left = cb.shareLeftOf(U256::from(1u8), entry).call().await.unwrap() + cb.shareLeftOf(U256::from(1u8), coinless).call().await.unwrap();
+    assert_eq!(unb.balanceOf(d.coins.coin_bounties).call().await.unwrap(), left, "the bounties hold only what entries may still fill");
     assert_eq!(unb.balanceOf(me).call().await.unwrap() - before, held - left, "exactly what was the poster's");
     assert_eq!(unb.allowance(me, d.coins.coin_bounties).call().await.unwrap(), U256::ZERO, "no allowance outlives a post");
     let mine = bounty_list(&chain, &poster, true).await.unwrap();
@@ -3230,14 +3496,14 @@ async fn a_confirm_keeps_its_cap_when_the_price_is_pushed_on_a_local_chain() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// Policy 1b on a devnet: the owner allows a confirmation before the entry has a coin, so no cap is kept from that yes.
-/// The coin then launches and trades past its snipe window, and the poster's line is claimed: the node's pass sends
+/// Policy 1b on a devnet: the owner allows a confirmation while an already-launched coin is inside its snipe window, so
+/// no cap is kept from that yes. Once the snipe window passes and the poster's line is claimed, the node's pass sends
 /// nothing, then or later, and tells the owner once that it needs a hand confirm or posting again with a limit. The
 /// owner's own `bounty confirm` still works, on the fresh quote.
-/// `cargo test -p unbrowse-node-app a_bounty_allowed_before_its_coin -- --ignored --nocapture`
+/// `cargo test -p unbrowse-node-app a_bounty_allowed_during_snipe_window -- --ignored --nocapture`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Anvil"]
-async fn a_bounty_allowed_before_its_coin_waits_for_a_hand_confirm_on_a_local_chain() {
+async fn a_bounty_allowed_during_snipe_window_waits_for_a_hand_confirm_on_a_local_chain() {
     let _one = crate::testchain::one_at_a_time().await;
     let (home, _env, chain, poster) = payer_on_a_devnet("bounty-hand", 0.01, 1).await;
     let d = chain.deployed().unwrap();
@@ -3255,12 +3521,12 @@ async fn a_bounty_allowed_before_its_coin_waits_for_a_hand_confirm_on_a_local_ch
     claim(&chain, &poster, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
     let id = bounty_post(&chain, &poster, "news.example", 500.0, None, 2 * 86_400).await.expect("posted").id;
 
-    // The owner's yes, while the entry has no coin: nothing to fix a cap from.
-    crate::autobounty::allow(&chain, me, id, entry).await.unwrap();
-    assert_eq!(crate::autobounty::cap_of(me, id, &entry), None, "no cap without a coin");
-
-    // The coin launches and trades past its snipe window; the poster's line since the post is claimed.
+    // The lister launches and is still inside the snipe window when the owner says yes: no cap can be fixed yet.
     coins::launch(&chain, &lister, entry, 10.0).await.expect("the lister launches");
+    crate::autobounty::allow(&chain, me, id, entry).await.unwrap();
+    assert_eq!(crate::autobounty::cap_of(me, id, &entry), None, "no cap during the snipe window");
+
+    // Once the snipe window passes and the poster's line since the post is claimed, a confirmation could run.
     let window = CoinFetch::new(d.coins.coin_fetch, &p).WINDOW().call().await.unwrap().to::<u64>();
     let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (window + 1,)).await.unwrap();
     let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();

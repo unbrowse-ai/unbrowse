@@ -1,0 +1,19 @@
+{
+  "claim": "Concurrent route_probe tests in one system temporary directory keep each browser capture available to its owner",
+  "test": [
+    "python3",
+    "-I",
+    ".contracts/verify_route_probe_capture_isolation.py"
+  ],
+  "inputs": [
+    "unbrowse-node/crates/learn/src/bin/route_probe.rs"
+  ],
+  "verifier_inputs": [
+    ".contracts/verify_route_probe_capture_isolation.py"
+  ],
+  "qualified": {
+    "at": "2026-11-29T13:30:52.882350+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

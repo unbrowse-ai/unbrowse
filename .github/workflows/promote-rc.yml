@@ -1,0 +1,120 @@
+# Promote a release candidate (`release/X.Y`) to `main` as a tagged production GitHub Release.
+#
+# Because `main` receives squash-merges and `staging` never merges `main` back, opening a PR directly from
+# `release/X.Y` -> `main` hits 3-way merge conflicts on every release after the first. To avoid that permanently
+# while keeping squash-only and preserving 100% of `release/X.Y`'s exact tree, this workflow builds a single-commit
+# promotion branch (`release/X.Y-promote`) directly on top of `origin/main` using `origin/release/X.Y^{tree}` via
+# `git commit-tree`.
+#
+#   merge_and_tag=false (default): pushes `release/X.Y-promote` and opens/reuses its PR into `main` (0 conflicts).
+#   merge_and_tag=true:            squash-merges that PR into `main` and pushes tag `vX.Y.Z`, triggering `release.yml`
+#                                  to build and publish the production GitHub Release (`--latest`) and npm `latest`.
+name: Promote RC to main
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_branch:
+        description: Release candidate branch to promote (e.g. release/13.21)
+        type: string
+        required: true
+      version:
+        description: Optional production version without v prefix (e.g. 13.21.0); auto-computed if blank
+        type: string
+        default: ""
+      merge_and_tag:
+        description: Squash-merge into main and push vX.Y.Z tag to publish the production release
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  promote:
+    name: Promote release candidate to main
+    runs-on: boat-small
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Validate release branch, compute version, and build conflict-free promote branch
+        id: plan
+        env:
+          RELEASE_BRANCH: ${{ inputs.release_branch }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          if ! printf '%s\n' "$RELEASE_BRANCH" | grep -Eq '^release/[0-9]+\.[0-9]+$'; then
+            echo "::error::release_branch must match release/X.Y (got: $RELEASE_BRANCH)"
+            exit 1
+          fi
+          git fetch origin "$RELEASE_BRANCH" main --tags
+          series="${RELEASE_BRANCH#release/}"
+          if [ -n "$REQUESTED_VERSION" ]; then
+            if ! printf '%s\n' "$REQUESTED_VERSION" | grep -Eq "^${series}\.[0-9]+$"; then
+              echo "::error::version must match ${series}.Z (got: $REQUESTED_VERSION)"
+              exit 1
+            fi
+            version="$REQUESTED_VERSION"
+          else
+            last_patch=$(git tag -l "v${series}.*" | sed -E "s/^v${series}\.([0-9]+)$/\1/" | grep -E '^[0-9]+$' | sort -n | tail -n 1 || true)
+            if [ -z "$last_patch" ]; then
+              version="${series}.0"
+            else
+              version="${series}.$((last_patch + 1))"
+            fi
+          fi
+          if git rev-parse -q --verify "refs/tags/v${version}" >/dev/null; then
+            echo "::error::tag v${version} already exists"
+            exit 1
+          fi
+          rc_sha=$(git rev-parse "origin/${RELEASE_BRANCH}")
+          rc_tree=$(git rev-parse "origin/${RELEASE_BRANCH}^{tree}")
+          promote_branch="${RELEASE_BRANCH}-promote"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          promote_sha=$(git commit-tree "$rc_tree" -p origin/main -m "release: v${version} (from ${RELEASE_BRANCH} @ ${rc_sha})")
+          git push origin "${promote_sha}:refs/heads/${promote_branch}" --force
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "series=${series}" >> "$GITHUB_OUTPUT"
+          echo "rc_sha=${rc_sha}" >> "$GITHUB_OUTPUT"
+          echo "rc_tree=${rc_tree}" >> "$GITHUB_OUTPUT"
+          echo "promote_branch=${promote_branch}" >> "$GITHUB_OUTPUT"
+      - name: Open or reuse release PR into main
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_BRANCH: ${{ inputs.release_branch }}
+          PROMOTE_BRANCH: ${{ steps.plan.outputs.promote_branch }}
+          RC_SHA: ${{ steps.plan.outputs.rc_sha }}
+          RC_TREE: ${{ steps.plan.outputs.rc_tree }}
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          pr_url=$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --head "$PROMOTE_BRANCH" --state open --json url --jq '.[0].url // ""')
+          if [ -z "$pr_url" ]; then
+            pr_url=$(gh pr create \
+              --repo "$GITHUB_REPOSITORY" \
+              --base main \
+              --head "$PROMOTE_BRANCH" \
+              --title "release: v${VERSION} (from ${RELEASE_BRANCH})" \
+              --body "Conflict-free 1-commit promotion of \`${RELEASE_BRANCH}\` (\`${RC_SHA}\`, tree \`${RC_TREE}\`) onto \`main\` for production release \`v${VERSION}\`. Tree is byte-for-byte identical to \`${RELEASE_BRANCH}\`. Once merged and tagged \`v${VERSION}\`, \`release.yml\` builds and publishes the production GitHub Release and npm \`latest\`.")
+          fi
+          echo "url=${pr_url}" >> "$GITHUB_OUTPUT"
+          echo "PR ready: ${pr_url}" >> "$GITHUB_STEP_SUMMARY"
+      - name: Merge to main and push release tag
+        if: ${{ inputs.merge_and_tag == true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ steps.pr.outputs.url }}
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          gh pr merge "$PR_URL" --repo "$GITHUB_REPOSITORY" --squash
+          git fetch origin main
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "v${VERSION}" origin/main -m "Release v${VERSION}"
+          git push origin "refs/tags/v${VERSION}"
+          echo "Merged and tagged \`v${VERSION}\` on \`main\`; \`release.yml\` will now publish the production GitHub Release." >> "$GITHUB_STEP_SUMMARY"

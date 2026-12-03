@@ -32,6 +32,7 @@ mod connect;
 #[allow(dead_code)]
 mod legacy;
 mod signed_client;
+mod redeem;
 mod solver;
 mod applinks;
 mod arc;
@@ -544,6 +545,9 @@ fn save_settings(mut settings: store::Settings) -> Result<store::Settings, Strin
     if settings.coin_dev_buy_bps > 10_000 {
         return Err("the listing's first buy is a share of the wallet's UNB, in basis points: 0 (none) to 10,000 (all of it)".into());
     }
+    if settings.coin_feedback_stake_bps > 10_000 {
+        return Err("the feedback stake share is in basis points: 0 (none) to 10,000 (all of it)".into());
+    }
     for (what, v) in [("the deposit to keep", settings.deposit_floor_usdc), ("the gas to keep", settings.gas_reserve_usdc)] {
         if !(v.is_finite() && v >= 0.0) {
             return Err(format!("{what} is a sum of USDC, zero or more"));
@@ -578,10 +582,12 @@ fn routes() -> Vec<store::Route> {
 /// Deletes a route of the owner's. One live on the network goes through delisting first: its entry names this record,
 /// peers pay for it, and with the record gone nothing here could delist it, so the entry would stay on the chain for good.
 fn delete_route(id: String) -> Result<(), String> {
-    if store::load_route(&id).is_some_and(|r| r.listing.is_some_and(|l| l.live)) {
-        return Err("this route is live on the network: delist it first (Manage in My routes, the `delist_route` command, or `unbrowse-node share delist` for every route), then delete it".into());
-    }
-    store::delete_route(&id)
+    listing::try_delete(&id, || {
+        if store::load_route(&id).is_some_and(|r| r.listing.is_some_and(|l| l.live)) {
+            return Err("this route is live on the network: delist it first (Manage in My routes, the `delist_route` command, or `unbrowse-node share delist` for every route), then delete it".into());
+        }
+        store::delete_route(&id)
+    })
 }
 
 async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -> Result<run::CallResult, String> {
@@ -1162,6 +1168,18 @@ fn wallet_show(bare: bool, copy: bool) -> i32 {
 }
 
 /// What plain `wallet` says, after the address: the linked owner, the network, and the address's gas there.
+fn wallet_unb_line(unb: Option<f64>) -> Option<String> {
+    unb.map(|u| format!("unb: {} UNB (USDC auto-converts to UNB for listing and feedback staking)", money::unb_amount(u)))
+}
+
+fn money_unb_line(v: &serde_json::Value) -> Option<String> {
+    let u = v["unb_held"].as_str().filter(|u| !u.is_empty() && *u != "0" && *u != "0.00")?;
+    Some(match v["unb_usd"].as_str() {
+        Some(usd) => format!("UNB balance: {u} UNB (~${usd})"),
+        None => format!("UNB balance: {u} UNB"),
+    })
+}
+
 fn wallet_lines(me: &str) -> Vec<String> {
     let mut out = vec![
         format!("this node's wallet: {me}"),
@@ -1188,12 +1206,20 @@ fn wallet_lines(me: &str) -> Vec<String> {
         Ok(a) => a,
         Err(_) => return out,
     };
+    let unb_addr = match &mode {
+        chain::Mode::Live(l) => chain::network_file(l.net).ok().and_then(|f| f.deployment.map(|d| d.unb).or(f.existing.unb)),
+        chain::Mode::Devnet => None,
+    };
     let read = async {
         use alloy::providers::Provider;
         let p = rpc::ProviderBuilder::new().connect_http(rpc.clone());
         let have = p.get_balance(who).await.map_err(|e| e.to_string())?;
         let price = crate::chain::gas_price(&p).await?;
-        Ok::<_, String>((have, price))
+        let unb_held = match unb_addr {
+            Some(token) if token != alloy::primitives::Address::ZERO => chain::UNB::new(token, &p).balanceOf(who).call().await.ok().map(chain::unb_f),
+            _ => None,
+        };
+        Ok::<_, String>((have, price, unb_held))
     };
     let got = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1201,8 +1227,11 @@ fn wallet_lines(me: &str) -> Vec<String> {
         .map_err(|e| e.to_string())
         .and_then(|rt| rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(5), read).await.map_err(|_| "no answer in 5 seconds".to_string()).and_then(|r| r) }));
     match (got, &mode) {
-        (Ok((have, price)), mode) => {
+        (Ok((have, price, unb_held)), mode) => {
             out.push(format!("gas: {} USDC", chain::gas_f(have)));
+            if let Some(line) = wallet_unb_line(unb_held) {
+                out.push(line);
+            }
             let need = alloy::primitives::U256::from(price) * alloy::primitives::U256::from(chain::WRITE_GAS) * alloy::primitives::U256::from(2u64);
             match mode {
                 chain::Mode::Live(l) if have < need => out.push(format!("  short of gas: {}; a node that only earns needs about {} USDC once, for its identity", chain::needs_gas(l.net, who, have, need), link::IDENTITY_USDC)),
@@ -1370,6 +1399,7 @@ const STARTING_FEE: f64 = 0.01;
 
 /// Lists the route at the node's fee. The price belongs to the node: one that has none yet starts at the suggested fee.
 async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
+    let _publishing = listing::begin_publish(&id);
     let route = store::load_route(&id).ok_or("no such route")?;
     // Listing needs the node on the network, and a route learned before it joined stays on this node for good (R1.35, R2.8).
     let Some(since) = link::on_network(node) else {
@@ -1407,6 +1437,8 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     // at its first claim, which credits its body's entry (`Listings.showAndClaim`, R2.18).
     // A route delisted before takes a new version even of the same body, or a node that heard its withdrawal never
     // reads it as back (R2.16).
+    let prev_listing = route.listing.clone();
+    let delist_before = delist_seq(&id);
     let again = route.listing.as_ref().is_some_and(|l| !l.live);
     let listed = match again {
         true => listing::republish(&node.chain, node.key()?, &node.info.name, &id, &route.what, &body, STARTING_FEE).await?,
@@ -1417,18 +1449,56 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     // takes only from the owner's wallet, or one another contributor holds, isn't listed by saying so here: nothing
     // would spread it (`peers::ServedListings`).
     let entry = chain::content_entry_id(&content);
+    let entry_hex = format!("{entry:#x}");
+    // Serialize entry-step read, relist write, and local listing marker update against concurrent `delist_route` (`BOOK`).
+    let _book = listing::lock_book().await;
+    // If the owner delisted THIS route while `publish`/`republish` was finishing its launch/stake step, honour the later
+    // delist instead of flipping the local marker live again and sending `relistEntry`.
+    if delist_seq(&id) != delist_before {
+        if let Some(current) = store::load_route(&id).filter(|r| r.share == Some(false) && r.listing.as_ref().is_some_and(|l| !l.live)) {
+            return Ok(current);
+        }
+    }
+    if let Some(prev_entry) = prev_listing.as_ref().and_then(|l| l.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok()).filter(|p| *p != entry) {
+        chain::settle_pending_show(&node.chain, prev_entry).await?;
+    }
+    let mut route = store::update_route(&id, |r| {
+        if r.listing.as_ref().is_none_or(|l| !l.live || !l.entry_id.eq_ignore_ascii_case(&entry_hex)) {
+            r.listing = Some(store::Listing { entry_id: entry_hex, tx: String::new(), listed_at: store::now(), live: true });
+        }
+    })?
+    .ok_or("the route was deleted while it was listed; delist the entry")?;
     let me = chain::owner_address(node.key()?)?;
     let wallet = listing::lister_wallet(&node.chain, node.key()?).await?;
     let on_chain = chain::entry_by_hash(&node.chain, entry).await?.map(|(by, e)| (by, e.live));
     let tx = match listing::entry_step(on_chain, true, me, wallet) {
         listing::EntryStep::Nothing => String::new(),
         listing::EntryStep::Node => chain::relist_entry(&node.chain, node.key()?, entry, &route.what).await?,
-        listing::EntryStep::Wallet(by) => return Err(wallet_sends(node, by, entry, true)?),
-        listing::EntryStep::Theirs => return Err("this body's entry on the chain is another contributor's, so it stays theirs to list".into()),
+        listing::EntryStep::Wallet(by) => {
+            let _ = store::update_route(&id, |r| r.listing = prev_listing);
+            return Err(wallet_sends(node, by, entry, true)?);
+        }
+        listing::EntryStep::Theirs => {
+            let _ = store::update_route(&id, |r| r.listing = prev_listing);
+            return Err("this body's entry on the chain is another contributor's, so it stays theirs to list".into());
+        }
     };
-    // Set on the record as it is now: a call that ran meanwhile keeps its stats.
-    let listing = store::Listing { entry_id: format!("{entry:#x}"), tx, listed_at: store::now(), live: true };
-    let route = store::update_route(&id, |r| r.listing = Some(listing))?.ok_or("the route was deleted while it was listed; delist the entry")?;
+    let relisted = !tx.is_empty();
+    if relisted {
+        route = store::update_route(&id, |r| {
+            if let Some(l) = r.listing.as_mut() {
+                l.live = true;
+                l.tx = tx;
+            }
+        })?
+        .ok_or("the route was deleted while it was listed; delist the entry")?;
+    }
+    drop(_book);
+    if relisted && store::load_settings().coin_dev_buy_bps > 0 {
+        if let Ok(keys) = node.key() {
+            let _ = chain::coins::launch_listed(&node.chain, keys).await;
+        }
+    }
     match listed {
         Some(p) => {
             peers::provide(node, &route.site).await;
@@ -1523,31 +1593,69 @@ fn wallet_sends(node: St<'_>, by: alloy::primitives::Address, entry: alloy::prim
     Ok(format!("{what}. {call}"))
 }
 
+/// Per-route delist generation counter so `list_route` only yields to a concurrent `delist_route` of the same route.
+static DELIST_SEQ: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> = std::sync::LazyLock::new(Default::default);
+
+fn delist_seq(route_id: &str) -> u64 {
+    DELIST_SEQ.lock().ok().and_then(|m| m.get(route_id).copied()).unwrap_or(0)
+}
+
+fn bump_delist_seq(route_id: &str) {
+    if let Ok(mut m) = DELIST_SEQ.lock() {
+        *m.entry(route_id.to_string()).or_insert(0) += 1;
+    }
+}
+
 /// Delists the route, and keeps it off the network: the node never lists it again by itself until the owner shares
 /// it again (`autolist::share_route`). An entry only the owner's wallet can delist answers an error saying what it sends:
 /// the node has done its part, and the network still shows the entry.
 async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> {
+    let _book = listing::lock_book().await;
+    bump_delist_seq(&id);
     let route = store::load_route(&id).ok_or("no such route")?;
-    // A body a claim has credited to this wallet is delisted on the chain. One no claim has shown yet has no entry: it
-    // is withdrawn between nodes, by no longer serving or spreading it (R2.16).
-    let entry = route.listing.as_ref().and_then(|l| l.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok());
+    // A body a claim or `Listings.show` has credited to this wallet is delisted on the chain. Check the current marker
+    // and every earlier entry listed under this route ID so a superseded body can never remain live or pending on chain,
+    // while skipping any entry (current or historical) still served by another live local route.
+    let mut live_elsewhere = std::collections::BTreeSet::new();
+    for r in store::load_routes().into_iter().filter(|r| r.id != id && r.listing.as_ref().is_some_and(|l| l.live)) {
+        if let Some(e) = r.listing.as_ref().and_then(|l| l.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok()) {
+            live_elsewhere.insert(e);
+        }
+        for e in listing::entries_for_route(&node.chain, &r.id) {
+            live_elsewhere.insert(e);
+        }
+    }
+    // Delist older historical entries BEFORE the current marker so a partial failure leaves the current marker live
+    // on chain (preventing `mend_listings` from marking the route delisted while an older entry is still live).
+    let mut entries: Vec<alloy::primitives::FixedBytes<32>> = Vec::new();
+    let current = route.listing.as_ref().and_then(|l| l.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok());
+    for e in listing::entries_for_route(&node.chain, &id) {
+        if current != Some(e) && !entries.contains(&e) {
+            entries.push(e);
+        }
+    }
+    if let Some(e) = current {
+        entries.push(e);
+    }
+    entries.retain(|e| !live_elsewhere.contains(e));
     let me = chain::owner_address(node.key()?)?;
     let wallet = listing::lister_wallet(&node.chain, node.key()?).await?;
     let mut left_to = None;
-    let tx = match entry {
-        Some(e) => {
-            let on_chain = chain::entry_by_hash(&node.chain, e).await?.map(|(by, v)| (by, v.live));
-            match listing::entry_step(on_chain, false, me, wallet) {
-                listing::EntryStep::Node => chain::delist_entry(&node.chain, node.key()?, e, &route.what).await?,
-                listing::EntryStep::Wallet(by) => {
-                    left_to = Some((by, e));
-                    String::new()
+    let mut tx = String::new();
+    for &e in &entries {
+        chain::settle_pending_show(&node.chain, e).await?;
+        let on_chain = chain::entry_by_hash(&node.chain, e).await?.map(|(by, v)| (by, v.live));
+        match listing::entry_step(on_chain, false, me, wallet) {
+            listing::EntryStep::Node => {
+                let sent = chain::delist_entry(&node.chain, node.key()?, e, &route.what).await?;
+                if tx.is_empty() {
+                    tx = sent;
                 }
-                _ => String::new(),
             }
+            listing::EntryStep::Wallet(by) if left_to.is_none() => left_to = Some((by, e)),
+            _ => {}
         }
-        None => String::new(),
-    };
+    }
     let route = store::update_route(&id, |r| {
         r.share = Some(false);
         if let Some(l) = r.listing.as_mut() {
@@ -1556,10 +1664,11 @@ async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> 
         }
     })?
     .ok_or("the entry is delisted; the route was deleted meanwhile")?;
+    drop(_book);
     peers::listings_changed().await;
     share::stop_serving_own(node, &route.id).await;
     // The nodes that keep a copy or serve the site hear of it in seconds, and read the chain again.
-    if let Some(e) = entry {
+    for e in entries {
         share::announce_delist(node, &route.site, e).await;
     }
     node.events.emit("activity", ());
@@ -1588,6 +1697,13 @@ async fn mend_listings(node: St<'_>) {
     let Ok(keys) = node.key() else { return };
     let (Ok(me), Ok(wallet)) = (chain::owner_address(keys), listing::lister_wallet(&node.chain, keys).await) else { return };
     for r in store::load_routes() {
+        if r.listing.is_none() {
+            continue;
+        }
+        // Serialize each route's on-chain read and local marker update against `list_route`/`delist_route` (`BOOK`)
+        // so background reconciliation can never overwrite a concurrent relist or delist.
+        let _book = listing::lock_book().await;
+        let Some(r) = store::load_route(&r.id) else { continue };
         let Some(l) = &r.listing else { continue };
         let Ok(entry) = l.entry_id.parse::<alloy::primitives::FixedBytes<32>>() else { continue };
         // A chain that didn't answer: the next look reads it again.
@@ -1696,7 +1812,8 @@ async fn agents_spend(node: St<'_>) -> Result<Vec<AgentSpend>, String> {
     let epoch = chain::current_epoch(&node.chain).await?;
     for a in agents::list() {
         if let Ok((spent, cap)) = chain::agent_spend(&node.chain, node.key()?, a.index, epoch).await {
-            out.push(AgentSpend { index: a.index, spent, cap });
+            let feedback = chain::coins::feedback_spent_by_agent(a.index, epoch).unwrap_or(0.0);
+            out.push(AgentSpend { index: a.index, spent: spent + feedback, cap });
         }
     }
     Ok(out)
@@ -1705,9 +1822,9 @@ async fn agents_spend(node: St<'_>) -> Result<Vec<AgentSpend>, String> {
 /// Claims every agent's passed lines for this epoch and the last (the claim window is one epoch), and the lines other
 /// nodes' agents sent for calls this node served, and those it holds as a watchtower: now, when the owner asks, or once
 /// they are worth their gas, as the claim loop does (`chain::ClaimWhen`), then the burn batch if this epoch's is due
-/// (`chain::burn_batch`); and for the owner's own payers, the coin buys a fetch parked (`coins::complete_own_buys`),
-/// route shares Settlement held (`coins::send_own_held`) and a sample of a held coin's price when one is due
-/// (`coins::poke_due`). One claim that fails doesn't hold up the others: each is tried, and the first failure is
+/// (`chain::burn_batch`); and for the owner's own payers, the coin buys a fetch parked (`coins::complete_own_buys`,
+/// sampling a coin's price only when that coin's price record holds a parked buy back) and route shares Settlement held
+/// (`coins::send_own_held`). One claim that fails doesn't hold up the others: each is tried, and the first failure is
 /// reported after.
 async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
     let epoch = chain::current_epoch(&node.chain).await?;
@@ -1736,16 +1853,13 @@ async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
     if let Err(e) = chain::burn_batch(&node.chain, node.key()?, when).await {
         failed.get_or_insert(e);
     }
-    // A fetch's buy that couldn't run in its claim is parked for (coin, payer): the owner's own are completed here, as
-    // the route shares Settlement held when the fetch's call failed are sent on, and the coins they buy are sampled for
-    // the fetch's drift bound (`chain::coins`). None of these is a claim, so none is counted; a failure is said.
+    // A fetch's buy that couldn't run in its claim is parked for (coin, payer): the owner's own are completed here, and
+    // route shares Settlement held when the fetch's call failed are sent on (`chain::coins`). None of these is a claim,
+    // so none is counted; a failure is said.
     if let Err(e) = chain::coins::send_own_held(&node.chain, node.key()?).await {
         failed.get_or_insert(e);
     }
     if let Err(e) = chain::coins::complete_own_buys(&node.chain, node.key()?).await {
-        failed.get_or_insert(e);
-    }
-    if let Err(e) = chain::coins::poke_due(&node.chain, node.key()?).await {
         failed.get_or_insert(e);
     }
     if n > 0 {
@@ -2105,6 +2219,9 @@ fn money_cli() -> i32 {
                     let test = if v["payments"] == "test" { " (test mode)" } else { "" };
                     println!("Balance: ${}{test}", s(&v["balance"]));
                     println!("Available to spend: ${}", s(&v["available_to_spend"]));
+                    if let Some(line) = money_unb_line(&v) {
+                        println!("{line}");
+                    }
                     if s(&v["needed_to_start"]) != "0.00" {
                         println!("Add ${} to start.", s(&v["needed_to_start"]));
                     }
