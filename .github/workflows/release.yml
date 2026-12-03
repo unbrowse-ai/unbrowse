@@ -1,6 +1,6 @@
 # Every job here runs on a fresh machine, never on the local runner pool (UNB-166): the pool runs pull-request code
-# and shares a cargo cache across jobs, so nothing built or signed for users runs there. Blacksmith gives each job a
-# fresh VM (UNB-224). The publishing jobs run on GitHub's own machines, because npm's trusted publishing works from
+# and shares a cargo cache across jobs, so nothing built or signed for users runs there. Sengi (Linux x64)
+# and GitHub (macOS, Windows, arm64) give each job a fresh VM that ends with it. The publishing jobs run on GitHub's own machines, because npm's trusted publishing works from
 # cloud-hosted runners only. There is no Intel Mac build (UNB-224, 22 Nov 2026): Apple silicon only.
 #
 # The programs for every machine (the Mac app on Apple silicon, Linux on x64 and arm64, Windows on x64), the installers
@@ -65,7 +65,7 @@ jobs:
       github.repository == 'unbrowse-ai/unbrowse' && toJSON(github.event.repository.private) == 'false' &&
       github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     permissions:
       actions: write
     steps:
@@ -92,7 +92,7 @@ jobs:
       github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       (github.repository != 'unbrowse-ai/unbrowse' || toJSON(github.event.repository.private) != 'false')
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     outputs:
       version: ${{ steps.free.outputs.version }}
       sha: ${{ steps.next.outputs.sha }}
@@ -137,11 +137,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ steps.next.outputs.sha }}
+          CHANNEL: ${{ steps.next.outputs.channel }}
+          REF: ${{ github.event_name == 'workflow_run' && format('refs/heads/{0}', github.event.workflow_run.head_branch) || github.ref }}
           DRY_RUN: ${{ inputs.dry_run == true }}
         run: |
           status=0
-          python3 -I .github/scripts/checks_green.py sha --repo "$GITHUB_REPOSITORY" --sha "$SHA" --event push \
-            --skip-run "$GITHUB_RUN_ID" --wait 3600 || status=$?
+          set -- --repo "$GITHUB_REPOSITORY" --sha "$SHA" --event push --skip-run "$GITHUB_RUN_ID" --wait 3600
+          # Release candidates (preproduction) require CI, Coverage, and Promotion gate green on this release branch;
+          # multi-hour live-site promotion benchmarks (Gate bank, Gate 1k) gate promotion to main (`production`), not RC builds.
+          if [ "$CHANNEL" = preproduction ]; then
+            set -- "$@" --branch "${REF#refs/heads/}" \
+              --require-workflow "CI" --require-workflow "Coverage" --require-workflow "Promotion gate" \
+              --ignore-workflow "Gate 1k" --ignore-workflow "Gate bank"
+          fi
+          python3 -I .github/scripts/checks_green.py sha "$@" || status=$?
           if [ "$status" != 0 ]; then
             [ "$DRY_RUN" = true ] || { echo "::error::nothing is released from ${SHA:0:12}: its checks are not all green (above)"; exit 1; }
             echo "::warning::a dry run: ${SHA:0:12}'s checks are not all green (above)"
@@ -174,7 +183,9 @@ jobs:
         if: steps.next.outputs.version != '' && (steps.next.outputs.channel == 'production' || inputs.dry_run == true)
         env:
           GH_TOKEN: ${{ github.token }}
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
           CHANNEL: ${{ steps.next.outputs.channel }}
+          VERSION: ${{ steps.next.outputs.version }}
           DRY_RUN: ${{ inputs.dry_run == true }}
         run: |
           status=0
@@ -199,11 +210,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { platform: darwin-arm64, runner: blacksmith-6vcpu-macos-15 }
+          - { platform: darwin-arm64, runner: macos-15 }
           # Ubuntu 22.04's glibc (2.35) is the oldest a Linux machine needs; the wheels are tagged for it.
-          - { platform: linux-x64, runner: blacksmith-4vcpu-ubuntu-2204 }
-          - { platform: linux-arm64, runner: blacksmith-4vcpu-ubuntu-2204-arm }
-          - { platform: win32-x64, runner: blacksmith-4vcpu-windows-2025 }
+          - { platform: linux-x64, runner: boat }
+          - { platform: linux-arm64, runner: ubuntu-22.04-arm }
+          - { platform: win32-x64, runner: windows-2025 }
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
@@ -237,13 +248,13 @@ jobs:
       # The node reports its version from the workspace's; the tag is the only place it changes. The lockfile's
       # entries for the workspace's own crates follow it, so the build stays --locked to every other dependency.
       # What a fresh install starts with (app/src/build_config.rs), from the repository's variables. A release runs on
-      # Arc testnet unless UNBROWSE_DEFAULT_CHAIN names another (a local devnet needs Anvil, which an install doesn't
+      # Arc mainnet unless UNBROWSE_DEFAULT_CHAIN names another (a local devnet needs Anvil, which an install doesn't
       # have); its local use needs no chain at all until the owner signs in. The other variables, left unset, reach
       # the build empty, which is the build's own default.
       - name: Build the node and unb
         working-directory: unbrowse-node
         env:
-          UNBROWSE_DEFAULT_CHAIN: ${{ vars.UNBROWSE_DEFAULT_CHAIN || 'arc-testnet' }}
+          UNBROWSE_DEFAULT_CHAIN: ${{ vars.UNBROWSE_DEFAULT_CHAIN || 'arc-mainnet' }}
           UNBROWSE_SITE: ${{ vars.UNBROWSE_SITE }}
           UNBROWSE_SHARE_DEFAULT: ${{ vars.UNBROWSE_SHARE_DEFAULT }}
         run: |
@@ -321,7 +332,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { platform: darwin-arm64, runner: blacksmith-6vcpu-macos-15 }
+          - { platform: darwin-arm64, runner: macos-15 }
     runs-on: ${{ matrix.runner }}
     environment: release
     steps:
@@ -422,7 +433,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { platform: darwin-arm64, runner: blacksmith-6vcpu-macos-15 }
+          - { platform: darwin-arm64, runner: macos-15 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
@@ -451,7 +462,7 @@ jobs:
       programs: ${{ steps.programs.outputs.programs }}
     needs: [version, programs, mac-sign, mac-install]
     if: needs.version.outputs.version != ''
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -502,8 +513,8 @@ jobs:
     outputs:
       installers: ${{ steps.files.outputs.installers }}
     needs: [version, platforms]
-    if: needs.version.outputs.version != '' && (needs.version.outputs.channel == 'production' || inputs.dry_run == true)
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    if: needs.version.outputs.version != '' && (needs.version.outputs.channel == 'production' || needs.version.outputs.channel == 'preproduction' || inputs.dry_run == true)
+    runs-on: boat-small
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -546,7 +557,7 @@ jobs:
   installer-device-test:
     name: Installer device test
     needs: [version, installers]
-    if: needs.version.outputs.version != '' && (needs.version.outputs.channel == 'production' || inputs.dry_run == true)
+    if: needs.version.outputs.version != '' && (needs.version.outputs.channel == 'production' || needs.version.outputs.channel == 'preproduction' || inputs.dry_run == true)
     permissions:
       contents: read
       actions: read
@@ -556,7 +567,7 @@ jobs:
 
   # The release key signs the manifest here and nowhere else. The job installs nothing and runs nothing a package
   # registry gave it: the checkout of the signing script and the node's trusted key, the manifest, and the runner's own
-  # Node with its built-in crypto. Its runner is a fresh Blacksmith VM for this job, so no earlier step of another job can
+  # Node with its built-in crypto. Its runner is a fresh Sengi VM for this job, so no earlier step of another job can
   # be waiting on it to read the key. The key is a secret of the `release` environment, and the job refuses any ref but
   # the three that release.
   sign-manifest:
@@ -565,7 +576,7 @@ jobs:
     name: Sign the manifest
     needs: [version, platforms]
     if: needs.version.outputs.version != ''
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     environment: release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -606,7 +617,7 @@ jobs:
       files: ${{ steps.hashes.outputs.files }}
     needs: [version, platforms, sign-manifest]
     if: needs.version.outputs.version != ''
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -662,7 +673,7 @@ jobs:
     name: Sign package hashes
     needs: [version, sdks]
     if: needs.version.outputs.version != ''
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     environment: release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -696,7 +707,7 @@ jobs:
     needs: [version, sdks, sign-artifacts, platforms]
     # A staging build goes to npm's `staging` tag alone: no node updates to it.
     if: needs.version.outputs.version != '' && needs.version.outputs.channel != 'staging'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     environment: release
     outputs:
       targets_changed: ${{ steps.sign.outputs.targets_changed }}
@@ -770,7 +781,7 @@ jobs:
     name: Co-sign changed targets
     needs: [version, sign-updates, sdks, sign-artifacts]
     if: needs.sign-updates.outputs.cosign_required == 'true'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     environment: targets-cosign
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -814,7 +825,7 @@ jobs:
     outputs:
       updates: ${{ steps.updates.outputs.updates }}
     if: always() && needs.version.outputs.version != '' && needs.version.outputs.channel != 'staging' && needs.sdks.result == 'success' && needs.sign-updates.result == 'success' && needs.sign-updates.outputs.published == 'true' && (needs.cosign-updates.result == 'success' || needs.cosign-updates.result == 'skipped')
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -849,15 +860,23 @@ jobs:
           path: updates/*.tgz
           if-no-files-found: error
 
-  # The GitHub release comes last, once npm has everything: its notes tell people to `npm install -g unbrowse`, so
-  # nothing says a release exists that npm doesn't have. Production's alone: a prerelease's programs are this run's
-  # artifacts. It carries every installer (the disk image, the Windows setup, the Linux packages), each of which the
-  # device test above installed on a fresh machine of its kind.
+  # The GitHub release comes last, once npm (or verify-packages on private core) has verified everything.
+  # Production (`vX.Y.Z` tag on main) publishes a `--latest` release; pre-production (`release/X.Y` RC) publishes a
+  # `--prerelease` carrying every built installer (macOS DMG, Windows setup, Linux deb/tar) so RCs are downloadable
+  # directly from GitHub Releases without stealing `latest` from production.
   release:
     name: Release
-    needs: [version, programs, platforms, installers, installer-device-test, sdks, pack-updates, sign-artifacts, npm]
-    if: ${{ !cancelled() && !failure() && needs.npm.result == 'success' && needs.version.outputs.channel == 'production' && inputs.dry_run != true }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    needs: [version, programs, platforms, installers, installer-device-test, sdks, pack-updates, sign-artifacts, npm, verify-packages]
+    if: >-
+      ${{ always() && !cancelled() && inputs.dry_run != true &&
+      needs.version.result == 'success' && needs.programs.result == 'success' &&
+      needs.platforms.result == 'success' && needs.installers.result == 'success' &&
+      needs.installer-device-test.result == 'success' && needs.sdks.result == 'success' &&
+      (needs.pack-updates.result == 'success' || needs.pack-updates.result == 'skipped') &&
+      needs.sign-artifacts.result == 'success' &&
+      ((needs.version.outputs.channel == 'production' && needs.npm.result == 'success') ||
+       ((needs.version.outputs.channel == 'preproduction' || needs.version.outputs.channel == 'pre-production') && (needs.npm.result == 'success' || needs.verify-packages.result == 'success'))) }}
+    runs-on: boat-small
     permissions:
       contents: write
     env:
@@ -909,6 +928,7 @@ jobs:
         env:
           NOTARIZED: ${{ vars.MACOS_NOTARIZED }}
           CHANNEL: ${{ needs.version.outputs.channel }}
+          SHA: ${{ needs.version.outputs.sha }}
           ALLOW_UNNOTARIZED: ${{ vars.MACOS_ALLOW_UNNOTARIZED }}
         run: |
           # A production Mac app is notarized, or package-macos.sh stopped the release (unless MACOS_ALLOW_UNNOTARIZED
@@ -935,15 +955,21 @@ jobs:
           for p in darwin-arm64 linux-x64 linux-arm64 win32-x64.exe; do
             grep -q "  agent-browser-$p\$" SHA256SUMS || { echo "::error::SHA256SUMS lists no agent-browser-$p"; exit 1; }
           done
+          if [ "$CHANNEL" = production ]; then
+            DOWNLOAD_BASE="https://github.com/$GITHUB_REPOSITORY/releases/latest/download"
+            DOWNLOAD_LABEL="the newest release's files at the names that stay (\`releases/latest/download/…\`, which is what unbrowse.ai and the READMEs link)"
+          else
+            DOWNLOAD_BASE="https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION"
+            DOWNLOAD_LABEL="this release candidate's files (\`releases/download/v$VERSION/…\`)"
+          fi
           cat > "$RUNNER_TEMP/notes.md" <<EOF
-          **Download the app**, the newest release's files at the names that stay
-          (\`releases/latest/download/…\`, which is what unbrowse.ai and the READMEs link):
-          - **Mac** (Apple silicon; there is no Intel Mac build): [\`Unbrowse-macos-arm64.dmg\`](https://github.com/$GITHUB_REPOSITORY/releases/latest/download/Unbrowse-macos-arm64.dmg).
+          **Download the app**, $DOWNLOAD_LABEL:
+          - **Mac** (Apple silicon; there is no Intel Mac build): [\`Unbrowse-macos-arm64.dmg\`]($DOWNLOAD_BASE/Unbrowse-macos-arm64.dmg).
             Open it and drag Unbrowse onto Applications. $MAC_TRUST
-          - **Windows** (x64): [\`Unbrowse-windows-x64-setup.exe\`](https://github.com/$GITHUB_REPOSITORY/releases/latest/download/Unbrowse-windows-x64-setup.exe).
+          - **Windows** (x64): [\`Unbrowse-windows-x64-setup.exe\`]($DOWNLOAD_BASE/Unbrowse-windows-x64-setup.exe).
             It installs for your user alone, with no administrator prompt, and opens Unbrowse when it finishes.
-          - **Linux** (Debian, Ubuntu): [\`unbrowse_amd64.deb\`](https://github.com/$GITHUB_REPOSITORY/releases/latest/download/unbrowse_amd64.deb)
-            or [\`unbrowse_arm64.deb\`](https://github.com/$GITHUB_REPOSITORY/releases/latest/download/unbrowse_arm64.deb):
+          - **Linux** (Debian, Ubuntu): [\`unbrowse_amd64.deb\`]($DOWNLOAD_BASE/unbrowse_amd64.deb)
+            or [\`unbrowse_arm64.deb\`]($DOWNLOAD_BASE/unbrowse_arm64.deb):
             \`sudo apt install ./unbrowse_amd64.deb\`, then Unbrowse in your apps menu.
 
           Each installer holds the window, the node, \`unb\` and the browser program the node fetches when a goal first
@@ -973,13 +999,23 @@ jobs:
           goal first needs a browser and there's none. It needs Foundry's Anvil (\`foundryup\`).
 
           EOF
-          gh release create "v$VERSION" * \
-            --repo "$GITHUB_REPOSITORY" \
-            --verify-tag \
-            --title "v$VERSION" \
-            --notes-file "$RUNNER_TEMP/notes.md" \
-            --generate-notes \
-            --latest
+          if [ "$CHANNEL" = production ]; then
+            gh release create "v$VERSION" * \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --title "v$VERSION" \
+              --notes-file "$RUNNER_TEMP/notes.md" \
+              --generate-notes \
+              --latest
+          else
+            gh release create "v$VERSION" * \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$SHA" \
+              --title "v$VERSION (RC)" \
+              --notes-file "$RUNNER_TEMP/notes.md" \
+              --generate-notes \
+              --prerelease
+          fi
 
   # Check the uploaded artifact set and its signed inventory on builds that stop before publication.
   verify-packages:
@@ -988,7 +1024,7 @@ jobs:
     if: >-
       ${{ !cancelled() && !failure() && needs.version.outputs.version != '' &&
       (github.repository != 'unbrowse-ai/unbrowse' || toJSON(github.event.repository.private) != 'false' || inputs.dry_run == true) }}
-    runs-on: ubuntu-24.04
+    runs-on: boat-small
     permissions:
       contents: read
     env: &package_environment

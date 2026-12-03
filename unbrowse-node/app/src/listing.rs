@@ -1033,7 +1033,8 @@ pub async fn sign_waiting(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), id
     book.listings[at].listing = l;
     store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
     // Signed and kept: a root that can't be posted now is posted by the next pass (`adopt_reserve_roots`).
-    post_pending(chain, keys, &mut book).await?;
+    // Pass `active = None` so a late wallet signature never credits a route that was delisted or deleted while waiting.
+    post_pending(chain, keys, &mut book, None).await?;
     store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
     Ok(book.proven(&book.listings[at]))
 }
@@ -1157,6 +1158,7 @@ async fn publish_as(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
     let first = first_version(chain::owner_address(keys)?, who.key.is_none());
     let _held = BOOK.lock().await;
     let mut book: Book = store::read_json_strict(&book_path(&d), &unbrowse_files::LISTINGS)?;
+    let prev_listing = store::load_route(route_id).and_then(|r| r.listing);
     if let Some((version, supersedes)) = next_listing(&book, route_id, &content_id, &terms, again, &agent_id, first) {
         let listing = SignedListing {
             route_id: route_id.into(),
@@ -1168,6 +1170,12 @@ async fn publish_as(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
             terms,
             sig: String::new(),
         };
+        let next_entry = listing.entry();
+        // Settle any unsettled `Listings.show` for the route's previous entry BEFORE appending a new body or replacing
+        // the local listing marker, so a timed-out show for the previous body cannot land untracked.
+        if let Some(prev_entry) = prev_listing.as_ref().and_then(|l| l.entry_id.parse::<FixedBytes<32>>().ok()).filter(|p| *p != next_entry) {
+            chain::settle_pending_show(chain, prev_entry).await?;
+        }
         // Signed now by the identity's own key when this node holds it; else kept for the owner's wallet to sign
         // (`to_sign`), and spread nowhere until it has.
         let listing = match &who.key {
@@ -1178,23 +1186,174 @@ async fn publish_as(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
         book.listings.push(Kept { listing, leaf, root: None });
         store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
     }
-    post_pending(chain, keys, &mut book).await?;
+    let latest_kept = book.latest(route_id).ok_or("the listing wasn't kept")?.clone();
+    let entry = latest_kept.listing.entry();
+    if let Some(prev_entry) = prev_listing.as_ref().and_then(|l| l.entry_id.parse::<FixedBytes<32>>().ok()).filter(|p| *p != entry) {
+        chain::settle_pending_show(chain, prev_entry).await?;
+    }
+    // Persist a brand-new entry ID BEFORE `post_pending` posts a root or calls `Listings.show`, so even if the node
+    // stops mid-publish or during coin launch, restart still knows the entry ID for `delist_route` and blocks
+    // `delete_route` from orphaning a live on-chain entry. Keep an existing delisted marker (`live: false`) unchanged
+    // until `list_route` finishes `relistEntry`, so background `mend_listings` cannot race an early `live: true`.
+    let marker = store::Listing { entry_id: format!("{entry:#x}"), tx: String::new(), listed_at: store::now(), live: true };
+    let relisting_same_entry = prev_listing.as_ref().is_some_and(|l| !l.live && l.entry_id.eq_ignore_ascii_case(&marker.entry_id));
+    if !relisting_same_entry {
+        let _ = store::update_route(route_id, |r| {
+            if r.listing.as_ref().is_none_or(|l| !l.live || !l.entry_id.eq_ignore_ascii_case(&marker.entry_id)) {
+                r.listing = Some(marker);
+            }
+        })?;
+    }
+    if let Err(e) = post_pending(chain, keys, &mut book, Some(latest_kept.leaf)).await {
+        if !crate::rpc::unsettled(&e) && book.latest(route_id).is_none_or(|k| k.root.is_none()) {
+            let _ = store::update_route(route_id, |r| r.listing = prev_listing);
+        }
+        return Err(e);
+    }
     store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
     let latest = book.latest(route_id).ok_or("the listing wasn't kept")?;
-    Ok(book.proven(latest))
+    let proven = book.proven(latest);
+    drop(_held);
+    // Listing = launching + staking (`decide.list-launch-and-use-to-own`, `coin.dev-buy`): now that `post_pending` has
+    // shown the listing on chain, launch and stake its route coin in the same flow.
+    if let Err(e) = chain::coins::launch_listed(chain, keys).await {
+        eprintln!("coins: {e}");
+    }
+    Ok(proven)
+}
+
+/// All distinct entry hashes ever listed for `route_id` in this chain's book, newest first, so `delist_route` settles
+/// and delists superseded bodies as well as the current marker.
+pub fn entries_for_route(chain: &chain::Chain, route_id: &str) -> Vec<FixedBytes<32>> {
+    let mut out = Vec::new();
+    for k in load_book(chain).listings.iter().rev().filter(|k| k.listing.route_id == route_id) {
+        let e = k.listing.entry();
+        if !out.contains(&e) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+static SHOWN_LEAVES: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeSet<FixedBytes<32>>>> = std::sync::LazyLock::new(Default::default);
+
+fn leaf_shown(leaf: &FixedBytes<32>) -> bool {
+    SHOWN_LEAVES.lock().is_ok_and(|s| s.contains(leaf))
+}
+
+/// True only while `route_id` still exists locally, is marked live, its local listing marker points at `entry`, and
+/// its site has not opted out (`optout::known_refusal`), so background `Listings.show` retries never credit a delisted,
+/// deleted, superseded, or opted-out body.
+fn is_locally_live(route_id: &str, entry: FixedBytes<32>) -> bool {
+    let want = format!("{entry:#x}");
+    store::load_route(route_id).is_some_and(|r| {
+        r.listing.as_ref().is_some_and(|l| l.live && l.entry_id.eq_ignore_ascii_case(&want))
+            && crate::optout::known_refusal(&r).is_none()
+    })
+}
+
+/// Shows every rooted live latest listing (plus the exact `active` leaf currently being published) not yet confirmed
+/// credited via `Listings.show`, caching shown leaves only once on-chain credit is confirmed so transient RPC failures
+/// automatically retry on the next pass (`decide.list-launch-and-use-to-own`).
+async fn show_unshown(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: &Book, active: Option<FixedBytes<32>>) -> bool {
+    let pending: Vec<(FixedBytes<32>, Proven)> = book
+        .listings
+        .iter()
+        .filter(|k| {
+            k.root.is_some()
+                && !leaf_shown(&k.leaf)
+                && book.latest(&k.listing.route_id).is_some_and(|l| l.leaf == k.leaf)
+                && (active == Some(k.leaf) || is_locally_live(&k.listing.route_id, k.listing.entry()))
+        })
+        .filter_map(|k| book.proven(k).map(|p| (k.leaf, p)))
+        .collect();
+    if pending.is_empty() {
+        return false;
+    }
+    let proven: Vec<Proven> = pending.iter().map(|(_, p)| p.clone()).collect();
+    match chain::show_listings(chain, keys, &proven).await {
+        Ok(Some(tx)) => {
+            if let Ok(mut s) = SHOWN_LEAVES.lock() {
+                for (leaf, _) in pending {
+                    s.insert(leaf);
+                }
+            }
+            !tx.is_empty()
+        }
+        Ok(None) => false,
+        Err(e) => {
+            eprintln!("listings: showing rooted listings: {e}");
+            false
+        }
+    }
+}
+
+static PUBLISHING: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeMap<String, usize>>> = std::sync::LazyLock::new(Default::default);
+
+/// Ref-counted guard marking a route as actively being listed until dropped, paired with `try_delete` so `delete_route`
+/// and `list_route` are serialized atomically and cannot leave an orphaned live on-chain entry.
+pub struct PublishingGuard {
+    id: String,
+}
+
+impl Drop for PublishingGuard {
+    fn drop(&mut self) {
+        if let Ok(mut s) = PUBLISHING.lock() {
+            if let Some(n) = s.get_mut(&self.id) {
+                if *n <= 1 {
+                    s.remove(&self.id);
+                } else {
+                    *n -= 1;
+                }
+            }
+        }
+    }
+}
+
+pub fn begin_publish(route_id: &str) -> PublishingGuard {
+    if let Ok(mut s) = PUBLISHING.lock() {
+        *s.entry(route_id.to_string()).or_insert(0) += 1;
+    }
+    PublishingGuard { id: route_id.to_string() }
+}
+
+/// Runs `f` while holding the `PUBLISHING` lock, refusing if any `list_route` call is currently publishing `route_id`.
+pub fn try_delete<F: FnOnce() -> Result<(), String>>(route_id: &str, f: F) -> Result<(), String> {
+    let s = PUBLISHING.lock().map_err(|_| "publishing lock poisoned".to_string())?;
+    if s.get(route_id).copied().unwrap_or(0) > 0 {
+        return Err("this route is live on the network: delist it first (Manage in My routes, the `delist_route` command, or `unbrowse-node share delist` for every route), then delete it".into());
+    }
+    f()
+}
+
+/// Serializes local listing-state transitions (such as `delist_route`) against background `Listings.show` retries so a
+/// retry can never credit an entry on chain after the owner delists or deletes it.
+pub async fn lock_book() -> tokio::sync::MutexGuard<'static, ()> {
+    BOOK.lock().await
+}
+
+/// Retries `Listings.show` for any live rooted listing in this node's book whose initial show failed transiently.
+pub async fn show_pending_on_chain(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) {
+    let Ok(d) = chain.deployed() else { return };
+    let _held = BOOK.lock().await;
+    let Ok(book) = store::read_json_strict::<Book>(&book_path(&d), &unbrowse_files::LISTINGS) else { return };
+    show_unshown(chain, keys, &book, None).await;
 }
 
 /// Puts every listing not yet under a posted root under one: sends their leaves to the reserve's poster when this node
 /// uses it, and takes any root it has posted holding them; else posts one root over them itself and records it with its
-/// leaf list. A post that failed before is made again here, with whatever was signed since.
-async fn post_pending(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: &mut Book) -> Result<(), String> {
+/// leaf list. Immediately shows newly rooted listings on `Listings.show` so each entry is credited on chain at list
+/// time (`decide.list-launch-and-use-to-own`). A post that failed before is made again here, with whatever was signed since.
+async fn post_pending(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: &mut Book, active: Option<FixedBytes<32>>) -> Result<(), String> {
     let leaves: Vec<FixedBytes<32>> = book.listings.iter().filter(|k| k.root.is_none() && k.signed()).map(|k| k.leaf).collect();
     if leaves.is_empty() {
+        show_unshown(chain, keys, book, active).await;
         return Ok(());
     }
     if let Some(at) = crate::reserve::endpoint() {
         crate::reserve::send(chain, keys, &at, &leaves).await?;
-        adopt(chain, book, &crate::reserve::fetch_roots(&at, 0).await?).await;
+        let _ = adopt(chain, book, &crate::reserve::fetch_roots(&at, 0).await?).await;
+        show_unshown(chain, keys, book, active).await;
         return Ok(());
     }
     let (root, _) = positional(&leaves);
@@ -1202,7 +1361,8 @@ async fn post_pending(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: 
     for k in book.listings.iter_mut().filter(|k| k.root.is_none() && leaves.contains(&k.leaf)) {
         k.root = Some(root);
     }
-    book.roots.push(Posted { root, leaves, block, tx });
+    book.roots.push(Posted { root, leaves: leaves.clone(), block, tx });
+    show_unshown(chain, keys, book, active).await;
     Ok(())
 }
 
@@ -1239,18 +1399,37 @@ pub async fn adopt_reserve_roots(chain: &chain::Chain, keys: &(dyn KeyStore + Sy
     let mut book: Book = store::read_json_strict(&book_path(&d), &unbrowse_files::LISTINGS)?;
     let waiting: Vec<FixedBytes<32>> = book.listings.iter().filter(|k| k.root.is_none() && k.signed()).map(|k| k.leaf).collect();
     if waiting.is_empty() {
+        let showed = show_unshown(chain, keys, &book, None).await;
+        drop(_held);
+        if showed {
+            if let Err(e) = chain::coins::launch_listed(chain, keys).await {
+                eprintln!("coins: {e}");
+            }
+        }
         return Ok(vec![]);
     }
-    let Some(at) = crate::reserve::endpoint() else {
-        post_pending(chain, keys, &mut book).await?;
-        store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
-        return Ok(book.listings.iter().filter(|k| waiting.contains(&k.leaf)).filter_map(|k| book.proven(k)).collect());
+    let proven = match crate::reserve::endpoint() {
+        None => {
+            post_pending(chain, keys, &mut book, None).await?;
+            store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
+            book.listings.iter().filter(|k| waiting.contains(&k.leaf)).filter_map(|k| book.proven(k)).collect::<Vec<_>>()
+        }
+        Some(at) => {
+            // A leaf the poster lost (a restart before it posted) is sent again: the poster takes each once.
+            crate::reserve::send(chain, keys, &at, &waiting).await?;
+            let placed = adopt(chain, &mut book, &crate::reserve::fetch_roots(&at, 0).await?).await;
+            show_unshown(chain, keys, &book, None).await;
+            store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
+            book.listings.iter().filter(|k| placed.contains(&k.leaf)).filter_map(|k| book.proven(k)).collect()
+        }
     };
-    // A leaf the poster lost (a restart before it posted) is sent again: the poster takes each once.
-    crate::reserve::send(chain, keys, &at, &waiting).await?;
-    let placed = adopt(chain, &mut book, &crate::reserve::fetch_roots(&at, 0).await?).await;
-    store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
-    Ok(book.listings.iter().filter(|k| placed.contains(&k.leaf)).filter_map(|k| book.proven(k)).collect())
+    drop(_held);
+    if !proven.is_empty() {
+        if let Err(e) = chain::coins::launch_listed(chain, keys).await {
+            eprintln!("coins: {e}");
+        }
+    }
+    Ok(proven)
 }
 
 #[cfg(test)]
@@ -1875,5 +2054,37 @@ mod tests {
         .await;
         assert_eq!(kept.iter().map(|v| v.contributor).collect::<Vec<_>>(), vec![builder.address(), first.address(), second.address()]);
         assert!(kept.iter().all(|v| v.proven.listing.route_id == "a1b2c3"));
+    }
+
+    #[test]
+    fn is_locally_live_skips_deleted_and_delisted_routes() {
+        let _home = store::scratch_home("listing-locally-live");
+        let e1 = FixedBytes::repeat_byte(0x01);
+        let e2 = FixedBytes::repeat_byte(0x02);
+        assert!(!is_locally_live("missing-route", e1));
+        let mut route: store::Route = serde_json::from_value(serde_json::json!({
+            "id": "r1", "site": "shop.example", "what": "search", "method": "GET", "path": "/s", "root": "https://shop.example/",
+            "inputs": [], "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "graph": { "provisional": false, "steps": [] }
+        }))
+        .unwrap();
+        store::save_route(&route).unwrap();
+        assert!(!is_locally_live("r1", e1));
+        route.listing = Some(store::Listing { entry_id: format!("{e1:#x}"), tx: "0x02".into(), listed_at: 1, live: false });
+        store::save_route(&route).unwrap();
+        assert!(!is_locally_live("r1", e1));
+        route.listing.as_mut().unwrap().live = true;
+        store::save_route(&route).unwrap();
+        assert!(is_locally_live("r1", e1));
+        assert!(!is_locally_live("r1", e2), "withdrawn or superseded body entry_id is never treated as locally live");
+        assert!(try_delete("r1", || Ok(())).is_ok());
+        {
+            let _g1 = begin_publish("r1");
+            let _g2 = begin_publish("r1");
+            drop(_g2);
+            assert!(try_delete("r1", || Ok(())).is_err(), "ref-counted guard still held by first publish");
+        }
+        assert!(try_delete("r1", || Ok(())).is_ok());
+        assert!(entries_for_route(&chain::Chain::default(), "r1").is_empty());
     }
 }

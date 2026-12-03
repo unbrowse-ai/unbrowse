@@ -34,6 +34,10 @@ pub struct Money {
     /// Each route coin the listing's first buy launched for the owner (`coin_dev_buy_bps`): the UNB it spent, the
     /// coins it bought and the stake it put them in, oldest first. None on a network that isn't open.
     pub first_buys: Vec<crate::chain::coins::FirstBuy>,
+    /// Loose UNB held at the node's wallet address (`decide.list-launch-and-use-to-own`), decimal string ("0" when
+    /// none), and its estimated USD value when the UNB/USDC pool can quote it (R1.30).
+    pub unb_held: String,
+    pub unb_usd: Option<String>,
 }
 
 #[derive(Serialize, Debug, Default)]
@@ -98,6 +102,16 @@ pub fn usdc(x: f64) -> String {
     format!("{whole}.{frac:0<2}")
 }
 
+/// A sum of UNB as a concise decimal string ("0" when zero, trimmed trailing fractional zeros).
+pub fn unb_amount(x: f64) -> String {
+    if x.abs() < 5e-7 {
+        return "0".into();
+    }
+    let s = format!("{x:.4}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    trimmed.to_string()
+}
+
 /// Whether the node can take and make payments: the one answer `chain_status`, `money` and so the window give. The
 /// devnet is test mode: its money is minted on this machine. A live network pays for real once it has a Settlement to
 /// use; until then payments aren't open there.
@@ -132,6 +146,8 @@ pub async fn of(node: St<'_>) -> Result<Money, String> {
             agents,
             earnings: EarningsMoney::default(),
             first_buys: Vec::new(),
+            unb_held: "0".into(),
+            unb_usd: None,
         });
     }
     let parts = chain::money_parts(&node.chain, keys).await?;
@@ -156,7 +172,8 @@ pub async fn of(node: St<'_>) -> Result<Money, String> {
     let movable = (parts.held - parts.keep - registration).max(0.0);
     let mut agents = Vec::new();
     for a in &live_keys {
-        let spent = chain::agent_spend(&node.chain, keys, a.index, epoch).await.map(|(s, _)| s).unwrap_or(0.0);
+        let spent = chain::agent_spend(&node.chain, keys, a.index, epoch).await.map(|(s, _)| s).unwrap_or(0.0)
+            + chain::coins::feedback_spent_by_agent(a.index, epoch).unwrap_or(0.0);
         agents.push(AgentMoney {
             index: a.index,
             name: a.name.clone(),
@@ -187,6 +204,8 @@ pub async fn of(node: St<'_>) -> Result<Money, String> {
         agents,
         earnings: EarningsMoney { available: usdc(parts.owed) },
         first_buys: crate::chain::coins::first_buys(),
+        unb_held: unb_amount(parts.unb_held),
+        unb_usd: parts.unb_usd.map(usdc),
     })
 }
 
@@ -215,6 +234,15 @@ mod tests {
         assert_eq!(needed_to_start(Start { registration: 0.0, deposited: 0.5, held: 0.25, ..fresh }), 0.0, "registered, deposited, fees kept");
         assert_eq!(needed_to_start(Start { registration: 0.0, deposited: 0.2, keep: 0.0, held: 0.0, floor: 0.5 }), 0.3, "the devnet: no fees, no registration");
         assert_eq!(needed_to_start(Start { registration: 0.0, floor: 0.5, deposited: 0.0, keep: 0.0, held: 0.123 }), 0.38, "rounded up to the cent");
+    }
+
+    #[test]
+    fn unb_amounts_trim_trailing_zeros() {
+        assert_eq!(unb_amount(0.0), "0");
+        assert_eq!(unb_amount(1e-9), "0");
+        assert_eq!(unb_amount(10.0), "10");
+        assert_eq!(unb_amount(12.3400), "12.34");
+        assert_eq!(unb_amount(0.1234), "0.1234");
     }
 
     #[test]

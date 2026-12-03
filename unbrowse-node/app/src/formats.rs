@@ -83,6 +83,8 @@ fn checks() -> Vec<Check> {
         Check { format: &f::TOWER_GAS, at: "devnet/tower-gas.json", round: round::<crate::watchtower::TowerGas>, found: |v| v["epoch"] == 5 },
         Check { format: &f::ALLOWANCE_RESETS, at: "devnet/allowance-resets.json", round: round::<Vec<crate::chain::PendingReset>>, found: |v| v[0]["at"] == 1 },
         Check { format: &f::COIN_FIRST_BUYS, at: "devnet/coin-first-buys.json", round: round::<Vec<crate::chain::coins::FirstBuy>>, found: |v| v[0]["bps"] == 100 && v[0]["stake_tx"].is_null() },
+        Check { format: &f::COIN_FEEDBACK_BUYS, at: "devnet/coin-feedback-buys.json", round: round::<Vec<crate::chain::coins::FeedbackBuyRecord>>, found: |v| v[0]["bought"] == "400000000000000000000" },
+        Check { format: &f::LISTING_SHOWS, at: "devnet/listing-shows.json", round: round::<Vec<crate::chain::PendingShow>>, found: |v| v[0]["nonce"] == 4 },
         Check { format: &f::GAS_SPENT, at: "devnet/gas-spent.json", round: round::<crate::rpc::GasSpent>, found: |v| v["day"] == 20402 && v["spent"] == "0x0" },
         Check { format: &f::SENDING, at: "devnet/sending.json", round: round::<Vec<crate::inflight::Sending>>, found: |v| v[0]["key"] == "deposit" && v[0]["nonce"] == 7 && v[0]["book"].is_null() },
         Check { format: &f::BOUNTY_AUTO, at: "devnet/bounty-auto-0x00000000000000000000000000000000000000cc.json", round: round::<crate::autobounty::Memory>, found: |v| v["said"].as_object().is_some_and(|m| m.is_empty()) && v["approved"].as_array().is_some_and(|a| a.is_empty()) },

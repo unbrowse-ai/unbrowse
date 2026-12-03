@@ -14,7 +14,7 @@
 #
 # What it may not do, held by test_workflow_security.py: name a secret or an environment, hold a write permission,
 # save a cache (it restores staging's; nothing a pull request builds reaches another run), talk to GitHub, check out
-# anything but the merge commit, or run on one of Lewis's own machines (every job is on a Blacksmith machine).
+# anything but the merge commit, or run on one of Lewis's own machines (every job is on a hosted machine: Sengi for Linux, GitHub's macos-15 for macOS).
 # The Claude credential stays in pr-agent-checks.yml (a ready pull request from a branch of this repository) and in
 # qa.yml (a push, nightly, by hand); the split is written out in qa.yml's header.
 name: PR check (no credential)
@@ -34,7 +34,7 @@ permissions: {}
 jobs:
   scope:
     name: What this change reaches (PR check)
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 5
     permissions:
       contents: read
@@ -64,7 +64,7 @@ jobs:
     name: MCP check (no model)
     needs: scope
     if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true') }}
-    runs-on: blacksmith-6vcpu-macos-latest
+    runs-on: boat-large
     timeout-minutes: 45
     permissions:
       contents: read
@@ -150,7 +150,16 @@ jobs:
         continue-on-error: true
         run: |
           # The canary site is reached at a public https address (a node's browser never browses this machine).
-          command -v cloudflared > /dev/null || brew install cloudflared
+          if ! command -v cloudflared > /dev/null; then
+            if [ "$(uname -s)" = "Linux" ]; then
+              curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o "$RUNNER_TEMP/cloudflared"
+              chmod +x "$RUNNER_TEMP/cloudflared"
+              echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+              export PATH="$RUNNER_TEMP:$PATH"
+            else
+              brew install cloudflared
+            fi
+          fi
           python3 -I test-banks/attack/run_attack.py --node unbrowse-node/target/debug/unbrowse-node --unb "$UNB" \
             --browser "$UNBROWSE_BROWSER" --out "$RUNNER_TEMP/check/attack"
       - name: Skills against the node's tools
@@ -169,6 +178,21 @@ jobs:
           QA_SHOTS: ${{ runner.temp }}/window
           QA_WINDOW_WAIT: "8"
         run: |
+          if [ "$(uname -s)" = Linux ] && [ -z "${DISPLAY:-}" ]; then
+            if ! command -v Xvfb >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+              sudo -n DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+              sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xvfb >/dev/null 2>&1 || true
+            fi
+            if command -v Xvfb >/dev/null 2>&1; then
+              xvfb_fd="$RUNNER_TEMP/xvfb.display"
+              rm -f "$xvfb_fd"
+              Xvfb -displayfd 3 -screen 0 1400x900x24 -nolisten tcp 3>"$xvfb_fd" >/dev/null 2>&1 &
+              for _ in $(seq 50); do [ -s "$xvfb_fd" ] && break; sleep 0.1; done
+              if [ -s "$xvfb_fd" ]; then
+                export DISPLAY=":$(tr -d '[:space:]' < "$xvfb_fd")"
+              fi
+            fi
+          fi
           shots="$RUNNER_TEMP/check/shots"
           mkdir -p "$shots"
           drew=fail; python3 -I .github/qa/qa_tools.py --picture "$shots/window.png" > "$RUNNER_TEMP/check/window.log" 2>&1 && drew=pass
@@ -180,7 +204,12 @@ jobs:
           # Claude on the web, whose Not now ends on You're set, and Open Unbrowse opens the node. A node with an app
           # connected already skips all of it.
           clicked=fail
-          for script in "click:Next;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Vault;live:2" "click:Skip;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Vault;live:2" "click:Vault;live:2"; do
+          for script in \
+            "click:Next;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Logins & Cards;live:2" \
+            "click:Skip;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Logins & Cards;live:2" \
+            "click:Skip for now;live:2;click:Next;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Logins & Cards;live:2" \
+            "click:Skip for now;live:2;click:Skip;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Logins & Cards;live:2" \
+            "click:Logins & Cards;live:2"; do
             python3 -I .github/qa/qa_tools.py --picture "$shots/window-vault.png" "$script" >> "$RUNNER_TEMP/check/window.log" 2>&1 && { clicked=pass; break; }
           done
           size=$(wc -c < "$shots/window.png" 2>/dev/null || echo 0)
@@ -200,11 +229,13 @@ jobs:
         run: cp "$UNBROWSE_HOME/node.log" "$RUNNER_TEMP/check/node.log" 2>/dev/null || true
       - id: upload
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qa-mcp-check
           path: ${{ runner.temp }}/check/
           if-no-files-found: warn
+          retention-days: 7
       - name: Summary
         if: always()
         env:
@@ -239,7 +270,7 @@ jobs:
   # Journey coverage, as qa.yml's `coverage` job runs it: no model, no build, no secret.
   coverage:
     name: Journey coverage
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 5
     permissions:
       contents: read
@@ -261,7 +292,7 @@ jobs:
     name: PR check (no credential)
     needs: [scope, check, coverage]
     if: always()
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 5
     permissions: {}
     steps:

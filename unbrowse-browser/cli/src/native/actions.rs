@@ -3792,6 +3792,8 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             resp
         }
         (Ok(data), None) => success_response(&id, data),
+        // A structured flow stop already describes the condition and how to proceed.
+        (Err(e), None) if state.flow_stop.is_some() => error_response(&id, &e),
         (Err(e), None) => error_response(&id, &super::browser::to_ai_friendly_error(&e)),
     };
     attach_tab_gone_data(&mut resp, state);
@@ -21592,12 +21594,13 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         let dir = tempfile::tempdir().unwrap();
         let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
         guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        let name = "items-timeout";
         let port = serve_fixed(
             "HTTP/1.1 401 Unauthorized\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
         );
         let url = format!("http://127.0.0.1:{}/api/items", port);
         save_flow_json(json!({
-            "version": 1, "name": "items", "origin": "127.0.0.1",
+            "version": 1, "name": name, "origin": "127.0.0.1",
             "startUrl": format!("http://127.0.0.1:{}/", port), "allowedHosts": ["127.0.0.1"],
             "params": [], "output": "s1r1", "itemFields": [], "verifiedAt": null, "writes": [],
             "steps": [{ "seq": 1, "requests": [{
@@ -21610,7 +21613,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         let mut state = DaemonState::new();
         state.policy = None;
         state.confirm_actions = None;
-        let run = json!({ "id": "r", "action": "flow_run", "name": "items", "params": {} });
+        let run = json!({ "id": "r", "action": "flow_run", "name": name, "params": {} });
         let resp = execute_command(&run, &mut state).await;
         assert_eq!(resp["success"], false, "{resp}");
         assert_eq!(resp["code"], "credential_not_sendable", "{resp}");

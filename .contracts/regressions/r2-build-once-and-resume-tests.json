@@ -1,0 +1,24 @@
+{
+  "claim": "Build-once and historical resume tests accept R2 ci_artifact.py steps alongside GitHub Actions artifacts",
+  "test": [
+    "sh",
+    "-c",
+    "python3 .github/qa/test_build_once.py && PYTHONPATH=test-banks/gate python3 -m unittest test_run_gate.RunAgain.test_historical_resume_downloads_the_tagged_shard"
+  ],
+  "inputs": [
+    ".github/workflows/qa.yml",
+    ".github/workflows/pr-agent-checks.yml",
+    ".github/workflows/gate-bank.yml"
+  ],
+  "role": "source",
+  "against": "65e828da",
+  "verifier_inputs": [
+    ".github/qa/test_build_once.py",
+    "test-banks/gate/test_run_gate.py"
+  ],
+  "qualified": {
+    "at": "2026-12-01T09:18:04.212658+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

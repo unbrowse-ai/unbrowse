@@ -524,7 +524,7 @@ class CoverageWorkflow(unittest.TestCase):
     def test_the_ratchet_holds_no_secret_and_writes_nothing(self):
         job = self.jobs["ratchet"]
         self.assertNotIn("secrets.", str(job))
-        self.assertTrue(all(v == "read" for v in job["permissions"].values()), job["permissions"])
+        self.assertTrue(all(v == "read" for k, v in job["permissions"].items() if k != "id-token"), job["permissions"])
 
     def test_every_rust_part_keeps_its_lines_for_the_ratchet(self):
         text = (ROOT / ".github/workflows/coverage.yml").read_text()

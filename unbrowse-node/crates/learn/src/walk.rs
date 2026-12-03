@@ -128,6 +128,26 @@ pub fn addresses_in(text: &str) -> Option<Vec<String>> {
     for l in text.lines().filter(|l| !l.trim().is_empty()) {
         lines.push(serde_json::from_str(l).ok()?);
     }
+    fn kind(v: &serde_json::Value) -> &str {
+        v.get("type").and_then(|t| t.as_str()).unwrap_or_default()
+    }
+    let mints: Vec<usize> = lines.iter().enumerate().filter(|(_, v)| kind(v) == "mint").map(|(i, _)| i).collect();
+    if mints.is_empty() {
+        return addresses_in_segment(&lines);
+    }
+    if lines[..mints[0]].iter().any(|v| matches!(kind(v), "request" | "address" | "target" | "addresses" | "addresses_end" | "address_off" | "exchange")) {
+        return None;
+    }
+    let mut urls = Vec::new();
+    for (idx, &start) in mints.iter().enumerate() {
+        let end = mints.get(idx + 1).copied().unwrap_or(lines.len());
+        urls.extend(addresses_in_segment(&lines[start..end])?);
+    }
+    Some(urls)
+}
+
+/// Wholeness check over one `mint` segment (or a whole capture log without `mint` markers).
+fn addresses_in_segment(lines: &[serde_json::Value]) -> Option<Vec<String>> {
     let kind = |v: &serde_json::Value| v.get("type").and_then(|t| t.as_str()).unwrap_or_default().to_string();
     let t = |v: &serde_json::Value| v.get("t").and_then(|t| t.as_f64());
     let text_of = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).map(String::from);
@@ -249,6 +269,41 @@ mod addresses_tests {
         let elsewhere = line(serde_json::json!({ "type": "request", "t": 5.0, "requestId": "1.4", "resourceType": "Script", "frameId": "F7" }));
         assert_eq!(walk(&[&marker, &doc, &nav, &elsewhere, &end(1, false)]), None, "a frame with no address recorded");
         assert_eq!(walk(&[&doc, &nav, &call, &end(1, false)]), None, "a capture that doesn't say it records addresses");
+    }
+
+    /// A walk retried in another browser or after a door/session retry appends a second `mint` segment to the same
+    /// capture log. When every `mint` segment is individually whole, the combined address record is whole and keeps
+    /// every segment's addresses; if any segment is incomplete or uncovered, the whole record is rejected.
+    #[test]
+    fn a_retried_walk_with_whole_mint_segments_keeps_its_address_record() {
+        let line = |v: serde_json::Value| v.to_string();
+        let mint1 = line(serde_json::json!({ "type": "mint", "url": "https://app.example/", "t": 0.0 }));
+        let m1 = line(serde_json::json!({ "type": "addresses", "recorded": true, "t": 0.1 }));
+        let d1 = line(serde_json::json!({ "type": "request", "t": 1.0, "requestId": "1.1", "resourceType": "Document", "frameId": "F1" }));
+        let n1 = line(serde_json::json!({ "type": "address", "t": 1.5, "url": "https://app.example/login", "session": null, "frame": "F1" }));
+        let e1 = line(serde_json::json!({ "type": "addresses_end", "t": 2.0, "written": 1, "failed": false, "missed": 0, "cut_off": false }));
+        let mint2 = line(serde_json::json!({ "type": "mint", "url": "https://app.example/", "t": 3.0 }));
+        let m2 = line(serde_json::json!({ "type": "addresses", "recorded": true, "t": 3.1 }));
+        let d2 = line(serde_json::json!({ "type": "request", "t": 4.0, "requestId": "2.1", "resourceType": "Document", "frameId": "F2" }));
+        let n2 = line(serde_json::json!({ "type": "address", "t": 4.5, "url": "https://app.example/sign-in", "session": null, "frame": "F2" }));
+        let e2 = line(serde_json::json!({ "type": "addresses_end", "t": 5.0, "written": 1, "failed": false, "missed": 0, "cut_off": false }));
+        let walk = |l: &[&String]| super::addresses_in(&l.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n"));
+
+        assert_eq!(
+            walk(&[&mint1, &m1, &d1, &n1, &e1, &mint2, &m2, &d2, &n2, &e2]),
+            Some(vec!["https://app.example/login".to_string(), "https://app.example/sign-in".to_string()]),
+            "two whole mint segments must yield a whole address record"
+        );
+        assert_eq!(
+            walk(&[&mint1, &m1, &d1, &n1, &e1, &mint2, &m2, &d2, &n2]),
+            None,
+            "an unclosed second mint segment must still invalidate the record"
+        );
+        assert_eq!(
+            walk(&[&mint1, &m1, &d1, &n1, &mint2, &m2, &d2, &n2, &e2]),
+            None,
+            "an unclosed first mint segment must still invalidate the record"
+        );
     }
 
     /// A message from the browser the walk can't read is an event it lost, counted with the relay's drops: one that isn't

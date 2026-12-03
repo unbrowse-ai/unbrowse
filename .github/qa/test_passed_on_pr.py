@@ -127,7 +127,11 @@ class WhatItReads(unittest.TestCase):
         workflow = (Path(__file__).resolve().parents[1] / "workflows/pr-agent-checks.yml").read_text()
         slice_job = workflow.split("\n  slice:\n", 1)[1].split("\n  report:\n", 1)[0]
         self.assertIn("tree=$(git rev-parse 'HEAD^{tree}')\n          echo \"tree=$tree\" >> \"$GITHUB_OUTPUT\"", slice_job)
-        self.assertIn("name: gate-bank-slice-${{ steps.verdict.outputs.tree || github.sha }}", slice_job)
+        self.assertTrue(
+            "name: gate-bank-slice-${{ steps.verdict.outputs.tree || github.sha }}" in slice_job
+            or 'ci_artifact.py put --name "gate-bank-slice-${{ steps.verdict.outputs.tree || github.sha }}"' in slice_job,
+            "slice job must persist gate-bank-slice-<tree>",
+        )
         self.assertEqual(pp.WORKFLOW, ".github/workflows/pr-agent-checks.yml")
         # Its last job is green only when every agent check passed (or was explicitly scoped out with scope+security
         # passing, in which case slice never runs and no gate-bank-slice-<tree> artifact exists to match).

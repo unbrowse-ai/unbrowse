@@ -180,7 +180,7 @@ exactly the amount it is about to take.
 
 | Action | Call | Gas | Token | When |
 |---|---|---:|---|---|
-| Launch a listing's coin with its first buy | `RouteCoins.launch(entry, unb, …)` | about 309,000 (forge) | the buy, UNB | The node, when its listing is credited, with 1% of the wallet's UNB by default (`coin_dev_buy`; 0 turns it off); or the owner (`coin_launch`), on their yes in the node's window. Only the entry's credited contributor launches a coin; a bounty never does |
+| Launch a listing's coin with its first buy | `RouteCoins.launch(entry, unb, …)` | about 309,000 (forge) | the buy, UNB | The node, when its listing is credited, with 1% of the wallet's UNB by default (`coin_dev_buy`; 0 turns it off); the owner (`coin_launch`), on their yes in the node's window; or `CoinBounties` when confirming or releasing by use on an uncoined live entry (`decide.bounty-launches-coin`) |
 | Buy a coin | `RouteCoins.buy` | about 103,000 median (forge) | UNB; 1% fee, and a snipe tax in a coin's first 5 minutes | Owner only (`coin_buy`), on their yes in the node's window each time. A fetch's own buy needs nothing from the owner |
 | Sell a coin | `RouteCoins.sell` | | UNB back, less 1% | Owner only (`coin_sell`), on their yes in the node's window each time; staked coins are asked back first |
 | Stake coins | `CoinStakes.stake(coin, amount, delay)` | | | Owner (`coin_stake`); a lot per exit delay, 24 hours unless named. They earn from the next epoch close, once the wallet has checked the entry |
@@ -206,14 +206,14 @@ turns that on (`bounty_auto`; off by default).
 | Action | Call | Token | Who |
 |---|---|---|---|
 | Post a bounty | `UNB.approve`, then `CoinBounties.post(site, amount, limit, deadline)` | the amount, UNB, held by the contract | Any UNB holder (`bounty_post`): `limit` is the most it pays a coin, fees and tax included; open 30 days unless named |
-| Confirm an entry | `CoinBounties.confirm(id, entry, deadline, maxCost)` | buys the entry's coin within the limit and at most `maxCost` a coin, which the node sets to the curve's quote with 1% slippage, read when the owner allowed the confirmation and never raised for a retry, so a price pushed ahead of it, in its block or before the node's pass, makes it revert (`CostAboveMax`) and spend nothing, and the owner is told "price moved: wait, or post the bounty again with a limit". The node confirms on its own only with a cap kept from that yes: one allowed before the entry's coin traded needs a hand confirm (`bounty confirm`), or posting the bounty again with a limit; an entry with no coin is refused (`NoCoin`), since a bounty never launches one, and so is a coin still in its snipe window (`Unsteady`); the coins are split between the lister and the poster and staked for each in its own lot | The poster only, after its own paid call on that entry passed and was claimed since posting (`bounty_confirm`). A buy above the limit doesn't fill |
+| Confirm an entry | `CoinBounties.confirm(id, entry, deadline, maxCost)` | buys the entry's coin within the limit and at most `maxCost` a coin, launching it atomically at opening reserves (untaxed) if the live entry has no coin yet (`decide.bounty-launches-coin`), or buying on its curve once past its snipe window if it already trades (`Unsteady` inside the window). The node sets `maxCost` to the curve's quote (or opening-curve quote when uncoined) with 1% slippage, read when the owner allowed the confirmation and never raised for a retry, so a price pushed ahead of it makes it revert (`CostAboveMax`) and spend nothing, and the owner is told "price moved: wait, or post the bounty again with a limit". The coins are split between the lister and the poster and staked for each in its own lot | The poster only, after its own paid call on that entry passed and was claimed since posting (`bounty_confirm`). A buy above the limit doesn't fill |
 | Settle after the deadline | `CoinBounties.settle(id)` | fixes what use by others released: at most 5% of the USDC their counting lines paid while it was open, never more than the bounty | Anyone (`bounty_settle`) |
-| Release an entry's share by use | `CoinBounties.releaseByUse(id, entry)` | buys that entry's coin within the limit, in proportion to the USDC its lines paid, and only while the coin's price is steady (within 1% of its 15-minute mean and of its settled price); refused otherwise, to be sent again later. What the limit doesn't fill stays the entry's for a later release. The share of an entry that had no coin when the bounty was settled goes to the poster, to take back, even if its coin launched since. A lister has to launch by the bounty's deadline to get the share. | Anyone (`bounty_release`) |
+| Release an entry's share by use | `CoinBounties.releaseByUse(id, entry)` | releases that entry's share within the limit, in proportion to the USDC its lines paid: launching an uncoined live entry at opening reserves (untaxed, `decide.bounty-launches-coin`), or buying an already-trading coin only while its price is steady (within 1% of its 15-minute mean and of its settled price); refused otherwise, to be sent again later. What the limit doesn't fill stays the entry's for a later release. Only the share of an entry that left the site, lost its contributor, or was delisted while uncoined goes to the poster to take back | Anyone (`bounty_release`) |
 | Take back what is the poster's | `CoinBounties.refund(id)` | what a confirmation didn't fill, and after settling what nobody's use reserved | The poster (`bounty_refund`) |
 
 Nothing burns a bounty for silence, nobody but the poster confirms, and a share that use earned waits for whoever
-releases it: the poster's refund can't take it, even when its limit fills none of it. Only the share of an entry that had
-no coin when the bounty was settled, left the site or lost its contributor is the poster's, once released.
+releases it: the poster's refund can't take it, even when its limit fills none of it. Only the share of an entry that
+left the site, lost its contributor, or was delisted while uncoined is the poster's, once released.
 
 A poster's node that already keeps an entry's route would run it free and never make that paid call. So while the
 owner has an open bounty for the entry's site and no counting line of its own on the entry since posting, the node
@@ -313,8 +313,9 @@ the sender. Each fee splits three ways, and nobody else is paid: there is no ser
 **A route's coin** (`RouteCoins.sol`). Each credited entry can have one coin: a fixed supply, sold on a
 constant-product curve against UNB that never runs out and never moves anywhere else, so the curve is the coin's
 market for good. Every trade pays a 1% fee, and a buy in a coin's first 5 minutes pays a snipe tax that falls from 50%
-to nothing and is burned. Only the entry's credited contributor launches its coin (the node does it with the listing's
-first buy, 1% of the wallet's UNB unless the owner changes it); a bounty never does.
+to nothing and is burned. Either the entry's credited contributor (the node does it with the listing's first buy, 1% of
+the wallet's UNB unless the owner changes it) or `CoinBounties` (when confirming or releasing by use on an uncoined live
+entry, `decide.bounty-launches-coin`) may launch its coin.
 
 **Staking** (`CoinStakes.sol`). Coins are staked in lots, one per coin, wallet and exit delay. A lot earns from the
 next epoch close, and only while its wallet has checked the entry; it counts in the entry's rank by its delay, while
