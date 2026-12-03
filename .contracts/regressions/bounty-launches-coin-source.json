@@ -1,0 +1,29 @@
+{
+  "claim": "Bounty launch contract artifacts, runtime.json hashes, node quote/unreleasable helpers, and SDK codegen agree on decide.bounty-launches-coin",
+  "test": [
+    "python3",
+    "-I",
+    ".contracts/regressions/bounty_launches_coin_source.py"
+  ],
+  "inputs": [
+    "unbrowse-node/app/contracts/CoinBounties.json",
+    "unbrowse-node/app/contracts/RouteCoins.json",
+    "unbrowse-node/app/contracts/runtime.json",
+    "unbrowse-node/app/src/chain/bounty.rs",
+    "unbrowse-node/app/src/autobounty.rs",
+    "unbrowse-node/agent-api.json",
+    "unbrowse-sdk/typescript/src/generated.ts",
+    "unbrowse-sdk/python/src/unbrowse/_generated.py"
+  ],
+  "role": "source",
+  "against": "83094e5e",
+  "verifier_inputs": [
+    ".contracts/regressions/bounty_launches_coin_source.py"
+  ],
+  "qualified": {
+    "at": "2026-12-03T06:11:22.668622+00:00",
+    "by": "control",
+    "control": "python3 -c \"p='unbrowse-node/app/src/chain/bounty.rs'; s=open(p).read().replace('pub fn quote_opening_buy(', 'pub fn broken_quote(', 1); open(p,'w').write(s)\"",
+    "exit": 1
+  }
+}

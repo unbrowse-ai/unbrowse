@@ -1,11 +1,13 @@
 // The RPC gateway on staging: its own Worker and its own member list, at rpc-staging.unbrowse.ai. Same code as wrangler.jsonc; the
-// name, the routes and the origins differ. Secrets: ALCHEMY_KEY (the same Alchemy app).
+// name, the routes and the origins differ. Secrets: ALCHEMY_KEY (the same Alchemy app), GAS_KEY,
+// SOLVER_KEY (the same solver account).
 {
   "$schema": "https://unpkg.com/wrangler/config-schema.json",
   "name": "unbrowse-rpc-staging",
   "main": "src/worker.js",
   "compatibility_date": "2026-10-12",
   "workers_dev": false,
+  "ai": { "binding": "AI" },
   // The custom domain makes the DNS record and certificate; the zone route is what answers. The zone's catch-all
   // `*.unbrowse.ai/*` route (another Worker) wins over a custom domain, and only a more specific route wins over it.
   "routes": [{ "pattern": "rpc-staging.unbrowse.ai", "custom_domain": true }, { "pattern": "rpc-staging.unbrowse.ai/*", "zone_name": "unbrowse.ai" }],

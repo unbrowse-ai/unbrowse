@@ -96,10 +96,38 @@ fn a_record_the_npm_install_wrote_reads_as_ours() {
     assert!(!placed.changed, "the copy is the one this build carries already");
 }
 
+static SHELL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct ShellGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prev: Option<std::ffi::OsString>,
+}
+
+impl ShellGuard {
+    fn lock(value: Option<&str>) -> Self {
+        let lock = SHELL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("SHELL");
+        if let Some(v) = value {
+            std::env::set_var("SHELL", v);
+        }
+        Self { _lock: lock, prev }
+    }
+}
+
+impl Drop for ShellGuard {
+    fn drop(&mut self) {
+        match &self.prev {
+            Some(v) => std::env::set_var("SHELL", v),
+            None => std::env::remove_var("SHELL"),
+        }
+    }
+}
+
 /// Run again, nothing is written: a skill already as this build carries it, and a link already pointing at these
 /// programs, are left alone and said to be unchanged, so a start may check every time.
 #[test]
 fn a_second_run_finds_the_skill_and_the_links_already_right() {
+    let _shell = ShellGuard::lock(None);
     let (_s, m) = machine("again", &["claude"]);
     run(&m, &m.programs[0], Parts::ALL, false);
     let again = run(&m, &m.programs[0], Parts::ALL, false);
@@ -126,8 +154,8 @@ fn the_commands_are_links_to_the_programs_of_the_install_that_made_them() {
 /// exactly as it was, whatever put the line there.
 #[test]
 fn a_path_line_goes_in_once_and_a_shell_that_has_it_is_left_alone() {
+    let _shell = ShellGuard::lock(Some("/bin/zsh"));
     let (_s, m) = machine("path", &["claude"]);
-    std::env::set_var("SHELL", "/bin/zsh");
     let first = run(&m, &m.programs[0], Parts::ALL, false);
     let rc = m.home.join(".zprofile");
     assert!(first.path_file.as_ref().is_some_and(|p| p.changed));
@@ -140,7 +168,6 @@ fn a_path_line_goes_in_once_and_a_shell_that_has_it_is_left_alone() {
     let third = run(&m, &m.programs[0], Parts::ALL, false);
     assert!(!third.path_file.as_ref().unwrap().changed);
     assert_eq!(read_at(&rc), "export PATH=\"$HOME/.local/bin:$PATH\"\n");
-    std::env::remove_var("SHELL");
 }
 
 /// A program running from a disk image or a translocated copy puts no commands on the PATH: the link would break the
@@ -159,15 +186,14 @@ fn the_commands_wait_for_an_app_in_applications() {
 /// A dry run says what it would do and writes nothing at all: no skill, no link, no line in any file.
 #[test]
 fn a_dry_run_writes_nothing_and_says_what_it_would_do() {
+    let _shell = ShellGuard::lock(Some("/bin/zsh"));
     let (_s, m) = machine("dry", &["claude"]);
-    std::env::set_var("SHELL", "/bin/zsh");
     let done = run(&m, &m.programs[0], Parts::ALL, true);
     assert!(!m.home.join(".claude/skills/unbrowse").exists());
     assert!(!m.home.join(".local/bin").exists());
     assert!(!m.home.join(".zprofile").exists());
     assert!(done.skill.iter().all(|p| p.changed), "it says what it would put there: {done:?}");
     assert!(done.said().contains("dry run"), "{}", done.said());
-    std::env::remove_var("SHELL");
 }
 
 /// What the setup list says is read from the folders, not from a record of what a run thought it did: the agents whose

@@ -61,7 +61,7 @@ everything the node does on the network and pays the network fees, and it holds 
 its earnings. The node joins the network with it; there is no sign-in. `unbrowse-node wallet export` writes the key
 out for another wallet app.
 
-A release runs on Arc testnet unless the repository's variable names another (`UNBROWSE_DEFAULT_CHAIN`,
+A release runs on Arc mainnet unless the repository's variable names another (`UNBROWSE_DEFAULT_CHAIN`,
 `build_config.rs`, `.github/workflows/release.yml`). A plain build from source runs in **test mode**, on its own
 local devnet, which pays its own fees and needs none of this page's money steps. A node that has run before stays on
 its network; `unbrowse-node chain <name>` moves it.

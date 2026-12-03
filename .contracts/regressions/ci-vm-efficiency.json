@@ -1,0 +1,19 @@
+{
+  "claim": "GitHub Actions workflows optimize VM count, cost, and speed without loosening gates",
+  "test": [
+    "python3",
+    ".github/scripts/test/test_ci_vm_efficiency.py"
+  ],
+  "inputs": [
+    ".github/workflows/*.yml"
+  ],
+  "role": "source",
+  "verifier_inputs": [
+    ".github/scripts/test/test_ci_vm_efficiency.py"
+  ],
+  "qualified": {
+    "at": "2026-12-01T01:20:57.491371+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

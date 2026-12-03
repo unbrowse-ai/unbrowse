@@ -1,0 +1,18 @@
+{
+  "claim": "The Workers AI decision RPC refuses a bad pass, requires Privy membership, and dispatches only bounded Clef Flash requests.",
+  "test": [
+    "node",
+    "--test",
+    "unbrowse-rpc/test/clef.test.mjs"
+  ],
+  "inputs": [
+    "unbrowse-rpc/src/*.js",
+    "unbrowse-rpc/test/clef.test.mjs",
+    "unbrowse-rpc/wrangler*.jsonc"
+  ],
+  "qualified": {
+    "at": "2026-11-29T16:00:28.064629+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

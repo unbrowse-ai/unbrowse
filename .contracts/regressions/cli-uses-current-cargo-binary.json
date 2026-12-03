@@ -1,0 +1,18 @@
+{
+  "claim": "Node integration tests use the executable Cargo built for the current run when the CI runner shares compiled artifacts between different checkouts",
+  "test": [
+    "sh",
+    ".contracts/regressions/cli_uses_current_cargo_binary.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/**/*.rs"
+  ],
+  "verifier_inputs": [
+    ".contracts/regressions/cli_uses_current_cargo_binary.sh"
+  ],
+  "qualified": {
+    "at": "2026-11-30T12:28:57.940714+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

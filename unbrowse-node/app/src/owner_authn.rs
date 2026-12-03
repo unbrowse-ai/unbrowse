@@ -97,6 +97,7 @@ pub struct Ask {
     pub host: String,
     pub get: Option<PublicKeyCredentialRequestOptions>,
     pub create: Option<PublicKeyCredentialCreationOptions>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub wait: Duration,
 }
 
@@ -266,6 +267,7 @@ impl Ask {
 }
 
 /// What the owner's authenticator signed.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub enum Signed {
     Get(PublicKeyCredential),
     Create(RegisterPublicKeyCredential),
@@ -457,6 +459,7 @@ pub trait Device: Send + Sync {
     fn sign(&self, ask: &Ask, client_data_hash: Vec<u8>, ui: &Ui, cancel: &AtomicBool) -> Result<Signed, Refusal>;
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn sign_with(a: &mut impl webauthn_authenticator_rs::AuthenticatorBackendHashedClientData, ask: &Ask, hash: Vec<u8>) -> Result<Signed, Refusal> {
     let ms = ask.wait.as_millis() as u32;
     let refused = |e: webauthn_authenticator_rs::prelude::WebauthnCError| Refusal::not_allowed(format!("the authenticator refused: {e:?}"));
@@ -663,3 +666,7 @@ pub(crate) mod tests {
         assert!(rp_fits("app.localhost", "localhost"));
     }
 }
+
+#[cfg(test)]
+#[path = "owner_authn_cov_tests.rs"]
+mod owner_authn_cov_tests;

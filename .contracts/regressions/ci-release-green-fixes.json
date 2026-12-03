@@ -1,0 +1,25 @@
+{
+  "claim": "Window QA clicks Logins & Cards, install-e2e handles system-installed hermes, and coverage rust-browser runs headed walks under Xvfb",
+  "test": [
+    "python3",
+    "-I",
+    ".contracts/regressions/ci_release_green_fixes.py"
+  ],
+  "inputs": [
+    ".github/workflows/pr-check.yml",
+    ".github/workflows/qa.yml",
+    ".github/qa/qa_tools.py",
+    ".github/qa/checklist.md",
+    "unbrowse-node/scripts/install-e2e.sh",
+    ".github/workflows/coverage.yml"
+  ],
+  "against": "65e828da",
+  "verifier_inputs": [
+    ".contracts/regressions/ci_release_green_fixes.py"
+  ],
+  "qualified": {
+    "at": "2026-12-01T17:10:39.647505+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "claim": "release.yml publishes RC GitHub prereleases and promote-rc.yml promotes release/* to main with all workflow tests green",
+  "test": [
+    "python3",
+    ".contracts/regressions/rc-github-prerelease-and-promote.py"
+  ],
+  "inputs": [
+    ".github/workflows/release.yml",
+    ".github/workflows/promote-rc.yml"
+  ],
+  "role": "source",
+  "against": "90f93b49",
+  "verifier_inputs": [
+    ".contracts/regressions/rc-github-prerelease-and-promote.py"
+  ],
+  "qualified": {
+    "at": "2026-11-30T15:20:50.301616+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

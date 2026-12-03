@@ -1,0 +1,21 @@
+{
+  "claim": "The CI dispatch scope step reports exactly the long jobs wired into ci.yml in both its outputs and its runner summary",
+  "test": [
+    "python3",
+    ".github/scripts/test/test_ci_scope.py",
+    "ScopeTest.test_ci_dispatch_reports_only_its_own_scope_outputs"
+  ],
+  "inputs": [
+    ".github/workflows/ci.yml",
+    ".github/scripts/ci-scope.py",
+    ".github/scripts/test/test_ci_scope.py"
+  ],
+  "verifier_inputs": [
+    ".github/scripts/test/test_ci_scope.py"
+  ],
+  "qualified": {
+    "at": "2026-11-30T10:53:32.820737+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

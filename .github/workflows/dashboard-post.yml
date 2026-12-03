@@ -24,12 +24,16 @@ on:
       DASHBOARD_INGEST_KEY:
         required: false
 
+concurrency:
+  group: dashboard-post-${{ inputs.run_id || github.run_id }}
+  cancel-in-progress: true
+
 permissions: {}
 
 jobs:
   post:
     name: Dashboard
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 10
     permissions:
       actions: read

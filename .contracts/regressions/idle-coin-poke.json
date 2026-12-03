@@ -1,0 +1,21 @@
+{
+  "claim": "An idle node holding route coins never sends CoinFetch.poke; a coin is sampled at most once per window and only after completeBuy is refused while !steadyPrice and lastTradeAt is within the fetch window.",
+  "test": [
+    "python3",
+    "-I",
+    ".contracts/regressions/idle_coin_poke.py"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/main.rs",
+    "unbrowse-node/app/src/chain/coins.rs"
+  ],
+  "role": "source",
+  "verifier_inputs": [
+    ".contracts/regressions/idle_coin_poke.py"
+  ],
+  "qualified": {
+    "at": "2026-12-02T08:17:51.405349+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

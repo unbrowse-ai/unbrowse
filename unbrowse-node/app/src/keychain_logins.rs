@@ -63,6 +63,7 @@ pub fn password(saved: &Saved) -> Result<Option<Zeroizing<String>>, String> {
 }
 
 /// What reading one password came to.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 enum Read {
     Found(Zeroizing<String>),
     Gone,

@@ -1,0 +1,28 @@
+{
+  "claim": "A benchmark item can select an observed anchor by label and ID. Its exact site URL reaches the judge and an ambiguous or mismatched reference cannot pass.",
+  "test": [
+    "python3",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    "test-banks/gate",
+    "-p",
+    "test_run_gate.py",
+    "-k",
+    "ObservedLinks"
+  ],
+  "inputs": [
+    "test-banks/gate/run_gate.py",
+    "test-banks/gate/prompt.md",
+    "test-banks/gate/test_run_gate.py"
+  ],
+  "verifier_inputs": [
+    "test-banks/gate/test_run_gate.py"
+  ],
+  "qualified": {
+    "at": "2026-11-29T23:16:50.507708+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

@@ -477,7 +477,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         if crate::solver::configured().is_some() {
             notes.push(SOLVER_CONFIGURED);
         }
-        notes.push("Before ask_owner, try unbrowse_challenge: it shows you the page's check as a picture and takes your clicks one step at a time (look, click, drag, hold, type, press, done). What the picture can't settle (a sign-in, a code only a person has) is the owner's.");
+        notes.push("Before ask_owner, try unbrowse_challenge: it shows you the page's check as a picture and takes your clicks one step at a time (look, click, drag, hold, type, press, solve, done). What the picture can't settle (a sign-in, a code only a person has) is the owner's.");
     }
     if !notes.is_empty() {
         reply["note"] = json!(notes.join(" "));
@@ -492,9 +492,9 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
 /// is met when it stands in the way, with unbrowse_challenge.
 /// Said when a clearable check needs clearing and the owner configured a captcha solver: the node has a last
 /// source for the wall beyond a person. The owner is still never asked to solve it.
-pub(super) const SOLVER_CONFIGURED: &str = "A captcha solver is configured: the node can meet this check with it, no person needed.";
+pub(super) const SOLVER_CONFIGURED: &str = "A captcha solver is configured: unbrowse_challenge solve meets a checkbox, invisible or Turnstile check with it, no person needed.";
 
-pub(super) const CARRIES_A_CHECK: &str = "This page carries a check for a person (a widget among its own fields): it is the page asked for. Fill and click as usual; when the check stands in the way (a submit stays disabled, or the check opens), meet it with unbrowse_challenge (look, click, done) before ask_owner.";
+pub(super) const CARRIES_A_CHECK: &str = "This page carries a check for a person (a widget among its own fields): it is the page asked for. Fill and click as usual; when the check stands in the way (a submit stays disabled, or the check opens), meet it with unbrowse_challenge (solve first, else look, click, done) before ask_owner.";
 
 /// The sessions with a learn waiting to start, by site: `learn_after` adds one, `learn_starts` takes it out as the
 /// learn begins reading, so a step that comes while a learn runs queues the next and one that comes before it starts
@@ -1004,15 +1004,18 @@ pub(super) async fn do_challenge(
         batch_acts.push(act);
     }
     // What the agent asked for, read before the browser: a step that names no point reaches no one.
-    let act = if action == "look" || !batch_acts.is_empty() {
+    let act = if action == "look" || action == "solve" || !batch_acts.is_empty() {
         None
     } else {
         Some(unbrowse_learn::challenge::Act::of(&action, x, y, to_x, to_y, text.as_deref(), key.as_deref(), ms).map_err(|e| (StatusCode::BAD_REQUEST, e))?)
     };
-    let (sess, what) = (session.clone(), action.clone());
+    let (sess, what, doing) = (session.clone(), action.clone(), action.clone());
     let out = tokio::task::spawn_blocking(move || {
         if !batch_acts.is_empty() {
             return crate::challenge::batch(&who, &site, &sess, batch_acts);
+        }
+        if doing == "solve" {
+            return crate::challenge::solve(&who, &site, &sess, &url);
         }
         match act {
             None => crate::challenge::look(&who, &site, &sess, &url),
@@ -1035,7 +1038,11 @@ pub(super) async fn do_challenge(
         at: store::now(),
         who: a.name.clone(),
         site: said_site,
-        what: if action == "look" { "Showed a page that asks for a person".to_string() } else { format!("Took a step on a page that asks for a person: {what}") },
+        what: match action.as_str() {
+            "look" => "Showed a page that asks for a person".to_string(),
+            "solve" => "Met a page that asks for a person, with its own box and then the solver".to_string(),
+            _ => format!("Took a step on a page that asks for a person: {what}"),
+        },
         kind: "challenge".into(),
         result: if asks { "waiting" } else { "done" }.into(),
         ms: None,

@@ -1,0 +1,18 @@
+{
+  "claim": "No regular CI, PR, QA, bank, gate, or ubuntu-24.04 workflow job or place_jobs fallback uses raw GitHub-hosted runners; all use Boat VMs",
+  "test": [
+    "python3",
+    ".github/scripts/test/test_workflow_security.py",
+    "-k",
+    "test_no_regular_ci_or_gate_uses_raw_github_runners"
+  ],
+  "inputs": [
+    ".github/workflows/*.yml",
+    ".github/scripts/place_jobs.py"
+  ],
+  "qualified": {
+    "at": "2026-11-30T15:26:59.727977+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

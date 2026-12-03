@@ -1,0 +1,26 @@
+{
+  "claim": "confirm::by_its_call confirms a fulfilled query_records cache entry when first sighting lacks query_records",
+  "test": [
+    "cargo",
+    "test",
+    "--release",
+    "--manifest-path",
+    "unbrowse-node/Cargo.toml",
+    "-p",
+    "unbrowse-node-app",
+    "--bin",
+    "unbrowse-node",
+    "confirms_fulfilled_query_records_when_first_sighting_lacks_query_records"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/learn/confirm.rs",
+    "unbrowse-node/app/src/learn/sighted.rs"
+  ],
+  "role": "source",
+  "against": "db3c44aa",
+  "qualified": {
+    "at": "2026-11-30T17:48:08.753825+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}

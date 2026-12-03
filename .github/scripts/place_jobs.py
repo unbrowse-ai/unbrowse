@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Where each agent job of this run goes: one of Lewis's own runners when one is free, else Blacksmith (UNB-166).
+"""Where each agent job of this run goes: one of Lewis's own runners when one is free, else a hosted machine (UNB-166):
+Boat for Linux, GitHub's macos-15 for macOS.
 
     place_jobs.py qa=mac check=mac slice=mac skills=linux
 
@@ -8,7 +9,7 @@ Each argument is `<job>=<pool>`, in the order the free slots are handed out. For
 
 A pool is a label set of self-hosted runners: `mac` is the repository variable MAC_RUNNER (unset: no Mac pool),
 `linux` is LINUX_POOL (default `["self-hosted", "linux", "x64"]`). A job goes to its pool only while the pool has a
-free runner nobody is waiting for; otherwise it goes to the pool's fallback, a Blacksmith machine that starts at once.
+free runner nobody is waiting for; otherwise it goes to the pool's fallback, a hosted machine that starts at once.
 One Mac runs one job at a time, so a run never queues three agent jobs behind each other on it, and a Mac that is
 asleep or busy never holds a pull request up.
 
@@ -22,19 +23,51 @@ What "free" is read from:
     is asleep or offline, and one waiting STALE_MINUTES (10) says it is not keeping up: nothing new goes there until
     that job starts. The one job sent to a pool that has just gone to sleep waits for it; the runs after it do not.
 
-A fork's pull request is never placed on a pool (FORK=true). Anything this cannot read sends the job to Blacksmith:
+A fork's pull request is never placed on a pool (FORK=true). Anything this cannot read sends the job to its hosted fallback:
 a wrong guess here costs money, never a hung check.
+
+One exception, `mac-only`: the gate bank's slice (Lewis, 28 Nov 2026: "run slices only on my Mac"). It goes to
+OWN_MAC (the workflows pass vars.MAC_RUNNER, `["self-hosted", "macOS", "ARM64", "lewis-mbp"]`) every time, free or
+not, and waits for it: GitHub queues a job for a self-hosted runner until one takes it. From a hosted Mac (a data
+centre's address) Ticketmaster and Carousell refuse the slice's tasks and its gate says PROMOTION_REFUSED (PR #945, run
+46116646462); on lewis-mbp it passes (run 46117099629). It takes the Mac's free slot first, so no other agent job of
+the run queues beside it there. With no OWN_MAC, one that is not self-hosted, or a fork's pull request, it is refused
+(the place step fails, saying why): it never goes to a hosted machine. Outside GATED_IN (the public mirror, which syncs
+a tree core already gated and cannot reach lewis-mbp) a missing own Mac skips the job instead: its output is empty,
+which the job's `if` reads as skipped, and the step says so in a notice. In GATED_IN, or with no repository named, it
+still fails, so the gate can never drop silently.
 """
 
+import concurrent.futures
 import json
 import os
 import sys
 import urllib.request
 from datetime import datetime, timezone
 
-FALLBACK = {"mac": "blacksmith-6vcpu-macos-latest", "linux": "blacksmith-2vcpu-ubuntu-2404"}
+FALLBACK = {"mac": "boat", "linux": "boat"}
+# A job that runs on Lewis's Mac and nowhere else, never a hosted fallback: the gate bank's slice (Lewis, 28 Nov 2026).
+MAC_ONLY = "mac-only"
+# The repository whose gate the slice is. Anywhere else (the public mirror) a mac-only job with no own Mac is skipped.
+GATED_IN = "unbrowse-ai/unbrowse-core"
+SKIPPED = f"gate slice skipped: this repo has no own Mac; the same tree was gated in {GATED_IN}"
 DEFAULT_SLOTS = {"mac": 1, "linux": 4}
 MAX_RUNS_READ = 40
+# Workflows that only ever run on hosted runners: skipping their `/jobs` queries cuts API calls per placement.
+HOSTED_ONLY_WORKFLOWS = frozenset({
+    ".github/workflows/pr-report.yml",
+    ".github/workflows/ci.yml",
+    ".github/workflows/coverage.yml",
+    ".github/workflows/pr-check.yml",
+    ".github/workflows/promotion-gate.yml",
+    ".github/workflows/opencode-approvals.yml",
+    ".github/workflows/pr-signal.yml",
+    ".github/workflows/pr-closed.yml",
+    ".github/workflows/dashboard.yml",
+    ".github/workflows/dashboard-post.yml",
+    ".github/workflows/fresh-seeds.yml",
+    ".github/workflows/main-source-guard.yml",
+})
 
 
 def _labels(spec):
@@ -66,26 +99,55 @@ def _age_minutes(stamp, now):
     return (now - then).total_seconds() / 60
 
 
-def pool_state(pool, get, repo, this_run, now, runner_token_get=None, slots=None, stale_minutes=10, idle_minutes=2):
+def _collect_active_jobs(get, repo, this_run):
+    """Fetch jobs across queued and in-progress runs once, skipping hosted-only workflows, in parallel."""
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        pages = list(pool.map(
+            lambda s: get(f"/repos/{repo}/actions/runs?status={s}&per_page=100").get("workflow_runs", []),
+            ("queued", "in_progress"),
+        ))
+    run_ids, seen = [], set()
+    for runs in pages:
+        for run in runs:
+            rid = run.get("id")
+            if rid == this_run or rid in seen:
+                continue
+            if run.get("path") in HOSTED_ONLY_WORKFLOWS:
+                continue
+            seen.add(rid)
+            run_ids.append(rid)
+            if len(run_ids) >= MAX_RUNS_READ:
+                break
+        if len(run_ids) >= MAX_RUNS_READ:
+            break
+    if not run_ids:
+        return []
+    if len(run_ids) == 1:
+        return get(f"/repos/{repo}/actions/runs/{run_ids[0]}/jobs?filter=latest&per_page=100").get("jobs", [])
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, len(run_ids))) as pool:
+        batches = list(pool.map(
+            lambda rid: get(f"/repos/{repo}/actions/runs/{rid}/jobs?filter=latest&per_page=100").get("jobs", []),
+            run_ids,
+        ))
+    return [job for batch in batches for job in batch]
+
+
+def pool_state(pool, get, repo, this_run, now, runner_token_get=None, slots=None, stale_minutes=10, idle_minutes=2,
+               active_jobs=None, runners=None):
     """(free slots, why) for one pool's label set. `get(path)` reads the repository API with the job's token."""
     waiting, running, oldest_wait = 0, 0, 0.0
-    read = 0
-    for status in ("queued", "in_progress"):
-        runs = get(f"/repos/{repo}/actions/runs?status={status}&per_page=100").get("workflow_runs", [])
-        for run in runs:
-            if run.get("id") == this_run or read >= MAX_RUNS_READ:
-                continue
-            read += 1
-            for job in get(f"/repos/{repo}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100").get("jobs", []):
-                if not _wants(job.get("labels"), pool):
-                    continue
-                if job.get("status") == "queued":
-                    waiting += 1
-                    oldest_wait = max(oldest_wait, _age_minutes(job.get("created_at"), now))
-                elif job.get("status") == "in_progress":
-                    running += 1
-    if runner_token_get is not None:
-        runners = runner_token_get(f"/repos/{repo}/actions/runners?per_page=100").get("runners", [])
+    jobs = _collect_active_jobs(get, repo, this_run) if active_jobs is None else active_jobs
+    for job in jobs:
+        if not _wants(job.get("labels"), pool):
+            continue
+        if job.get("status") == "queued":
+            waiting += 1
+            oldest_wait = max(oldest_wait, _age_minutes(job.get("created_at"), now))
+        elif job.get("status") == "in_progress":
+            running += 1
+    if runner_token_get is not None or runners is not None:
+        if runners is None:
+            runners = runner_token_get(f"/repos/{repo}/actions/runners?per_page=100").get("runners", [])
         mine = [r for r in runners if _runner_is_pool([label["name"] for label in r.get("labels", [])], pool)]
         idle = sum(1 for r in mine if r.get("status") == "online" and not r.get("busy"))
         online = sum(1 for r in mine if r.get("status") == "online")
@@ -99,11 +161,30 @@ def pool_state(pool, get, repo, this_run, now, runner_token_get=None, slots=None
     return free, f"{slots} slots, {running} running, {waiting} waiting (no runner token: online not known)"
 
 
-def place(requests, pools, states, fork):
-    """[(job, kind)] -> {job: runs-on}, {job: why}. Free slots go to the jobs in the order asked."""
+def place(requests, pools, states, fork, repo=GATED_IN):
+    """[(job, kind)] -> {job: runs-on}, {job: why}. Free slots go to the jobs in the order asked. A mac-only job with no
+    own Mac is None (skipped) outside GATED_IN, and refused in it."""
     free = {kind: state[0] for kind, state in states.items()}
     placed, why = {}, {}
     for job, kind in requests:
+        if kind == MAC_ONLY:
+            own = pools.get(MAC_ONLY)
+            if fork:
+                raise ValueError(f"{job} runs only on Lewis's Mac, and a fork's pull request never runs there")
+            if not own or "self-hosted" not in {label.lower() for label in own}:
+                if repo != GATED_IN:
+                    placed[job], why[job] = None, f"{SKIPPED} (this is {repo})"
+                    continue
+                raise ValueError(f"{job} runs only on Lewis's Mac (OWN_MAC, the self-hosted labels of vars.MAC_RUNNER), "
+                                 f"and none is set here: {own!r}")
+            mac = pools.get("mac")
+            state = states.get("mac", (0, "not read"))[1]
+            if mac and {label.lower() for label in mac} == {label.lower() for label in own} and free.get("mac", 0) > 0:
+                free["mac"] -= 1
+                placed[job], why[job] = own, f"only Lewis's Mac, never a hosted one (Lewis, 28 Nov 2026); free: {state}"
+            else:
+                placed[job], why[job] = own, f"only Lewis's Mac, never a hosted one (Lewis, 28 Nov 2026); it waits for it: {state}"
+            continue
         if kind not in FALLBACK:
             raise ValueError(f"{job}: unknown pool {kind!r}")
         pool = pools.get(kind)
@@ -136,10 +217,16 @@ def main(argv, env):
     for arg in argv:
         job, _, kind = arg.partition("=")
         if not job or not kind:
-            raise SystemExit(f"usage: place_jobs.py <job>=<mac|linux> ...  (got {arg!r})")
+            raise SystemExit(f"usage: place_jobs.py <job>=<mac|mac-only|linux> ...  (got {arg!r})")
         requests.append((job, kind))
     fork = env.get("FORK", "false") == "true"
     pools, states = {}, {}
+    # Read apart from the pools below: nothing that fails to read there may move a mac-only job off the Mac.
+    try:
+        own_mac = _labels(env.get("OWN_MAC", ""))
+    except ValueError as error:
+        own_mac = None
+        print(f"::warning::OWN_MAC is not a runs-on label list ({error})")
     try:
         pools = {"mac": _labels(env.get("MAC_POOL", "")),
                  "linux": _labels(env.get("LINUX_POOL", '["self-hosted", "linux", "x64"]'))}
@@ -147,24 +234,46 @@ def main(argv, env):
         get = _http(env["GH_TOKEN"])
         runner_get = _http(env["RUNNER_READ_TOKEN"]) if env.get("RUNNER_READ_TOKEN") else None
         now = datetime.now(timezone.utc)
-        for kind in sorted({k for _, k in requests}):
+        kinds = sorted({"mac" if k == MAC_ONLY else k for _, k in requests})
+        needed = [k for k in kinds if pools.get(k) is not None and not fork]
+        active_jobs, runners_list = None, None
+        if needed:
+            if runner_get is not None:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool_ex:
+                    jobs_fut = pool_ex.submit(_collect_active_jobs, get, repo, this_run)
+                    runners_fut = pool_ex.submit(lambda: runner_get(f"/repos/{repo}/actions/runners?per_page=100").get("runners", []))
+                    active_jobs, runners_list = jobs_fut.result(), runners_fut.result()
+            else:
+                active_jobs = _collect_active_jobs(get, repo, this_run)
+        for kind in kinds:
             if pools.get(kind) is None or fork:
                 states[kind] = (0, "not read")
                 continue
             slots = int(env.get(f"POOL_SLOTS_{kind.upper()}", DEFAULT_SLOTS[kind]))
             states[kind] = pool_state(pools[kind], get, repo, this_run, now, runner_get, slots,
-                                      float(env.get("STALE_MINUTES", "10")))
-    except Exception as error:  # noqa: BLE001: anything unread sends the job to Blacksmith, said in the summary
-        print(f"::warning::Could not read the local runners ({type(error).__name__}: {error}); every job goes to Blacksmith")
+                                      float(env.get("STALE_MINUTES", "10")),
+                                      active_jobs=active_jobs, runners=runners_list)
+    except Exception as error:  # noqa: BLE001: anything unread sends the job to its hosted fallback, said in the summary
+        print(f"::warning::Could not read the local runners ({type(error).__name__}: {error}); every job goes to its hosted fallback")
         pools, states = {}, {}
-    placed, why = place(requests, pools, states, fork)
+    try:
+        placed, why = place(requests, dict(pools, **{MAC_ONLY: own_mac}), states, fork,
+                            env.get("GITHUB_REPOSITORY") or GATED_IN)
+    except ValueError as error:
+        print(f"::error::{error}")
+        raise SystemExit(1) from error
+    for job, _ in requests:
+        if placed[job] is None:
+            print(f"::notice::{why[job]}")
     out = env.get("GITHUB_OUTPUT")
-    lines = [f"{job}={json.dumps(placed[job])}" for job, _ in requests]
+    # A skipped job's output is empty: its `if` reads that, and its runs-on is never read.
+    lines = [f"{job}={'' if placed[job] is None else json.dumps(placed[job])}" for job, _ in requests]
     if out:
         with open(out, "a") as fh:
             fh.write("\n".join(lines) + "\n")
     summary = ["### Where the agent jobs run", "", "| job | runner | why |", "|---|---|---|"]
-    summary += [f"| {job} | `{json.dumps(placed[job])}` | {why[job]} |" for job, _ in requests]
+    summary += [f"| {job} | {'skipped' if placed[job] is None else '`' + json.dumps(placed[job]) + '`'} | {why[job]} |"
+                for job, _ in requests]
     if env.get("GITHUB_STEP_SUMMARY"):
         with open(env["GITHUB_STEP_SUMMARY"], "a") as fh:
             fh.write("\n".join(summary) + "\n")

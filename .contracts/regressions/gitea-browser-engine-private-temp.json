@@ -1,0 +1,19 @@
+{
+  "claim": "Gitea Linux runs the real browser engine checks with a private temporary directory on the job container filesystem and removes it after success or failure",
+  "test": [
+    "python3",
+    ".github/scripts/test/test_browser_engine_temp.py"
+  ],
+  "inputs": [
+    ".github/workflows/ci.yml",
+    ".github/scripts/test/test_browser_engine_temp.py"
+  ],
+  "verifier_inputs": [
+    ".github/scripts/test/test_browser_engine_temp.py"
+  ],
+  "qualified": {
+    "at": "2026-11-29T17:51:15.380569+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}
