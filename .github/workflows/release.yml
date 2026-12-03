@@ -668,7 +668,7 @@ jobs:
       id-token: write
     name: Sign the manifest
     needs: [version, platforms]
-    if: always() && !cancelled() && needs.version.outputs.version != '' && needs.version.result == 'success' && needs.platforms.result == 'success'
+    if: needs.version.outputs.version != ''
     runs-on: boat-small
     environment: release
     steps:
@@ -710,7 +710,7 @@ jobs:
       hashes: ${{ steps.hashes.outputs.hashes }}
       files: ${{ steps.hashes.outputs.files }}
     needs: [version, platforms, sign-manifest]
-    if: always() && !cancelled() && needs.version.outputs.version != '' && needs.version.result == 'success' && needs.platforms.result == 'success' && needs.sign-manifest.result == 'success'
+    if: needs.version.outputs.version != ''
     runs-on: boat-small
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -761,7 +761,7 @@ jobs:
       id-token: write
     name: Sign package hashes
     needs: [version, sdks]
-    if: always() && !cancelled() && needs.version.outputs.version != '' && needs.version.result == 'success' && needs.sdks.result == 'success'
+    if: needs.version.outputs.version != ''
     runs-on: boat-small
     environment: release
     steps:
@@ -796,7 +796,7 @@ jobs:
     name: Sign the update metadata
     needs: [version, sdks, sign-artifacts, platforms]
     # A staging build goes to npm's `staging` tag alone: no node updates to it.
-    if: always() && !cancelled() && needs.version.outputs.version != '' && needs.version.outputs.channel != 'staging' && needs.version.result == 'success' && needs.sdks.result == 'success' && needs.sign-artifacts.result == 'success' && needs.platforms.result == 'success'
+    if: needs.version.outputs.version != '' && needs.version.outputs.channel != 'staging'
     runs-on: boat-small
     environment: release
     outputs:
@@ -866,7 +866,7 @@ jobs:
       id-token: write
     name: Co-sign changed targets
     needs: [version, sign-updates, sdks, sign-artifacts]
-    if: always() && !cancelled() && needs.version.outputs.version != '' && needs.version.result == 'success' && needs.sign-updates.result == 'success' && needs.sdks.result == 'success' && needs.sign-artifacts.result == 'success' && needs.sign-updates.outputs.cosign_required == 'true'
+    if: needs.version.outputs.version != '' && needs.sign-updates.outputs.cosign_required == 'true'
     runs-on: boat-small
     environment: targets-cosign
     env:
