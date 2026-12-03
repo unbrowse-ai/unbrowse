@@ -68,8 +68,53 @@ sign --identifier agent-browser "$stage/agent-browser"
 mkdir -p "$out"
 dmg=$out/Unbrowse-$version-macos-$arch.dmg
 
-# The disk image: the app beside a link to /Applications, to drag it onto. hdiutil on a CI runner sometimes finds the
-# device busy, so it gets three tries.
+if [ -n "$identity" ]; then
+  notary=
+  if [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_KEY_ID:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ]; then
+    # The key's file is this run's alone, and gone with the stage.
+    key=$stage/AuthKey_$APPLE_API_KEY_ID.p8
+    (umask 077; case "$APPLE_API_KEY" in *"BEGIN PRIVATE KEY"*) printf '%s\n' "$APPLE_API_KEY" ;; *) printf %s "$APPLE_API_KEY" | base64 --decode ;; esac > "$key")
+    grep -q "BEGIN PRIVATE KEY" "$key" || { echo "package-macos.sh: APPLE_API_KEY is neither a .p8 nor one in base64"; exit 1; }
+    notary=api
+  elif [ -n "${NOTARY_PROFILE:-}" ]; then
+    notary=profile
+  elif [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ]; then
+    notary=password
+  fi
+  submit_notary() {
+    target=$1
+    outjson=$2
+    case $notary in
+      api) xcrun notarytool submit "$target" --key "$key" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" --wait --output-format json > "$outjson" ;;
+      profile) xcrun notarytool submit "$target" --keychain-profile "$NOTARY_PROFILE" --wait --output-format json > "$outjson" ;;
+      password) xcrun notarytool submit "$target" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait --output-format json > "$outjson" ;;
+    esac
+    cat "$outjson"; echo
+    if ! grep -q '"status" *: *"Accepted"' "$outjson"; then
+      id=$(sed -n 's/.*"id" *: *"\([^"]*\)".*/\1/p' "$outjson" | head -n 1)
+      case $notary in
+        api) xcrun notarytool log "$id" --key "$key" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" || true ;;
+        profile) xcrun notarytool log "$id" --keychain-profile "$NOTARY_PROFILE" || true ;;
+        password) xcrun notarytool log "$id" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" || true ;;
+      esac
+      echo "package-macos.sh: Apple didn't accept $target for notarization"
+      exit 1
+    fi
+  }
+  if [ -n "$notary" ]; then
+    # Notarize and staple Unbrowse.app FIRST so the copy packed inside the DMG already carries a stapled ticket
+    # when dragged to /Applications (even offline or when OCSP is slow).
+    app_zip=$stage/app-notary.zip
+    ditto -c -k --keepParent "$app" "$app_zip"
+    submit_notary "$app_zip" "$stage/notary-app.json"
+    xcrun stapler staple "$app"
+    xcrun stapler validate "$app"
+    spctl --assess --type execute --verbose "$app"
+  fi
+fi
+
+# The disk image: the stapled app beside a link to /Applications, to drag it onto. hdiutil on a CI runner sometimes
+# finds the device busy, so it gets three tries.
 volume=$stage/volume
 mkdir "$volume"
 ditto "$app" "$volume/Unbrowse.app"
@@ -84,43 +129,11 @@ done
 
 if [ -n "$identity" ]; then
   codesign --force --timestamp --sign "$identity" "$dmg"
-  notary=
-  if [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_KEY_ID:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ]; then
-    # The key's file is this run's alone, and gone with the stage.
-    key=$stage/AuthKey_$APPLE_API_KEY_ID.p8
-    (umask 077; case "$APPLE_API_KEY" in *"BEGIN PRIVATE KEY"*) printf '%s\n' "$APPLE_API_KEY" ;; *) printf %s "$APPLE_API_KEY" | base64 --decode ;; esac > "$key")
-    grep -q "BEGIN PRIVATE KEY" "$key" || { echo "package-macos.sh: APPLE_API_KEY is neither a .p8 nor one in base64"; exit 1; }
-    notary=api
-  elif [ -n "${NOTARY_PROFILE:-}" ]; then
-    notary=profile
-  elif [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ]; then
-    notary=password
-  fi
   if [ -n "$notary" ]; then
-    case $notary in
-      api) xcrun notarytool submit "$dmg" --key "$key" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" --wait --output-format json > "$stage/notary.json" ;;
-      profile) xcrun notarytool submit "$dmg" --keychain-profile "$NOTARY_PROFILE" --wait --output-format json > "$stage/notary.json" ;;
-      password) xcrun notarytool submit "$dmg" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait --output-format json > "$stage/notary.json" ;;
-    esac
-    cat "$stage/notary.json"; echo
-    # `--wait` exits 0 for a submission Apple rejected: only "Accepted" is notarized. A rejection's log says why.
-    if ! grep -q '"status" *: *"Accepted"' "$stage/notary.json"; then
-      id=$(sed -n 's/.*"id" *: *"\([^"]*\)".*/\1/p' "$stage/notary.json" | head -n 1)
-      case $notary in
-        api) xcrun notarytool log "$id" --key "$key" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" || true ;;
-        profile) xcrun notarytool log "$id" --keychain-profile "$NOTARY_PROFILE" || true ;;
-        password) xcrun notarytool log "$id" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" || true ;;
-      esac
-      echo "package-macos.sh: Apple didn't accept the disk image for notarization"
-      exit 1
-    fi
-    # The service tickets the image and the code inside it: the image carries its ticket, and so does the app the zip
-    # packs next. A copy dragged out of the image is checked online on its first launch.
+    submit_notary "$dmg" "$stage/notary-dmg.json"
     xcrun stapler staple "$dmg"
-    xcrun stapler staple "$app"
     xcrun stapler validate "$dmg"
-    xcrun stapler validate "$app"
-    spctl --assess --type execute --verbose "$app"
+    spctl --assess --type open --context context:primary-signature --verbose "$dmg"
     notarized=1
   else
     echo "Signed with $identity but not notarized: set APPLE_API_KEY, APPLE_API_KEY_ID and APPLE_API_ISSUER (or NOTARY_PROFILE, or APPLE_ID, APPLE_TEAM_ID and APPLE_APP_PASSWORD)"
