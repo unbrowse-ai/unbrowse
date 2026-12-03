@@ -51,8 +51,6 @@ SIGNING_SCRIPTS = (
     ".github/scripts/updates.mjs",
     ".github/scripts/verify-artifact-manifest.mjs",
     ".github/scripts/artifact-hashes.py",
-    # Stdlib-only R2 OIDC artifact handoff (replaces GitHub Actions artifact storage).
-    ".github/scripts/ci_artifact.py",
     # Seals the Mac app with codesign, hdiutil and ditto: the system's tools only.
     ".github/scripts/package-macos.sh",
     # `python3 - <<'PY'`: code written in the workflow itself.
@@ -97,79 +95,12 @@ def can_mint_oidc(job: dict, workflow_permissions) -> bool:
     return isinstance(permissions, dict) and permissions.get("id-token") == "write"
 
 
-def _split_top_level(expr: str, op: str) -> list[str]:
-    """Split a GitHub Actions expression on top-level `op` (`||` or `&&`), respecting parentheses and single quotes."""
-    parts, buf, depth, i = [], [], 0, 0
-    in_sq = False
-    n = len(op)
-    while i < len(expr):
-        ch = expr[i]
-        if ch == "'":
-            in_sq = not in_sq
-            buf.append(ch)
-            i += 1
-        elif not in_sq and ch == "(":
-            depth += 1
-            buf.append(ch)
-            i += 1
-        elif not in_sq and ch == ")":
-            depth = max(0, depth - 1)
-            buf.append(ch)
-            i += 1
-        elif not in_sq and depth == 0 and expr[i:i + n] == op:
-            parts.append("".join(buf))
-            buf = []
-            i += n
-        else:
-            buf.append(ch)
-            i += 1
-    parts.append("".join(buf))
-    return parts
-
-
-def _strip_outer_parens(expr: str) -> str:
-    s = expr.strip()
-    while s.startswith("(") and s.endswith(")"):
-        depth, in_sq, wraps_all = 0, False, True
-        for idx, ch in enumerate(s):
-            if ch == "'":
-                in_sq = not in_sq
-            elif not in_sq and ch == "(":
-                depth += 1
-            elif not in_sq and ch == ")":
-                depth -= 1
-                if depth == 0 and idx < len(s) - 1:
-                    wraps_all = False
-                    break
-        if wraps_all and depth == 0:
-            s = s[1:-1].strip()
-        else:
-            break
-    return s
-
-
-def _expr_has_ref_check(expr: str) -> bool:
-    s = _strip_outer_parens(expr)
-    if not s:
-        return False
-    or_parts = _split_top_level(s, "||")
-    if len(or_parts) > 1:
-        return all(_expr_has_ref_check(p) for p in or_parts)
-    and_parts = _split_top_level(s, "&&")
-    if len(and_parts) > 1:
-        return any(_expr_has_ref_check(p) for p in and_parts)
-    return bool(REF_CHECK.search(s))
-
-
 def has_ref_check(job: dict) -> bool:
-    """Every way the job's `if` can be true names the ref, or the version job's verdict on it."""
+    """Every way the job's `if` can be true (each side of an `||`) names the ref, or the version job's verdict on it."""
     condition = job.get("if")
     if not isinstance(condition, str):
         return False
-    s = condition.strip()
-    if s.startswith("${{") and s.endswith("}}"):
-        s = s[3:-2].strip()
-    return _expr_has_ref_check(s)
+    return all(REF_CHECK.search(alternative) for alternative in condition.split("||"))
 
 
 def names_a_key(text: str) -> bool:

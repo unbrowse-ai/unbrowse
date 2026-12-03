@@ -45,10 +45,7 @@ for tgz in "$@"; do
     exit 1
   fi
   case $name in */updates) tag=latest ;; *) tag=${NPM_TAG:-latest} ;; esac
-  prov=""
-  [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] && prov="--provenance"
-  # shellcheck disable=SC2086 # $prov is either empty or --provenance
-  if ! npm publish "$tgz" --access public --tag "$tag" $prov; then
+  if ! npm publish "$tgz" --access public --tag "$tag" --provenance; then
     echo "::error::npm refused $name@$version (its error is above). If it couldn't authenticate (ENEEDAUTH), $name has no trusted publisher for this run: on npmjs.com give it one (GitHub Actions, $repo, workflow $workflow, environment release), then rerun this job"
     exit 1
   fi

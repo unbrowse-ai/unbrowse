@@ -112,22 +112,7 @@ class SigningJobs(unittest.TestCase):
 
         release = yaml.safe_load((WORKFLOWS / "release.yml").read_text())
         oidc = [n for n, j in release["jobs"].items() if (j.get("permissions") or {}).get("id-token") == "write"]
-        self.assertTrue(oidc)
-        for name in oidc:
-            self.assertTrue(check_signing_jobs.has_ref_check(release["jobs"][name]), f"{name} lacks a ref check")
-        # Only npm and npm-next publish via OIDC; every other id-token: write job uses R2 ci_artifact.py (or calls
-        # installers-device-test.yml which uses R2 ci_artifact.py).
-        npm_publishers = [
-            n for n in oidc
-            if any(marker in yaml.safe_dump(release["jobs"][n]) for marker in ("npm-publish.sh", "npm-next-follows.sh"))
-        ]
-        self.assertEqual(sorted(npm_publishers), ["npm", "npm-next"])
-        for name in set(oidc) - set(npm_publishers):
-            body = yaml.safe_dump(release["jobs"][name])
-            self.assertTrue(
-                ".github/scripts/ci_artifact.py" in body or release["jobs"][name].get("uses") == "./.github/workflows/installers-device-test.yml",
-                f"{name} mints OIDC without publishing or using ci_artifact.py",
-            )
+        self.assertEqual(sorted(oidc), ["npm", "npm-next"])
         # npm-next is also reachable by hand (`next_to`), which skips the version job: the ref is named there.
         self.assertIn("github.ref == 'refs/heads/main'", release["jobs"]["npm-next"]["if"])
         # Taking the check out of the real workflow is refused.

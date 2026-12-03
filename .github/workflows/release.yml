@@ -48,10 +48,6 @@ on:
         description: Commit approved by the triggering CI run, which must still be the dispatch branch tip
         type: string
         default: ""
-      from_release:
-        description: Publish npm & signed updates from an already-published GitHub Release tag (e.g. v13.22.0) without rebuilding binaries
-        type: string
-        default: ""
 
 # One release at a time, each reading the tags the last one made.
 concurrency:
@@ -123,17 +119,7 @@ jobs:
         env:
           REF: ${{ github.event_name == 'workflow_run' && format('refs/heads/{0}', github.event.workflow_run.head_branch) || github.ref }}
           RUN: ${{ github.run_number }}
-          FROM_RELEASE: ${{ inputs.from_release }}
         run: |
-          if [ -n "$FROM_RELEASE" ]; then
-            printf '%s\n' "$FROM_RELEASE" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::from_release must be a vX.Y.Z tag (got $FROM_RELEASE)"; exit 1; }
-            tag_sha=$(git rev-parse --verify "refs/tags/$FROM_RELEASE^{commit}")
-            git diff --quiet "$tag_sha" HEAD -- ':!.github' || { echo "::error::non-.github files differ between $FROM_RELEASE and HEAD"; exit 1; }
-            version=${FROM_RELEASE#v}
-            { echo "version=$version"; echo "channel=production"; echo "npm_tag=latest"; echo "sha=$(git rev-parse HEAD)"; echo "check_sha=$tag_sha"; } >> "$GITHUB_OUTPUT"
-            echo "Publishing npm + signed updates for $version from published release $FROM_RELEASE (tag $tag_sha)"
-            exit 0
-          fi
           version=$(sh .github/scripts/release-version.sh "$REF" "$RUN")
           case $REF in
             refs/tags/*) channel=production npm_tag=latest ;;
@@ -150,11 +136,10 @@ jobs:
         if: steps.next.outputs.version != ''
         env:
           GH_TOKEN: ${{ github.token }}
-          SHA: ${{ steps.next.outputs.check_sha || steps.next.outputs.sha }}
+          SHA: ${{ steps.next.outputs.sha }}
           CHANNEL: ${{ steps.next.outputs.channel }}
           REF: ${{ github.event_name == 'workflow_run' && format('refs/heads/{0}', github.event.workflow_run.head_branch) || github.ref }}
           DRY_RUN: ${{ inputs.dry_run == true }}
-          FROM_RELEASE: ${{ inputs.from_release }}
         run: |
           status=0
           set -- --repo "$GITHUB_REPOSITORY" --sha "$SHA" --event push --skip-run "$GITHUB_RUN_ID" --wait 3600
@@ -164,11 +149,6 @@ jobs:
             set -- "$@" --branch "${REF#refs/heads/}" \
               --require-workflow "CI" --require-workflow "Coverage" --require-workflow "Promotion gate" \
               --ignore-workflow "Gate 1k" --ignore-workflow "Gate bank"
-          fi
-          # Re-publishing npm + signed updates from an already-built GitHub Release still requires CI green on the
-          # release commit, while ignoring earlier failed Release runs on that tag.
-          if [ -n "$FROM_RELEASE" ]; then
-            set -- "$@" --ignore-workflow "Release"
           fi
           python3 -I .github/scripts/checks_green.py sha "$@" || status=$?
           if [ "$status" != 0 ]; then
@@ -218,67 +198,38 @@ jobs:
             echo "::warning::the promotion gate would refuse this ref (a dry run, or not a public release)"
           fi
 
-  # The programs for each machine: Linux x64/arm64 and Windows x64 build on Boat (native or cross-compiled), and macOS
-  # builds on MAC_RUNNER (or macos-15). Inter-job artifacts pass through Cloudflare R2 (ci_artifact.py) with zero GitHub
-  # artifact storage quota.
+  # The programs for each machine, built on it: the node, `unb`, the browser and the window. A Mac's are Unbrowse.app;
+  # Linux's and Windows' the four programs in one folder.
   programs:
     permissions:
       contents: read
-      id-token: write
     name: Programs (${{ matrix.platform }})
     needs: version
-    if: needs.version.outputs.version != '' && inputs.from_release == ''
+    if: needs.version.outputs.version != ''
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { platform: darwin-arm64, runner: "${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'macos-15' }}" }
-          # Linux x64 (native), Linux arm64 (cross), and Windows x64 (cargo-xwin cross) all build on Boat VMs.
-          - { platform: linux-x64, runner: boat-large }
-          - { platform: linux-arm64, runner: boat-large }
-          - { platform: win32-x64, runner: boat-large }
+          - { platform: darwin-arm64, runner: macos-15 }
+          # Ubuntu 22.04's glibc (2.35) is the oldest a Linux machine needs; the wheels are tagged for it.
+          - { platform: linux-x64, runner: boat }
+          - { platform: linux-arm64, runner: ubuntu-22.04-arm }
+          - { platform: win32-x64, runner: windows-2025 }
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
         shell: bash
     env:
       VERSION: ${{ needs.version.outputs.version }}
-      PLATFORM: ${{ matrix.platform }}
       EXE: ${{ startsWith(matrix.platform, 'win32') && '.exe' || '' }}
-      CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
-      - if: matrix.platform == 'linux-arm64'
-        name: Install aarch64 cross-toolchain and arm64 sysroot headers
-        run: |
-          sudo dpkg --add-architecture arm64
-          if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
-            sudo sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources
-            CODENAME=$(. /etc/os-release && echo "$VERSION_CODENAME")
-            cat <<EOF | sudo tee /etc/apt/sources.list.d/ubuntu-arm64.sources >/dev/null
-          Types: deb
-          URIs: http://ports.ubuntu.com/ubuntu-ports
-          Suites: ${CODENAME} ${CODENAME}-updates ${CODENAME}-security
-          Components: main universe
-          Architectures: arm64
-          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
-          EOF
-          fi
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc-aarch64-linux-gnu g++-aarch64-linux-gnu binutils-aarch64-linux-gnu cmake perl pkg-config libssl-dev:arm64 libdbus-1-dev:arm64 libudev-dev:arm64
-      - if: matrix.platform == 'win32-x64'
-        name: Install clang, lld, nasm, p7zip-full, and cargo-xwin
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq clang lld llvm nasm cmake perl p7zip-full zip unzip
-          curl -fsSL https://github.com/rust-cross/cargo-xwin/releases/download/v0.18.6/cargo-xwin-v0.18.6.x86_64-unknown-linux-musl.tar.gz | tar -xz -C /usr/local/bin
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.99.1
-          targets: ${{ matrix.platform == 'linux-arm64' && 'aarch64-unknown-linux-gnu' || (matrix.platform == 'win32-x64' && 'x86_64-pc-windows-msvc' || '') }}
       # A release builds from nothing but the commit and what its own steps fetch and check: no cache, since a cache's
       # key names its inputs, not what was saved under it, and other runs (a pull request's among them) write caches.
       # The script fetches btls-sys and checks it against crates.io's checksum.
@@ -321,45 +272,10 @@ jobs:
           open("Cargo.lock", "w", newline="\n").write(new)
           ' "$VERSION"
           # A build the release makes keeps itself up to date (app/src/update.rs); one built from source doesn't.
-          if [ "$PLATFORM" = linux-arm64 ]; then
-            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
-            export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
-            export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
-            export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
-            export PKG_CONFIG_ALLOW_CROSS=1
-            export PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgconfig
-            export PKG_CONFIG_SYSROOT_DIR=/
-            CMAKE_SYSTEM_NAME=Linux CMAKE_SYSTEM_PROCESSOR=aarch64 UNBROWSE_RELEASE=1 cargo build --release --locked --target aarch64-unknown-linux-gnu --bin unbrowse-node --bin unb
-            mkdir -p target/release
-            cp target/aarch64-unknown-linux-gnu/release/unbrowse-node target/aarch64-unknown-linux-gnu/release/unb target/release/
-          elif [ "$PLATFORM" = win32-x64 ]; then
-            UNBROWSE_RELEASE=1 cargo xwin build --release --locked --target x86_64-pc-windows-msvc --bin unbrowse-node --bin unb
-            mkdir -p target/release
-            cp target/x86_64-pc-windows-msvc/release/unbrowse-node.exe target/x86_64-pc-windows-msvc/release/unb.exe target/release/
-          else
-            UNBROWSE_RELEASE=1 cargo build --release --locked --bin unbrowse-node --bin unb
-          fi
+          UNBROWSE_RELEASE=1 cargo build --release --locked --bin unbrowse-node --bin unb
       - name: Build the browser
         working-directory: unbrowse-browser/cli
-        run: |
-          if [ "$PLATFORM" = linux-arm64 ]; then
-            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
-            export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
-            export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
-            export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
-            export PKG_CONFIG_ALLOW_CROSS=1
-            export PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgconfig
-            export PKG_CONFIG_SYSROOT_DIR=/
-            CMAKE_SYSTEM_NAME=Linux CMAKE_SYSTEM_PROCESSOR=aarch64 cargo build --release --locked --target aarch64-unknown-linux-gnu
-            mkdir -p target/release
-            cp target/aarch64-unknown-linux-gnu/release/agent-browser target/release/
-          elif [ "$PLATFORM" = win32-x64 ]; then
-            cargo xwin build --release --locked --target x86_64-pc-windows-msvc
-            mkdir -p target/release
-            cp target/x86_64-pc-windows-msvc/release/agent-browser.exe target/release/
-          else
-            cargo build --release --locked
-          fi
+        run: cargo build --release --locked
 
       - if: startsWith(matrix.platform, 'darwin')
         name: Build Unbrowse.app
@@ -370,55 +286,53 @@ jobs:
         name: Archive unsigned Mac build inputs
         run: tar -czf mac-inputs.tar.gz unbrowse-node/target/release/unbrowse-node unbrowse-node/target/release/unb unbrowse-browser/cli/target/release/agent-browser unbrowse-node/window/zig-out/Unbrowse.app && shasum -a 256 mac-inputs.tar.gz > mac-inputs.tar.gz.sha256
       - if: startsWith(matrix.platform, 'darwin')
-        name: Upload unsigned Mac build inputs to R2
-        run: python3 -I .github/scripts/ci_artifact.py put --name "mac-inputs-${{ matrix.platform }}" --path "mac-inputs.tar.gz*"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac-inputs-${{ matrix.platform }}
+          path: mac-inputs.tar.gz*
+          if-no-files-found: error
       - if: ${{ !startsWith(matrix.platform, 'darwin') }}
         name: Build the window
         working-directory: unbrowse-node/window
-        env:
-          PLATFORM: ${{ matrix.platform }}
         # -Dcpu=baseline: Zig builds for the build machine's own processor unless told, and a window built for a newer
         # one dies on start with an illegal instruction on an older one (0xc000001d on Windows runners, Nov 2026).
-        run: |
-          if [ "$PLATFORM" = linux-arm64 ]; then
-            zig build -Dtarget=aarch64-linux-gnu -Doptimize=ReleaseSafe -Dcpu=baseline
-          elif [ "$PLATFORM" = win32-x64 ]; then
-            zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe -Dcpu=baseline
-          else
-            zig build -Doptimize=ReleaseSafe -Dcpu=baseline
-          fi
+        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline
       - if: ${{ !startsWith(matrix.platform, 'darwin') }}
         name: Pack the programs
         run: sh .github/scripts/package-programs.sh "$VERSION" "${{ matrix.platform }}" dist
 
-      - if: matrix.platform == 'linux-x64' || startsWith(matrix.platform, 'darwin')
-        name: Check the programs run
+      - name: Check the programs run
         run: |
           # unb says its usage and exits 2.
           { UNBROWSE_AGENT_TOKEN=check unbrowse-node/target/release/unb$EXE 2>&1 || true; } | grep -q '^usage: unb'
           unbrowse-browser/cli/target/release/agent-browser$EXE --version
       - if: ${{ !startsWith(matrix.platform, 'darwin') }}
-        name: Upload programs archive to R2
-        run: python3 -I .github/scripts/ci_artifact.py put --name "programs-${{ matrix.platform }}" --path "dist/*"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: programs-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
       # The separately signed browser package is installed by the node from its authenticated targets inventory.
       - name: The browser on its own
         run: mkdir -p browser && cp "unbrowse-browser/cli/target/release/agent-browser$EXE" "browser/agent-browser-${{ matrix.platform }}$EXE"
-      - name: Upload browser binary to R2
-        run: python3 -I .github/scripts/ci_artifact.py put --name "browser-${{ matrix.platform }}" --path "browser/*"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browser-${{ matrix.platform }}
+          path: browser/*
+          if-no-files-found: error
 
   # This runner receives only hashed build artifacts, installs no dependencies, and performs no compilation.
   mac-sign:
     permissions:
       contents: read
-      id-token: write
     name: Sign Mac app (${{ matrix.platform }})
     needs: [version, programs]
-    if: needs.version.outputs.version != '' && inputs.from_release == ''
+    if: needs.version.outputs.version != ''
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { platform: darwin-arm64, runner: "${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'macos-15' }}" }
+          - { platform: darwin-arm64, runner: macos-15 }
     runs-on: ${{ matrix.runner }}
     environment: release
     steps:
@@ -426,10 +340,10 @@ jobs:
         with:
           ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
-      - name: Download unsigned Mac build inputs from R2
-        env:
-          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
-        run: python3 -I .github/scripts/ci_artifact.py get --name "mac-inputs-${{ matrix.platform }}" --path inputs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mac-inputs-${{ matrix.platform }}
+          path: inputs
       - name: Verify and unpack the hashed build data
         run: |
           (cd inputs && shasum -a 256 -c mac-inputs.tar.gz.sha256)
@@ -499,10 +413,11 @@ jobs:
           fi
           mkdir -p dist
           sh .github/scripts/package-macos.sh "$VERSION" dist
-      - name: Upload signed Mac programs to R2
-        env:
-          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
-        run: python3 -I .github/scripts/ci_artifact.py put --name "programs-${{ matrix.platform }}" --path "dist/*"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: programs-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
 
   # The disk image as an owner gets it (UNB-266): mounted, the app copied out, its node started, the window's Connect
   # sent, and every client's entry answering with the node's tools. Prints MAC_INSTALL_E2E_OK. It runs the programs
@@ -511,27 +426,27 @@ jobs:
   mac-install:
     permissions:
       contents: read
-      id-token: write
     name: Mac install, end to end (${{ matrix.platform }})
     needs: [version, mac-sign]
-    if: needs.version.outputs.version != '' && inputs.from_release == ''
+    if: needs.version.outputs.version != ''
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { platform: darwin-arm64, runner: "${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'macos-15' }}" }
+          - { platform: darwin-arm64, runner: macos-15 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
       VERSION: ${{ needs.version.outputs.version }}
-      CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
-      - name: Download signed Mac programs from R2
-        run: python3 -I .github/scripts/ci_artifact.py get --name "programs-${{ matrix.platform }}" --path dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: programs-${{ matrix.platform }}
+          path: dist
       - run: sh unbrowse-node/scripts/install-e2e.sh --dmg dist/Unbrowse-"$VERSION"-macos-*.dmg
 
   # Each machine's package and the manifest of their hashes. No secret: what runs here (setup-node, the packing
@@ -541,43 +456,30 @@ jobs:
   platforms:
     permissions:
       contents: read
-      id-token: write
     name: Machine packages
     outputs:
       hashes: ${{ steps.hashes.outputs.hashes }}
       programs: ${{ steps.programs.outputs.programs }}
     needs: [version, programs, mac-sign, mac-install]
-    if: always() && !cancelled() && needs.version.outputs.version != '' && ((inputs.from_release != '' && needs.version.result == 'success') || (inputs.from_release == '' && needs.programs.result == 'success' && needs.mac-sign.result == 'success' && needs.mac-install.result == 'success'))
+    if: needs.version.outputs.version != ''
     runs-on: boat-small
     env:
       VERSION: ${{ needs.version.outputs.version }}
-      CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
-      FROM_RELEASE: ${{ inputs.from_release }}
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
-      - if: inputs.from_release == ''
-        name: Download programs and browser binaries from R2
-        run: |
-          python3 -I .github/scripts/ci_artifact.py get-prefix --prefix "programs-" --path programs
-          python3 -I .github/scripts/ci_artifact.py get-prefix --prefix "browser-" --path browser
-      - if: inputs.from_release != ''
-        name: Download already-built platform archives from published GitHub Release
-        run: |
-          mkdir -p programs browser
-          gh release download "$FROM_RELEASE" --repo "$GITHUB_REPOSITORY" --dir programs \
-            -p "Unbrowse-$VERSION-macos-arm64.dmg" \
-            -p "Unbrowse-$VERSION-macos-arm64.zip" \
-            -p "unbrowse-$VERSION-macos-arm64.tar.gz" \
-            -p "Unbrowse-$VERSION-macos-arm64.team" \
-            -p "unbrowse-$VERSION-linux-x64.tar.gz" \
-            -p "unbrowse-$VERSION-linux-arm64.tar.gz" \
-            -p "unbrowse-$VERSION-windows-x64.zip"
-          gh release download "$FROM_RELEASE" --repo "$GITHUB_REPOSITORY" --dir browser \
-            -p "agent-browser-*"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: programs-*
+          path: programs
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: browser-*
+          path: browser
+          merge-multiple: true
       - name: Record the program archives and browser programs the release publishes
         id: programs
         run: python3 -I .github/scripts/artifact-hashes.py record-files programs browser --key programs --github-output "$GITHUB_OUTPUT"
@@ -593,8 +495,11 @@ jobs:
       - name: Record built package hashes
         id: hashes
         run: python3 -I .github/scripts/artifact-hashes.py record dist --github-output "$GITHUB_OUTPUT"
-      - name: Upload machine packages to R2
-        run: python3 -I .github/scripts/ci_artifact.py put --name platforms --path "dist/*"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: platforms
+          path: dist/*
+          if-no-files-found: error
 
   # The installers people click, for the two systems whose download isn't the disk image: the Windows setup and the Linux
   # packages, packed from the archives the machines just made (package-windows-installer.sh, package-linux-deb.sh). This
@@ -604,23 +509,24 @@ jobs:
   installers:
     permissions:
       contents: read
-      id-token: write
     name: Installers
     outputs:
       installers: ${{ steps.files.outputs.installers }}
     needs: [version, platforms]
-    if: needs.version.outputs.version != '' && inputs.from_release == '' && (needs.version.outputs.channel == 'production' || needs.version.outputs.channel == 'preproduction' || inputs.dry_run == true)
+    if: needs.version.outputs.version != '' && (needs.version.outputs.channel == 'production' || needs.version.outputs.channel == 'preproduction' || inputs.dry_run == true)
     runs-on: boat-small
     env:
       VERSION: ${{ needs.version.outputs.version }}
-      CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
-      - name: Download program archives from R2
-        run: python3 -I .github/scripts/ci_artifact.py get-prefix --prefix "programs-" --path programs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: programs-*
+          path: programs
+          merge-multiple: true
       - name: Install makensis
         run: sudo apt-get update -qq && sudo apt-get install -y -qq nsis
       - name: Pack the installers
@@ -638,8 +544,11 @@ jobs:
       - name: Record the installers' hashes
         id: files
         run: python3 -I .github/scripts/artifact-hashes.py record-files installers --key installers --github-output "$GITHUB_OUTPUT"
-      - name: Upload installers to R2
-        run: python3 -I .github/scripts/ci_artifact.py put --name installers --path "installers/*"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installers
+          path: installers/*
+          if-no-files-found: error
 
   # Each installer on a fresh machine of its kind, installed and opened as a person does, the node's MCP checked from
   # outside (installers-device-test.yml). A production run does it before npm publishes anything, so an installer that
@@ -648,11 +557,10 @@ jobs:
   installer-device-test:
     name: Installer device test
     needs: [version, installers]
-    if: needs.version.outputs.version != '' && inputs.from_release == '' && (needs.version.outputs.channel == 'production' || needs.version.outputs.channel == 'preproduction' || inputs.dry_run == true)
+    if: needs.version.outputs.version != '' && (needs.version.outputs.channel == 'production' || needs.version.outputs.channel == 'preproduction' || inputs.dry_run == true)
     permissions:
       contents: read
       actions: read
-      id-token: write
     uses: ./.github/workflows/installers-device-test.yml
     with:
       run-id: ${{ github.run_id }}
@@ -665,7 +573,6 @@ jobs:
   sign-manifest:
     permissions:
       contents: read
-      id-token: write
     name: Sign the manifest
     needs: [version, platforms]
     if: needs.version.outputs.version != ''
@@ -677,14 +584,13 @@ jobs:
           ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
           sparse-checkout: |
-            .github/scripts/ci_artifact.py
             .github/scripts/sign-manifest.mjs
             unbrowse-node/app/src/update.rs
           sparse-checkout-cone-mode: false
-      - name: Download machine packages from R2
-        env:
-          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
-        run: python3 -I .github/scripts/ci_artifact.py get --name platforms --path dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platforms
+          path: dist
       - name: Refuse any other ref
         env:
           NAME: ${{ github.event.workflow_run.head_branch || github.ref_name }}
@@ -694,17 +600,17 @@ jobs:
         env:
           UNBROWSE_RELEASE_KEY: ${{ secrets.UNBROWSE_RELEASE_KEY }}
         run: node .github/scripts/sign-manifest.mjs dist/manifest.json unbrowse-node/app/src/update.rs
-      - name: Upload manifest signature to R2
-        env:
-          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
-        run: python3 -I .github/scripts/ci_artifact.py put --name manifest-sig --path dist/manifest.sig
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: manifest-sig
+          path: dist/manifest.sig
+          if-no-files-found: error
 
   # `unbrowse` for npm and PyPI, each with the skill and the client, the signed manifest and each machine's programs
   # beside it. No secret here: building them installs packages from npm and PyPI.
   sdks:
     permissions:
       contents: read
-      id-token: write
     name: unbrowse packages
     outputs:
       hashes: ${{ steps.hashes.outputs.hashes }}
@@ -714,7 +620,6 @@ jobs:
     runs-on: boat-small
     env:
       VERSION: ${{ needs.version.outputs.version }}
-      CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -727,10 +632,14 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13.18"
-      - name: Download machine packages and manifest signature from R2
-        run: |
-          python3 -I .github/scripts/ci_artifact.py get --name platforms --path dist
-          python3 -I .github/scripts/ci_artifact.py get --name manifest-sig --path dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platforms
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: manifest-sig
+          path: dist
       - name: Install lockfile-pinned npm
         run: |
           npm ci --ignore-scripts --prefix .github/tools/npm
@@ -750,15 +659,17 @@ jobs:
         run: |
           python3 -I .github/scripts/artifact-hashes.py record dist --github-output "$GITHUB_OUTPUT"
           python3 -I .github/scripts/artifact-hashes.py record-files dist --key files --github-output "$GITHUB_OUTPUT"
-      - name: Upload SDK packages to R2
-        run: python3 -I .github/scripts/ci_artifact.py put --name sdks --path "dist/*"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdks
+          path: dist/*
+          if-no-files-found: error
 
   # A detached signature ties every distributable npm and Python package to the untrusted build output. The
   # hash map is an immutable job output; publishing jobs verify it and this signed inventory before publishing.
   sign-artifacts:
     permissions:
       contents: read
-      id-token: write
     name: Sign package hashes
     needs: [version, sdks]
     if: needs.version.outputs.version != ''
@@ -770,7 +681,6 @@ jobs:
           ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
           sparse-checkout: |
-            .github/scripts/ci_artifact.py
             .github/scripts/sign-artifact-manifest.mjs
             unbrowse-node/app/src/update.rs
           sparse-checkout-cone-mode: false
@@ -780,10 +690,11 @@ jobs:
           HASHES: ${{ needs.sdks.outputs.hashes }}
           UNBROWSE_RELEASE_KEY: ${{ secrets.UNBROWSE_RELEASE_KEY }}
         run: node .github/scripts/sign-artifact-manifest.mjs "$VERSION" "$HASHES" unbrowse-node/app/src/update.rs release-artifacts.json
-      - name: Upload signed package inventory to R2
-        env:
-          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
-        run: python3 -I .github/scripts/ci_artifact.py put --name release-artifacts --path release-artifacts.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-artifacts
+          path: release-artifacts.json
+          if-no-files-found: error
 
   # The update metadata: this release on canary, stable as it was, a fresh timestamp. Read from what npm has now,
   # signed with the targets and timestamp keys (the release key until root 2 names others), and checked against the
@@ -792,7 +703,6 @@ jobs:
   sign-updates:
     permissions:
       contents: read
-      id-token: write
     name: Sign the update metadata
     needs: [version, sdks, sign-artifacts, platforms]
     # A staging build goes to npm's `staging` tag alone: no node updates to it.
@@ -806,14 +716,12 @@ jobs:
       published: ${{ steps.sign.outputs.published }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
-      CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
           sparse-checkout: |
-            .github/scripts/ci_artifact.py
             .github/scripts/updates.mjs
             .github/scripts/artifact-hashes.py
             .github/scripts/verify-artifact-manifest.mjs
@@ -829,10 +737,14 @@ jobs:
           sparse-checkout-cone-mode: false
       - name: Check update root transition metadata before signing
         run: node .github/scripts/updates.mjs root-check --main-updates "$GITHUB_WORKSPACE/trusted-main/.github/scripts/updates.mjs"
-      - name: Download SDK packages and signed inventory from R2
-        run: |
-          python3 -I .github/scripts/ci_artifact.py get --name sdks --path dist
-          python3 -I .github/scripts/ci_artifact.py get --name release-artifacts --path release-artifacts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sdks
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-artifacts
+          path: release-artifacts
       - name: Verify every published package against the build output
         env:
           VERSION: ${{ needs.version.outputs.version }}
@@ -856,58 +768,64 @@ jobs:
         run: |
           node .github/scripts/updates.mjs release "$VERSION" dist --out "$RUNNER_TEMP/updates" --github-output "$GITHUB_OUTPUT"
       - if: steps.sign.outputs.published == 'true'
-        name: Upload signed update metadata to R2
-        run: python3 -I .github/scripts/ci_artifact.py put --name updates-dir --path "$RUNNER_TEMP/updates"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: updates-dir
+          path: ${{ runner.temp }}/updates/**
+          if-no-files-found: error
 
   # A changed targets file needs an independent signature from a separately protected environment.
   cosign-updates:
     permissions:
       contents: read
-      id-token: write
     name: Co-sign changed targets
     needs: [version, sign-updates, sdks, sign-artifacts]
-    if: needs.version.outputs.version != '' && needs.sign-updates.outputs.cosign_required == 'true'
+    if: needs.sign-updates.outputs.cosign_required == 'true'
     runs-on: boat-small
     environment: targets-cosign
-    env:
-      CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           persist-credentials: false
           sparse-checkout: |
-            .github/scripts/ci_artifact.py
             .github/scripts/updates.mjs
             unbrowse-node/app/src/update.rs
             unbrowse-node/updates
           sparse-checkout-cone-mode: false
-      - name: Download update metadata and inventory from R2
-        run: |
-          python3 -I .github/scripts/ci_artifact.py get --name updates-dir --path "$RUNNER_TEMP/partial"
-          python3 -I .github/scripts/ci_artifact.py get --name sdks --path "$RUNNER_TEMP/dist"
-          python3 -I .github/scripts/ci_artifact.py get --name release-artifacts --path "$RUNNER_TEMP/inventory"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: updates-dir
+          path: ${{ runner.temp }}/partial
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sdks
+          path: ${{ runner.temp }}/dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-artifacts
+          path: ${{ runner.temp }}/inventory
       - name: Add the independent targets signature
         env:
           VERSION: ${{ needs.version.outputs.version }}
           UNBROWSE_TARGETS_KEY_2: ${{ secrets.UNBROWSE_TARGETS_KEY_2 }}
           UNBROWSE_TIMESTAMP_KEY: ${{ secrets.UNBROWSE_TIMESTAMP_KEY }}
         run: node .github/scripts/updates.mjs co-sign "$RUNNER_TEMP/partial" --action release --release-version "$VERSION" --manifest-dir "$RUNNER_TEMP/dist" --inventory-dir "$RUNNER_TEMP/inventory" --out "$RUNNER_TEMP/updates"
-      - name: Upload co-signed update metadata to R2
-        run: python3 -I .github/scripts/ci_artifact.py put --name updates-cosigned --path "$RUNNER_TEMP/updates"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: updates-cosigned
+          path: ${{ runner.temp }}/updates/**
+          if-no-files-found: error
 
   pack-updates:
     permissions:
       contents: read
-      id-token: write
     name: Package signed update metadata
     needs: [version, sign-updates, cosign-updates, sdks]
     outputs:
       updates: ${{ steps.updates.outputs.updates }}
     if: always() && needs.version.outputs.version != '' && needs.version.outputs.channel != 'staging' && needs.sdks.result == 'success' && needs.sign-updates.result == 'success' && needs.sign-updates.outputs.published == 'true' && (needs.cosign-updates.result == 'success' || needs.cosign-updates.result == 'skipped')
     runs-on: boat-small
-    env:
-      CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -922,10 +840,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13.18"
-      - name: Download signed update metadata from R2
-        env:
-          UPDATES_ART: ${{ needs.sign-updates.outputs.cosign_required == 'true' && 'updates-cosigned' || 'updates-dir' }}
-        run: python3 -I .github/scripts/ci_artifact.py get --name "$UPDATES_ART" --path "$RUNNER_TEMP/updates"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.sign-updates.outputs.cosign_required == 'true' && 'updates-cosigned' || 'updates-dir' }}
+          path: ${{ runner.temp }}/updates
       - name: Install lockfile-pinned npm without lifecycle scripts
         run: npm ci --ignore-scripts --prefix .github/tools/npm
       - name: Pack signed metadata with the lockfile-pinned npm CLI
@@ -936,8 +854,11 @@ jobs:
       - name: Record the metadata package's hash
         id: updates
         run: python3 -I .github/scripts/artifact-hashes.py record-files updates --key updates --github-output "$GITHUB_OUTPUT"
-      - name: Upload packed update metadata to R2
-        run: python3 -I .github/scripts/ci_artifact.py put --name updates --path "updates/*.tgz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: updates
+          path: updates/*.tgz
+          if-no-files-found: error
 
   # The GitHub release comes last, once npm (or verify-packages on private core) has verified everything.
   # Production (`vX.Y.Z` tag on main) publishes a `--latest` release; pre-production (`release/X.Y` RC) publishes a
@@ -947,7 +868,7 @@ jobs:
     name: Release
     needs: [version, programs, platforms, installers, installer-device-test, sdks, pack-updates, sign-artifacts, npm, verify-packages]
     if: >-
-      ${{ always() && !cancelled() && inputs.dry_run != true && inputs.from_release == '' &&
+      ${{ always() && !cancelled() && inputs.dry_run != true &&
       needs.version.result == 'success' && needs.programs.result == 'success' &&
       needs.platforms.result == 'success' && needs.installers.result == 'success' &&
       needs.installer-device-test.result == 'success' && needs.sdks.result == 'success' &&
@@ -958,18 +879,15 @@ jobs:
     runs-on: boat-small
     permissions:
       contents: write
-      id-token: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
       GH_TOKEN: ${{ github.token }}
-      CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
           sparse-checkout: |
-            .github/scripts/ci_artifact.py
             .github/scripts/verify-artifact-manifest.mjs
             .github/scripts/artifact-hashes.py
             unbrowse-node/app/src/update.rs
@@ -980,13 +898,15 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13.18"
-      - name: Download release artifacts from R2
-        run: |
-          python3 -I .github/scripts/ci_artifact.py get-prefix --prefix "programs-" --path dist
-          python3 -I .github/scripts/ci_artifact.py get-prefix --prefix "browser-" --path dist
-          python3 -I .github/scripts/ci_artifact.py get --name sdks --path dist
-          python3 -I .github/scripts/ci_artifact.py get --name installers --path dist
-          python3 -I .github/scripts/ci_artifact.py get --name release-artifacts --path release-artifacts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "{programs-*,sdks,browser-*,installers}"
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-artifacts
+          path: release-artifacts
       - name: Verify every published package against the build output
         env:
           VERSION: ${{ needs.version.outputs.version }}
@@ -1102,22 +1022,15 @@ jobs:
     name: Verify release packages
     needs: &package_jobs [version, sdks, platforms, installer-device-test, sign-updates, pack-updates, sign-artifacts]
     if: >-
-      ${{ always() && !cancelled() && needs.version.outputs.version != '' &&
-      needs.version.result == 'success' && needs.sdks.result == 'success' &&
-      needs.platforms.result == 'success' && needs.sign-artifacts.result == 'success' &&
-      (needs.installer-device-test.result == 'success' || needs.installer-device-test.result == 'skipped') &&
-      (needs.sign-updates.result == 'success' || needs.sign-updates.result == 'skipped') &&
-      (needs.pack-updates.result == 'success' || needs.pack-updates.result == 'skipped') &&
+      ${{ !cancelled() && !failure() && needs.version.outputs.version != '' &&
       (github.repository != 'unbrowse-ai/unbrowse' || toJSON(github.event.repository.private) != 'false' || inputs.dry_run == true) }}
     runs-on: boat-small
     permissions:
       contents: read
-      id-token: write
     env: &package_environment
       VERSION: ${{ needs.version.outputs.version }}
       CHANNEL: ${{ needs.version.outputs.channel }}
       NPM_TAG: ${{ needs.version.outputs.npm_tag }}
-      CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
       # A staging build, or a release candidate before stable's first release, publishes no @unbrowse/updates.
       WITH_UPDATES: ${{ needs.version.outputs.channel != 'staging' && needs.sign-updates.outputs.published == 'true' }}
     steps:
@@ -1140,15 +1053,21 @@ jobs:
         with:
           python-version: "3.13.18"
       - &package_sdks
-        name: Download SDK packages from R2
-        run: python3 -I .github/scripts/ci_artifact.py get --name sdks --path dist
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sdks
+          path: dist
       - &package_manifest
-        name: Download signed package inventory from R2
-        run: python3 -I .github/scripts/ci_artifact.py get --name release-artifacts --path release-artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-artifacts
+          path: release-artifacts
       - &package_updates
         if: env.WITH_UPDATES == 'true'
-        name: Download packed update metadata from R2
-        run: python3 -I .github/scripts/ci_artifact.py get --name updates --path updates
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: updates
+          path: updates
       - &package_verification
         name: Verify every package against the build output
         env:
@@ -1166,20 +1085,15 @@ jobs:
           if [ "$CHANNEL" = production ] && [ "$WITH_UPDATES" != true ]; then echo "::error::a production release always publishes update metadata"; exit 1; fi
           [ "$WITH_UPDATES" != true ] || python3 -I .github/scripts/artifact-hashes.py verify-files updates --expected "$UPDATES"
 
-  # The public release repository builds the approved source and publishes its own verified bytes via OIDC trusted
-  # publishing on Boat (zero GitHub-hosted runner minutes).
+  # The public release repository builds the approved source and publishes its own verified bytes with provenance.
+  # npm trusts this workflow in the release environment. The publisher starts with the same artifact checks as a rehearsal.
   npm:
     name: Publish to npm
     needs: *package_jobs
     if: >-
-      ${{ always() && !cancelled() && needs.version.outputs.version != '' && inputs.dry_run != true &&
-      needs.version.result == 'success' && needs.sdks.result == 'success' &&
-      needs.platforms.result == 'success' && needs.sign-artifacts.result == 'success' &&
-      (needs.installer-device-test.result == 'success' || needs.installer-device-test.result == 'skipped') &&
-      (needs.sign-updates.result == 'success' || needs.sign-updates.result == 'skipped') &&
-      (needs.pack-updates.result == 'success' || needs.pack-updates.result == 'skipped') &&
+      ${{ !cancelled() && !failure() && needs.version.outputs.version != '' && inputs.dry_run != true &&
       github.repository == 'unbrowse-ai/unbrowse' && toJSON(github.event.repository.private) == 'false' }}
-    runs-on: boat-small
+    runs-on: ubuntu-24.04
     environment: release
     permissions:
       contents: read
@@ -1219,7 +1133,7 @@ jobs:
       ${{ !cancelled() && github.repository == 'unbrowse-ai/unbrowse' && toJSON(github.event.repository.private) == 'false' &&
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.next_to != '' ||
       needs.npm.result == 'success' && needs.version.outputs.channel == 'production' && inputs.dry_run != true) }}
-    runs-on: boat-small
+    runs-on: ubuntu-24.04
     environment: release
     permissions:
       contents: read
