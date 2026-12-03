@@ -347,22 +347,6 @@ jobs:
         env:
           BROWSER_TEST_RUNNER: ${{ runner.name }}
         run: |
-          if [ "$(uname -s)" = Linux ] && [ -z "${DISPLAY:-}" ]; then
-            if ! command -v Xvfb >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
-              sudo -n DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
-              sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xvfb >/dev/null 2>&1 || true
-            fi
-            if command -v Xvfb >/dev/null 2>&1; then
-              xvfb_fd="$RUNNER_TEMP/xvfb-core.display"
-              rm -f "$xvfb_fd"
-              Xvfb -displayfd 3 -screen 0 1280x800x24 -nolisten tcp 3>"$xvfb_fd" >/dev/null 2>&1 &
-              for _ in $(seq 50); do [ -s "$xvfb_fd" ] && break; sleep 0.1; done
-              if [ -s "$xvfb_fd" ]; then
-                export DISPLAY=":$(tr -d '[:space:]' < "$xvfb_fd")"
-                echo "DISPLAY=$DISPLAY" >> "$GITHUB_ENV"
-              fi
-            fi
-          fi
           if [[ "$BROWSER_TEST_RUNNER" == steam-machine-gitea* ]]; then
             # Keep the browser profiles on the job container's filesystem. The shared runner
             # data drive delayed Chrome's debugger beyond its startup limit in Gitea run 40639.
