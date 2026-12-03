@@ -52,7 +52,7 @@ class ReleaseOrder(unittest.TestCase):
     def test_private_and_dry_run_artifacts_get_the_same_checks_as_public_packages(self):
         checks = self.jobs["verify-packages"]
         self.assertEqual(checks["needs"], self.jobs["npm"]["needs"])
-        self.assertEqual(checks["permissions"], {"contents": "read"})
+        self.assertEqual(checks["permissions"], {"contents": "read", "id-token": "write"})
         self.assertNotIn("environment", checks)
         self.assertIn("github.repository != 'unbrowse-ai/unbrowse'", checks["if"])
         self.assertIn("inputs.dry_run == true", checks["if"])
@@ -117,7 +117,18 @@ class ReleaseOrder(unittest.TestCase):
         self.assertNotIn("sdks", needs(self.jobs, "platforms"))
         record = next(s for s in platforms["steps"] if s.get("id") == "programs")
         self.assertIn("record-files programs browser --key programs", record["run"])
-        downloads = [s["with"].get("pattern") for s in platforms["steps"] if str(s.get("uses", "")).startswith("actions/download-artifact@")]
+        downloads = [
+            m
+            for s in platforms["steps"]
+            for m in (
+                ([s["with"].get("pattern")] if str(s.get("uses", "")).startswith("actions/download-artifact@") else [])
+                + [
+                    f"{p}*"
+                    for p in ("programs-", "browser-")
+                    if f'ci_artifact.py get-prefix --prefix "{p}"' in s.get("run", "")
+                ]
+            )
+        ]
         self.assertEqual(downloads, ["programs-*", "browser-*"])
         self.assertIn("record-files dist --key files", next(s for s in self.jobs["sdks"]["steps"] if s.get("id") == "hashes")["run"])
         self.assertIn("record-files updates --key updates", next(s for s in self.jobs["pack-updates"]["steps"] if s.get("id") == "updates")["run"])

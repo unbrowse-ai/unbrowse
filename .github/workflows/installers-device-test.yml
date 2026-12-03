@@ -29,12 +29,13 @@ jobs:
     permissions:
       contents: read
       actions: read
+      id-token: write
     name: Device (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: macos, runner: macos-15 }
+          - { os: macos, runner: "${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'macos-15' }}" }
           - { os: windows, runner: windows-2025 }
           - { os: linux, runner: boat-small }
     runs-on: ${{ matrix.runner }}
@@ -42,6 +43,8 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -57,13 +60,12 @@ jobs:
           echo "id=$id" >> "$GITHUB_OUTPUT"
           echo "Testing the installers of run $id"
       # The installers, and the Mac disk image `mac-sign` signed: one folder, so each machine finds the file it installs.
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: "{installers,programs-darwin-arm64}"
-          path: ${{ runner.temp }}/installers
-          merge-multiple: true
-          run-id: ${{ steps.run.outputs.id }}
-          github-token: ${{ github.token }}
+      - name: Download installers from R2
+        env:
+          GITHUB_RUN_ID: ${{ steps.run.outputs.id }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py get --name installers --path "$RUNNER_TEMP/installers"
+          python3 -I .github/scripts/ci_artifact.py get --name programs-darwin-arm64 --path "$RUNNER_TEMP/installers" --optional
       - name: Install, open, check
         run: bash .github/scripts/installer-device-test.sh "${{ matrix.os }}" "$RUNNER_TEMP/installers" "$RUNNER_TEMP/device"
       # The remote MCP address by clicks alone, against the live unbrowse.ai gateway: reported, never gating.
@@ -71,9 +73,5 @@ jobs:
         continue-on-error: true
         run: bash .github/scripts/installer-remote-onboarding.sh "${{ matrix.os }}" "$RUNNER_TEMP/device"
       - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: device-${{ matrix.os }}
-          path: ${{ runner.temp }}/device
-          if-no-files-found: warn
-          retention-days: 7
+        name: Upload device screenshots to R2
+        run: python3 -I .github/scripts/ci_artifact.py put --name "device-${{ matrix.os }}" --path "$RUNNER_TEMP/device" --if-no-files-found ignore
