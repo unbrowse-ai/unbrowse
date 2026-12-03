@@ -36,7 +36,7 @@ class RootWatch(unittest.TestCase):
         ci = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())
         triggers = ci.get(True, ci.get("on", {}))
         self.assertIn("pull_request", triggers)
-        steps = ci["jobs"]["papers"]["steps"]
+        steps = ci["jobs"]["scripts"]["steps"]
         self.assertTrue(any("updates.mjs root-check" in step.get("run", "") and "--main-updates" in step.get("run", "") for step in steps))
         self.assertTrue(any(step.get("with", {}).get("ref") == "main" and step.get("with", {}).get("path") == "trusted-main" for step in steps))
 
@@ -53,7 +53,7 @@ class RootWatch(unittest.TestCase):
         triggers = ci.get(True, ci.get("on", {}))
         self.assertIn("pull_request", triggers)
         self.assertNotIn("paths", triggers["pull_request"] or {})
-        steps = ci["jobs"]["papers"]["steps"]
+        steps = ci["jobs"]["scripts"]["steps"]
         runs = [step.get("run", "") for step in steps]
         self.assertTrue(any("unittest discover -s .github/scripts/test -p 'test_*.py'" in run for run in runs))
         self.assertTrue(any("node --test .github/scripts/test/*.test.mjs" in run for run in runs))

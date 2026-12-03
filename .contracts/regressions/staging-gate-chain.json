@@ -1,0 +1,18 @@
+{
+  "claim": "Staging runs slice gate -> 100 bench (full) -> 1000 bench (top1k) sequentially, and PR report skips push events",
+  "test": [
+    "python3",
+    ".github/qa/test_qa_workflow.py",
+    "-k",
+    "test_staging_chains_slice_then_100_bench_then_1000_bench_and_pr_report_skips_pushes"
+  ],
+  "inputs": [
+    ".github/workflows/qa.yml",
+    ".github/workflows/pr-report.yml"
+  ],
+  "qualified": {
+    "at": "2026-11-30T15:22:15.701470+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

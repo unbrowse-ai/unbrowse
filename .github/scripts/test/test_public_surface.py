@@ -44,7 +44,10 @@ class PublicSurface(unittest.TestCase):
                      "unbrowse-settlement/README.md", ".github/workflows/public-sync.yml"):
             self.assertNotIn(name, files)
         # What public CI reads stays: test_release_order.py, engine_is_general.rs, promotion_gate.py.
-        for name in ("docs/OPERATIONS.md", "docs/GENERALITY.md", "docs/COVERAGE-EXCLUSIONS.md", "README.md"):
+        expected = ["docs/GENERALITY.md", "docs/COVERAGE-EXCLUSIONS.md", "README.md"]
+        if (ROOT / "docs/OPERATIONS.md").is_file():
+            expected.insert(0, "docs/OPERATIONS.md")
+        for name in expected:
             self.assertIn(name, files)
 
     def test_a_link_to_a_path_left_out_is_refused_and_one_elsewhere_is_not(self):
@@ -80,7 +83,13 @@ class PublicSurface(unittest.TestCase):
     def test_the_names_to_keep_out_are_never_in_the_public_tree_themselves(self):
         # 27 Nov 2026: the list sat in public_tree.py and its test, and a sync pull request published it.
         self.assertIn(".github/public-tree-forbidden", public_tree.excluded(ROOT))
-        self.assertTrue(public_tree.forbidden(ROOT), "core holds the list, so the check reads names")
+        # This test runs in both repositories (public-sync.yml copies it): core holds the list and checks with it; the
+        # public tree, where core's check already ran, must not hold it (public CI 46116243223, 28 Nov 2026).
+        # A checkout that tracks a path the public tree leaves out is core.
+        if any(public_tree.under(n, public_tree.excluded(ROOT)) for n in public_tree.tracked(ROOT)):
+            self.assertTrue(public_tree.forbidden(ROOT), "core holds the list, so the check reads names")
+        else:
+            self.assertFalse((ROOT / ".github/public-tree-forbidden").exists(), "the public tree holds the list")
         for name in (".github/scripts/public_tree.py", ".github/scripts/test/test_public_surface.py"):
             text = (ROOT / name).read_text()
             for pattern in public_tree.forbidden(ROOT):

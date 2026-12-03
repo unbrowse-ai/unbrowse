@@ -341,7 +341,12 @@ pub async fn bounty_settle(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64)
     let p = as_signer(owner_signer(keys)?).await?;
     let bt = CoinBounties::new(bounties_of(&d)?, &p);
     let call = bt.settle(U256::from(id));
-    call.call().await.map_err(|e| format!("bounty #{id} can't be settled now (only after its deadline, once): {e}"))?;
+    if let Err(e) = call.call().await {
+        // A settle the pool's mean holds back (`Unsteady`) is tried again later: the samples that bring the mean to the
+        // price start now.
+        let _ = super::sample_pool_if_held(chain, keys).await;
+        return Err(format!("bounty #{id} can't be settled now (only after its deadline, once, at a steady price): {e}"));
+    }
     let tx = send!(call, "settling a bounty");
     log("Settled a bounty", "bounty", None, &tx, Some(format!("#{id}: what its site's use released is set aside, the rest is the poster's")));
     Ok(BountyDone { tx, id })

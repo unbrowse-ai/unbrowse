@@ -47,7 +47,8 @@
 #   choice, skill triggers and the gate bank's slice, on the merge commit, before it merges. A draft, a fork's pull
 #   request and a pull request into main never reach that credential; pr-check.yml is what they get.
 #   A push to staging or main (this workflow): the build, MCP check, Claude QA, skill triggers, the gate bank's slice,
-#   journey coverage and the report, on the pushed commit, all on Blacksmith machines. The MCP check, Claude QA and the
+#   journey coverage and the report, on the pushed commit, on hosted machines (Sengi, GitHub's Macs) but the slice,
+#   which runs on Lewis's Mac and only there, waiting for it (Lewis, 28 Nov 2026). The MCP check, Claude QA and the
 #   slice are not run again for a tree that already passed them on its pull request (`passed`, passed_on_pr.py).
 #   Nightly and by hand only: this workflow whatever passed before (nightly, one job may take Lewis's Mac when it is
 #   free), the full gate bank (gate-bank.yml) and the hard-site and writes banks (bank.yml).
@@ -83,12 +84,12 @@ env:
   AGENT_AUTH: chatgpt
 
 jobs:
-  # Where this workflow's agent jobs run (UNB-166): one of Lewis's own runners while one is free, else a Blacksmith
+  # Where this workflow's agent jobs run (UNB-166): one of Lewis's own runners while one is free, else a GitHub-hosted
   # machine that starts at once, so a Mac that is asleep or busy never holds a run up. The summary says why for each
   # job. A fork's pull request is never placed on a local runner. .github/scripts/place_jobs.py
   place:
     name: Where the agent jobs run
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 5
     permissions:
       actions: read
@@ -115,21 +116,24 @@ jobs:
           # on dispatch 44948600956 it took 9 min 36 s to download the build (42 to 54 s before, 7 to 11 s on
           # Blacksmith) and ran shard 4 in 430 s against Blacksmith's 295 to 335 s. So only the nightly run uses it.
           MAC_POOL: ${{ github.event_name == 'schedule' && vars.MAC_RUNNER || '' }}
+          # The gate bank's slice runs on Lewis's Mac on every event, and only there (Lewis, 28 Nov 2026: "run slices
+          # only on my Mac"): a hosted Mac's data-centre address is refused by sites the slice asks (run 46116646462).
+          OWN_MAC: ${{ vars.MAC_RUNNER }}
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
-        # One Mac takes one job, the gate bank's slice (as before sharding); the Claude QA shards and the MCP check go
-        # to Blacksmith at once, side by side, rather than queueing behind each other on it. The slice's place is
-        # handed to gate-bank.yml (runs_on), whose own place job can't see this run's jobs (UNB-235).
-        run: python3 -I .github/scripts/place_jobs.py slice=mac qa4=mac qa1=mac qa2=mac qa3=mac check=mac skills=linux
+        # All agent jobs (slice, QA shards, MCP check, skills) run the Linux build on the free Linux self-hosted pool
+        # first, falling back to Boat when busy (never on Lewis's Mac). Headless jobs go first so the two window
+        # shards (qa2, qa4) prefer Boat where Xvfb can be installed if absent on a self-hosted Linux runner.
+        run: python3 -I .github/scripts/place_jobs.py slice=linux check=linux qa1=linux qa3=linux skills=linux qa2=linux qa4=linux
 
   # A push to staging whose tree already passed these checks on its pull request does not run them again (UNB-166,
   # Lewis, 21 Nov 2026): pr-agent-checks.yml ran the MCP check, Claude QA and the slice on the pull request's merge
   # commit, and when staging had not moved the push holds the same tree, so the same code, workflows and tests.
   # passed_on_pr.py looks for a successful pull request run of pr-agent-checks.yml, from this repository, that kept its
   # slice under this tree; anything it cannot read is no hit and every check runs. The nightly run and a run by hand
-  # never look. A plain job, on Blacksmith (#787).
+  # never look. A plain job, on a hosted machine (#787).
   passed:
     name: Look up the pull request's run
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 5
     permissions:
       actions: read
@@ -159,12 +163,13 @@ jobs:
     name: Build the node once
     needs: passed
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging') && (github.event_name != 'push' || needs.passed.outputs.hit != 'true')
-    # A plain build, no agent: on Blacksmith (#787), so the one Mac slot stays for an agent job. Lewis's Mac and
-    # Blacksmith's are both Apple-silicon macOS, so the archive runs on whichever the place job picks.
-    runs-on: blacksmith-6vcpu-macos-latest
+    # A plain build, no agent: on a hosted Mac (#787), so the one Mac slot stays for an agent job. Lewis's Mac and
+    # GitHub's macos-15 are both Apple-silicon macOS, so the archive runs on whichever the place job picks.
+    runs-on: boat-large
     timeout-minutes: 45
     permissions:
       contents: read
+      id-token: write
     outputs:
       digest: ${{ steps.pack.outputs.digest }}
     steps:
@@ -236,12 +241,12 @@ jobs:
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           ls -l "$RUNNER_TEMP/node-build.tar"
           echo "sha256 $digest"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: qa-node-build
-          path: ${{ runner.temp }}/node-build.tar
-          retention-days: 3
-          if-no-files-found: error
+      - name: R2 artifact (qa-node-build)
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py put --name "qa-node-build" --if-no-files-found error --path "${{ runner.temp }}/node-build.tar"
 
   check:
     name: MCP check (no model)
@@ -251,6 +256,7 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -258,10 +264,12 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: qa-node-build
-          path: ${{ runner.temp }}/node-build
+      - name: R2 artifact (qa-node-build)
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py get --name "qa-node-build" --path "${{ runner.temp }}/node-build"
       - name: Unpack the build this run made
         env:
           DIGEST: ${{ needs.build.outputs.digest }}
@@ -269,7 +277,7 @@ jobs:
           echo "$DIGEST  $RUNNER_TEMP/node-build/node-build.tar" | shasum -a 256 -c -
           tar -xf "$RUNNER_TEMP/node-build/node-build.tar"
           # A debug node looks for its browser where it was built (browse.rs binary()); this build may come from another
-          # runner (Blacksmith's /Users/runner), so name the one unpacked here, or stop: with none, Claude QA's browser
+          # runner (a hosted Mac's /Users/runner), so name the one unpacked here, or stop: with none, Claude QA's browser
           # checks come back "blocked: browser_missing" and its verdict still passes (staging QA 44917313753).
           browser="$GITHUB_WORKSPACE/unbrowse-browser/cli/target/debug/agent-browser"
           test -x "$browser" || { echo "::error::the build has no browser program at $browser"; exit 1; }
@@ -309,6 +317,21 @@ jobs:
           QA_SHOTS: ${{ runner.temp }}/window
           QA_WINDOW_WAIT: "8"
         run: |
+          if [ "$(uname -s)" = Linux ] && [ -z "${DISPLAY:-}" ]; then
+            if ! command -v Xvfb >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+              sudo -n DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+              sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xvfb >/dev/null 2>&1 || true
+            fi
+            if command -v Xvfb >/dev/null 2>&1; then
+              xvfb_fd="$RUNNER_TEMP/xvfb.display"
+              rm -f "$xvfb_fd"
+              Xvfb -displayfd 3 -screen 0 1400x900x24 -nolisten tcp 3>"$xvfb_fd" >/dev/null 2>&1 &
+              for _ in $(seq 50); do [ -s "$xvfb_fd" ] && break; sleep 0.1; done
+              if [ -s "$xvfb_fd" ]; then
+                export DISPLAY=":$(tr -d '[:space:]' < "$xvfb_fd")"
+              fi
+            fi
+          fi
           shots="$RUNNER_TEMP/check/shots"
           mkdir -p "$shots"
           drew=fail; python3 -I .github/qa/qa_tools.py --picture "$shots/window.png" > "$RUNNER_TEMP/check/window.log" 2>&1 && drew=pass
@@ -320,7 +343,12 @@ jobs:
           # Claude on the web, whose Not now ends on You're set, and Open Unbrowse opens the node. A node with an app
           # connected already skips all of it.
           clicked=fail
-          for script in "click:Next;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Vault;live:2" "click:Skip;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Vault;live:2" "click:Vault;live:2"; do
+          for script in \
+            "click:Next;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Logins & Cards;live:2" \
+            "click:Skip;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Logins & Cards;live:2" \
+            "click:Skip for now;live:2;click:Next;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Logins & Cards;live:2" \
+            "click:Skip for now;live:2;click:Skip;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Logins & Cards;live:2" \
+            "click:Logins & Cards;live:2"; do
             python3 -I .github/qa/qa_tools.py --picture "$shots/window-vault.png" "$script" >> "$RUNNER_TEMP/check/window.log" 2>&1 && { clicked=pass; break; }
           done
           size=$(wc -c < "$shots/window.png" 2>/dev/null || echo 0)
@@ -339,12 +367,13 @@ jobs:
         if: always()
         run: cp "$UNBROWSE_HOME/node.log" "$RUNNER_TEMP/check/node.log" 2>/dev/null || true
       - id: upload
+        name: R2 artifact (qa-mcp-check)
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: qa-mcp-check
-          path: ${{ runner.temp }}/check/
-          if-no-files-found: warn
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py put --name "qa-mcp-check" --if-no-files-found ignore --path "${{ runner.temp }}/check/"
       - name: Summary
         if: always()
         env:
@@ -399,6 +428,7 @@ jobs:
     timeout-minutes: 40
     permissions:
       contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -414,10 +444,12 @@ jobs:
           echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
       # The build this run's `build` job made, checked against the SHA-256 that job gave before it is unpacked. This job
       # builds nothing and saves no cache: the tree it ends with has been in reach of the agent's Write.
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: qa-node-build
-          path: ${{ runner.temp }}/node-build
+      - name: R2 artifact (qa-node-build)
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py get --name "qa-node-build" --path "${{ runner.temp }}/node-build"
       - name: Unpack the build this run made
         env:
           DIGEST: ${{ needs.build.outputs.digest }}
@@ -425,7 +457,7 @@ jobs:
           echo "$DIGEST  $RUNNER_TEMP/node-build/node-build.tar" | shasum -a 256 -c -
           tar -xf "$RUNNER_TEMP/node-build/node-build.tar"
           # A debug node looks for its browser where it was built (browse.rs binary()); this build may come from another
-          # runner (Blacksmith's /Users/runner), so name the one unpacked here, or stop: with none, Claude QA's browser
+          # runner (a hosted Mac's /Users/runner), so name the one unpacked here, or stop: with none, Claude QA's browser
           # checks come back "blocked: browser_missing" and its verdict still passes (staging QA 44917313753).
           browser="$GITHUB_WORKSPACE/unbrowse-browser/cli/target/debug/agent-browser"
           test -x "$browser" || { echo "::error::the build has no browser program at $browser"; exit 1; }
@@ -457,6 +489,22 @@ jobs:
       # so nothing the agent writes in the work tree is ever run.
       - name: The terminal and the window, for the agent
         run: |
+          if [ "$(uname -s)" = Linux ] && [ -z "${DISPLAY:-}" ]; then
+            if ! command -v Xvfb >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+              sudo -n DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+              sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xvfb >/dev/null 2>&1 || true
+            fi
+            if command -v Xvfb >/dev/null 2>&1; then
+              xvfb_fd="$RUNNER_TEMP/xvfb.display"
+              rm -f "$xvfb_fd"
+              Xvfb -displayfd 3 -screen 0 1400x900x24 -nolisten tcp 3>"$xvfb_fd" >/dev/null 2>&1 &
+              for _ in $(seq 50); do [ -s "$xvfb_fd" ] && break; sleep 0.1; done
+              if [ -s "$xvfb_fd" ]; then
+                export DISPLAY=":$(tr -d '[:space:]' < "$xvfb_fd")"
+                echo "DISPLAY=$DISPLAY" >> "$GITHUB_ENV"
+              fi
+            fi
+          fi
           kit="$RUNNER_TEMP/qa-kit"
           mkdir -p "$kit/bin" qa-work
           cp unbrowse-node/target/debug/unbrowse-node unbrowse-node/target/debug/unb "$kit/bin/"
@@ -611,11 +659,13 @@ jobs:
             cp "$shot" "$RUNNER_TEMP/qa-out/shots/check-$(printf '%02d' "$n").png"
           done
           ls "$RUNNER_TEMP/qa-out/shots"
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: qa-report-${{ matrix.shard }}
-          path: ${{ runner.temp }}/qa-out/
+      - name: R2 artifact (qa-report-${{ matrix.shard }})
+        if: always()
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py put --name "qa-report-${{ matrix.shard }}" --if-no-files-found error --path "${{ runner.temp }}/qa-out/"
       - name: Verdict
         if: always()
         run: jq -e '.pass == true' "$RUNNER_TEMP/qa-out/qa-verdict.json" > /dev/null || { echo "::error::Claude QA found a failing check, or wrote no verdict"; exit 1; }
@@ -625,12 +675,13 @@ jobs:
           CHOSE: ${{ steps.choice.outputs.pass }}
         run: '[ "$CHOSE" = true ] || { echo "::error::An agent with other web tools on hand did not reach for the node: see the report"; exit 1; }'
 
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: qa-node-log-${{ matrix.shard }}
-          path: ${{ runner.temp }}/unbrowse/node.log
-          if-no-files-found: ignore
+      - name: R2 artifact (qa-node-log-${{ matrix.shard }})
+        if: always()
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py put --name "qa-node-log-${{ matrix.shard }}" --if-no-files-found ignore --path "${{ runner.temp }}/unbrowse/node.log"
 
   skills:
     needs: place
@@ -640,6 +691,7 @@ jobs:
     timeout-minutes: 25
     permissions:
       contents: read
+      id-token: write
     outputs:
       key: ${{ steps.inputs.outputs.key }}
       pass: ${{ steps.score.outputs.pass }}
@@ -725,13 +777,13 @@ jobs:
         if: always() && steps.passed.outputs.cache-hit != 'true'
         run: |
           { echo "## Skill triggers"; echo; cat "$RUNNER_TEMP/skill-runs/skill-trigger.md" 2>/dev/null || echo "**Skill triggers: didn't finish.** See the steps' logs."; } >> "$GITHUB_STEP_SUMMARY"
-      - if: always() && steps.passed.outputs.cache-hit != 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: qa-skill-triggers
-          path: |
-            ${{ runner.temp }}/skill-runs/skill-trigger.*
-          if-no-files-found: ignore
+      - name: R2 artifact (qa-skill-triggers)
+        if: always() && steps.passed.outputs.cache-hit != 'true'
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py put --name "qa-skill-triggers" --if-no-files-found ignore --path "${{ runner.temp }}/skill-runs/skill-trigger.*"
       - name: Verdict
         if: always() && steps.passed.outputs.cache-hit != 'true'
         env:
@@ -745,7 +797,7 @@ jobs:
     name: Skill triggers, remembered
     needs: skills
     if: needs.skills.outputs.pass == 'true' && needs.skills.outputs.key != ''
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 5
     permissions: {}
     steps:
@@ -761,7 +813,7 @@ jobs:
   # model, no build, no secret.
   coverage:
     name: Journey coverage
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 5
     permissions:
       contents: read
@@ -790,6 +842,7 @@ jobs:
     permissions:
       actions: read
       contents: read
+      id-token: write
     uses: ./.github/workflows/gate-bank.yml
     with:
       scope: slice
@@ -808,9 +861,10 @@ jobs:
     name: QA report
     needs: [check, qa, skills, coverage, bank]
     if: always() && needs.qa.result != 'skipped'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     permissions:
       contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -820,26 +874,31 @@ jobs:
             test-banks/gate
       # One folder per Claude QA shard (qa-report-<shard>/), merged into one verdict that fails on any check no shard
       # answered, one report and one folder of pictures.
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: R2 artifacts (qa-report-*)
         continue-on-error: true
-        with:
-          pattern: qa-report-*
-          path: ${{ runner.temp }}/qa-shards
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py get-prefix --prefix "qa-report-" --path "${{ runner.temp }}/qa-shards" --per-artifact-dir --optional
       - name: Merge the shards
         run: |
           python3 -I .github/qa/merge_shards.py --checklist .github/qa/checklist.md --plan .github/workflows/qa.yml \
             --shards "$RUNNER_TEMP/qa-shards" --out "$RUNNER_TEMP/qa"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: R2 artifact (qa-mcp-check)
         continue-on-error: true
-        with:
-          name: qa-mcp-check
-          path: ${{ runner.temp }}/mcp
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py get --name "qa-mcp-check" --path "${{ runner.temp }}/mcp" --optional
+      - name: R2 artifacts (gate-bank-slice-*)
         continue-on-error: true
-        with:
-          pattern: gate-bank-slice-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/bank
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py get-prefix --prefix "gate-bank-slice-" --path "${{ runner.temp }}/bank" --optional
       # Each journey's result across every job of this run: the agent's checks, the model-free journey, the jobs and
       # the gate bank's slice, read as data (journey_coverage.py report).
       - name: Journeys
@@ -861,11 +920,12 @@ jobs:
           python3 -I .github/qa/collect_shots.py --verdict "$qa/qa-verdict.json" --shots "$qa/shots" --chrome "$chrome" || true
           python3 -I .github/qa/costs.py --label "QA (OpenCode, ChatGPT subscription)" "$qa"/qa-cost-*.json > "$qa/cost.md" || true
       - id: upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: qa-screenshots
-          path: ${{ runner.temp }}/qa/shots/
-          if-no-files-found: warn
+        name: R2 artifact (qa-screenshots)
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py put --name "qa-screenshots" --if-no-files-found ignore --path "${{ runner.temp }}/qa/shots/"
       - name: Report
         env:
           SHOTS_URL: ${{ steps.upload.outputs.artifact-url }}
@@ -927,3 +987,40 @@ jobs:
       conclusion: ${{ (contains(needs.*.result, 'failure') && 'failure') || (contains(needs.*.result, 'cancelled') && 'cancelled') || 'success' }}
     secrets:
       DASHBOARD_INGEST_KEY: ${{ secrets.DASHBOARD_INGEST_KEY }}
+
+  # 100 bench (full gate bank): runs on staging only after the slice gate (`bank`) succeeds.
+  bank-full:
+    name: Gate bank (100 bench)
+    needs: [build, bank]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/staging'
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/gate-bank.yml
+    with:
+      scope: full
+      build_digest: ${{ needs.build.outputs.digest }}
+    secrets:
+      OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
+      OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+      RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
+
+  # 1000 bench (top1k): runs on staging only after the 100 bench (`bank-full`) succeeds.
+  bank-1k:
+    name: Gate bank (1000 bench)
+    needs: [build, bank-full]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/staging'
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/gate-bank.yml
+    with:
+      scope: top1k
+      shards: "25"
+      build_digest: ${{ needs.build.outputs.digest }}
+    secrets:
+      OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
+      OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+      RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}

@@ -58,6 +58,7 @@ from __future__ import annotations
 
 import base64
 import fcntl
+import re
 import http.client
 import json
 import os
@@ -312,7 +313,10 @@ def opencode_config(args: dict, servers: dict, model: str) -> str:
         if model == SUBSCRIPTION_MODEL and "OPENAI_API_KEY" not in environment:
             # OpenCode's local MCP launcher inherits the model process's environment.
             command = ["/usr/bin/env", "-u", "OPENAI_API_KEY", *command]
-        mcp_servers[name] = {"type": "local", "command": command, "environment": environment, "enabled": True}
+        # OpenCode 2.x uses `timeout` (ms) for both MCP server startup and per-tool-call requests (default 5000 ms).
+        # 30000 ms raced unbrowse-node's 30 s eval timeout (Claude QA check 11) and dropped `unb mcp` under load;
+        # give it 120 s so long browser/eval calls return the node's own error instead of an MCP client timeout.
+        mcp_servers[name] = {"type": "local", "command": command, "environment": environment, "enabled": True, "timeout": 120000}
     cfg["mcp"] = {"servers": mcp_servers}
     permission = rules(args)
     if permission:
@@ -335,22 +339,33 @@ def mcp_tools(servers: dict, said: list[str]) -> list[str]:
         json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
     ]) + "\n"
     for name, d in servers.items():
-        try:
-            p = subprocess.run([d["command"], *d.get("args", [])], input=ask, capture_output=True, text=True,
-                               timeout=20, env=dict(os.environ, **d.get("env", {})))
-        except (OSError, subprocess.TimeoutExpired) as e:
-            line = f"agent_cli: MCP server {name} did not answer tools/list ({e})"
+        found: list[str] = []
+        last_err = None
+        for attempt in range(3):
+            if attempt:
+                time.sleep(0.5 * attempt)
+            try:
+                p = subprocess.run([d["command"], *d.get("args", [])], input=ask, capture_output=True, text=True,
+                                   timeout=30, env=dict(os.environ, **d.get("env", {})))
+            except (OSError, subprocess.TimeoutExpired) as e:
+                last_err = e
+                continue
+            for line in p.stdout.splitlines():
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if msg.get("id") == 2:
+                    for tool in (msg.get("result") or {}).get("tools") or []:
+                        found.append(f"mcp__{name}__{tool['name']}")
+            if found:
+                break
+        if found:
+            names.extend(found)
+        elif last_err is not None:
+            line = f"agent_cli: MCP server {name} did not answer tools/list ({last_err})"
             said.append(line)
             print(line, file=sys.stderr, flush=True)
-            continue
-        for line in p.stdout.splitlines():
-            try:
-                msg = json.loads(line)
-            except ValueError:
-                continue
-            if msg.get("id") == 2:
-                for tool in (msg.get("result") or {}).get("tools") or []:
-                    names.append(f"mcp__{name}__{tool['name']}")
     return names
 
 
@@ -491,6 +506,10 @@ def run_opencode(args: dict, workspace: str, access: str | None = None) -> int:
         home = tempfile.mkdtemp(prefix="agent-cli-home-")
         env["HOME"] = home
         env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+        if env.get("AGENT_EMPTY_WORKSPACE") == "1":
+            # CI reads the bank's argument files from the checkout. Give its agents
+            # the same empty working directory as the local bank runner.
+            workspace = tempfile.mkdtemp(prefix="workspace-", dir=home)
     tokens_cap = args["tokens"]
     turns_cap = args["max_turns"]
     started = time.time()
@@ -507,81 +526,123 @@ def run_opencode(args: dict, workspace: str, access: str | None = None) -> int:
 
     if args["stream"]:
         emit({"type": "system", "subtype": "init", "tools": init_tools(args, servers, said)})
+    mcp_missing_re = re.compile(
+        r"(?:\"status\"\s*:\s*\"failed\"|no\s+unbrowse|unbrowse.*(?:unavailable|not\s+available)|(?:mcp|brows(?:er|ing))\s+tools?.*(?:unavailable|not\s+available))",
+        re.IGNORECASE | re.DOTALL,
+    )
     lock = None
     try:
         # The child's own words are kept: a run that dies before it says anything — a missing provider, a flag this
         # version doesn't know, a config it rejects — is exactly the run someone has to diagnose. Anything that isn't
         # one of its JSON events goes to our stderr, which the workflow's log keeps.
-        lock = first_start_lock(env)
-        child = subprocess.Popen(argv, cwd=workspace, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                 env=env)
-        for line in child.stdout:
-            # Its first word means the store is built (or the start failed): the next start may go.
-            release(lock)
-            lock = None
+        for attempt in range(3):
+            texts = []
+            usage = {"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
+            turns = 0
+            tool_uses = 0
+            stopped = None
+            last_error = None
+            attempt_events: list[dict] = []
+            attempt_env = dict(env)
+            attempt_workspace = workspace
+            retry_dirs: list[str] = []
+            if attempt > 0:
+                if subscription:
+                    fresh_xdg = tempfile.mkdtemp(prefix="agent-cli-subscription-retry-")
+                    retry_dirs.append(fresh_xdg)
+                    attempt_env["XDG_DATA_HOME"] = fresh_xdg
+                if home:
+                    fresh_home = tempfile.mkdtemp(prefix="agent-cli-home-retry-")
+                    retry_dirs.append(fresh_home)
+                    attempt_env["HOME"] = fresh_home
+                    if attempt_env.get("AGENT_EMPTY_WORKSPACE") == "1":
+                        attempt_workspace = tempfile.mkdtemp(prefix="workspace-", dir=fresh_home)
+            lock = first_start_lock(attempt_env)
             try:
-                event = json.loads(line)
-            except ValueError:
-                if line.strip():
-                    said.append(line.rstrip())
-                    print(line.rstrip(), file=sys.stderr, flush=True)
+                child = subprocess.Popen(argv, cwd=attempt_workspace, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                         env=attempt_env)
+                for line in child.stdout:
+                    # Its first word means the store is built (or the start failed): the next start may go.
+                    release(lock)
+                    lock = None
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        if line.strip():
+                            said.append(line.rstrip())
+                            print(line.rstrip(), file=sys.stderr, flush=True)
+                        continue
+                    kind = event.get("type")
+                    if kind == "text":
+                        text = event.get("part", {}).get("text", "")
+                        texts.append(text)
+                        attempt_events.append({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
+                    elif kind == "tool_use":
+                        tool_uses += 1
+                        part = event.get("part", {})
+                        state = part.get("state") or {}
+                        name = claude_name(part.get("tool", ""), servers)
+                        call = part.get("id", "")
+                        given = dict(state.get("input") or {})
+                        if name == "Skill" and not ({"skill", "command", "name"} & set(given)):
+                            # opencode hands the skill tool `{id: …}`; skill_trigger.py reads Claude's key for it.
+                            if given.get("id"):
+                                given["skill"] = given["id"]
+                        attempt_events.append({"type": "assistant", "message": {"content": [
+                            {"type": "tool_use", "id": call, "name": name, "input": given}]}})
+                        output = state.get("output")
+                        if output is None:
+                            output = state.get("error") or ""
+                        attempt_events.append({"type": "user", "message": {"content": [
+                            {"type": "tool_result", "tool_use_id": call,
+                             "content": output if isinstance(output, str) else json.dumps(output),
+                             "is_error": state.get("status") == "error"}]}})
+                    elif kind == "error":
+                        error = event.get("error") or {}
+                        message = error.get("message") or json.dumps(error)
+                        last_error = message
+                        said.append(f"opencode: {message}")
+                        print(f"opencode: {message}", file=sys.stderr, flush=True)
+                    elif kind == "step_start":
+                        turns += 1
+                        if turns_cap is not None and turns > turns_cap:
+                            stopped = f"the turn cap ({turns_cap})"
+                            break
+                    elif kind == "step_finish":
+                        part = event.get("part", {})
+                        t = part.get("tokens") or {}
+                        cache = t.get("cache") or {}
+                        usage["input_tokens"] += int(t.get("input") or 0)
+                        usage["output_tokens"] += int(t.get("output") or 0)
+                        usage["cache_creation_input_tokens"] += int(cache.get("write") or 0)
+                        usage["cache_read_input_tokens"] += int(cache.get("read") or 0)
+                        billed = usage["input_tokens"] + usage["cache_creation_input_tokens"] + usage["output_tokens"]
+                        if tokens_cap is not None and billed > tokens_cap:
+                            stopped = f"the token cap ({tokens_cap} billed tokens)"
+                            break
+                if stopped:
+                    child.kill()
+                code = child.wait(timeout=60)
+            finally:
+                release(lock)
+                lock = None
+                for d in retry_dirs:
+                    shutil.rmtree(d, ignore_errors=True)
+            # A child that died without saying anything is not a run that succeeded: whatever it said goes with the answer.
+            if stopped is None and code != 0:
+                stopped = f"the model CLI exited {code}" + (f": {said[-1]}" if said else "")
+            # An error event with no answer at all is not a success the workflows can post either.
+            if stopped is None and last_error and not any(t.strip() for t in texts):
+                stopped = f"the model CLI answered an error: {last_error}"
+            if attempt < 2 and servers and tool_uses == 0 and stopped is None and mcp_missing_re.search("".join(texts)):
+                msg = f"agent_cli: retrying opencode (attempt {attempt + 2}/3) after 0-tool MCP-unavailable response"
+                said.append(msg)
+                print(msg, file=sys.stderr, flush=True)
+                time.sleep(2 * (attempt + 1))
                 continue
-            kind = event.get("type")
-            if kind == "text":
-                text = event.get("part", {}).get("text", "")
-                texts.append(text)
-                emit({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
-            elif kind == "tool_use":
-                part = event.get("part", {})
-                state = part.get("state") or {}
-                name = claude_name(part.get("tool", ""), servers)
-                call = part.get("id", "")
-                given = dict(state.get("input") or {})
-                if name == "Skill" and not ({"skill", "command", "name"} & set(given)):
-                    # opencode hands the skill tool `{id: …}`; skill_trigger.py reads Claude's key for it.
-                    if given.get("id"):
-                        given["skill"] = given["id"]
-                emit({"type": "assistant", "message": {"content": [
-                    {"type": "tool_use", "id": call, "name": name, "input": given}]}})
-                output = state.get("output")
-                if output is None:
-                    output = state.get("error") or ""
-                emit({"type": "user", "message": {"content": [
-                    {"type": "tool_result", "tool_use_id": call,
-                     "content": output if isinstance(output, str) else json.dumps(output),
-                     "is_error": state.get("status") == "error"}]}})
-            elif kind == "error":
-                error = event.get("error") or {}
-                message = error.get("message") or json.dumps(error)
-                last_error = message
-                said.append(f"opencode: {message}")
-                print(f"opencode: {message}", file=sys.stderr, flush=True)
-            elif kind == "step_start":
-                turns += 1
-                if turns_cap is not None and turns > turns_cap:
-                    stopped = f"the turn cap ({turns_cap})"
-                    break
-            elif kind == "step_finish":
-                part = event.get("part", {})
-                t = part.get("tokens") or {}
-                cache = t.get("cache") or {}
-                usage["input_tokens"] += int(t.get("input") or 0)
-                usage["output_tokens"] += int(t.get("output") or 0)
-                usage["cache_creation_input_tokens"] += int(cache.get("write") or 0)
-                usage["cache_read_input_tokens"] += int(cache.get("read") or 0)
-                billed = usage["input_tokens"] + usage["cache_creation_input_tokens"] + usage["output_tokens"]
-                if tokens_cap is not None and billed > tokens_cap:
-                    stopped = f"the token cap ({tokens_cap} billed tokens)"
-                    break
-        if stopped:
-            child.kill()
-        code = child.wait(timeout=60)
-        # A child that died without saying anything is not a run that succeeded: whatever it said goes with the answer.
-        if stopped is None and code != 0:
-            stopped = f"the model CLI exited {code}" + (f": {said[-1]}" if said else "")
-        # An error event with no answer at all is not a success the workflows can post either.
-        if stopped is None and last_error and not any(t.strip() for t in texts):
-            stopped = f"the model CLI answered an error: {last_error}"
+            for ev in attempt_events:
+                emit(ev)
+            break
     finally:
         release(lock)
         shutil.rmtree(os.path.dirname(written), ignore_errors=True)

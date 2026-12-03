@@ -322,6 +322,12 @@ fn tell(s: &Sending, result: &str, note: &str) {
 pub async fn pass<P: Provider>(p: &P) {
     let Ok(kept) = all() else { return };
     for s in kept {
+        // Tracked automatic first-buy launches and feedback buys recover exact `RouteCoins.Bought` units from the
+        // landed receipt before calling `inflight::done`; leave them for `launch_listed` / `stake_feedback_buys`, while
+        // manual coin launches still recover here.
+        if crate::chain::coins::is_tracked_auto_coin_inflight(&s.key) {
+            continue;
+        }
         if let Ok(Settled::Landed(s, _)) = settle(p, &s.key).await {
             if done(&s.key).is_ok() {
                 tell(&s, "done", "It landed after the node stopped waiting for it");
@@ -377,6 +383,10 @@ where
     let raw: Bytes = signed.encoded_2718().into();
     let nonce = alloy::consensus::Transaction::nonce(&signed);
     let kept = Sending { key: key.into(), what: what.into(), signer: me, nonce, tx, raw: raw.clone(), at: store::now(), amount, book, others: Vec::new(), told: false, watch: Some(Watch { to: watch.0, data: watch.1, before }) };
+    if let Err(e) = crate::chain::note_pending_show_nonce(me, nonce, tx) {
+        spend.release();
+        return Err(format!("{what}: {e}"));
+    }
     if let Err(e) = keep(kept) {
         spend.release();
         return Err(format!("{what}: {e}"));

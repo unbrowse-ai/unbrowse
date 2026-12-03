@@ -81,7 +81,7 @@ command -v python3 >/dev/null || fail "python3 isn't in /usr/bin"
 # command where installers put them, which the node looks in although a GUI app's PATH doesn't reach it.
 mkdir -p "$HOME/.local/bin"
 for p in claude-desktop cursor codex; do printf '#!/bin/sh\n' > "$HOME/.local/bin/$p"; chmod +x "$HOME/.local/bin/$p"; done
-mkdir -p "$HOME/.claude" "$HOME/.hermes/skills"
+mkdir -p "$HOME/.claude" "$HOME/.hermes/skills" "$HOME/.kiro/skills"
 printf '{"numStartups": 2, "mcpServers": {"github": {"command": "gh-mcp"}}}\n' > "$HOME/.claude.json"
 if [ "$(uname -s)" = Darwin ]; then desktop="$HOME/Library/Application Support/Claude"; else desktop="$HOME/.config/Claude"; fi
 mkdir -p "$desktop"
@@ -170,8 +170,17 @@ every = {x["id"]: x for x in json.load(open(sys.argv[1]))["clients"]}
 four = ["claude_code", "claude_desktop", "codex", "cursor"]
 c = {k: every[k] for k in four}
 assert all(x["found"] and not x["connected"] for x in c.values()), c
-# A client with only its settings folder isn't installed: a skills sync makes ~/.hermes/skills with no Hermes.
-assert not every["hermes"]["found"], every["hermes"]
+# A client with only its settings folder isn't installed: a skills sync makes ~/.hermes/skills and ~/.kiro/skills
+# with neither installed. Skip any client whose binary is actually pre-installed in a system folder on this host.
+import os
+sys_dirs = ("/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/bin")
+checked_folder_only = 0
+for cid, bins in (("hermes", ("hermes",)), ("kiro", ("kiro", "kiro-cli"))):
+    if any(os.path.isfile(os.path.join(d, b)) for d in sys_dirs for b in bins):
+        continue
+    assert not every[cid]["found"], every[cid]
+    checked_folder_only += 1
+assert checked_folder_only >= 1, "at least one folder-only client must be absent from system bins"
 PY
 
 # The owner's click on Connect.

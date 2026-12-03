@@ -990,6 +990,8 @@ class Money(TypedDict):
     agents: List[MoneyAgentsItem]
     earnings: MoneyEarnings
     first_buys: List[FirstBuy]
+    unb_held: str
+    unb_usd: Optional[str]
 
 
 class MoneyAgentsItem(TypedDict):
@@ -1452,6 +1454,7 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     max_fetch_usdc: float
     deposit_floor_usdc: float
     coin_dev_buy_bps: int
+    coin_feedback_stake_bps: int
     coin_complete_others: bool
     gas_reserve_usdc: float
     max_gas_price_gwei: float
@@ -1512,6 +1515,7 @@ class _SettingsRequired(TypedDict):
     max_fetch_usdc: float
     deposit_floor_usdc: float
     coin_dev_buy_bps: int
+    coin_feedback_stake_bps: int
     coin_complete_others: bool
     gas_reserve_usdc: float
     max_gas_price_gwei: float

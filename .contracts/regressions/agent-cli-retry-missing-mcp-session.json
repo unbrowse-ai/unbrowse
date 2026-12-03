@@ -1,0 +1,20 @@
+{
+  "claim": "agent_cli.py retries opencode once when MCP servers are configured, tool_use count is 0, and the model reports Unbrowse MCP tools unavailable",
+  "test": [
+    "python3",
+    ".github/scripts/test/test_agent_cli.py",
+    "-k",
+    "test_retries_opencode_once_when_mcp_tools_missing_with_zero_calls"
+  ],
+  "inputs": [
+    ".github/scripts/agent_cli.py"
+  ],
+  "verifier_inputs": [
+    ".github/scripts/test/test_agent_cli.py"
+  ],
+  "qualified": {
+    "at": "2026-12-01T13:03:08.236688+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

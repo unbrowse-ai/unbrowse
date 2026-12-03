@@ -1,0 +1,28 @@
+{
+  "claim": "R2 summary/ scope persists coverage-summary, gate-bank-full, and gate-1k on staging/release pushes, and promotion-gate.sh + coverage-base.sh fetch them from R2 without needing GitHub Artifacts",
+  "test": [
+    "python3",
+    "-I",
+    ".contracts/regressions/promotion_gate_r2_summary.py"
+  ],
+  "inputs": [
+    ".github/scripts/ci_artifact.py",
+    ".github/scripts/promotion-gate.sh",
+    ".github/scripts/coverage-base.sh",
+    "unbrowse-ci-artifacts/src/worker.js",
+    ".github/workflows/coverage.yml",
+    ".github/workflows/gate-bank.yml",
+    ".github/workflows/gate-1k.yml",
+    ".github/workflows/release.yml",
+    ".github/workflows/promotion-gate.yml"
+  ],
+  "against": "65e828da",
+  "verifier_inputs": [
+    ".contracts/regressions/promotion_gate_r2_summary.py"
+  ],
+  "qualified": {
+    "at": "2026-12-01T16:38:47.197567+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

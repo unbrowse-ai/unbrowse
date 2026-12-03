@@ -19,7 +19,7 @@ const Res = types.Res;
 /// The window opens on Agents (screens/access.zig): connecting an agent, on this Mac or on the web, is the first thing an
 /// owner does and the thing they come back to.
 pub const Screen = enum { access, node, live, hands, routes, wallet, vault, activity, board, settings };
-pub const screen_labels = [_][]const u8{ "Agents", "Node", "Live", "Browser", "My routes", "Money", "Vault", "Activity", "Leaderboard", "Settings" };
+pub const screen_labels = [_][]const u8{ "Agents", "Node", "Live", "Browser", "My routes", "Money", "Logins & Cards", "Activity", "Leaderboard", "Settings" };
 
 pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, rotate_login, forget_session, open_link, card_limit, add_card, remove_card, pricing, code_key, restore_key, import_logins, import_session };
 pub const Move = enum { faucet, deposit, withdraw };
@@ -83,7 +83,7 @@ pub const App = struct {
     auto_fee: bool = false,
     /// The dialog's fields, reused by each dialog.
     fields: [6]ui.TextBuffer = @splat(.{}),
-    login_kind: usize = 0,
+    login_kind: usize = 1,
     /// The last action's error, shown where it was asked for.
     err: Text = .{},
     run: ?Run = null,

@@ -1,0 +1,20 @@
+{
+  "claim": "check_signing_jobs.py allows non-publishing R2 ci_artifact OIDC jobs while still refusing unguarded OIDC publish jobs, and test_release_gates.py accepts R2 coverage-summary artifacts",
+  "test": [
+    "sh",
+    "-c",
+    "python3 .github/scripts/test/check_signing_jobs.py && python3 .github/scripts/test/test_check_signing_jobs.py && python3 scripts/rules/test_release_gates.py"
+  ],
+  "inputs": [
+    ".github/scripts/test/check_signing_jobs.py",
+    "scripts/rules/test_release_gates.py"
+  ],
+  "verifier_inputs": [
+    ".github/scripts/test/test_check_signing_jobs.py"
+  ],
+  "qualified": {
+    "at": "2026-12-01T12:34:33.776522+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

@@ -35,12 +35,32 @@ def needs(text, job):
     return [n.strip() for n in line.group(1).strip("[]").split(",")] if line else []
 
 
+def _uploads_artifact(step, artifact):
+    return bool(
+        re.search(rf"name: {re.escape(artifact)}\n", step + "\n")
+        or (
+            "ci_artifact.py put" in step
+            and re.search(rf'--name ["\']?{re.escape(artifact)}["\']?(?:\s|$)', step)
+        )
+    )
+
+
+def _downloads_artifact(step, artifact):
+    return bool(
+        ("actions/download-artifact@" in step and re.search(rf"name: {re.escape(artifact)}\n", step + "\n"))
+        or (
+            "ci_artifact.py get" in step
+            and re.search(rf'--name ["\']?{re.escape(artifact)}["\']?(?:\s|$)', step)
+        )
+    )
+
+
 def unpacks_checked(steps, artifact, digest):
     """Why a job's use of the build archive is not safe, as sentences; none when every download of it is followed
     straight away by a step that checks `digest` and only then unpacks."""
     problems = []
     for i, step in enumerate(steps):
-        if "actions/download-artifact@" not in step or not re.search(rf"name: {re.escape(artifact)}\n", step + "\n"):
+        if not _downloads_artifact(step, artifact):
             continue
         after = steps[i + 1] if i + 1 < len(steps) else ""
         if f"DIGEST: {digest}" not in after:
@@ -65,11 +85,11 @@ class BuildOnce(unittest.TestCase):
             for builder, artifact, users in built:
                 with self.subTest(workflow=name, build=builder):
                     build = "\n".join(found[builder]["steps"])
-                    self.assertRegex(build + "\n", rf"name: {re.escape(artifact)}\n")
+                    self.assertTrue(_uploads_artifact(build, artifact), f"{builder} must upload {artifact}")
                     self.assertIn('echo "digest=$digest" >> "$GITHUB_OUTPUT"', build)
                     self.assertIn("shasum -a 256", build)
                     unpackers = {job for job, j in found.items()
-                                 if any(re.search(rf"name: {re.escape(artifact)}\n", s + "\n") and "download-artifact@" in s for s in j["steps"])}
+                                 if any(_downloads_artifact(s, artifact) for s in j["steps"])}
                     self.assertEqual(unpackers, users)
                     for job in sorted(users):
                         self.assertIn(builder, needs(text, job), f"{job} needs {builder}")
@@ -107,7 +127,7 @@ class BuildOnce(unittest.TestCase):
         self.assertRegex(gate.split("\njobs:\n", 1)[0], r"(?m)^      build_digest:\n(?:        .*\n)*?        default: \"\"\n")
         steps = jobs(gate)["bank"]["steps"]
         self.assertEqual(unpacks_checked(steps, "qa-node-build", "${{ inputs.build_digest }}"), [])
-        given, built = "if: ${{ inputs.build_digest }}", "if: ${{ !inputs.build_digest"
+        given, built = "inputs.build_digest && runner.os == 'Linux'", "!inputs.build_digest || runner.os != 'Linux'"
         for step in steps:
             body = code(step)
             if "qa-node-build" in body or "tar -xf" in body:

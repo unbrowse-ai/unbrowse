@@ -15,13 +15,17 @@ on:
   pull_request:
     types: [closed]
 
+concurrency:
+  group: pr-closed-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 permissions: {}
 
 jobs:
   stop:
     name: Stop the closed pull request's checks
     if: github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 5
     permissions:
       actions: write
@@ -49,7 +53,7 @@ jobs:
     if: >-
       github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'staging' &&
       github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 10
     permissions:
       actions: write
