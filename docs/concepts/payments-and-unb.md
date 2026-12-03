@@ -101,8 +101,8 @@ Anyone who needs a route for an unmapped website can post a **bounty** in UNB (`
 
 - **Standing limit order in UNB:** The poster locks UNB in the bounty contract, names the target site, sets a maximum price per stake unit (`limit`, fees and early-buyer fee included), and sets a deadline (30 days by default).
 - **Two ways a bounty releases (no human judge):**
-  1. **Sponsor confirmation:** After the poster's own paid call on a listed route passes and is claimed (and once the route's stake is past its 5-minute opening window), the poster can confirm. The bounty buys the route stake up to its limit price and splits the bought stake **50% to the credited contributor, 50% to the poster**, both locked and verified.
-  2. **Automatic release by use:** Even if the poster stays silent, every counting paid fetch on that site after posting reserves up to **5%** of that call's USDC value from the bounty (matching the 5% burn so wash-calling cannot profit). After settlement, each qualifying entry's stake is bought automatically.
+  1. **Sponsor confirmation:** After the poster's own paid call on a listed route passes and is claimed, the poster can confirm. If the entry has no stake open yet, confirming launches it atomically at opening reserves (untaxed, `decide.bounty-launches-coin`) so zero-capital contributors need no upfront UNB; if it already trades, confirmation waits out its 5-minute opening window. The bounty buys the route stake up to its limit price and splits the bought stake **50% to the credited contributor, 50% to the poster**, both locked and verified.
+  2. **Automatic release by use:** Even if the poster stays silent, every counting paid fetch on that site after posting reserves up to **5%** of that call's USDC value from the bounty (matching the 5% burn so wash-calling cannot profit). After settlement, each qualifying live entry's stake is launched (if uncoined) or bought automatically.
 - **Refunds:** Unfilled or unused UNB returns to the poster after the deadline. Nothing is burned for silence.
 
 ---
