@@ -1,0 +1,344 @@
+# Self-hosted Boat release builder & publisher (manual workflow_dispatch).
+# Uses only Boat runners and GitHub draft release assets (zero GitHub-hosted runners, zero Actions artifact quota).
+name: Boat Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version without v prefix (e.g. 13.22.0)
+        type: string
+        required: true
+      sha:
+        description: Exact commit SHA on main to build from
+        type: string
+        required: true
+      mode:
+        description: "build (non-Mac platforms -> draft release), publish (pack + npm + finalize release), or all"
+        type: choice
+        options: [build, publish, all]
+        default: build
+
+permissions: {}
+
+jobs:
+  build-linux-x64:
+    if: inputs.mode == 'build' || inputs.mode == 'all'
+    name: Boat Build (linux-x64)
+    runs-on: boat-large
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ inputs.version }}
+      BUILD_SHA: ${{ inputs.sha }}
+      GH_TOKEN: ${{ github.token }}
+      UNBROWSE_DEFAULT_CHAIN: ${{ vars.UNBROWSE_DEFAULT_CHAIN || 'arc-mainnet' }}
+      UNBROWSE_RELEASE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.99.1
+      - working-directory: unbrowse-node
+        run: sh scripts/apply-tls-patch.sh
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.0
+          use-cache: false
+      - name: Patch Zig std
+        run: python3 -I "$GITHUB_WORKSPACE/.github/scripts/patch_zig_std.py"
+      - name: Build node, unb, browser, and window (linux-x64)
+        run: |
+          (
+            cd unbrowse-node
+            sed -i.bak "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml && rm Cargo.toml.bak
+            grep -qx "version = \"$VERSION\"" Cargo.toml
+            cargo metadata --no-deps --offline --format-version 1 | python3 -c '
+          import json, re, sys
+          version = sys.argv[1]
+          ours = {p["name"] for p in json.load(sys.stdin)["packages"] if p["version"] == version}
+          lock = open("Cargo.lock").read()
+          entry = re.compile(r"(\[\[package\]\]\nname = \"([^\"]+)\"\nversion = \")[^\"]+(\"\n)(?!source = )")
+          new = entry.sub(lambda m: m.group(1) + version + m.group(3) if m.group(2) in ours else m.group(0), lock)
+          open("Cargo.lock", "w", newline="\n").write(new)
+          ' "$VERSION"
+            cargo build --release --locked --bin unbrowse-node --bin unb
+          )
+          (cd unbrowse-browser/cli && cargo build --release --locked)
+          (cd unbrowse-node/window && zig build -Doptimize=ReleaseSafe -Dcpu=baseline)
+      - name: Pack linux-x64 archive, deb, and upload to draft release
+        run: |
+          mkdir -p dist installers
+          sh .github/scripts/package-programs.sh "$VERSION" linux-x64 dist
+          sh .github/scripts/package-linux-deb.sh "$VERSION" "dist/unbrowse-$VERSION-linux-x64.tar.gz" installers
+          cp "installers/unbrowse_${VERSION}_amd64.deb" "installers/unbrowse_amd64.deb"
+          cp unbrowse-browser/cli/target/release/agent-browser "dist/agent-browser-linux-x64"
+          gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber \
+            "dist/unbrowse-$VERSION-linux-x64.tar.gz" \
+            "dist/agent-browser-linux-x64" \
+            "installers/unbrowse_${VERSION}_amd64.deb" \
+            "installers/unbrowse_amd64.deb"
+
+  build-linux-arm64:
+    if: inputs.mode == 'build' || inputs.mode == 'all'
+    name: Boat Build (linux-arm64 cross)
+    runs-on: boat-large
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ inputs.version }}
+      BUILD_SHA: ${{ inputs.sha }}
+      GH_TOKEN: ${{ github.token }}
+      UNBROWSE_DEFAULT_CHAIN: ${{ vars.UNBROWSE_DEFAULT_CHAIN || 'arc-mainnet' }}
+      UNBROWSE_RELEASE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - name: Install aarch64 cross-toolchain and arm64 sysroot headers
+        run: |
+          sudo dpkg --add-architecture arm64
+          if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+            sudo sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources
+            CODENAME=$(. /etc/os-release && echo "$VERSION_CODENAME")
+            cat <<EOF | sudo tee /etc/apt/sources.list.d/ubuntu-arm64.sources >/dev/null
+          Types: deb
+          URIs: http://ports.ubuntu.com/ubuntu-ports
+          Suites: ${CODENAME} ${CODENAME}-updates ${CODENAME}-security
+          Components: main universe
+          Architectures: arm64
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu g++-aarch64-linux-gnu binutils-aarch64-linux-gnu cmake perl pkg-config libssl-dev:arm64 libdbus-1-dev:arm64 libudev-dev:arm64
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.99.1
+          targets: aarch64-unknown-linux-gnu
+      - working-directory: unbrowse-node
+        run: sh scripts/apply-tls-patch.sh
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.0
+          use-cache: false
+      - name: Patch Zig std
+        run: python3 -I "$GITHUB_WORKSPACE/.github/scripts/patch_zig_std.py"
+      - name: Cross-compile node, unb, browser, and window (linux-arm64)
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+          PKG_CONFIG_ALLOW_CROSS: "1"
+          PKG_CONFIG_PATH: /usr/lib/aarch64-linux-gnu/pkgconfig
+          PKG_CONFIG_SYSROOT_DIR: /
+          CMAKE_SYSTEM_NAME: Linux
+          CMAKE_SYSTEM_PROCESSOR: aarch64
+        run: |
+          (
+            cd unbrowse-node
+            sed -i.bak "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml && rm Cargo.toml.bak
+            grep -qx "version = \"$VERSION\"" Cargo.toml
+            cargo metadata --no-deps --offline --format-version 1 | python3 -c '
+          import json, re, sys
+          version = sys.argv[1]
+          ours = {p["name"] for p in json.load(sys.stdin)["packages"] if p["version"] == version}
+          lock = open("Cargo.lock").read()
+          entry = re.compile(r"(\[\[package\]\]\nname = \"([^\"]+)\"\nversion = \")[^\"]+(\"\n)(?!source = )")
+          new = entry.sub(lambda m: m.group(1) + version + m.group(3) if m.group(2) in ours else m.group(0), lock)
+          open("Cargo.lock", "w", newline="\n").write(new)
+          ' "$VERSION"
+            cargo build --release --locked --target aarch64-unknown-linux-gnu --bin unbrowse-node --bin unb
+          )
+          (cd unbrowse-browser/cli && cargo build --release --locked --target aarch64-unknown-linux-gnu)
+          (cd unbrowse-node/window && zig build -Dtarget=aarch64-linux-gnu -Doptimize=ReleaseSafe -Dcpu=baseline)
+          mkdir -p unbrowse-node/target/release unbrowse-browser/cli/target/release
+          cp unbrowse-node/target/aarch64-unknown-linux-gnu/release/unbrowse-node unbrowse-node/target/release/
+          cp unbrowse-node/target/aarch64-unknown-linux-gnu/release/unb unbrowse-node/target/release/
+          cp unbrowse-browser/cli/target/aarch64-unknown-linux-gnu/release/agent-browser unbrowse-browser/cli/target/release/
+      - name: Pack linux-arm64 archive, deb, and upload to draft release
+        run: |
+          mkdir -p dist installers
+          sh .github/scripts/package-programs.sh "$VERSION" linux-arm64 dist
+          sh .github/scripts/package-linux-deb.sh "$VERSION" "dist/unbrowse-$VERSION-linux-arm64.tar.gz" installers
+          cp "installers/unbrowse_${VERSION}_arm64.deb" "installers/unbrowse_arm64.deb"
+          cp unbrowse-browser/cli/target/release/agent-browser "dist/agent-browser-linux-arm64"
+          gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber \
+            "dist/unbrowse-$VERSION-linux-arm64.tar.gz" \
+            "dist/agent-browser-linux-arm64" \
+            "installers/unbrowse_${VERSION}_arm64.deb" \
+            "installers/unbrowse_arm64.deb"
+
+  build-win32-x64:
+    if: inputs.mode == 'build' || inputs.mode == 'all'
+    name: Boat Build (win32-x64 cross)
+    runs-on: boat-large
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ inputs.version }}
+      BUILD_SHA: ${{ inputs.sha }}
+      GH_TOKEN: ${{ github.token }}
+      UNBROWSE_DEFAULT_CHAIN: ${{ vars.UNBROWSE_DEFAULT_CHAIN || 'arc-mainnet' }}
+      UNBROWSE_RELEASE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - name: Install clang, lld, nasm, nsis, and cargo-xwin
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm nasm cmake perl nsis zip unzip
+          curl -fsSL https://github.com/rust-cross/cargo-xwin/releases/download/v0.18.6/cargo-xwin-v0.18.6.x86_64-unknown-linux-musl.tar.gz | tar -xz -C /usr/local/bin
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.99.1
+          targets: x86_64-pc-windows-msvc
+      - working-directory: unbrowse-node
+        run: sh scripts/apply-tls-patch.sh
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.0
+          use-cache: false
+      - name: Patch Zig std
+        run: python3 -I "$GITHUB_WORKSPACE/.github/scripts/patch_zig_std.py"
+      - name: Cross-compile node, unb, browser, and window (win32-x64)
+        run: |
+          (
+            cd unbrowse-node
+            sed -i.bak "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml && rm Cargo.toml.bak
+            grep -qx "version = \"$VERSION\"" Cargo.toml
+            cargo metadata --no-deps --offline --format-version 1 | python3 -c '
+          import json, re, sys
+          version = sys.argv[1]
+          ours = {p["name"] for p in json.load(sys.stdin)["packages"] if p["version"] == version}
+          lock = open("Cargo.lock").read()
+          entry = re.compile(r"(\[\[package\]\]\nname = \"([^\"]+)\"\nversion = \")[^\"]+(\"\n)(?!source = )")
+          new = entry.sub(lambda m: m.group(1) + version + m.group(3) if m.group(2) in ours else m.group(0), lock)
+          open("Cargo.lock", "w", newline="\n").write(new)
+          ' "$VERSION"
+            cargo xwin build --release --locked --target x86_64-pc-windows-msvc --bin unbrowse-node --bin unb
+          )
+          (cd unbrowse-browser/cli && cargo xwin build --release --locked --target x86_64-pc-windows-msvc)
+          (cd unbrowse-node/window && zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe -Dcpu=baseline)
+          mkdir -p unbrowse-node/target/release unbrowse-browser/cli/target/release
+          cp unbrowse-node/target/x86_64-pc-windows-msvc/release/unbrowse-node.exe unbrowse-node/target/release/
+          cp unbrowse-node/target/x86_64-pc-windows-msvc/release/unb.exe unbrowse-node/target/release/
+          cp unbrowse-browser/cli/target/x86_64-pc-windows-msvc/release/agent-browser.exe unbrowse-browser/cli/target/release/
+      - name: Pack win32-x64 archive, NSIS setup.exe, and upload to draft release
+        run: |
+          mkdir -p dist installers
+          sh .github/scripts/package-programs.sh "$VERSION" win32-x64 dist
+          sh .github/scripts/package-windows-installer.sh "$VERSION" "dist/unbrowse-$VERSION-windows-x64.zip" installers
+          cp "installers/Unbrowse-$VERSION-windows-x64-setup.exe" "installers/Unbrowse-windows-x64-setup.exe"
+          cp unbrowse-browser/cli/target/release/agent-browser.exe "dist/agent-browser-win32-x64.exe"
+          gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber \
+            "dist/unbrowse-$VERSION-windows-x64.zip" \
+            "dist/agent-browser-win32-x64.exe" \
+            "installers/Unbrowse-$VERSION-windows-x64-setup.exe" \
+            "installers/Unbrowse-windows-x64-setup.exe"
+
+  publish:
+    if: always() && !cancelled() && (inputs.mode == 'publish' || (inputs.mode == 'all' && needs.build-linux-x64.result == 'success' && needs.build-linux-arm64.result == 'success' && needs.build-win32-x64.result == 'success'))
+    needs: [build-linux-x64, build-linux-arm64, build-win32-x64]
+    name: Boat Pack, Publish npm & Finalize GitHub Release
+    runs-on: boat-small
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13.18"
+      - name: Download all 4 platform artifacts from draft release
+        run: |
+          mkdir -p programs dist
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --dir programs
+          ls -la programs
+          for f in \
+            "Unbrowse-$VERSION-macos-arm64.dmg" \
+            "Unbrowse-$VERSION-macos-arm64.zip" \
+            "unbrowse-$VERSION-macos-arm64.tar.gz" \
+            "Unbrowse-$VERSION-macos-arm64.team" \
+            "agent-browser-darwin-arm64" \
+            "unbrowse-$VERSION-linux-x64.tar.gz" \
+            "unbrowse_${VERSION}_amd64.deb" \
+            "agent-browser-linux-x64" \
+            "unbrowse-$VERSION-linux-arm64.tar.gz" \
+            "unbrowse_${VERSION}_arm64.deb" \
+            "agent-browser-linux-arm64" \
+            "unbrowse-$VERSION-windows-x64.zip" \
+            "Unbrowse-$VERSION-windows-x64-setup.exe" \
+            "agent-browser-win32-x64.exe"; do
+            test -f "programs/$f" || { echo "::error::missing $f on draft release v$VERSION"; exit 1; }
+          done
+      - name: Pack npm platform packages and SDKs
+        run: |
+          sh .github/scripts/pack-platforms.sh "$VERSION" programs dist
+          sh .github/scripts/pack-sdks.sh "$VERSION" dist
+          ls -la dist
+      - name: Install lockfile-pinned npm without lifecycle scripts
+        run: npm ci --ignore-scripts --prefix .github/tools/npm
+      - name: Publish npm packages and advance next dist-tag
+        run: |
+          export PATH="$GITHUB_WORKSPACE/.github/tools/npm/node_modules/.bin:$PATH"
+          test -n "$NPM_TOKEN" || { echo "::error::NPM_TOKEN secret is empty"; exit 1; }
+          npmrc="$RUNNER_TEMP/npmrc"
+          (umask 077; printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > "$npmrc")
+          export NPM_CONFIG_USERCONFIG="$npmrc"
+          for tgz in ./dist/unbrowse-*-"$VERSION".tgz "./dist/unbrowse-$VERSION.tgz"; do
+            meta=$(tar -xzOf "$tgz" package/package.json)
+            name=$(printf %s "$meta" | node -p 'JSON.parse(require("fs").readFileSync(0)).name')
+            if npm view "$name@$VERSION" version >/dev/null 2>&1; then
+              echo "$name@$VERSION already on npm"
+              continue
+            fi
+            npm publish "$tgz" --access public --tag latest
+          done
+          for tgz in ./dist/unbrowse-*-"$VERSION".tgz "./dist/unbrowse-$VERSION.tgz"; do
+            meta=$(tar -xzOf "$tgz" package/package.json)
+            name=$(printf %s "$meta" | node -p 'JSON.parse(require("fs").readFileSync(0)).name')
+            npm dist-tag add "$name@$VERSION" next
+          done
+          rm -f "$npmrc"
+          npm view unbrowse dist-tags
+      - name: Build SHA256SUMS, upload remaining assets, and publish GitHub Release
+        run: |
+          mkdir -p release-files
+          cp programs/* release-files/
+          cp dist/*.whl dist/*.tar.gz dist/manifest.json release-files/
+          rm -f release-files/SHA256SUMS
+          cp "release-files/Unbrowse-$VERSION-macos-arm64.dmg" "release-files/Unbrowse-macos-arm64.dmg"
+          cp "release-files/Unbrowse-$VERSION-windows-x64-setup.exe" "release-files/Unbrowse-windows-x64-setup.exe"
+          cp "release-files/unbrowse_${VERSION}_amd64.deb" "release-files/unbrowse_amd64.deb"
+          cp "release-files/unbrowse_${VERSION}_arm64.deb" "release-files/unbrowse_arm64.deb"
+          (cd release-files && sha256sum -- * > SHA256SUMS)
+          for p in darwin-arm64 linux-x64 linux-arm64 win32-x64.exe; do
+            grep -q "  agent-browser-$p\$" release-files/SHA256SUMS || { echo "::error::SHA256SUMS missing agent-browser-$p"; exit 1; }
+          done
+          gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber \
+            release-files/SHA256SUMS \
+            release-files/manifest.json \
+            release-files/*.whl \
+            release-files/*.tar.gz \
+            release-files/Unbrowse-macos-arm64.dmg \
+            release-files/Unbrowse-windows-x64-setup.exe \
+            release-files/unbrowse_amd64.deb \
+            release-files/unbrowse_arm64.deb
+          gh release edit "v$VERSION" --repo "$GITHUB_REPOSITORY" --draft=false --latest --title "v$VERSION"
