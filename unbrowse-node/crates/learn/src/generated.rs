@@ -517,6 +517,10 @@ pub fn who(command: &str) -> String {
 /// Runs a proposer's command with `input` on its stdin and hands back what it wrote, within the agent's budget.
 pub fn run_agent(command: &str, input: &str) -> Option<String> {
     let budget = std::env::var("UNBROWSE_GENERATE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(180_000u64);
+    run_agent_with_budget(command, input, std::time::Duration::from_millis(budget))
+}
+
+fn run_agent_with_budget(command: &str, input: &str, budget: std::time::Duration) -> Option<String> {
     let mut child = Command::new("sh").arg("-c").arg(command).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut stdin = child.stdin.take()?;
     let payload = input.to_string();
@@ -531,7 +535,7 @@ pub fn run_agent(command: &str, input: &str) -> Option<String> {
         let _ = stdout.read_to_string(&mut said);
         said
     });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(budget);
+    let deadline = std::time::Instant::now() + budget;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -542,7 +546,7 @@ pub fn run_agent(command: &str, input: &str) -> Option<String> {
             Ok(None) if std::time::Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                eprintln!("   [generated] the agent ran past {budget}ms: the route keeps the page's own code");
+                eprintln!("   [generated] the agent ran past {}ms: the route keeps the page's own code", budget.as_millis());
                 return None;
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),

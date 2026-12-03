@@ -371,14 +371,33 @@ fn choose(env: Option<&str>, setting: &str, rpc: Option<&str>, gateway: impl Fn(
 }
 
 /// The live network this process's chain started on, if it started on one. Every provider reads its RPC from here.
+#[cfg(not(test))]
 static LIVE: RwLock<Option<Live>> = RwLock::new(None);
 
+#[cfg(test)]
+thread_local! {
+    // Match the scratch home's scope so parallel tests cannot change each other's chain folders.
+    static LIVE: std::cell::RefCell<Option<Live>> = const { std::cell::RefCell::new(None) };
+}
+
 pub fn live() -> Option<Live> {
-    LIVE.reading().clone()
+    #[cfg(test)]
+    {
+        LIVE.with(|live| live.borrow().clone())
+    }
+    #[cfg(not(test))]
+    {
+        LIVE.reading().clone()
+    }
 }
 
 fn set_live(l: Option<Live>) {
-    *LIVE.writing() = l;
+    #[cfg(test)]
+    LIVE.with(|live| *live.borrow_mut() = l);
+    #[cfg(not(test))]
+    {
+        *LIVE.writing() = l;
+    }
 }
 
 /// The chain ID of the devnet this process started and proved its own (its mark, `devnet_mark`), as it said it then.

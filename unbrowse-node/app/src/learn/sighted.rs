@@ -102,6 +102,10 @@ pub(super) struct QueryRecords {
     other_arguments: String,
     #[serde(default)]
     titles: Vec<String>,
+    /// Marks of the same titles normalized identically to `said_lines` / `marks_of` (trimmed, lowercased, line-split,
+    /// >= 4 alphabetic chars) so `changed_from_marks` compares apples-to-apples against legacy sighting `marks`.
+    #[serde(skip)]
+    line_titles: Vec<String>,
 }
 
 impl QueryRecords {
@@ -112,6 +116,26 @@ impl QueryRecords {
         let old: std::collections::HashSet<_> = before.titles.iter().collect();
         let changed: std::collections::HashSet<_> = self.titles.iter().filter(|r| !old.contains(r)).collect();
         changed.len() >= 2 && changed.len() * 10 > self.titles.len()
+    }
+
+    /// Fallback when a route's first sighting predates `query_records` but kept `marks`: compare only `line_titles`
+    /// (normalized identically to `marks_of`) within the kept marks' hash window (up to `marks.last()` when truncated
+    /// at `SAID`) so stale titles are never mistaken for new ones.
+    pub(super) fn changed_from_marks(&self, marks: &[String]) -> bool {
+        let old: std::collections::HashSet<&str> = marks.iter().map(String::as_str).collect();
+        let cutoff = (marks.len() >= SAID).then(|| marks.last().map(String::as_str)).flatten();
+        let in_range: Vec<&str> = self.line_titles.iter().map(String::as_str)
+            .filter(|t| cutoff.is_none_or(|c| *t <= c))
+            .collect();
+        if in_range.is_empty() {
+            return false;
+        }
+        let changed: std::collections::HashSet<&str> = in_range.iter().copied().filter(|t| !old.contains(t)).collect();
+        if cutoff.is_some() {
+            !changed.is_empty() && changed.len() * 10 > in_range.len()
+        } else {
+            changed.len() >= 2 && changed.len() * 10 > in_range.len()
+        }
     }
 }
 
@@ -445,10 +469,16 @@ pub(super) fn query_records(route: &crate::store::Route, data: &serde_json::Valu
             return None;
         }
         // Compare the records' own labels. A rotating id or a diagnostic value is no evidence the results changed.
-        let titles = items.iter().take(200).map(|row| {
+        let raw_titles = items.iter().take(200).map(|row| {
             ["title", "name"].into_iter().find_map(|key| row.get(key)?.as_str().filter(|s| !s.trim().is_empty()))
-                .map(|title| mark(&title.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()))
         }).collect::<Option<Vec<_>>>()?;
+        let titles = raw_titles.iter()
+            .map(|title| mark(&title.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()))
+            .collect();
+        let line_titles = raw_titles.iter()
+            .flat_map(|title| title.lines().map(|l| l.trim().to_lowercase()).filter(|l| l.chars().filter(|c| c.is_alphabetic()).count() >= 4))
+            .map(|l| mark(&l))
+            .collect();
         let mut other_arguments = args.clone();
         other_arguments.remove(argument);
         let mut other_arguments = Value::Object(other_arguments);
@@ -458,6 +488,7 @@ pub(super) fn query_records(route: &crate::store::Route, data: &serde_json::Valu
             argument: argument.clone(),
             other_arguments: mark(&other_arguments.to_string()),
             titles,
+            line_titles,
         })
     }
 

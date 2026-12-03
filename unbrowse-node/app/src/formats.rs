@@ -83,6 +83,8 @@ fn checks() -> Vec<Check> {
         Check { format: &f::TOWER_GAS, at: "devnet/tower-gas.json", round: round::<crate::watchtower::TowerGas>, found: |v| v["epoch"] == 5 },
         Check { format: &f::ALLOWANCE_RESETS, at: "devnet/allowance-resets.json", round: round::<Vec<crate::chain::PendingReset>>, found: |v| v[0]["at"] == 1 },
         Check { format: &f::COIN_FIRST_BUYS, at: "devnet/coin-first-buys.json", round: round::<Vec<crate::chain::coins::FirstBuy>>, found: |v| v[0]["bps"] == 100 && v[0]["stake_tx"].is_null() },
+        Check { format: &f::COIN_FEEDBACK_BUYS, at: "devnet/coin-feedback-buys.json", round: round::<Vec<crate::chain::coins::FeedbackBuyRecord>>, found: |v| v[0]["bought"] == "400000000000000000000" },
+        Check { format: &f::LISTING_SHOWS, at: "devnet/listing-shows.json", round: round::<Vec<crate::chain::PendingShow>>, found: |v| v[0]["nonce"] == 4 },
         Check { format: &f::GAS_SPENT, at: "devnet/gas-spent.json", round: round::<crate::rpc::GasSpent>, found: |v| v["day"] == 20402 && v["spent"] == "0x0" },
         Check { format: &f::SENDING, at: "devnet/sending.json", round: round::<Vec<crate::inflight::Sending>>, found: |v| v[0]["key"] == "deposit" && v[0]["nonce"] == 7 && v[0]["book"].is_null() },
         Check { format: &f::BOUNTY_AUTO, at: "devnet/bounty-auto-0x00000000000000000000000000000000000000cc.json", round: round::<crate::autobounty::Memory>, found: |v| v["said"].as_object().is_some_and(|m| m.is_empty()) && v["approved"].as_array().is_some_and(|a| a.is_empty()) },
@@ -105,6 +107,7 @@ fn checks() -> Vec<Check> {
         Check { format: &f::NODE_AD, at: "network/0x1111111111111111111111111111111111111111.json", round: round::<crate::network::NodeAd>, found: |v| v["name"] == "a-node" && v["peer_id"] == "" },
         // A cookie named `v` is a cookie, never the version.
         Check { format: &f::SETUPS, at: "setups/shop.example.json", round: round::<Vec<unbrowse_learn::setup::Setup>>, found: |v| v[0]["asks"] == "Choose your country" && v[0]["steps"][0]["at"] == "#us" },
+        Check { format: &f::REDEMPTIONS, at: "redemptions/shop.example.json", round: round::<Vec<crate::redeem::Redemption>>, found: |v| v[0]["to"] == "validate" && v[0]["fields"][0]["param"] == "x5secdata" && v[0]["fields"][1]["with"]["b"] == 1 && v[0]["earns"][0] == "x5sec" },
         Check { format: &f::JAR, at: "jars/shop.example.json", round: round::<BTreeMap<String, String>>, found: |v| v["sid"] == "s-123" && v["v"] == "a cookie named v" },
         // The doors a node has met, by site: the wall's class, the statuses it answers, the credential it issues.
         Check { format: &f::DOORS, at: "doors.json", round: round::<BTreeMap<String, unbrowse_learn::graph::Door>>, found: |v| v["www.shop.example"]["credential"] == "cf_clearance" && v["www.shop.example"]["earn"] == "browser" },

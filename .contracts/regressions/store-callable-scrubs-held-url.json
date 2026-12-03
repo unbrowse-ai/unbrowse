@@ -1,0 +1,29 @@
+{
+  "claim": "store::callable_by_an_agent scrubs held query values from step.url so wrapped form inputs replay",
+  "test": [
+    "cargo",
+    "test",
+    "--release",
+    "--manifest-path",
+    "unbrowse-node/Cargo.toml",
+    "-p",
+    "unbrowse-node-app",
+    "--bin",
+    "unbrowse-node",
+    "callable_by_an_agent_scrubs_held_query_value_from_step_url"
+  ],
+  "requires": [
+    "goal-page-routes-path-template"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/store.rs",
+    "unbrowse-node/app/src/api/tests.rs"
+  ],
+  "role": "behavioral",
+  "against": "db3c44aa",
+  "qualified": {
+    "at": "2026-11-30T17:55:13.103004+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}

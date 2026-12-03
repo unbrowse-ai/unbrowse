@@ -1,0 +1,26 @@
+{
+  "claim": "A test selecting Arc cannot change a concurrent test\u2019s devnet deployment folder.",
+  "test": [
+    "cargo",
+    "test",
+    "--locked",
+    "--manifest-path",
+    "unbrowse-node/Cargo.toml",
+    "-p",
+    "unbrowse-node-app",
+    "--bin",
+    "unbrowse-node",
+    "another_tests_live_chain_cannot_move_the_deployment_folder"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/chain.rs",
+    "unbrowse-node/app/src/chain/tests.rs"
+  ],
+  "role": "source",
+  "against": "c4bcc752",
+  "qualified": {
+    "at": "2026-11-30T03:32:51.193118+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}

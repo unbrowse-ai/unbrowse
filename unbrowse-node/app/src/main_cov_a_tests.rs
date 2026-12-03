@@ -202,6 +202,7 @@ fn a_settings_save_with_an_impossible_sum_is_refused_by_name() {
     };
     assert!(bad(&|s| s.max_fetch_usdc = -1.0).contains("fetch one route"));
     assert!(bad(&|s| s.coin_dev_buy_bps = 10_001).contains("basis points"));
+    assert!(bad(&|s| s.coin_feedback_stake_bps = 10_001).contains("basis points"));
     assert!(bad(&|s| s.deposit_floor_usdc = f64::NAN).contains("the deposit to keep"));
     assert!(bad(&|s| s.gas_reserve_usdc = -0.5).contains("the gas to keep"));
     assert!(bad(&|s| s.claim_gas_share = -1.0).contains("share of a claim"));
@@ -212,6 +213,16 @@ fn a_settings_save_with_an_impossible_sum_is_refused_by_name() {
     ok.coin_dev_buy_bps = 250;
     assert_eq!(save_settings(ok).unwrap().coin_dev_buy_bps, 250);
     assert_eq!(settings().coin_dev_buy_bps, 250);
+}
+
+#[test]
+fn unb_balance_lines_format_for_cli_when_held() {
+    assert_eq!(wallet_unb_line(None), None);
+    assert!(wallet_unb_line(Some(12.5)).unwrap().contains("unb: 12.5 UNB"));
+    assert_eq!(money_unb_line(&serde_json::json!({ "unb_held": "0" })), None);
+    assert_eq!(money_unb_line(&serde_json::json!({ "unb_held": "0.00" })), None);
+    assert_eq!(money_unb_line(&serde_json::json!({ "unb_held": "10", "unb_usd": "1.25" })).as_deref(), Some("UNB balance: 10 UNB (~$1.25)"));
+    assert_eq!(money_unb_line(&serde_json::json!({ "unb_held": "10" })).as_deref(), Some("UNB balance: 10 UNB"));
 }
 
 /// The listing's first buy is a share of the wallet's UNB: more than all of it is refused; a share is kept and

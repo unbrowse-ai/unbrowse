@@ -1,11 +1,13 @@
 // The RPC gateway in production: rpc.unbrowse.ai. Deployed by the release train (.deploy/manifest.json), never by hand.
-// Secrets, never here: ALCHEMY_KEY (the "Unbrowse" team's app on Alchemy, Arc mainnet and testnet enabled).
+// Secrets, never here: ALCHEMY_KEY (the "Unbrowse" team's app on Alchemy, Arc mainnet and testnet enabled), GAS_KEY,
+// SOLVER_KEY (the captcha solver account, src/captcha.js).
 {
   "$schema": "https://unpkg.com/wrangler/config-schema.json",
   "name": "unbrowse-rpc",
   "main": "src/worker.js",
   "compatibility_date": "2026-10-12",
   "workers_dev": false,
+  "ai": { "binding": "AI" },
   // The custom domain makes the DNS record and certificate; the zone route is what answers. The zone's catch-all
   // `*.unbrowse.ai/*` route (another Worker) wins over a custom domain, and only a more specific route wins over it.
   "routes": [{ "pattern": "rpc.unbrowse.ai", "custom_domain": true }, { "pattern": "rpc.unbrowse.ai/*", "zone_name": "unbrowse.ai" }],

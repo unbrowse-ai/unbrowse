@@ -9,11 +9,10 @@ use super::*;
 /// `None` when there is nothing to send: this epoch's batch has run, the buffer holds no
 /// more than the repayment, the pool can't swap (the buffer waits), or the node can't pay the gas. When `when` is
 /// `Worth`, as in the claim loop, the node waits a share of the epoch drawn from its own address, so the network's
-/// nodes don't all send it at the epoch's first minute; the first to send runs it and the rest find it run.
+/// nodes don't all send it at the epoch's first minute; the first to send runs it and the rest find it run. A batch
+/// refused because the pool's mean has fallen behind its price samples the pool for the passes after
+/// (`sample_pool_if_held`); nothing before it samples, so a node with no batch to send pays nothing.
 pub async fn burn_batch(chain: &Chain, keys: &(dyn KeyStore + Sync), when: ClaimWhen) -> Result<Option<String>, String> {
-    // Over a v4 pool Settlement's swaps are held to the mean of the adapter's samples; a sample is due every eighth of
-    // its window, whether or not a batch runs, and costs only its gas.
-    let _ = note_pool_price(chain, keys).await;
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
     let me = p.default_signer_address();
@@ -40,6 +39,7 @@ pub async fn burn_batch(chain: &Chain, keys: &(dyn KeyStore + Sync), when: Claim
     // takes once mined. The limit is set instead: what isn't used isn't paid.
     let call = s.burnBatch().gas(BURN_BATCH_GAS);
     if call.call().await.is_err() {
+        let _ = sample_pool_if_held(chain, keys).await;
         return Ok(None);
     }
     if short_of(&call, me).await?.is_some() {
@@ -50,18 +50,25 @@ pub async fn burn_batch(chain: &Chain, keys: &(dyn KeyStore + Sync), when: Claim
     Ok(Some(tx))
 }
 
-/// Samples the v4 pool's price on its adapter (`V4UnbPool.poke`) once a sample is due (`sampleDue`, an eighth of the
-/// adapter's averaging window since the last): Settlement's swaps through it are held to the samples' mean
-/// (`steadyQuoteUnbOut`), so a node keeps the samples coming. The stand-in pool sees every change to its own price and
-/// has no `sampleDue`: nothing is sent.
-async fn note_pool_price(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Option<String>, String> {
+/// Samples the v4 pool's price on its adapter (`V4UnbPool.poke`) after a write of this node's that swaps through the
+/// pool was refused, and only when the samples' mean is why and a sample is due (`samples_pool`). Swaps through
+/// the adapter are held to that mean (`steadyQuoteUnbOut`; a bounty's settle values its cap at it too, `meanQuoteUnbOut`).
+/// With nobody sampling the mean is not lost: it holds the price the pool was last sampled at, which is the price now
+/// on a pool nobody traded. Only once the price has moved more than the drift does the mean refuse a write, and then
+/// the samples taken while that write waits bring the mean to the price within about two windows (`Twap.note`). A node
+/// that sampled on every pass of the claim loop paid for about 1,150 samples a day with nothing to send (UNB-355). The
+/// stand-in pool sees every change to its own price and has no `sampleDue`: nothing is sent.
+pub async fn sample_pool_if_held(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Option<String>, String> {
     let d = chain.deployed()?;
     if d.pool == Address::ZERO {
         return Ok(None);
     }
     let p = as_signer(owner_signer(keys)?).await?;
     let a = V4UnbPool::new(d.pool, &p);
-    if !a.sampleDue().call().await.unwrap_or(false) {
+    let one = d.usdc_units(1.0);
+    let held = mean_holds(a.steadyQuoteUnbOut(one).call().await.ok(), a.quoteUnbOut(one).call().await.ok());
+    let sample_due = a.sampleDue().call().await.unwrap_or(false);
+    if !samples_pool(PoolSampling { writing: true, refused: true, mean_holds: held, sample_due }) {
         return Ok(None);
     }
     let call = a.poke();
@@ -71,6 +78,33 @@ async fn note_pool_price(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<
     let tx = send!(call, "noting the pool's price");
     log("Noted the v4 pool's price", "claim", None, &tx, Some("so Settlement's next swap through it can read it".into()));
     Ok(Some(tx))
+}
+
+/// Whether the pool's mean is what holds a swap back: it quotes a price now (`quoteUnbOut`) but no steady one
+/// (`steadyQuoteUnbOut`, zero while the price now is past the mean by more than the drift, or there is no mean yet). A
+/// pool that quotes nothing at all has no liquidity to swap, and a sample won't give it any.
+pub fn mean_holds(steady: Option<U256>, spot: Option<U256>) -> bool {
+    steady == Some(U256::ZERO) && spot.is_some_and(|q| !q.is_zero())
+}
+
+/// What a pass of the claim loop knows when it decides whether to sample the v4 pool's price (`samples_pool`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PoolSampling {
+    /// The node has a write ready that reads the pool's mean: this epoch's burn batch, on its turn, with a buffer that
+    /// pays it; a bounty to settle; a parked coin buy to complete.
+    pub writing: bool,
+    /// That write, tried as a call, was refused.
+    pub refused: bool,
+    /// The pool quotes a price now but no steady one: the mean of its samples is what holds the write back.
+    pub mean_holds: bool,
+    /// The adapter's last sample is an eighth of its window old or more (`V4UnbPool.sampleDue`).
+    pub sample_due: bool,
+}
+
+/// Whether this pass samples the v4 pool's price (`V4UnbPool.poke`): only for a write of this node's that the pool's
+/// mean refused, once a sample is due. Never on an idle pass (UNB-355).
+pub fn samples_pool(s: PoolSampling) -> bool {
+    s.writing && s.refused && s.mean_holds && s.sample_due
 }
 
 /// Whether a burn batch sent at a block of base fee `base_fee` leaves anything of `buffer` to swap once it has repaid its
@@ -167,8 +201,86 @@ pub(super) fn ledger() -> Result<(std::sync::MutexGuard<'static, ()>, crate::sto
 /// each see the other's place.
 pub(super) static HELD: Mutex<std::collections::BTreeMap<(u32, u64), f64>> = Mutex::new(std::collections::BTreeMap::new());
 
+/// What feedback stakes in flight have set aside under an agent key's daily cap (`reserve_feedback_cap`), separate from
+/// `HELD` because feedback stakes pay from the wallet (not the settlement deposit) while still sharing the same daily cap.
+static FEEDBACK_HELD: Mutex<std::collections::BTreeMap<(u32, u64), f64>> = Mutex::new(std::collections::BTreeMap::new());
+
 pub(super) fn held() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<(u32, u64), f64>> {
     HELD.locked()
+}
+
+fn feedback_held() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<(u32, u64), f64>> {
+    FEEDBACK_HELD.locked()
+}
+
+/// An in-flight feedback stake's reservation under an agent key's daily cap, released on drop.
+#[derive(Debug)]
+pub struct FeedbackCapReserved {
+    agent: u32,
+    epoch: u64,
+    amount: f64,
+}
+
+impl FeedbackCapReserved {
+    /// Atomically persists `committed` USDC to disk (via `persist`) under the `LEDGER` lock used by `reserve` and
+    /// `write_line`, then reduces this in-memory hold by the same amount so `fb_in_flight + fb_spent` never
+    /// double-counts across an async swap or buy await.
+    pub fn commit_to_disk(&mut self, committed: f64, persist: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        let _one = ledger()?;
+        persist()?;
+        let take = committed.clamp(0.0, self.amount);
+        if take > 0.0 {
+            let mut map = feedback_held();
+            if let Some(v) = map.get_mut(&(self.agent, self.epoch)) {
+                *v = (*v - take).max(0.0);
+                if *v <= 1e-12 {
+                    map.remove(&(self.agent, self.epoch));
+                }
+            }
+            self.amount = (self.amount - take).max(0.0);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for FeedbackCapReserved {
+    fn drop(&mut self) {
+        let mut map = feedback_held();
+        if let Some(v) = map.get_mut(&(self.agent, self.epoch)) {
+            *v = (*v - self.amount).max(0.0);
+            if *v <= 1e-12 {
+                map.remove(&(self.agent, self.epoch));
+            }
+        }
+    }
+}
+
+/// Remaining daily spending cap for `agent` in `epoch`, accounting for claimed fees (`spent`), signed unclaimed
+/// receipts, in-flight paid fetches (`HELD`), in-flight feedback stakes (`FEEDBACK_HELD`), and persisted feedback buys.
+pub fn remaining_cap_for_agent(agent: u32, epoch: u64, spent: f64, cap: f64) -> Result<f64, String> {
+    let _one = ledger()?;
+    let all = receipts(agent, epoch)?;
+    let in_flight = held().get(&(agent, epoch)).copied().unwrap_or(0.0);
+    let fb_in_flight = feedback_held().get(&(agent, epoch)).copied().unwrap_or(0.0);
+    let fb_spent = super::coins::feedback_spent_by_agent(agent, epoch)?;
+    let signed: f64 = all.iter().filter(|r| r.passed).map(|r| r.amount).sum();
+    let pending: f64 = all.iter().filter(|r| r.passed && !r.claimed).map(|r| r.amount).sum();
+    let used = signed.max(spent + pending) + in_flight + fb_in_flight + fb_spent;
+    Ok((cap - used).max(0.0))
+}
+
+/// Atomically reserves `amount` USDC under `agent`'s daily cap in `epoch` before swapping/buying a feedback stake, so
+/// concurrent paid fetches and feedback stakes share one cap ledger and cannot exceed `cap` in either order.
+pub fn reserve_feedback_cap(agent: u32, epoch: u64, amount: f64, spent: f64, cap: f64) -> Result<FeedbackCapReserved, String> {
+    let _one = ledger()?;
+    let all = receipts(agent, epoch)?;
+    let in_flight = held().get(&(agent, epoch)).copied().unwrap_or(0.0);
+    let mut fb_places = feedback_held();
+    let fb_in_flight = fb_places.get(&(agent, epoch)).copied().unwrap_or(0.0);
+    let fb_spent = super::coins::feedback_spent_by_agent(agent, epoch)?;
+    within_cap(&all, spent, cap, in_flight + fb_in_flight + fb_spent + amount)?;
+    *fb_places.entry((agent, epoch)).or_default() += amount;
+    Ok(FeedbackCapReserved { agent, epoch, amount })
 }
 
 /// Changes an agent's receipt lines for an epoch as the file holds them now, and writes them back.
@@ -216,7 +328,9 @@ pub fn reserve(agent: u32, epoch: u64, amount: f64, spent: f64, cap: f64, deposi
     let all = receipts(agent, epoch)?;
     let mut places = held();
     let in_flight = places.get(&(agent, epoch)).copied().unwrap_or(0.0);
-    within_cap(&all, spent, cap, in_flight + amount)?;
+    let fb_in_flight = feedback_held().get(&(agent, epoch)).copied().unwrap_or(0.0);
+    let fb_spent = super::coins::feedback_spent_by_agent(agent, epoch)?;
+    within_cap(&all, spent, cap, in_flight + fb_in_flight + fb_spent + amount)?;
     covered_by(&dir().join("receipts"), epoch, amount, deposit, &places, same_payer(agent, epoch))?;
     // Calls running at once each hold a place: the reservation is what keeps them from both taking the last room.
     sut_sometimes!(in_flight > 0.0, "a paid call took its place under the cap while another call held one", &serde_json::json!({ "agent": agent, "epoch": epoch }));
@@ -444,7 +558,9 @@ pub(super) fn write_line(
     let mut all = receipts(agent, epoch)?;
     {
         let places = held();
-        within_cap(&all, spent, cap, places.get(&(agent, epoch)).copied().unwrap_or(0.0) + amount)?;
+        let fb_in_flight = feedback_held().get(&(agent, epoch)).copied().unwrap_or(0.0);
+        let fb_spent = super::coins::feedback_spent_by_agent(agent, epoch)?;
+        within_cap(&all, spent, cap, places.get(&(agent, epoch)).copied().unwrap_or(0.0) + fb_in_flight + fb_spent + amount)?;
         covered_by(&dir().join("receipts"), epoch, amount, deposit, &places, same_payer(agent, epoch))?;
     }
     let r = Receipt {

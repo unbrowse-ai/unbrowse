@@ -356,7 +356,7 @@ struct Doing {
 static DOING: Mutex<Vec<Doing>> = Mutex::new(Vec::new());
 
 /// Lets go of the answers kept longer than `KEPT` after their work ended.
-pub(super) fn forget_kept(now: std::time::Instant) {
+fn forget_kept(now: std::time::Instant) {
     DOING.locked().retain(|d| d.ended.is_none_or(|at| now.duration_since(at) < KEPT));
 }
 
@@ -562,6 +562,16 @@ impl Drop for Replying {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Ages one finished answer so normal collection expires it.
+    pub(crate) fn age_kept_answer(id: &str) {
+        let mut doing = DOING.locked();
+        let ended = doing.iter_mut()
+            .find(|entry| entry.ask.id == id)
+            .and_then(|entry| entry.ended.as_mut())
+            .expect("the test ask finished");
+        *ended -= KEPT;
+    }
 
     /// The lines of `asks.jsonl` in `home` for the ask `id`, by event.
     pub(crate) fn events(home: &std::path::Path, id: &str) -> Vec<Value> {

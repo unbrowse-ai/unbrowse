@@ -19,6 +19,7 @@
 //! jar then supplies the minted values.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::process::Command;
 use std::process::ExitCode;
 
@@ -146,6 +147,7 @@ fn main() -> ExitCode {
         browser_exchanges,
         seeded: None,
         session: "route-probe".into(),
+        capture_dir: std::env::temp_dir().join("route-probe-capture"),
     };
     match replay_reseeded(&g, &values, &mut runner, root) {
         Ok(r) => {
@@ -231,6 +233,7 @@ struct Runner {
     /// The root step's browser response, cached for the retry after a reseed.
     seeded: Option<(usize, Exchange)>,
     session: String,
+    capture_dir: PathBuf,
 }
 
 impl Fetch for Runner {
@@ -286,13 +289,13 @@ impl Runner {
     fn run_in_browser(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
         let browser = self.browser.clone().expect("checked by the caller");
         let url = req.url.to_string();
-        let cap_dir = std::env::temp_dir().join("route-probe-capture");
-        let _ = std::fs::remove_dir_all(&cap_dir);
+        let cap_dir = &self.capture_dir;
+        let _ = std::fs::remove_dir_all(cap_dir);
         let ab = |args: &[&str]| -> String {
             let out = Command::new(&browser)
                 .args(["--session", &self.session])
                 .args(args)
-                .env("UNBROWSE_CAPTURE_DIR", &cap_dir)
+                .env("UNBROWSE_CAPTURE_DIR", cap_dir)
                 .output()
                 .expect("running the browser");
             let text = String::from_utf8_lossy(&out.stdout).to_string();
@@ -443,6 +446,10 @@ mod tests {
     }
 
     fn runner(browser: Option<String>, jar: &[(&str, &str)]) -> Runner {
+        let capture_dir = browser
+            .as_deref()
+            .map(|path| PathBuf::from(path).with_extension("capture"))
+            .unwrap_or_default();
         Runner {
             http: HttpFetch::new().expect("the plain client builds"),
             jar: jar.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
@@ -450,6 +457,7 @@ mod tests {
             browser_exchanges: HashSet::new(),
             seeded: None,
             session: "route-probe-unit".into(),
+            capture_dir,
         }
     }
 
@@ -586,9 +594,6 @@ mod tests {
     /// never recorded, and a site that keeps challenging it, are failures said as such.
     #[test]
     fn a_step_the_browser_opened_is_answered_from_its_own_capture_or_fails_saying_why() {
-        // These runs share the probe's capture folder in the temp dir.
-        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let dir = scratch("browser");
         let url = "https://shop.example/api/token?chal_t=7";
         let line = |u: &str, cookie: &str| {
@@ -627,8 +632,6 @@ mod tests {
     /// has been tried again (the probe does not loop on it).
     #[test]
     fn a_browser_that_keeps_landing_on_a_challenge_is_a_failure_that_says_so() {
-        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let dir = scratch("challenge");
         let mut probe = runner(Some(browser(&dir, "{}", "https://shop.example/captcha?x=1")), &[]);
         let err = probe.reseed(&request("https://shop.example/api/token", 1)).expect_err("the site never lets the browser through");

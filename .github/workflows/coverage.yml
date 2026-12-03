@@ -45,7 +45,7 @@ jobs:
       pull-requests: read
     name: What this change reaches (coverage)
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 10
     outputs:
       settlement: ${{ steps.scope.outputs.settlement }}
@@ -61,7 +61,7 @@ jobs:
       # Local runner pool (UNB-166): installs what a hosted image gave the job, if the pool's image lacks it.
       # Skipped on hosted runners.
       - name: Tools the local runner may lack
-        if: runner.environment == 'self-hosted' && !startsWith(runner.name, 'blacksmith-')
+        if: startsWith(runner.name, 'steam-machine')
         run: dpkg -s gh > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq gh > /dev/null; }
       - id: scope
         env:
@@ -85,11 +85,12 @@ jobs:
 
   rust-node:
     permissions:
+      id-token: write
       contents: read
     name: Coverage, node
     needs: scope
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.node == 'true')) }}
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: boat-large
     timeout-minutes: 75
     env:
       AGENT_BROWSER_NO_SANDBOX: "1"
@@ -103,7 +104,7 @@ jobs:
       # Local runner pool (UNB-166): installs what a hosted image gave the job, if the pool's image lacks it. Each
       # workspace's target/ lives in the pool's shared cache, so rust-cache is skipped there. Skipped on hosted runners.
       - name: Tools and cargo cache on the local runner pool
-        if: runner.environment == 'self-hosted' && !startsWith(runner.name, 'blacksmith-')
+        if: startsWith(runner.name, 'steam-machine')
         working-directory: ${{ github.workspace }}
         run: |
           dpkg -s build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null; }
@@ -126,17 +127,32 @@ jobs:
       - if: steps.vendor.outputs.cache-hit != 'true'
         run: sh scripts/apply-tls-patch.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: (runner.environment != 'self-hosted' || startsWith(runner.name, 'blacksmith-'))
+        if: ${{ !startsWith(runner.name, 'steam-machine') }}
         with:
           prefix-key: coverage
           workspaces: |
             unbrowse-node -> target
             unbrowse-browser/cli -> target
       - run: cargo install cargo-llvm-cov --locked --version "$CARGO_LLVM_COV"
+      - name: Cache Chrome for Testing
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.agent-browser/browsers
+          key: agent-browser-chrome-${{ runner.os }}-${{ hashFiles('unbrowse-browser/cli/Cargo.lock') }}
+          restore-keys: agent-browser-chrome-${{ runner.os }}-
       # The learner's end-to-end tests drive the real browser (ci.yml's node job does the same).
       - name: Build the browser
         working-directory: unbrowse-browser/cli
-        run: cargo build --locked && ./target/debug/agent-browser install
+        run: cargo build --locked && ./target/debug/agent-browser install --prefer-cache
+      # The node's chain tests start an Anvil of their own (testchain::Anvil runs ~/.foundry/bin/anvil), so plain
+      # `cargo test` skips them (`#[ignore = "needs Anvil"]`) and no job ran them: payments, share, peers, watchtower,
+      # owner_nodes, erc8004 were measured without their own tests (UNB-208). The settlement job's Foundry, put where
+      # the tests look for it.
+      - uses: foundry-rs/foundry-toolchain@82dee4ba654bd2146511f85f0d013af94670c4de # v1.4.0
+        with:
+          version: v1.8.5
+      - name: Anvil where the node's tests look for it
+        run: mkdir -p "$HOME/.foundry/bin" && ln -sf "$(command -v anvil)" "$HOME/.foundry/bin/anvil" && "$HOME/.foundry/bin/anvil" --version
       - name: Tests, measured
         run: |
           mkdir -p "$RUNNER_TEMP/cov"
@@ -148,6 +164,24 @@ jobs:
           cargo llvm-cov -p unbrowse-node-app --bin unbrowse-node --locked --no-fail-fast --no-report -- --ignored --test-threads=1 \
             primitives::tests::every_person_row_asks_the_owner_and_never_runs_headless >> "$RUNNER_TEMP/cov/rust-node.log" 2>&1 || echo "::warning::a primitive-matrix row failed under coverage: see the log artifact"
           cargo llvm-cov --locked -p unbrowse-node-app --bin unbrowse-node --no-fail-fast --no-report -- --ignored --test-threads=1 the_live_view_follows_the_page_to_another_site >> "$RUNNER_TEMP/cov/rust-node.log" 2>&1 || echo "::warning::the live view test failed under coverage"
+          # Every test marked `needs Anvil`, each in its own OS process in parallel (they set the process's chain and
+          # bind ephemeral ports via testchain::free_port; LLVM_PROFILE_FILE uses %p so profiles never collide). They run
+          # against the test binary the measured runs above built (cargo llvm-cov's own, in target/llvm-cov-target: the
+          # build is already done, so this only names it), and write their profiles beside that build's, so the one
+          # report below reads every test's. `cargo llvm-cov show-env` here pointed the build and the report at target/
+          # instead: the node was built a second time there and the report read only these tests' profiles, so no unit
+          # test of the node was counted (a line only a unit test runs read 0, on staging too).
+          anvil_bin=$(CARGO_TERM_COLOR=never cargo llvm-cov -p unbrowse-node-app --bin unbrowse-node --locked --no-report -- --list 2>&1 >/dev/null \
+            | sed -nE 's/.*Running unittests src\/main\.rs \((.*)\)$/\1/p' | tail -n1)
+          [ -x "$anvil_bin" ] || { echo "::error::the measured build's node test binary wasn't found ($anvil_bin)"; exit 1; }
+          echo "Anvil tests run on $anvil_bin"
+          "$anvil_bin" --ignored --list 2>/dev/null \
+            | python3 -I ../.github/scripts/anvil_tests.py app/src > "$RUNNER_TEMP/cov/anvil-tests.txt"
+          echo "Anvil tests: $(wc -l < "$RUNNER_TEMP/cov/anvil-tests.txt")"
+          [ -s "$RUNNER_TEMP/cov/anvil-tests.txt" ] || echo "::warning::no test marked needs Anvil was found"
+          LLVM_PROFILE_FILE="$PWD/target/llvm-cov-target/unbrowse-node-anvil-%p-%10m.profraw" \
+            python3 -I ../.github/scripts/anvil_tests.py --run --binary "$anvil_bin" --tests "$RUNNER_TEMP/cov/anvil-tests.txt" \
+            --log "$RUNNER_TEMP/cov/rust-node.log" --jobs 6
           cargo llvm-cov report --json --summary-only --output-path "$RUNNER_TEMP/cov/rust-node.json"
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/cov/rust-node.lcov"
           grep -E '^test result:' "$RUNNER_TEMP/cov/rust-node.log" | awk '{p+=$4; f+=$6; i+=$8} END {print "node tests under coverage: " p " passed, " f " failed, " i " ignored"}' | tee "$RUNNER_TEMP/cov/rust-node.tests"
@@ -163,19 +197,20 @@ jobs:
             > "$RUNNER_TEMP/cov/behaviour.log" 2>&1 || echo "::warning::a behaviour test failed under coverage: see behaviour.log"
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/cov/behaviour.lcov"
           grep -E '^test result:' "$RUNNER_TEMP/cov/behaviour.log" | tee "$RUNNER_TEMP/cov/behaviour.tests"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: cov-rust-node
-          path: ${{ runner.temp }}/cov/
-          retention-days: 14
-
+      - name: R2 artifact (cov-rust-node)
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py put --name "cov-rust-node" --if-no-files-found error --path "${{ runner.temp }}/cov/"
   rust-browser:
     permissions:
+      id-token: write
       contents: read
     name: Coverage, browser (${{ matrix.part }})
     needs: scope
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.engine == 'true')) }}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: boat
     timeout-minutes: 60
     # The engine (6 minutes on staging 549788a0) and the CLI (15) side by side: one job ran both, 21.5 minutes, the
     # longest check of a push (UNB-235). Each writes its own files, and the report reads both by the cov-* pattern.
@@ -189,10 +224,26 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Coverage input key
+        id: cov-key
+        run: |
+          if [ "${{ matrix.part }}" = core ]; then
+            key=$(git ls-tree -r HEAD -- unbrowse-node/crates/browser .github/workflows/coverage.yml | sha256sum | cut -c1-64)
+          else
+            key=$(git ls-tree -r HEAD -- unbrowse-browser unbrowse-node/crates/browser .github/workflows/coverage.yml | sha256sum | cut -c1-64)
+          fi
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - name: Restore cached coverage for unchanged browser sources
+        id: part-cache
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/cov
+          key: cov-part-browser-${{ matrix.part }}-${{ runner.os }}-rust-1.99.1-${{ steps.cov-key.outputs.key }}
       # Local runner pool (UNB-166): installs what a hosted image gave the job, if the pool's image lacks it. Each
       # workspace's target/ lives in the pool's shared cache, so rust-cache is skipped there. Skipped on hosted runners.
       - name: Tools and cargo cache on the local runner pool
-        if: runner.environment == 'self-hosted' && !startsWith(runner.name, 'blacksmith-')
+        if: steps.part-cache.outputs.cache-hit != 'true' && startsWith(runner.name, 'steam-machine')
         run: |
           dpkg -s build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null; }
           for w in unbrowse-node/crates/browser unbrowse-browser/cli; do
@@ -200,24 +251,45 @@ jobs:
             mkdir -p "$d" && ln -sfn "$d" "$w/target"
           done
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        if: steps.part-cache.outputs.cache-hit != 'true'
         with:
           toolchain: 1.99.1
           components: llvm-tools-preview
       # One cache for both halves (a matrix shares the job's id), saved by the longer CLI half; the engine half restores
       # the dependencies it shares.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: (runner.environment != 'self-hosted' || startsWith(runner.name, 'blacksmith-'))
+        if: steps.part-cache.outputs.cache-hit != 'true' && !startsWith(runner.name, 'steam-machine')
         with:
           prefix-key: coverage
           save-if: ${{ matrix.part == 'cli' }}
           workspaces: |
             unbrowse-node/crates/browser -> target
             unbrowse-browser/cli -> target
-      - run: cargo install cargo-llvm-cov --locked --version "$CARGO_LLVM_COV"
+      - if: steps.part-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-llvm-cov --locked --version "$CARGO_LLVM_COV"
+      # Upstream's screen-recording tests in Chrome need ffmpeg, which a runner may not have.
+      - name: ffmpeg for the CLI's recording tests
+        if: matrix.part == 'cli' && steps.part-cache.outputs.cache-hit != 'true'
+        run: command -v ffmpeg || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg > /dev/null; }
       - name: Engine tests, measured
-        if: matrix.part == 'core'
+        if: matrix.part == 'core' && steps.part-cache.outputs.cache-hit != 'true'
         working-directory: unbrowse-node/crates/browser
         run: |
+          if [ "$(uname -s)" = Linux ] && [ -z "${DISPLAY:-}" ]; then
+            if ! command -v Xvfb >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+              sudo -n DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+              sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xvfb >/dev/null 2>&1 || true
+            fi
+            if command -v Xvfb >/dev/null 2>&1; then
+              xvfb_fd="$RUNNER_TEMP/xvfb-core.display"
+              rm -f "$xvfb_fd"
+              Xvfb -displayfd 3 -screen 0 1280x800x24 -nolisten tcp 3>"$xvfb_fd" >/dev/null 2>&1 &
+              for _ in $(seq 50); do [ -s "$xvfb_fd" ] && break; sleep 0.1; done
+              if [ -s "$xvfb_fd" ]; then
+                export DISPLAY=":$(tr -d '[:space:]' < "$xvfb_fd")"
+              fi
+            fi
+          fi
           mkdir -p "$RUNNER_TEMP/cov"
           log="$RUNNER_TEMP/cov/rust-browser-core.log"
           status=0
@@ -233,7 +305,7 @@ jobs:
           exit "$status"
       # Upstream's own suite, as upstream runs it, plus the fork's module (`cli/src/native/unbrowse/`).
       - name: CLI tests, measured
-        if: matrix.part == 'cli'
+        if: matrix.part == 'cli' && steps.part-cache.outputs.cache-hit != 'true'
         working-directory: unbrowse-browser/cli
         # The stack ci.yml's CLI tests run with: instrumented, test_a_confirmed_launch_keeps_the_allowed_domains_it_was_parked_with
         # overflowed the default 8 MiB and its abort took every later test of the binary with it (run 44912667286).
@@ -244,24 +316,39 @@ jobs:
           log="$RUNNER_TEMP/cov/rust-browser-cli.log"
           status=0
           cargo llvm-cov --locked --no-fail-fast --no-report > "$log" 2>&1 || { status=1; echo "::error::a CLI test failed"; }
+          # The tests that need a browser, in the runner's Chrome, one at a time, as upstream's own CI runs them (its
+          # native-e2e job): upstream's e2e suite (`native/e2e_tests.rs`), the fork's tests in Chrome, and the node's
+          # contract with this browser (`native/unbrowse/contract_cli.rs`), so an upstream release that changes what
+          # the node relies on fails here. #773 dropped this pass. A test listed in
+          # `src/native/unbrowse/tests-not-run.tsv` is skipped, each with why it fails here (UNB-208).
+          skips=$(grep -v '^#' src/native/unbrowse/tests-not-run.tsv | cut -f1 | sed 's/^/--skip /' | tr '\n' ' ')
+          # shellcheck disable=SC2086 # one word per skip
+          cargo llvm-cov --locked --no-fail-fast --no-report -- --ignored --test-threads=1 --exact $skips >> "$log" 2>&1 || { status=1; echo "::error::a CLI test in Chrome failed"; }
           cargo llvm-cov report --json --summary-only --output-path "$RUNNER_TEMP/cov/rust-browser-cli.json"
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/cov/rust-browser-cli.lcov"
           grep -aE '^test result:|^test .* FAILED$|^---- .* stdout ----$|panicked at' "$log" | tail -n 80
           exit "$status"
-      # Kept when a test failed too: the report and the ratchet read what ran.
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() }}
+      - name: Save coverage cache on passing push
+        if: github.event_name == 'push' && steps.part-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          name: cov-rust-browser-${{ matrix.part }}
-          path: ${{ runner.temp }}/cov/
-          retention-days: 14
-
+          path: ${{ runner.temp }}/cov
+          key: cov-part-browser-${{ matrix.part }}-${{ runner.os }}-rust-1.99.1-${{ steps.cov-key.outputs.key }}
+      # Kept when a test failed too: the report and the ratchet read what ran.
+      - name: R2 artifact (cov-rust-browser-${{ matrix.part }})
+        if: ${{ !cancelled() }}
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py put --name "cov-rust-browser-${{ matrix.part }}" --if-no-files-found error --path "${{ runner.temp }}/cov/"
   sdk-typescript:
     permissions:
+      id-token: write
       contents: read
     name: Coverage, TypeScript SDK
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat
     timeout-minutes: 20
     defaults:
       run:
@@ -284,18 +371,26 @@ jobs:
           npx --yes c8@10.1.3 --all --src src --reporter=json --reporter=text-summary \
             --report-dir "$RUNNER_TEMP/cov/ts" node --test --test-timeout=10000 test/*.test.mjs
           mv "$RUNNER_TEMP/cov/ts/coverage-final.json" "$RUNNER_TEMP/cov/sdk-typescript.json"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: cov-sdk-typescript
-          path: ${{ runner.temp }}/cov/sdk-typescript.json
-          retention-days: 14
+      - name: R2 artifact (cov-sdk-typescript)
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py put --name "cov-sdk-typescript" --if-no-files-found error --path "${{ runner.temp }}/cov/sdk-typescript.json"
+      - name: OpenClaw plugin
+        working-directory: integrations/openclaw
+        run: npm ci --ignore-scripts && npm test
+      - name: ElizaOS plugin
+        working-directory: integrations/elizaos
+        run: npm ci --ignore-scripts && npm test
 
   sdk-python:
     permissions:
+      id-token: write
       contents: read
     name: Coverage, Python SDK
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 20
     defaults:
       run:
@@ -314,12 +409,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/cov"
           python -m coverage run --source=src/unbrowse -m unittest discover -s tests
           python -m coverage json -o "$RUNNER_TEMP/cov/sdk-python.json"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: cov-sdk-python
-          path: ${{ runner.temp }}/cov/sdk-python.json
-          retention-days: 14
-
+      - name: R2 artifact (cov-sdk-python)
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py put --name "cov-sdk-python" --if-no-files-found error --path "${{ runner.temp }}/cov/sdk-python.json"
   settlement:
     # Reported apart, never gating. Coverage mode compiles with --ir-minimum, where nine tests fail that pass in
     # ci.yml's `forge test` (17 Nov 2026), and full fuzz and invariant runs pass 25 minutes: so few runs here, and the
@@ -327,9 +422,10 @@ jobs:
     needs: scope
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && github.repository == 'unbrowse-ai/unbrowse-core' && (needs.scope.result != 'success' || needs.scope.outputs.settlement == 'true')) }}
     permissions:
+      id-token: write
       contents: read
     name: Coverage, settlement (reported apart)
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 45
     continue-on-error: true
     env:
@@ -343,30 +439,57 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check settlement directory
+        id: present
+        working-directory: ${{ github.workspace }}
+        run: echo "ok=$([ -d unbrowse-settlement ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - name: Coverage input key
+        id: cov-key
+        if: steps.present.outputs.ok == 'true'
+        working-directory: ${{ github.workspace }}
+        run: echo "key=$(git ls-tree -r HEAD -- unbrowse-settlement .github/workflows/coverage.yml | sha256sum | cut -c1-64)" >> "$GITHUB_OUTPUT"
+      - name: Restore cached coverage for unchanged contracts
+        id: part-cache
+        if: steps.present.outputs.ok == 'true' && github.event_name != 'workflow_dispatch'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/cov
+          key: cov-part-settlement-${{ runner.os }}-${{ env.FOUNDRY_VERSION }}-${{ steps.cov-key.outputs.key }}
       - uses: foundry-rs/foundry-toolchain@82dee4ba654bd2146511f85f0d013af94670c4de # v1.4.0
+        if: steps.present.outputs.ok == 'true' && steps.part-cache.outputs.cache-hit != 'true'
         with:
           version: ${{ env.FOUNDRY_VERSION }}
       - name: Tests, measured
+        if: steps.present.outputs.ok == 'true' && steps.part-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/cov"
           forge coverage --ir-minimum --report lcov --report-file "$RUNNER_TEMP/cov/settlement.info" > "$RUNNER_TEMP/cov/settlement.log" 2>&1 || echo "::warning::forge coverage reported failures (coverage-mode artefacts are known): see the log"
           tail -n 5 "$RUNNER_TEMP/cov/settlement.log"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Save coverage cache on push
+        if: steps.present.outputs.ok == 'true' && github.event_name == 'push' && steps.part-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          name: cov-settlement
-          path: ${{ runner.temp }}/cov/
-          retention-days: 14
+          path: ${{ runner.temp }}/cov
+          key: cov-part-settlement-${{ runner.os }}-${{ env.FOUNDRY_VERSION }}-${{ steps.cov-key.outputs.key }}
+      - name: R2 artifact (cov-settlement)
+        if: steps.present.outputs.ok == 'true'
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py put --name "cov-settlement" --if-no-files-found error --path "${{ runner.temp }}/cov/"
 
   window:
     # The Zig window, reported apart and never gating (UNB-208): its tests built by LLVM (`zig build test-bin`), run
     # under kcov, its own sources only (tests.zig and the nanoui dependency left out). ci.yml's macOS job is what
     # says the tests pass; a test that fails here on Linux is counted in the log and the coverage of what ran is kept.
     permissions:
+      id-token: write
       contents: read
     name: Coverage, window (reported apart)
     needs: scope
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.window == 'true')) }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     # A local slot unpacks zig once into its own tool cache; that first unpack took 15 minutes on the pool's USB drive.
     timeout-minutes: 40
     continue-on-error: true
@@ -377,10 +500,29 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Coverage input key
+        id: cov-key
+        working-directory: ${{ github.workspace }}
+        run: echo "key=$(git ls-tree -r HEAD -- unbrowse-node/window unbrowse-node/app/icons .github/workflows/coverage.yml .github/scripts/patch_zig_std.py | sha256sum | cut -c1-64)" >> "$GITHUB_OUTPUT"
+      - name: Restore cached coverage for unchanged window sources
+        id: part-cache
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/cov
+          key: cov-part-window-${{ runner.os }}-zig-0.17.0-${{ steps.cov-key.outputs.key }}
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        if: steps.part-cache.outputs.cache-hit != 'true'
         with:
           version: 0.17.0
+      # Zig 0.17's std aborts on a connect a signal interrupted ("programmer bug caused syscall error: ISCONN"): patched
+      # in place before anything builds (.github/scripts/patch_zig_std.py; Zig 0.17.1 and master read it the same way).
+      - name: Patch Zig's std (an interrupted connect settles)
+        if: steps.part-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: if command -v python3 >/dev/null; then python3 -I "$GITHUB_WORKSPACE/.github/scripts/patch_zig_std.py"; else python -I "$GITHUB_WORKSPACE/.github/scripts/patch_zig_std.py"; fi
       - name: Tests, measured
+        if: steps.part-cache.outputs.cache-hit != 'true'
         run: |
           zig build test-bin
           mkdir -p "$RUNNER_TEMP/cov" "$RUNNER_TEMP/kcov"
@@ -398,30 +540,37 @@ jobs:
           tail -n 3 "$RUNNER_TEMP/cov/window.log"
           sudo cp "$(ls "$RUNNER_TEMP"/kcov/window-tests.*/coverage.json | head -n 1)" "$RUNNER_TEMP/cov/window.json"
           sudo chown "$(id -u)" "$RUNNER_TEMP/cov/window.json"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Save coverage cache on push
+        if: github.event_name == 'push' && steps.part-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          name: cov-window
-          path: ${{ runner.temp }}/cov/
-          retention-days: 14
-
+          path: ${{ runner.temp }}/cov
+          key: cov-part-window-${{ runner.os }}-zig-0.17.0-${{ steps.cov-key.outputs.key }}
+      - name: R2 artifact (cov-window)
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py put --name "cov-window" --if-no-files-found error --path "${{ runner.temp }}/cov/"
   report:
     # The numbers per part, the promotion gate's verdict on them, and the summary the gate fetches. A part whose job
     # failed is UNMEASURED, which the gate refuses; one the scope job left out of a pull request is said to be not run.
     needs: [scope, rust-node, rust-browser, sdk-typescript, sdk-python, settlement, window]
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled()) }}
     permissions:
+      id-token: write
       contents: read
     name: Coverage, per part
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: cov-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/cov
+      - name: R2 artifact (cov-*)
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: python3 -I .github/scripts/ci_artifact.py get-prefix --prefix "cov-" --path "${{ runner.temp }}/cov"
       - name: Summarise
         id: tree
         env:
@@ -463,12 +612,19 @@ jobs:
             echo "Exclusions: [docs/COVERAGE-EXCLUSIONS.md](../blob/${GITHUB_SHA}/docs/COVERAGE-EXCLUSIONS.md). $(python3 -I .github/scripts/window_coverage.py "$RUNNER_TEMP/cov/window.json")"
           } > "$s/comment.md"
           cat "$s/comment.md" >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: coverage-summary-${{ steps.tree.outputs.tree }}
-          path: ${{ runner.temp }}/summary/
-          retention-days: 90
-      # Every gated part this change reaches has a measurement: one with no line run is a job that failed, not a number.
+      - name: R2 artifact (coverage-summary-${{ steps.tree.outputs.tree }})
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py put --name "coverage-summary-${{ steps.tree.outputs.tree }}" --if-no-files-found error --path "${{ runner.temp }}/summary/"
+      - name: R2 summary (coverage-summary-${{ steps.tree.outputs.tree }})
+        if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/staging' || startsWith(github.ref, 'refs/heads/release/')) }}
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py put --scope summary --name "coverage-summary-${{ steps.tree.outputs.tree }}" --if-no-files-found error --path "${{ runner.temp }}/summary/"
       - name: Every gated part was measured
         env:
           NODE: ${{ needs.scope.outputs.node }}
@@ -497,10 +653,11 @@ jobs:
     needs: [scope, report]
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && github.event_name == 'pull_request') }}
     permissions:
+      id-token: write
       contents: read
       actions: read
     name: Coverage, ratchet
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -509,27 +666,26 @@ jobs:
       # Local runner pool (UNB-166): installs what a hosted image gave the job, if the pool's image lacks it.
       # Skipped on hosted runners.
       - name: Tools the local runner may lack
-        if: runner.environment == 'self-hosted' && !startsWith(runner.name, 'blacksmith-')
+        if: startsWith(runner.name, 'steam-machine')
         run: dpkg -s gh > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq gh > /dev/null; }
       # A report that is missing leaves its part UNMEASURED, which the ratchet refuses: so a failed download is not a
       # failed step here.
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: R2 artifact (cov-*)
         continue-on-error: true
-        with:
-          pattern: cov-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/cov
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: python3 -I .github/scripts/ci_artifact.py get-prefix --prefix "cov-" --path "${{ runner.temp }}/cov" --optional
+      - name: R2 artifact (coverage-summary-*)
         continue-on-error: true
-        with:
-          pattern: coverage-summary-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/summary
-      # The checkout is the merge of the pull request into its base: its first parent is staging as the pull request
-      # would land on it, and the diff between them is what the pull request adds or changes.
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: python3 -I .github/scripts/ci_artifact.py get-prefix --prefix "coverage-summary-" --path "${{ runner.temp }}/summary" --optional
       - name: Staging's numbers, and the lines this pull request adds or changes
         env:
           GH_TOKEN: ${{ github.token }}
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
         run: |
           git diff --unified=0 --no-color --find-renames --src-prefix=a/ --dst-prefix=b/ HEAD^1 HEAD > "$RUNNER_TEMP/pr.diff"
           sh .github/scripts/coverage-base.sh HEAD^1 "$RUNNER_TEMP/base" > "$RUNNER_TEMP/base.list"
@@ -556,21 +712,19 @@ jobs:
           { echo "### Coverage ratchet"; echo; cat "$RUNNER_TEMP/ratchet/ratchet.md"; } >> "$GITHUB_STEP_SUMMARY"
           if [ "$status" != 0 ]; then echo "::error::coverage ratchet refused: see the REFUSE lines above"; fi
           exit "$status"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: R2 artifact (coverage-ratchet)
         if: ${{ !cancelled() }}
-        with:
-          name: coverage-ratchet
-          path: ${{ runner.temp }}/ratchet/
-          retention-days: 14
-
-  # The one line a person or an agent watching the run looks for (UNB-235): every coverage job passed or was left out by
-  # the scope job, the report measured every gated part it reached, and on a pull request the ratchet passed.
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py put --name "coverage-ratchet" --if-no-files-found error --path "${{ runner.temp }}/ratchet/"
   verdict:
     needs: [scope, rust-node, rust-browser, sdk-typescript, sdk-python, settlement, window, report, ratchet, behaviour]
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled()) }}
     permissions: {}
     name: Coverage verdict
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 5
     steps:
       - name: Every coverage job passed
@@ -596,19 +750,21 @@ jobs:
     needs: [scope, rust-node]
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.node == 'true')) }}
     permissions:
+      id-token: write
       contents: read
     name: Coverage, behaviour
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 2
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: R2 artifact (cov-rust-node)
         continue-on-error: true
-        with:
-          name: cov-rust-node
-          path: ${{ runner.temp }}/cov
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: python3 -I .github/scripts/ci_artifact.py get --name "cov-rust-node" --path "${{ runner.temp }}/cov" --optional
       - name: The serving path, as the behaviour suite ran it
         run: |
           c="$RUNNER_TEMP/cov"
@@ -626,13 +782,13 @@ jobs:
           { echo "### Behaviour coverage"; echo; cat "$RUNNER_TEMP/behaviour/behaviour.md"; } >> "$GITHUB_STEP_SUMMARY"
           if [ "$status" != 0 ]; then echo "::error::behaviour coverage refused: see the REFUSE lines above"; fi
           exit "$status"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: R2 artifact (coverage-behaviour)
         if: ${{ !cancelled() }}
-        with:
-          name: coverage-behaviour
-          path: ${{ runner.temp }}/behaviour/
-          retention-days: 14
-
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py put --name "coverage-behaviour" --if-no-files-found error --path "${{ runner.temp }}/behaviour/"
   comment:
     # The table on the pull request: one comment, edited on every run, with the ratchet's verdict under it. It reads the
     # comment from the artifacts as text and runs nothing from them. A fork's pull request has no write token here, and
@@ -640,21 +796,28 @@ jobs:
     needs: [report, ratchet]
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && github.event_name == 'pull_request') }}
     permissions:
+      contents: read
+      id-token: write
       pull-requests: write
     name: Coverage, on the pull request
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     continue-on-error: true
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/ci_artifact.py
+          sparse-checkout-cone-mode: false
       # Local runner pool (UNB-166): installs what a hosted image gave the job, if the pool's image lacks it.
       # Skipped on hosted runners.
       - name: Tools the local runner may lack
-        if: runner.environment == 'self-hosted' && !startsWith(runner.name, 'blacksmith-')
+        if: startsWith(runner.name, 'steam-machine')
         run: dpkg -s gh > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq gh > /dev/null; }
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: coverage-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/summary
+      - name: R2 artifact (coverage-*)
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+        run: python3 -I .github/scripts/ci_artifact.py get-prefix --prefix "coverage-" --path "${{ runner.temp }}/summary"
       - env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
