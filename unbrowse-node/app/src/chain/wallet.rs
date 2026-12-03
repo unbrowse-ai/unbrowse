@@ -125,6 +125,20 @@ pub struct MoneyParts {
     /// What the fetch owes the wallet as a contributor, ready to take (`collect_earnings`). A coin's stake earnings are
     /// per coin (`coins::holdings`).
     pub owed: f64,
+    /// Loose UNB held at the node's own wallet address, and its estimated dollar value (`unb_usd`, R1.30).
+    pub unb_held: f64,
+    pub unb_usd: Option<f64>,
+}
+
+/// What the node keeps in USDC at its own address for network fees on chains where USDC is the gas (`gas_is_usdc`).
+pub(crate) async fn gas_keep(chain: &Chain, p: &impl Provider, d: &Deployment) -> Result<f64, String> {
+    match chain.network() {
+        Some(net) if gas_is_usdc(net, d) => {
+            let price = crate::chain::gas_price(p).await?;
+            Ok(store::load_settings().gas_reserve_usdc.max(gas_f(claim_reserve(price))))
+        }
+        _ => Ok(0.0),
+    }
 }
 
 pub async fn money_parts(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<MoneyParts, String> {
@@ -134,16 +148,13 @@ pub async fn money_parts(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<
     let s = LeanSettlement::new(d.settlement, &p);
     let acct = s.account(me).call().await.map_err(|e| e.to_string())?;
     let held = USDC::new(d.usdc, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
+    let unb_held = UNB::new(d.unb, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
     let spendable = s.spendable(me).call().await.map_err(|e| e.to_string())?;
-    let keep = match chain.network() {
-        Some(net) if gas_is_usdc(net, &d) => {
-            let price = crate::chain::gas_price(&p).await?;
-            store::load_settings().gas_reserve_usdc.max(gas_f(claim_reserve(price)))
-        }
-        _ => 0.0,
-    };
+    let keep = gas_keep(chain, &p, &d).await?;
     let owed = if d.coins.named() { CoinFetch::new(d.coins.coin_fetch, &p).owedOf(me).call().await.map_err(|e| e.to_string())? } else { U256::ZERO };
-    Ok(MoneyParts { held: d.usdc_f(held), deposit: d.usdc_f(acct.balance), spendable: d.usdc_f(spendable), keep, owed: d.usdc_f(owed) })
+    let unb_held_f = unb_f(unb_held);
+    let unb_usd = if unb_held_f > 0.0 { super::coins::unb_usd(&p, &d).await.map(|u| unb_held_f * u) } else { None };
+    Ok(MoneyParts { held: d.usdc_f(held), deposit: d.usdc_f(acct.balance), spendable: d.usdc_f(spendable), keep, owed: d.usdc_f(owed), unb_held: unb_held_f, unb_usd })
 }
 
 /// What this node's agents signed for and not yet seen claimed, in every voucher epoch still claimable at `epoch`:
@@ -216,13 +227,20 @@ pub async fn faucet(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) ->
 }
 
 /// Whether `spender` may be given an allowance of `token`: one of the deployment's own contracts that pull tokens
-/// (Settlement, USDC and UNB; the route coins' curves and the coin bounties, UNB), each an address the deployment
-/// recorded when it was made or checked (`conform::check`), and one of its two tokens. Nothing else is ever approved,
-/// whatever an RPC names. A route coin itself goes only through `coin_spender_allowed`. The domain proofs pull no token.
+/// (Settlement, USDC and UNB; the route coins' curves and the coin bounties, UNB; the UNB/USDC pool, USDC only for
+/// automatic USDC → UNB conversion under `decide.list-launch-and-use-to-own`), each an address the deployment recorded
+/// when it was made or checked (`conform::check`), and one of its two tokens. Nothing else is ever approved, whatever
+/// an RPC names. A route coin itself goes only through `coin_spender_allowed`. The domain proofs pull no token.
 pub(crate) fn spender_allowed(d: &Deployment, spender: Address, token: Address) -> bool {
+    if spender == Address::ZERO || token == Address::ZERO {
+        return false;
+    }
+    if spender == d.pool && token == d.usdc {
+        return true;
+    }
     let pulls = [d.settlement, d.coins.route_coins, d.coins.coin_bounties].into_iter().filter(|a| *a != Address::ZERO);
     let tokens = [d.unb, d.usdc].into_iter().filter(|a| *a != Address::ZERO);
-    spender != Address::ZERO && pulls.into_iter().any(|a| a == spender) && tokens.into_iter().any(|t| t == token)
+    pulls.into_iter().any(|a| a == spender) && tokens.into_iter().any(|t| t == token)
 }
 
 /// Whether `spender` may be given an allowance of the route coin `coin`: only the deployment's verified curves (a sale)
@@ -748,6 +766,7 @@ mod allowance_tests {
             },
             unb: Address::repeat_byte(0x0b),
             usdc: Address::repeat_byte(0x0c),
+            pool: Address::repeat_byte(0x0d),
             ..Default::default()
         }
     }
@@ -760,6 +779,8 @@ mod allowance_tests {
         for spender in [d.settlement, d.coins.route_coins, d.coins.coin_bounties] {
             assert!(spender_allowed(&d, spender, d.unb) && spender_allowed(&d, spender, d.usdc));
         }
+        assert!(spender_allowed(&d, d.pool, d.usdc), "the UNB/USDC pool pulls USDC for automatic USDC -> UNB swaps");
+        assert!(!spender_allowed(&d, d.pool, d.unb), "the node never approves UNB to the pool");
         let stranger = Address::repeat_byte(0xee);
         assert!(!spender_allowed(&d, stranger, d.unb), "an address the deployment doesn't name");
         assert!(!spender_allowed(&d, d.domains, d.unb) && !spender_allowed(&d, d.domains, d.usdc), "the domain proofs pull no token");

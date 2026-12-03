@@ -627,6 +627,8 @@ pub const Money = struct {
     agents: []const Agents = &.{},
     earnings: MoneyEarnings = .{},
     first_buys: []const FirstBuy = &.{},
+    unb_held: []const u8 = "",
+    unb_usd: ?[]const u8 = null,
 };
 
 pub const NetworkEntry = struct {
@@ -948,6 +950,7 @@ pub const Settings = struct {
     max_fetch_usdc: f64 = 0,
     deposit_floor_usdc: f64 = 0,
     coin_dev_buy_bps: f64 = 0,
+    coin_feedback_stake_bps: f64 = 0,
     coin_complete_others: bool = false,
     gas_reserve_usdc: f64 = 0,
     max_gas_price_gwei: f64 = 0,

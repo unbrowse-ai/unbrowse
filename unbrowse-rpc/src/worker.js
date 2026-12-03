@@ -4,6 +4,7 @@
 //                                  becomes a member under that Privy user (at most MAX_NODES_PER_USER of them)
 //   POST /<network>/<pass>         a member node's JSON-RPC, one call or a batch; <pass> is <node>.<expiry>.<signature>,
 //                                  signed by the node's own key (gate.js `passMessage`)
+//   POST /clef/<pass>/v1/systemone  a member node's Clef Flash request, served by Workers AI
 //   POST /<network>/<pass>/createTask, /getTaskResult
 //                                  a member node's captcha task, relayed to the solver Unbrowse pays for (captcha.js)
 //
@@ -15,6 +16,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import { NETWORKS, MAX_BATCH, privyUser, readPass, refusal, cachedMember, withinRate } from "./gate.js";
+import { CLEF_SCOPE, CLEF_MODEL, readClefInput } from "./clef.js";
 import { day, dripCost, feeCap, send, withheld } from "./drip.js";
 import { SOLVER, CALLS, MAX_BODY_BYTES, taskRefusal, taskIdOf, forSolver, overCap, solverError } from "./captcha.js";
 
@@ -240,11 +242,31 @@ async function solve(request, env, network, pass, call) {
   return json(answer);
 }
 
+async function decide(request, env, pass) {
+  if (request.method !== "POST") return json({ error: "a System One request is POSTed" }, 405);
+  const proof = readPass(CLEF_SCOPE, pass, Math.floor(Date.now() / 1000));
+  if (!proof.node) return json({ error: `not a member's pass: ${proof.why}` }, 401);
+  if (!(await isMember(env, proof.node))) return json({ error: "the node is not a member" }, 403);
+  if (env.PER_NODE && !(await withinRate(env.PER_NODE, proof.node, [null]))) {
+    return json({ error: "rate limit exceeded" }, 429);
+  }
+  const result = await readClefInput(request);
+  if (!result.input) return json({ error: "expected a bounded Clef Flash System One request" }, result.status);
+  try {
+    return json(await env.AI.run(CLEF_MODEL, result.input));
+  } catch {
+    return json({ error: "Clef Flash did not answer" }, 502);
+  }
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const parts = url.pathname.split("/").filter(Boolean);
     if (parts.length === 1 && parts[0] === "members") return join(request, env);
+    if (parts.length === 4 && parts[0] === CLEF_SCOPE && parts[2] === "v1" && parts[3] === "systemone") {
+      return decide(request, env, parts[1]);
+    }
     if (parts.length === 2) return relay(request, env, ctx, parts[0], parts[1]);
     if (parts.length === 3 && CALLS.has(parts[2])) return solve(request, env, parts[0], parts[1], parts[2]);
     if (parts.length === 0) return new Response("Arc JSON-RPC, and a captcha solver, for Unbrowse nodes whose owners signed in on unbrowse.ai.\n", { headers: { "content-type": "text/plain" } });

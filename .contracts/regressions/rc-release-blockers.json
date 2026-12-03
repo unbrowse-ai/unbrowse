@@ -1,0 +1,23 @@
+{
+  "claim": "release/X.Y RC builds pass Coverage, check release-branch CI/Coverage/Promotion gate cleanly, and publish prereleases under channel=preproduction while production remains strictly gated",
+  "test": [
+    "python3",
+    "-I",
+    ".contracts/regressions/rc_release_blockers.py"
+  ],
+  "inputs": [
+    "unbrowse-browser/cli/src/native/unbrowse/tests-not-run.tsv",
+    "unbrowse-browser/cli/src/native/e2e_tests.rs",
+    ".github/scripts/checks_green.py",
+    ".github/workflows/release.yml"
+  ],
+  "against": "65e828da",
+  "verifier_inputs": [
+    ".contracts/regressions/rc_release_blockers.py"
+  ],
+  "qualified": {
+    "at": "2026-12-01T19:49:43.673362+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

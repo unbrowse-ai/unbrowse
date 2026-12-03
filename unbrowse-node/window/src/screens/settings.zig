@@ -16,67 +16,169 @@ pub fn view(a: *App, c: *ui.Context) void {
         return;
     };
     {
-        const h = look.header(c, "Settings", "Changes save as you make them, to ~/.unbrowse/settings.json on this machine.");
+        const h = look.header(c, "Settings", if (a.advanced()) "Changes save as you make them, to ~/.unbrowse/settings.json on this machine." else "Changes save automatically.");
         h.end();
     }
-    const version = if (a.store.get(.node_info)) |i| i.version else "";
-    // Two groups of four, by what a switch touches: the node's part in the network, then this computer.
-    {
-        const sec = section(c, "Agents and the network", "What your agents may do through this node, and what it does for other nodes and earns from them.");
-        defer sec.end();
-        toggle(a, c, "Paused", "Agents get a clear refusal while paused", s.paused, "paused");
-        toggle(a, c, "Join the peer network", "On: the node joins as soon as it sees this. Off: your routes stay on this computer, from the node's next start; claims and staking on the chain go on.", s.peer_network, "peer_network");
-        toggle(a, c, "Serve routes for others", c.print("Keeps up to {d} GB of other nodes' routes and serves them to the agents that ask for them. Serving pays no share of the fee.", .{@as(u64, @intFromFloat(s.storage_gb))}), s.hold_routes, "hold_routes");
-        toggle(a, c, "Answer bounties for me", "The node takes the bounty steps, with your agent as the judge: it confirms your open bounty once your agent says an entry answers it and you agree, settles your bounties past their deadline, takes back what is yours, and releases by use the shares of entries you list.", s.bounty_auto, "bounty_auto");
+    if (!a.advanced()) {
+        {
+            const sec = section(c, "General", "Control whether Unbrowse is active and whether you earn by sharing your APIs.");
+            defer sec.end();
+            toggle(a, c, "Pause Unbrowse", "AI apps get a clear refusal while paused.", s.paused, "paused");
+            shareSimple(a, c, s.share_routes);
+        }
+        look.rule(c);
+        payingSimple(a, c, s.max_fetch_usdc);
+        look.rule(c);
+        mappingSimple(a, c, s);
+        look.rule(c);
+        accountAndUpdates(a, c, s.auto_update);
+        look.rule(c);
+        {
+            const sec = section(c, "Advanced", "Developer tools, route details, and crypto/protocol settings.");
+            defer sec.end();
+            toggle(a, c, "Advanced mode", "Show developer tools, route details, and crypto/protocol settings", false, "advanced");
+        }
+        return;
     }
-    look.rule(c);
-    remote(a, c);
-    look.rule(c);
-    {
-        const sec = section(c, "This computer", c.print("{s}, version {s}: how the node runs here and what its browser keeps.", .{ a.nodeName(), version }));
-        defer sec.end();
-        toggle(a, c, "Map while browsing", "Walks the node's browser makes can be kept as routes", s.map_while_browsing, "map_while_browsing");
-        toggle(a, c, "Reach private networks", "Let calls follow a public name to an address inside this network, for an intranet. Off: such a name is refused.", s.private_network, "private_network");
-        toggle(a, c, "Keep up to date", updates(a, c, s.auto_update), s.auto_update, "auto_update");
-        App.seed(&a.port_field, &a.port_seen, c.print("{d}", .{s.api_port}));
-        const f = kit.field(c, "Agent API port", .{ .hint = "Takes effect the next time the node starts." });
-        const r = ui.div(c).row().gap(8).itemsCenter();
-        const res = ui.textField(c, &a.port_field, .{ .width = .{ .px = 120 } });
-        const p = std.fmt.parseInt(u16, std.mem.trim(u8, a.port_field.text(), " "), 10) catch 0;
-        const ok = p > 1023 and p != s.api_port;
-        if ((look.secondary(c, "Save port", .{ .disabled = !ok }) or (res.submitted and ok))) a.saveSetting("api_port", .{ .integer = p });
-        r.end();
-        f.end();
+    if (a.advanced()) {
+        const version = if (a.store.get(.node_info)) |i| i.version else "";
+        // Two groups of four, by what a switch touches: the node's part in the network, then this computer.
+        {
+            const sec = section(c, "Agents and the network", "What your agents may do through this node, and what it does for other nodes and earns from them.");
+            defer sec.end();
+            toggle(a, c, "Paused", "Agents get a clear refusal while paused", s.paused, "paused");
+            toggle(a, c, "Join the peer network", "On: the node joins as soon as it sees this. Off: your routes stay on this computer, from the node's next start; claims and staking on the chain go on.", s.peer_network, "peer_network");
+            toggle(a, c, "Serve routes for others", c.print("Keeps up to {d} GB of other nodes' routes and serves them to the agents that ask for them. Serving pays no share of the fee.", .{@as(u64, @intFromFloat(s.storage_gb))}), s.hold_routes, "hold_routes");
+            toggle(a, c, "Answer bounties for me", "The node takes the bounty steps, with your agent as the judge: it confirms your open bounty once your agent says an entry answers it and you agree, settles your bounties past their deadline, takes back what is yours, and releases by use the shares of entries you list.", s.bounty_auto, "bounty_auto");
+        }
+        look.rule(c);
+        remote(a, c);
+        look.rule(c);
+        {
+            const sec = section(c, "This computer", c.print("{s}, version {s}: how the node runs here and what its browser keeps.", .{ a.nodeName(), version }));
+            defer sec.end();
+            toggle(a, c, "Map while browsing", "Walks the node's browser makes can be kept as routes", s.map_while_browsing, "map_while_browsing");
+            toggle(a, c, "Reach private networks", "Let calls follow a public name to an address inside this network, for an intranet. Off: such a name is refused.", s.private_network, "private_network");
+            toggle(a, c, "Keep up to date", updates(a, c, s.auto_update), s.auto_update, "auto_update");
+            App.seed(&a.port_field, &a.port_seen, c.print("{d}", .{s.api_port}));
+            const f = kit.field(c, "Agent API port", .{ .hint = "Takes effect the next time the node starts." });
+            const r = ui.div(c).row().gap(8).itemsCenter();
+            const res = ui.textField(c, &a.port_field, .{ .width = .{ .px = 120 } });
+            const p = std.fmt.parseInt(u16, std.mem.trim(u8, a.port_field.text(), " "), 10) catch 0;
+            const ok = p > 1023 and p != s.api_port;
+            if ((look.secondary(c, "Save port", .{ .disabled = !ok }) or (res.submitted and ok))) a.saveSetting("api_port", .{ .integer = p });
+            r.end();
+            f.end();
+        }
+        look.rule(c);
+        sharing(a, c, s.share_routes, s.list_per_day);
+        look.rule(c);
+        paying(a, c, s.max_fetch_usdc);
+        look.rule(c);
+        cardCodes(a, c, s.keep_card_codes);
+        look.rule(c);
+        account(a, c);
+        look.rule(c);
+        security(a, c);
+        look.rule(c);
+        browser(a, c);
+        look.rule(c);
+        mapping(a, c, s);
+        look.rule(c);
+        {
+            const sec = section(c, "This window", "What the window shows. Turn off Advanced mode for the simpler layout.");
+            defer sec.end();
+            toggle(a, c, "Advanced mode", "Show developer tools, route details, and crypto/protocol settings", true, "advanced");
+        }
+        // Advanced: launching the owner's entries' coins, which spends their UNB by itself.
+        look.rule(c);
+        {
+            const r = ui.div(c).row().wFull().gap(8).itemsCenter();
+            defer r.end();
+            if (look.ghost(c, if (a.settings_advanced) "Advanced  ▾" else "Advanced  ›", .{})) a.settings_advanced = !a.settings_advanced;
+            look.small(c, "Launching your entries' coins, which spends your UNB by itself");
+        }
+        if (a.settings_advanced) devBuy(a, c, s.coin_dev_buy_bps);
     }
-    look.rule(c);
-    sharing(a, c, s.share_routes, s.list_per_day);
-    look.rule(c);
-    paying(a, c, s.max_fetch_usdc);
-    look.rule(c);
-    cardCodes(a, c, s.keep_card_codes);
-    look.rule(c);
-    account(a, c);
-    look.rule(c);
-    security(a, c);
-    look.rule(c);
-    browser(a, c);
-    look.rule(c);
-    mapping(a, c, s);
-    look.rule(c);
+}
+
+/// Simple Mode sharing toggle: On ("used") or Off ("off").
+fn shareSimple(a: *App, c: *ui.Context, mode: []const u8) void {
+    ui.key(c, "share_simple");
+    const r = ui.div(c).row().wFull().gap(16).itemsStart();
+    defer r.end();
+    const w = ui.div(c).column().grow().gap(2);
+    look.label(c, "Make money sharing your APIs");
+    look.small(c, "Share site connections you learn so other users can pay to use them. Your logins never leave your computer.");
+    w.end();
+    var v = !std.mem.eql(u8, mode, "off");
+    if (look.toggle(c, &v)) a.saveSetting("share_routes", .{ .string = if (v) "used" else "off" });
+}
+
+/// Simple Mode per-request spend limit.
+fn payingSimple(a: *App, c: *ui.Context, max: f64) void {
+    const sec = section(c, "Max spend per request ($)", "The most Unbrowse pays automatically for a single shared app connection.");
+    defer sec.end();
+    App.seed(&a.max_fetch_field, &a.max_fetch_seen, c.print("{d}", .{max}));
+    const f = kit.field(c, "Max spend per request ($)", .{ .hint = "0 uses only free connections and your own." });
+    defer f.end();
+    const r = ui.div(c).row().gap(8).itemsCenter();
+    defer r.end();
+    const res = ui.textField(c, &a.max_fetch_field, .{ .width = .{ .px = 120 } });
+    const n = maxFetch(a.max_fetch_field.text());
+    const ok = if (n) |v| v != max else false;
+    if ((look.secondary(c, "Save maximum", .{ .disabled = !ok }) or (res.submitted and ok))) a.saveSetting("max_fetch_usdc", .{ .float = n.? });
+}
+
+/// Simple Mode exclusions.
+fn mappingSimple(a: *App, c: *ui.Context, s: anytype) void {
+    const sec = section(c, "Sites to never touch", "Unbrowse will never open or learn from these sites.");
+    defer sec.end();
     {
-        const sec = section(c, "This window", "What the window shows. The basic screens are Agents, Money, Vault and Settings, and the Browser when a site needs you.");
-        defer sec.end();
-        toggle(a, c, "Show advanced screens", "Adds the node's map, live walks, your routes, the full activity log and the leaderboard to the sidebar.", a.advanced(), "advanced");
+        const box = ui.div(c).column().wFull().bg(c.theme.surface).rounded(10).border(look.x(c).frame).clip();
+        defer box.end();
+        if (s.excluded.len == 0) {
+            const d = ui.div(c).p(12);
+            defer d.end();
+            look.body(c, "No sites excluded.");
+        }
+        for (s.excluded, 0..) |h, i| {
+            if (i > 0) look.rule(c);
+            ui.key(c, h);
+            const r = ui.div(c).row().wFull().px(12).py(8).itemsCenter();
+            defer r.end();
+            look.label(c, h);
+            ui.spacer(c);
+            if (look.ghost(c, c.print("Remove {s}", .{h}), .{})) setExcluded(a, s.excluded, null, h);
+        }
     }
-    // Advanced: launching the owner's entries' coins, which spends their UNB by itself.
-    look.rule(c);
-    {
-        const r = ui.div(c).row().wFull().gap(8).itemsCenter();
-        defer r.end();
-        if (look.ghost(c, if (a.settings_advanced) "Advanced  ▾" else "Advanced  ›", .{})) a.settings_advanced = !a.settings_advanced;
-        look.small(c, "Launching your entries' coins, which spends your UNB by itself");
+    const f = kit.field(c, "Exclude a site", .{});
+    defer f.end();
+    const r = ui.div(c).row().wFull().gap(8).itemsCenter();
+    defer r.end();
+    const res = ui.textField(c, &a.exclude, .{ .width = .fill, .placeholder = "www.ocbc.com" });
+    const host = hostOf(c, a.exclude.text());
+    if ((look.secondary(c, "Exclude", .{ .disabled = host.len == 0, .size = .md }) or res.submitted) and host.len > 0) {
+        setExcluded(a, s.excluded, host, null);
+        a.exclude.clear();
     }
-    if (a.settings_advanced) devBuy(a, c, s.coin_dev_buy_bps);
+}
+
+/// Simple Mode Account & Updates.
+fn accountAndUpdates(a: *App, c: *ui.Context, auto_update: bool) void {
+    const sec = section(c, "Account & Updates", "Sign in to link your account and keep Unbrowse up to date.");
+    defer sec.end();
+    if (a.store.get(.link_status)) |l| {
+        if (l.owner) |owner| {
+            const r = ui.div(c).row().wFull().gap(8).itemsCenter();
+            defer r.end();
+            look.label(c, "Signed in");
+            look.mono(c, c.print("Account {s}", .{@import("../fmt.zig").short(c.alloc(), owner)}), null);
+            ui.spacer(c);
+            if (look.secondary(c, "Sign out", .{ .loading = a.store.isBusy("unlink") })) a.store.act(.generic, "unlink", "unlink", "{}");
+        } else wallet.signIn(a, c);
+    } else look.body(c, "Reading…");
+    toggle(a, c, "Auto-update", updates(a, c, auto_update), auto_update, "auto_update");
 }
 
 /// This node's own remote MCP address (graph `gateway.relay-to-own`): on or off, the URL to copy, and the remote keys

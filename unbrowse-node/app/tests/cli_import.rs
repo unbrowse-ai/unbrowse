@@ -23,7 +23,8 @@ fn home(name: &str) -> PathBuf {
 /// Runs `unbrowse-node <args>` in `home`, with `stdin` on its input.
 fn node(home: &Path, args: &[&str], stdin: Option<&str>, passkeys: bool) -> Output {
     use std::io::Write;
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_unbrowse-node"));
+    let program = std::env::var_os("CARGO_BIN_EXE_unbrowse-node").expect("Cargo supplies the node executable");
+    let mut cmd = Command::new(program);
     cmd.args(args).env("UNBROWSE_HOME", home).env("UNBROWSE_PASSKEYS", if passkeys { "1" } else { "0" });
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().unwrap();

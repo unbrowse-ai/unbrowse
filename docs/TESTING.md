@@ -28,7 +28,7 @@ builds, so wall times run high.
 | The node | `unbrowse-node/` | `cargo test --workspace --locked` | 655 passed, 39 ignored on 31 October (after roadmap item 9 and the merge of #112) | `node` job, macOS |
 | The node's ignored tests | `unbrowse-node/` | one per process (§3) | the ones run passed | no |
 | The browser engine | `unbrowse-node/crates/browser`, `unbrowse-browser/cli` | `cargo test --locked` | not run here | Coverage's two browser jobs (measured, and failing on a failed test); `engine` job where Coverage doesn't run |
-| The contracts | `unbrowse-settlement/` | `forge test` | 312 passed in 10 suites; 14 min 15 s | `settlement` job when a file it reads changed; a fresh seed nightly (`fresh-seeds.yml`) |
+| The contracts | `unbrowse-settlement/` | `forge test` | 312 passed in 10 suites; 14 min 15 s | separate Settlement coverage and the nightly fresh-seed workflow (`fresh-seeds.yml`) |
 | Gas | `unbrowse-settlement/script/gas/` | three scripts (§4) | all exit 0 | no |
 | TypeScript SDK | `unbrowse-sdk/typescript/` | `npm ci && npm test` | 48 passed | `sdk-typescript` |
 | Python SDK | `unbrowse-sdk/python/` | `python -m unittest discover -s tests -v` | 34 passed | `sdk-python` (3.9, 3.13) |
@@ -44,20 +44,18 @@ builds, so wall times run high.
 A long job runs when it can tell us something new (UNB-166, 21 November 2026; the measurements are in the pull
 request that made the change).
 
-- **A pull request** runs the long jobs its changed files can reach. `.github/scripts/ci-scope.py` holds the table,
-  for `ci.yml` and for `coverage.yml` alike, and each run's summary says why a job ran or was left out. A coverage
-  part left out is as staging has it, and the ratchet is told so; if the diff touches it all the same, the ratchet
-  refuses.
-- **The contracts' tests and the route-coin spec** read a closed set of files (`READS` in the same script). Each
-  records a pass under the hash of the files it read, and a later run on the same files, a push to staging
-  included, leaves the job out. The spec runs fixed seeds, so nothing is lost. The fuzz and invariant tests draw a
-  new seed each run, so `fresh-seeds.yml` runs them every night on staging with four times the cases and prints the
-  seed. A manual run of CI (`workflow_dispatch`) runs both whatever is on record.
+- **Scope** records why each long job runs or is skipped. The Gitea bridge dispatches `ci.yml` on PR heads, which
+  runs its applicable jobs. On pull request events, `.github/scripts/ci-scope.py` uses the changed files to scope
+  `ci.yml` and `coverage.yml`. The coverage ratchet checks each skipped part against the diff.
+- **Settlement tests, Route-coin spec checks and the papers copy checks** are outside `ci.yml`, including manual
+  dispatches. Settlement coverage is reported separately in `coverage.yml`. The nightly `fresh-seeds.yml` workflow
+  runs the Forge tests with fresh seeds. Run the Quint spec with `spec/coins/check.sh` from `unbrowse-settlement/`
+  and check the copies with `python3 -I papers/sync.py check` from the repository root.
 - **The browser's engine and CLI** are tested once on Linux, by Coverage's `rust-browser` jobs, which fail when a
   test fails. `ci.yml`'s `engine` job runs the same tests only for what Coverage doesn't see: a push to main, a
   manual run, a pull request into a branch other than staging, main or a release branch.
-- **The workflows' own scripts** (`.github/scripts/test`) are tested by `ci.yml`'s `papers` job on every push and
-  pull request.
+- **Workflow and script checks** (`ci.yml`'s `scripts` job) runs the tests in `.github/scripts/test` on pushes,
+  dispatches and same-repository pull requests.
 - **Seven checks of under a minute each** (the agent plugins, the route x-ray, the verify skill's CLI, the
   requirements the source holds, the browser dashboard, the telemetry worker and the RPC gateway) are steps of one
   job, `short`. Each step runs whatever the others did and carries the name the check had.

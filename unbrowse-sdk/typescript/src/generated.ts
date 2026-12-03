@@ -488,6 +488,8 @@ export type Money = {
   }[];
   earnings: { available: string };
   first_buys: FirstBuy[];
+  unb_held: string;
+  unb_usd: string | null;
 };
 export type NetworkEntry = {
   id: string;
@@ -703,6 +705,7 @@ export type Settings = {
   max_fetch_usdc: number;
   deposit_floor_usdc: number;
   coin_dev_buy_bps: number;
+  coin_feedback_stake_bps: number;
   coin_complete_others: boolean;
   gas_reserve_usdc: number;
   max_gas_price_gwei: number;
@@ -1534,6 +1537,7 @@ export interface OwnerCommandTypes {
         max_fetch_usdc?: number;
         deposit_floor_usdc?: number;
         coin_dev_buy_bps?: number;
+        coin_feedback_stake_bps?: number;
         coin_complete_others?: boolean;
         gas_reserve_usdc?: number;
         max_gas_price_gwei?: number;

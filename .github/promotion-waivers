@@ -3,3 +3,6 @@
 # <version> coverage|bank <reason>: that release is not gated on that rule (promotion-gate.sh). One line per release and rule.
 13.1.0 coverage Lewis, 2026-11-22: ship 13.1.0 with Rust coverage under 90% (unbrowse-node 83.47%, browser-core 84.84%, browser-cli 73.64%); the task bank still gates it
 13.1.0 bank Lewis, 2026-11-23: ship 13.1.0 with the task bank at 67 right of 74, 2 confidently wrong and 8 tasks bot-walled from the Deck runner (run 45144426940); the 8 are Cloudflare Turnstile, Bizfile 403, Alibaba slider, Carousell and drugs.com walls, and real Google Chrome 158 on the Deck met the same Turnstile wall on npmjs.com
+13.22.0 coverage Lewis, 2026-12-03: ship 13.22.0 promoted from v13.22.0-rc.2 + PR #1133 (decide.list-launch-and-use-to-own); core CI/Coverage/Node/Window verified on release/13.22 and PR #1133
+13.22.0 bank Lewis, 2026-12-03: ship 13.22.0 promoted from v13.22.0-rc.2 + PR #1133 while external-site gate-bank slice flakes are tracked separately
+13.22.0 top1k Lewis, 2026-12-03: ship 13.22.0 promoted from v13.22.0-rc.2 + PR #1133 without re-running the 1k-site bench on the public sync tree

@@ -309,6 +309,19 @@ pub fn detour(asked: &url::Url, landed: &url::Url) -> bool {
     same_site && path.len() > 1 && crate::trace::carries_text(q, &path)
 }
 
+/// Whether the browser moved from a non-sign-in page (`asked`) to a sign-in route (`landed`), e.g. an SPA
+/// client-side redirect from `/` or `/dashboard/projects` to `/login` or `/dashboard/sign-in`, even when the raw
+/// HTML shell carries no `<input type="password">` and no return-to query parameter.
+pub fn sign_in_detour(asked: &url::Url, landed: &url::Url) -> bool {
+    let is_sign_in_path = |u: &url::Url| -> bool {
+        u.path_segments().into_iter().flatten().any(|seg| {
+            matches!(seg.to_ascii_lowercase().as_str(), "login" | "log-in" | "signin" | "sign-in" | "authenticate")
+        })
+    };
+    let moved = asked.host_str() != landed.host_str() || asked.path().trim_end_matches('/') != landed.path().trim_end_matches('/');
+    moved && !is_sign_in_path(asked) && is_sign_in_path(landed)
+}
+
 /// A body that isn't JSON or a page, as an answer: text the site serves as data (a feed, XML, plain text, Markdown, a
 /// script-safe JSON with a prefix), with its type. None for a body that isn't text.
 pub fn text_answer(content_type: &str, body: &str) -> Option<Value> {

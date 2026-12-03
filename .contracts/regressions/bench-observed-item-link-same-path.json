@@ -1,0 +1,26 @@
+{
+  "claim": "resolve_item_links collapses duplicate observed URLs sharing the same resource path (>=2 segments) with differing tracking queries while rejecting genuinely different destinations",
+  "test": [
+    "python3",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    "test-banks/gate",
+    "-p",
+    "test_run_gate.py",
+    "-k",
+    "ObservedLinks"
+  ],
+  "inputs": [
+    "test-banks/gate/run_gate.py"
+  ],
+  "verifier_inputs": [
+    "test-banks/gate/test_run_gate.py"
+  ],
+  "qualified": {
+    "at": "2026-12-01T13:03:04.810293+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

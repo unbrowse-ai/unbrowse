@@ -568,6 +568,8 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
         "NetworkServiceInProcess".to_string(),
     ];
     if options.webmcp {
+        // `WebMCP` from Chrome 157, which dropped `WebMCPTesting`; the older name stays for Chrome 156 and before.
+        enable_features.push("WebMCP".to_string());
         enable_features.push("WebMCPTesting".to_string());
         enable_features.push("DevToolsWebMCPSupport".to_string());
     }
@@ -3717,6 +3719,24 @@ exec sleep 60"#,
             .unwrap();
         assert!(features.contains("WebMCPTesting"));
         assert!(features.contains("DevToolsWebMCPSupport"));
+    }
+
+    // Chrome 157 dropped the `WebMCPTesting` feature: with only it, `document.modelContext` is gone and a page's tools
+    // never reach the browser (Chrome for Testing 156.0.8078.80 has the API with either name; 157.0.8103.78 and 158
+    // only with `WebMCP`). Both names are sent, so older and newer Chromes alike have it.
+    #[test]
+    fn webmcp_is_switched_on_by_the_name_chrome_157_and_later_know() {
+        let features = |webmcp: bool| -> Vec<String> {
+            let result = build_chrome_args(&LaunchOptions { webmcp, ..Default::default() }).unwrap();
+            let flag = result.args.iter().find(|arg| arg.starts_with("--enable-features=")).unwrap().clone();
+            flag["--enable-features=".len()..].split(',').map(str::to_string).collect()
+        };
+        let on = features(true);
+        for name in ["WebMCP", "WebMCPTesting", "DevToolsWebMCPSupport"] {
+            assert!(on.iter().any(|f| f == name), "{name} missing from {on:?}");
+        }
+        let off = features(false);
+        assert!(!off.iter().any(|f| f.starts_with("WebMCP") || f == "DevToolsWebMCPSupport"), "{off:?}");
     }
 
     #[test]

@@ -155,6 +155,7 @@ pub fn session(host: &str) -> Result<Kept, String> {
         let _ = std::fs::remove_dir_all(&work);
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut mine = for_host(&host, held, store::now() as f64);
     // The browser gave none, though its store holds the host's: on macOS a browser launched on a copy of the store may
     // be refused its own key (Chrome 158 can no longer open a copied store, and drops every cookie in it). The node

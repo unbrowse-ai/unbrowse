@@ -13,7 +13,7 @@ const SECRET: &str = "s3cr3t-4417";
 fn unb(port: u16, args: &[&str]) -> Command {
     let home = std::env::temp_dir().join(format!("unbrowse-cli-challenge-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_unb"));
+    let mut cmd = Command::new(std::env::var_os("CARGO_BIN_EXE_unb").expect("Cargo supplies the unb executable"));
     cmd.args(args)
         .env("UNBROWSE_HOME", &home)
         .env("UNBROWSE_NODE", format!("http://127.0.0.1:{port}"))

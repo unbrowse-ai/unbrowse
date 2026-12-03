@@ -12,7 +12,11 @@ Rules:
 - If a browserless page reply contains records but their links are missing, request `links` alongside the record
   fields. The tool can return rendered links separately from the records. Match each returned link to its record
   using the link text or description. If the combined reply is cut, make a separate call with only `links[].text`
-  and `links[].url` in `fields`. Never construct a link from a name or ID.
+  and `links[].url` in `fields`. When using a rendered link from a route reply, put this object in `items`:
+  {{"description":"the requested record fields","link_from":{{"text":"exact rendered anchor text","id":"optional ID"}}}}.
+  The runner copies the original URL. Omit `id` when the label uniquely identifies the URL. If a label is shared,
+  supply the exact path segment or query value from the link for this record. Keep a venue's ID with its venue link.
+  For a URL already present on the structured record, copy it verbatim. Never construct a link from a name or ID.
 {phase_rules}
 
 When you finish, end your reply with exactly one JSON object in a ```json code block, and nothing after it:

@@ -1,0 +1,20 @@
+{
+  "claim": "The node and installer share cache discovery and select the newest Chrome that the current process can execute",
+  "test": [
+    "sh",
+    "-c",
+    "cd unbrowse-node/crates/browser && cargo test --locked --lib paths::tests::the_cache_skips_chrome_the_current_user_cannot_execute -- --exact"
+  ],
+  "inputs": [
+    "unbrowse-node/crates/browser/src/paths.rs",
+    "unbrowse-browser/cli/src/install.rs"
+  ],
+  "verifier_inputs": [
+    "unbrowse-node/crates/browser/src/paths.rs"
+  ],
+  "qualified": {
+    "at": "2026-11-29T16:41:42.728689+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}

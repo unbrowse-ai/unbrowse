@@ -308,6 +308,72 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertIn({"action": "qa_*", "resource": "*", "effect": "allow"}, rules)
             self.assertIn("mcp__qa listed no tools", got.stderr)
 
+    def test_mcp_server_timeout_exceeds_node_script_timeout(self):
+        """OpenCode 2.x uses mcp.servers.<name>.timeout for both startup and tool calls.
+        30000 ms races unbrowse-node's 30 s eval timeout (Claude QA check 11); require >= 120000 ms."""
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            mcp = d / "mcp.json"
+            mcp.write_text(json.dumps({"mcpServers": {"unbrowse": {"command": sys.executable, "args": ["-c", ""]}}}))
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            got = run(self.env(d), ["-p", "x", "--output-format", "json", "--mcp-config", str(mcp)], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            cfg = json.loads((d / "config.json").read_text())
+            self.assertGreaterEqual(cfg["mcp"]["servers"]["unbrowse"]["timeout"], 120000)
+
+    def test_mcp_tools_retries_transient_empty_tools_list(self):
+        """Under concurrent gate startup, one empty tools/list response must retry instead of leaving the session
+        with zero Unbrowse MCP tools."""
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            marker = d / "attempt.txt"
+            server = d / "flaky_mcp.py"
+            server.write_text(
+                "import json, pathlib, sys\n"
+                f"marker = pathlib.Path({str(marker)!r})\n"
+                "if not marker.exists():\n"
+                "    marker.write_text('1')\n"
+                "    sys.exit(1)\n"
+                "for line in sys.stdin:\n"
+                "    msg = json.loads(line)\n"
+                "    if msg.get('id') == 2:\n"
+                "        print(json.dumps({'jsonrpc':'2.0','id':2,'result':{'tools':[{'name':'unbrowse_do'}]}}), flush=True)\n"
+            )
+            mcp = d / "mcp.json"
+            mcp.write_text(json.dumps({"mcpServers": {"unbrowse": {"command": sys.executable, "args": [str(server)]}}}))
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            got = run(self.env(d), ["-p", "x", "--output-format", "json", "--mcp-config", str(mcp),
+                                    "--allowedTools", "mcp__unbrowse", "--disallowedTools", "Bash,Skill"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            rules = json.loads((d / "config.json").read_text())["permissions"]
+            self.assertIn({"action": "unbrowse_unbrowse_do", "resource": "*", "effect": "allow"}, rules)
+            self.assertNotIn("mcp__unbrowse listed no tools", got.stderr)
+
+    def test_retries_opencode_once_when_mcp_tools_missing_with_zero_calls(self):
+        """If opencode --standalone drops its local MCP server under burst load and exits with 0 tool_use events
+        reporting Unbrowse MCP tools unavailable, agent_cli retries once."""
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            count = d / "runs.txt"
+            fake(
+                d,
+                "opencode",
+                f'n=$(cat "{count}" 2>/dev/null || echo 0)\n'
+                f'n=$((n + 1)); echo "$n" > "{count}"\n'
+                'if [ "$n" = 1 ]; then\n'
+                '  printf \'{"type":"text","part":{"text":"I could not verify because no Unbrowse MCP tools were available in this session."}}\\n\'\n'
+                'else\n'
+                '  printf \'{"type":"tool_use","part":{"id":"c1","tool":"unbrowse_unbrowse_do","state":{"input":{"goal":"x"},"output":"ok","status":"completed"}}}\\n\'\n'
+                '  printf \'{"type":"text","part":{"text":"verified ok"}}\\n\'\n'
+                'fi\n',
+            )
+            mcp = d / "mcp.json"
+            mcp.write_text(json.dumps({"mcpServers": {"unbrowse": {"command": sys.executable, "args": ["-c", ""]}}}))
+            got = run(self.env(d), ["-p", "x", "--output-format", "json", "--mcp-config", str(mcp)], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            self.assertEqual(count.read_text().strip(), "2")
+            self.assertIn("verified ok", got.stdout)
+
     def test_the_skill_tool_speaks_the_readers_vocabulary(self):
         """skill_trigger.py reads the skill a session opened from Claude's Skill input (`skill`, `command` or
         `name`); opencode's tool is handed `{id: …}`. The stream is the readers' shape either way."""
@@ -363,7 +429,8 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertEqual(got.returncode, 0, got.stderr)
             cfg = json.loads((d / "config.json").read_text())
             self.assertEqual(cfg["mcp"], {"servers": {"unbrowse": {"type": "local", "command": ["/x/unb", "mcp"],
-                                                                   "environment": {"K": "V"}, "enabled": True}}})
+                                                                   "environment": {"K": "V"}, "enabled": True,
+                                                                   "timeout": 120000}}})
 
     def test_the_stream_carries_the_tool_events_and_the_init_the_readers_need(self):
         """run_gate.py, tool_choice.py and skill_trigger.py read Claude-shaped events: assistant tool_use, user
@@ -569,6 +636,20 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertEqual(got.returncode, 0, got.stderr)
             self.assertEqual((d / "home.txt").read_text(), os.environ["HOME"])
             self.assertEqual(disabled.read_text(), "0")
+
+    def test_gate_cli_does_not_run_in_the_checkout(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d).resolve()
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            (d / "AGENTS.md").write_text("Use an unrelated project skill.\n")
+            env = self.env(d, AGENT_EMPTY_WORKSPACE="1")
+            got = run(env, ["-p", "x", "--output-format", "json", "--strict-mcp-config"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            child = pathlib.Path((d / "cwd.txt").read_text().strip()).resolve()
+            self.assertNotEqual(child, d, "the gate must keep project instructions out of the agent's cwd")
+            self.assertFalse(child.exists(), "the isolated workspace is removed when the agent exits")
+            workflow = (SCRIPT.parents[1] / "workflows" / "gate-bank.yml").read_text()
+            self.assertIn('AGENT_EMPTY_WORKSPACE: "1"', workflow)
 
     def test_runs_side_by_side_on_a_cold_store_all_start(self):
         """opencode 2.4.1 sets up its data store on its first start; a second start on the same cold store meanwhile

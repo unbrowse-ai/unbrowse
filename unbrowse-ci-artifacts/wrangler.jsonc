@@ -1,0 +1,15 @@
+// CI inter-job artifacts on Cloudflare R2, authenticated via GitHub Actions OIDC (no static secrets in CI).
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "unbrowse-ci-artifacts",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-10-12",
+  "workers_dev": true,
+  "preview_urls": false,
+  "r2_buckets": [{ "binding": "ARTIFACTS", "bucket_name": "unbrowse-ci-artifacts" }],
+  "vars": {
+    "ALLOWED_REPOS": "unbrowse-ai/unbrowse-core,unbrowse-ai/unbrowse",
+    "AUDIENCE": "unbrowse-ci-artifacts"
+  },
+  "observability": { "enabled": false }
+}

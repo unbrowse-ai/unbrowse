@@ -788,16 +788,71 @@ impl Route {
                 let mut took = false;
                 for f in step.fields.iter_mut().filter(|f| f.loc == loc) {
                     if let Class::Constant { value, .. } | Class::Unconfirmed { value } = &mut f.class {
-                        if value.contains(&sits) {
-                            *value = value.replace(&sits, &mark);
+                        let next = unbrowse_learn::graph::swapped(value, &sits, &mark);
+                        if next != *value {
+                            *value = next;
                             took = true;
                         }
                     }
                 }
                 if let (Loc::Json(pointer), Some(unbrowse_learn::Body::Json { template, .. })) = (&loc, step.body.as_mut()) {
-                    if let Some(serde_json::Value::String(s)) = template.pointer_mut(pointer).filter(|v| v.as_str().is_some_and(|s| s.contains(&sits))) {
-                        *s = s.replace(&sits, &mark);
-                        took = true;
+                    if let Some(serde_json::Value::String(s)) = template.pointer_mut(pointer) {
+                        let next = unbrowse_learn::graph::swapped(s, &sits, &mark);
+                        if next != *s {
+                            *s = next;
+                            took = true;
+                        }
+                    }
+                }
+                if let Loc::Query(ref key) = loc {
+                    if let Some((head, query)) = step.url.split_once('?') {
+                        let mut changed = false;
+                        let rebuilt: Vec<String> = query
+                            .split('&')
+                            .map(|pair| {
+                                let Some((k, raw_v)) = pair.split_once('=') else { return pair.to_string() };
+                                let dk = percent_encoding::percent_decode_str(&k.replace('+', " ")).decode_utf8_lossy().into_owned();
+                                if dk != key.as_str() {
+                                    return pair.to_string();
+                                }
+                                let dv = percent_encoding::percent_decode_str(&raw_v.replace('+', " ")).decode_utf8_lossy().into_owned();
+                                let next = unbrowse_learn::graph::swapped(&dv, &sits, &mark);
+                                if next == dv {
+                                    return pair.to_string();
+                                }
+                                changed = true;
+                                let replaced = next
+                                    .split(&mark)
+                                    .map(|part| url::form_urlencoded::byte_serialize(part.as_bytes()).collect::<String>())
+                                    .collect::<Vec<_>>()
+                                    .join(&mark);
+                                format!("{k}={replaced}")
+                            })
+                            .collect();
+                        if changed {
+                            step.url = format!("{head}?{}", rebuilt.join("&"));
+                            took = true;
+                        }
+                    }
+                }
+                if let Loc::Path(idx) = loc {
+                    let (head, tail) = match step.url.split_once('?') {
+                        Some((h, q)) => (h, Some(q)),
+                        None => (step.url.as_str(), None),
+                    };
+                    let mut segs: Vec<String> = head.split('/').map(String::from).collect();
+                    // `scheme://host/seg0/seg1/...` puts path segment `idx` at `idx + 3`.
+                    if let Some(seg) = segs.get_mut(idx + 3) {
+                        let dv = percent_encoding::percent_decode_str(seg).decode_utf8_lossy().into_owned();
+                        let next = unbrowse_learn::graph::swapped(&dv, &sits, &mark);
+                        if next != dv {
+                            *seg = next;
+                            step.url = match tail {
+                                Some(q) => format!("{}?{q}", segs.join("/")),
+                                None => segs.join("/"),
+                            };
+                            took = true;
+                        }
                     }
                 }
                 if took {
@@ -1574,12 +1629,20 @@ pub struct Settings {
     /// (`chain::top_up`). 0: the node never deposits by itself.
     #[serde(default = "deposit_floor")]
     pub deposit_floor_usdc: f64,
-    /// The listing's first buy (`decide.dev-buy-default-on`): once an entry of the wallet's is credited, the node launches
-    /// its route coin with a first buy of this share of the wallet's UNB at that moment, in basis points, and stakes the
-    /// coins it gets for the owner (`chain::coins::launch_listed`). `COIN_DEV_BUY_BPS`, 1%, by default; 0 turns it off.
-    /// Raising it past the default asks the owner (`Loosens::UpPast`), through `coin_dev_buy` or the settings.
+    /// The listing's first buy (`decide.dev-buy-default-on`, `decide.list-launch-and-use-to-own`): when listing an
+    /// entry, the node launches its route coin with this share of spendable wallet balance (UNB + wallet USDC above gas
+    /// reserve, auto-swapping missing USDC -> UNB), in basis points, and stakes the coins for the owner
+    /// (`chain::coins::launch_listed`). `COIN_DEV_BUY_BPS`, 1%, by default; 0 turns it off. Raising it past the default
+    /// asks the owner (`Loosens::UpPast`), through `coin_dev_buy` or the settings.
     #[serde(default = "coin_dev_buy_bps")]
     pub coin_dev_buy_bps: u32,
+    /// Post-read feedback staking (`coin.use-to-own`, `decide.list-launch-and-use-to-own`): after calling another node's
+    /// network route and reading its content, when an agent judges it `right` (`unbrowse_judge`), the node buys and
+    /// stakes this share of spendable wallet balance (UNB + wallet USDC above gas reserve, auto-swapping missing
+    /// USDC -> UNB) in that route's coin once per route (`chain::coins::feedback_stake`). `COIN_FEEDBACK_STAKE_BPS`,
+    /// 1%, by default; 0 turns it off. Raising it past the default asks the owner (`Loosens::UpPast`).
+    #[serde(default = "coin_feedback_stake_bps")]
+    pub coin_feedback_stake_bps: u32,
     /// Whether the claim pass also completes other wallets' parked coin buys (`CoinFetch.completeBuy`), paying their
     /// gas. Off by default: the node completes only its owner's own payers' (`chain::coins::complete_own_buys`).
     #[serde(default)]
@@ -1676,7 +1739,8 @@ pub enum Loosens {
 /// `every_money_setting_says_which_way_loosens_it` holds the list to the settings' own money fields.
 pub const SPENDING: &[(&str, Loosens, &str)] = &[
     ("max_fetch_usdc", Loosens::Up, "raise the most one paid call costs"),
-    ("coin_dev_buy_bps", Loosens::UpPast(COIN_DEV_BUY_BPS as u64), "launch the coin of each entry it lists with a larger first buy of your UNB (in hundredths of a percent of what the wallet holds), by itself"),
+    ("coin_dev_buy_bps", Loosens::UpPast(COIN_DEV_BUY_BPS as u64), "launch the coin of each entry it lists with a larger first buy of your UNB and spendable USDC (auto-swapping missing USDC above the gas reserve, in hundredths of a percent), by itself"),
+    ("coin_feedback_stake_bps", Loosens::UpPast(COIN_FEEDBACK_STAKE_BPS as u64), "stake a larger share of your spendable balance in a network route's coin after an agent judges it right (in hundredths of a percent), by itself"),
     ("coin_complete_others", Loosens::On, "pay the network fee to complete other wallets' parked coin buys"),
     ("deposit_floor_usdc", Loosens::Up, "raise how much of your wallet's USDC it moves into the deposit agents spend from"),
     ("claim_gas_share", Loosens::Up, "let a claim's network fee take more of what it pays"),
@@ -1779,6 +1843,14 @@ pub const COIN_DEV_BUY_BPS: u32 = 100;
 
 fn coin_dev_buy_bps() -> u32 {
     COIN_DEV_BUY_BPS
+}
+
+/// Default post-read feedback stake share (`param.route_coin.feedback_stake_share`, `coin.use-to-own`): 1% (100 bps)
+/// of spendable wallet balance once per working network route.
+pub const COIN_FEEDBACK_STAKE_BPS: u32 = 100;
+
+fn coin_feedback_stake_bps() -> u32 {
+    COIN_FEEDBACK_STAKE_BPS
 }
 
 fn on() -> bool {
@@ -1900,6 +1972,7 @@ impl Default for Settings {
             max_fetch_usdc: MAX_FETCH_USDC,
             deposit_floor_usdc: DEPOSIT_FLOOR_USDC,
             coin_dev_buy_bps: COIN_DEV_BUY_BPS,
+            coin_feedback_stake_bps: COIN_FEEDBACK_STAKE_BPS,
             coin_complete_others: false,
             gas_reserve_usdc: GAS_RESERVE_USDC,
             max_gas_price_gwei: MAX_GAS_PRICE_GWEI,

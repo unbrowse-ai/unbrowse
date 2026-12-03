@@ -195,8 +195,14 @@ class EveryMergeIsMeasuredAgain(unittest.TestCase):
             r" == github\.repository\) && \()?!cancelled\(\)\)? \}\}",
             "the report runs after a part's job fails",
         )
-        self.assertIn("name: coverage-summary-${{ steps.tree.outputs.tree }}", report)
-        self.assertIn("retention-days: 90", report)
+        has_gh_artifact = (
+            "name: coverage-summary-${{ steps.tree.outputs.tree }}" in report
+            and "retention-days: 90" in report
+        )
+        has_r2_artifact = (
+            'ci_artifact.py put --name "coverage-summary-${{ steps.tree.outputs.tree }}"' in report
+        )
+        self.assertTrue(has_gh_artifact or has_r2_artifact, "report must persist coverage-summary-<tree>")
 
     def test_the_release_gate_reads_the_tree_it_ships_and_refuses_when_it_was_not_measured(self):
         sh = (ROOT / ".github" / "scripts" / "promotion-gate.sh").read_text(encoding="utf-8")

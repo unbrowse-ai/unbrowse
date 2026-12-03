@@ -201,6 +201,26 @@ class QaWorkflowTest(unittest.TestCase):
         self.assertTrue(evaluate(dashboard, looked_up(NIGHTLY, "true")))
         self.assertIn("passed", needs_of(WORKFLOW.read_text(), "dashboard"))
 
+    def test_staging_chains_slice_then_100_bench_then_1000_bench_and_pr_report_skips_pushes(self):
+        # Lewis, 30 Nov 2026: staging runs slice gate -> 100 bench (full) -> 1000 bench (top1k) in order,
+        # each gated on the previous stage succeeding, and PR report does not burn starts on staging pushes.
+        text = WORKFLOW.read_text()
+        self.assertIn("bank-full", self.conditions, "qa.yml missing bank-full (100 bench)")
+        self.assertIn("bank-1k", self.conditions, "qa.yml missing bank-1k (1000 bench)")
+        self.assertEqual(needs_of(text, "bank-full"), ["build", "bank"])
+        self.assertEqual(needs_of(text, "bank-1k"), ["build", "bank-full"])
+        for job in ("bank-full", "bank-1k"):
+            self.assertTrue(evaluate(self.conditions[job], PUSH), f"{job} must run on push to staging")
+            self.assertFalse(evaluate(self.conditions[job], PUSH_MAIN), f"{job} must not run on push to main")
+            self.assertFalse(evaluate(self.conditions[job], NIGHTLY), f"{job} must not run on nightly")
+            self.assertNotRegex(self.conditions[job], r"always\(\)|cancelled\(\)|failure\(\)", f"{job} must only run if prior stage passed")
+        full_block = text.split("\n  bank-full:\n", 1)[1].split("\n  bank-1k:\n", 1)[0]
+        self.assertIn("scope: full", full_block)
+        top1k_block = text.split("\n  bank-1k:\n", 1)[1]
+        self.assertIn("scope: top1k", top1k_block)
+        pr_report = WORKFLOW.with_name("pr-report.yml").read_text()
+        self.assertIn("github.event.workflow_run.event == 'pull_request'", pr_report)
+
 
 class OnePlaceJobTest(unittest.TestCase):
     """QA's place job hands out the Mac once for the whole run, the slice included (UNB-235): gate-bank.yml's own place
@@ -208,7 +228,8 @@ class OnePlaceJobTest(unittest.TestCase):
 
     def test_the_slice_is_placed_by_qa_and_handed_to_the_gate_bank(self):
         text = WORKFLOW.read_text()
-        self.assertIn("place_jobs.py slice=mac ", text)
+        # The slice first, on the free Linux pool (Lewis, 1 Dec 2026: "make it not run on my mac").
+        self.assertIn("place_jobs.py slice=linux ", text)
         self.assertIn("      slice: ${{ steps.place.outputs.slice }}\n", text)
         bank = text.split("\n  bank:\n", 1)[1].split("\n  report:\n", 1)[0]
         self.assertIn("runs_on: ${{ needs.place.outputs.slice }}", bank)
@@ -216,7 +237,8 @@ class OnePlaceJobTest(unittest.TestCase):
         gate = WORKFLOW.with_name("gate-bank.yml").read_text().split("\n  place:\n", 1)[1].split("\n  bank:\n", 1)[0]
         self.assertIn("PLACED: ${{ inputs.runs_on }}", gate)
         self.assertIn('echo "bank=$PLACED" >> "$GITHUB_OUTPUT"', gate)
-        self.assertIn("python3 -I .github/scripts/place_jobs.py bank=mac", gate)
+        self.assertIn("python3 -I .github/scripts/place_jobs.py bank=mac\n", gate)
+        self.assertIn("python3 -I .github/scripts/place_jobs.py bank=linux\n", gate)
 
     def test_only_the_nightly_run_uses_the_mac(self):
         # A push has 15 minutes; the Mac took 9 min 36 s to download the build on dispatch 44948600956.
