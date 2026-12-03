@@ -167,7 +167,7 @@ is `blocked` too, with the tool's own words. Anything else that doesn't work is 
     screen, Welcome, or the Node screen with this node). Look at the picture and say what it shows.
     Journeys: window-opens-on-node.
 26. **every screen of the window draws.** With the window open, `window` `click` with `text` set to each name in its
-    sidebar in turn: Live, Browser, My routes, Money, Vault, Agents, Activity, Leaderboard, Settings, then Node
+    sidebar in turn: Live, Browser, My routes, Money, Logins & Cards, Agents, Activity, Leaderboard, Settings, then Node
     (one call each, `name` the screen). Each picture shows that screen (its name in the top bar after "this node /"),
     a different one each time and none blank. A new node first shows setting up, one step at a time: Welcome (Get
     started), its terms (Agree and continue), then, in that same window only, a sign-in (Skip for now), then the AI
@@ -176,7 +176,7 @@ is `blocked` too, with the tool's own words. Anything else that doesn't work is 
     transition has been saved. If a setup click reports `TextNotFound`, inspect the current picture attached to the
     error, or use `window` `shot` if the reply has no picture. Report the error and record the picture. Continue only
     if the picture shows the next setup step or app screen. If it still shows the same step, report `fail`.
-    A new node then lists Agents, Money, Vault and Settings. Click More screens to reveal the full sidebar.
+    A new node then lists Agents, Money, Logins & Cards and Settings. Click More screens to reveal the full sidebar.
     A required sidebar click that errors or fails to picture its named screen makes the check `fail`.
     Journeys: window-screens.
 27. **an agent that needs the owner asks in the window.** `window` `open` first if no window is open (this check runs

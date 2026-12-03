@@ -1,0 +1,29 @@
+{
+  "claim": "goal::page_routes reuses a fitting URL-template read route when goal text rewords an item without field words",
+  "test": [
+    "cargo",
+    "test",
+    "--release",
+    "--manifest-path",
+    "unbrowse-node/Cargo.toml",
+    "-p",
+    "unbrowse-node-app",
+    "--bin",
+    "unbrowse-node",
+    "page_routes_matches_fitting_path_input_route_without_field_words"
+  ],
+  "requires": [
+    "confirm-query-records-legacy"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/api/goal.rs",
+    "unbrowse-node/app/src/api/goal_cov_tests.rs"
+  ],
+  "role": "behavioral",
+  "against": "db3c44aa",
+  "qualified": {
+    "at": "2026-11-30T17:55:11.328949+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}

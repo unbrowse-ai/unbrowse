@@ -1,0 +1,28 @@
+{
+  "claim": "Listing credits on-chain (Listings.show) and launches+stakes immediately with auto USDC->UNB conversion (1% spendable above gas reserve, dust guard); post-read unbrowse_judge(verdict: right) feedback-stakes 1% once per network route; Wallet UI & CLI show UNB balance when held.",
+  "test": [
+    "python3",
+    "-I",
+    ".contracts/regressions/list_launch_use_to_own.py"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/chain/wallet.rs",
+    "unbrowse-node/app/src/chain/listing.rs",
+    "unbrowse-node/app/src/listing.rs",
+    "unbrowse-node/app/src/chain/coins.rs",
+    "unbrowse-node/app/src/store.rs",
+    "unbrowse-node/app/src/api/judge.rs",
+    "unbrowse-node/app/src/money.rs",
+    "unbrowse-node/app/src/main.rs",
+    "unbrowse-node/window/src/screens/wallet.zig"
+  ],
+  "role": "source",
+  "verifier_inputs": [
+    ".contracts/regressions/list_launch_use_to_own.py"
+  ],
+  "qualified": {
+    "at": "2026-12-02T11:06:26.244491+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

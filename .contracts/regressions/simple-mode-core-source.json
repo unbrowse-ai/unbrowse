@@ -1,0 +1,28 @@
+{
+  "claim": "Default Simple Mode gates crypto/protocol/dev details behind Advanced mode across desktop app, OS dialogs, and CLI",
+  "test": [
+    "python3",
+    ".contracts/regressions/simple-mode-core.py"
+  ],
+  "inputs": [
+    "unbrowse-node/window/src/screens/settings.zig",
+    "unbrowse-node/window/src/screens/wallet.zig",
+    "unbrowse-node/window/src/screens/vault.zig",
+    "unbrowse-node/window/src/screens/hands.zig",
+    "unbrowse-node/window/src/screens/access.zig",
+    "unbrowse-node/window/src/app.zig",
+    "unbrowse-node/window/src/shell.zig",
+    "unbrowse-node/app/src/commands.rs",
+    "unbrowse-node/app/src/bin/unb.rs"
+  ],
+  "role": "source",
+  "against": "31c2aee7",
+  "verifier_inputs": [
+    ".contracts/regressions/simple-mode-core.py"
+  ],
+  "qualified": {
+    "at": "2026-11-30T13:38:00.325409+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "claim": "The proposer timeout test uses its own budget, and a parallel proposer can still return an answer larger than a pipe.",
+  "test": [
+    "sh",
+    ".contracts/verify_proposer_test_budget.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/crates/learn/src/generated.rs",
+    "unbrowse-node/crates/learn/src/generated_tests.rs"
+  ],
+  "verifier_inputs": [
+    ".contracts/verify_proposer_test_budget.sh"
+  ],
+  "qualified": {
+    "at": "2026-11-29T10:49:34.528559+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

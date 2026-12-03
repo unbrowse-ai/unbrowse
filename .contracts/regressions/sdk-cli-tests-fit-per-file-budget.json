@@ -1,0 +1,21 @@
+{
+  "claim": "The SDK CLI routing and skill tests preserve the 10-second per-file budget with slowed child process starts",
+  "test": [
+    "sh",
+    "-c",
+    "cd unbrowse-sdk/typescript && npm run build && node --require ../../.contracts/slow-sdk-cli-spawn.cjs --test --test-concurrency=1 --test-timeout=10000 test/cli.test.mjs test/cli-*.test.mjs && UNBROWSE_SDK_CLI_STRESS=slow node --require ../../.contracts/slow-sdk-cli-spawn.cjs --test --test-concurrency=1 --test-timeout=10000 test/cli.test.mjs test/cli-process.test.mjs test/cli-start.test.mjs"
+  ],
+  "inputs": [
+    "unbrowse-sdk/typescript/test/cli.test.mjs",
+    "unbrowse-sdk/typescript/test/cli-*.test.mjs",
+    ".contracts/slow-sdk-cli-spawn.cjs"
+  ],
+  "verifier_inputs": [
+    ".contracts/slow-sdk-cli-spawn.cjs"
+  ],
+  "qualified": {
+    "at": "2026-11-29T15:23:51.389732+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

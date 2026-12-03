@@ -1,0 +1,30 @@
+{
+  "claim": "agent_cli.py gives OpenCode MCP >=120s timeout and retries transient empty tools/list responses",
+  "test": [
+    "python3",
+    ".github/scripts/test/test_agent_cli.py",
+    "-k",
+    "test_mcp_server_timeout_exceeds_node_script_timeout",
+    "-k",
+    "test_mcp_tools_retries_transient_empty_tools_list"
+  ],
+  "requires": [
+    "r2-build-once-and-resume-tests"
+  ],
+  "uses_evidence_from": [
+    "r2-build-once-and-resume-tests"
+  ],
+  "inputs": [
+    ".github/scripts/agent_cli.py"
+  ],
+  "role": "agentic",
+  "against": "65e828da",
+  "verifier_inputs": [
+    ".github/scripts/test/test_agent_cli.py"
+  ],
+  "qualified": {
+    "at": "2026-12-01T09:18:54.306428+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "claim": "An exhausted Codex subscription stops the bank after the first client and records an infrastructure refusal.",
+  "test": [
+    "sh",
+    ".contracts/verify_codex_quota_stop.sh"
+  ],
+  "inputs": [
+    "test-banks/gate/run_gate.py",
+    "test-banks/gate/test_run_gate.py"
+  ],
+  "verifier_inputs": [
+    ".contracts/verify_codex_quota_stop.sh"
+  ],
+  "qualified": {
+    "at": "2026-11-29T15:47:56.120213+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

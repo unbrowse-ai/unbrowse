@@ -1,0 +1,18 @@
+{
+  "claim": "Staging CI workflow/script tests and coverage settlement job pass cleanly when docs/OPERATIONS.md and unbrowse-settlement/ are absent from the scrubbed repository.",
+  "test": [
+    "sh",
+    "-c",
+    "python3 .github/scripts/test/test_release_order.py && python3 .github/scripts/test/test_public_surface.py && python3 .github/scripts/test/test_workflow_security.py"
+  ],
+  "inputs": [
+    ".github/scripts/test/test_release_order.py",
+    ".github/scripts/test/test_public_surface.py",
+    ".github/workflows/coverage.yml"
+  ],
+  "qualified": {
+    "at": "2026-11-30T17:34:29.151865+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

@@ -34,7 +34,7 @@ pub fn view(a: *App, c: *ui.Context) void {
     if (b == null and site.len == 0) {
         const p = look.panel(c, "No browser open", "");
         look.panelBody(c);
-        look.empty(c, "A site's browser opens when an agent browses it (unbrowse_browse). When a page needs you, the agent asks and it shows here.");
+        look.empty(c, "A site's browser opens when an AI app needs you to sign in or pass a check. When a page needs you, it shows here.");
         p.end();
         return;
     }
@@ -94,7 +94,7 @@ fn loginCard(a: *App, c: *ui.Context, k: types.HandsAsk, l: types.HandsLogin, le
     const m: u64 = @intFromFloat(@divFloor(left, 60));
     const s: u64 = @intFromFloat(@mod(left, 60));
     ui.text(c, c.print("{s} needs your login for {s} on {s}", .{ k.agent, l.account, l.site }), .{ .size = 14, .weight = .semibold, .wrap = true });
-    look.small(c, c.print("Type its password in the vault, not in the agent's chat. It stays on this machine; the node types it into the page below, and the agent only ever gets vault:{s}:{s}. The agent waits {d}:{d:0>2} more.", .{ l.site, l.account, m, s }));
+    look.small(c, c.print("Type its password in Logins & Cards, not in the AI's chat. Your password stays safely on your computer and is never shown to the AI. Waiting {d}:{d:0>2} more.", .{ m, s }));
     const r = ui.div(c).row().gap(8);
     defer r.end();
     if (look.primary(c, "Enter password", .{ .size = .md })) a.askedLogin(l.site, l.account);

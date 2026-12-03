@@ -61,7 +61,7 @@ Windows keeps the commands in the installer's own folder: nothing adds it to the
 | Need | Why | Without it |
 |---|---|---|
 | A Chromium browser, and the browser program | only to learn a page or browse one: the node walks and browses in a Chromium (`app/src/browsers.rs`): the one chosen in Settings, else the Chrome for Testing it downloaded, else Chrome, else any other Chromium browser installed | search, calls and the owner's commands work; a goal that needs the browser fetches it first (`fetch_browser`) or answers `browser_missing` ([the-browser.md](../guides/the-browser.md)) |
-| Foundry's Anvil at `~/.foundry/bin/anvil` | only for test mode: the local devnet, which a build from source runs on by default, is an Anvil the node starts (`chain.rs` `start_devnet`) | the node says "Anvil isn't installed (~/.foundry/bin/anvil); run foundryup"; a release runs on Arc testnet and doesn't need it |
+| Foundry's Anvil at `~/.foundry/bin/anvil` | only for test mode: the local devnet, which a build from source runs on by default, is an Anvil the node starts (`chain.rs` `start_devnet`) | the node says "Anvil isn't installed (~/.foundry/bin/anvil); run foundryup"; a release runs on Arc mainnet and doesn't need it |
 | GTK 4, or 3 | the window, on Linux | the node runs; only the window doesn't open ([TROUBLESHOOTING.md](../TROUBLESHOOTING.md#the-window-doesnt-open-linux)) |
 
 A browser counts as Chromium by what the program is, never by a list of names: it opens web links and carries
@@ -121,15 +121,13 @@ yourself: `unbrowse-node agent-user install`, then `unbrowse-node agent-user run
 
 ## 5. Which chain it runs on
 
-A release runs on Arc testnet. A fresh install runs on the network its build names (`UNBROWSE_DEFAULT_CHAIN`,
-`app/src/build_config.rs` `default_chain`); a release names Arc testnet, and a build from source names none, so it
+A release runs on Arc mainnet. A fresh install runs on the network its build names (`UNBROWSE_DEFAULT_CHAIN`,
+`app/src/build_config.rs` `default_chain`); a release names Arc mainnet, and a build from source names none, so it
 runs on the local **devnet**, which the app shows as **Test mode**: an Anvil on `127.0.0.1:8546` with its state in
 `~/.unbrowse/devnet`, which forks Arc testnet and on which the node sets up its own test money and contracts.
 
-Payments aren't open on Arc testnet yet: neither Arc network file (`unbrowse-node/app/networks/arc-testnet.json`,
-`arc-mainnet.json`) names a deployment, so a node there learns and calls routes and joins the peer network, and the
-app says "Payments aren't open on this network yet"
-([TROUBLESHOOTING.md](../TROUBLESHOOTING.md#settlement-isnt-deployed-on-arc-testnet-yet)). `unbrowse-node chain <name>`
-moves a node. What things cost: [MONEY.md](../MONEY.md); the first steps of a new owner: [ONBOARDING.md](../ONBOARDING.md).
+Both Arc network files (`unbrowse-node/app/networks/arc-mainnet.json`, `arc-testnet.json`) carry live deployments;
+`unbrowse-node chain <name>` moves a node between networks. What things cost: [MONEY.md](../MONEY.md); the first steps
+of a new owner: [ONBOARDING.md](../ONBOARDING.md).
 
 Next: [Your first call](your-first-call.md).

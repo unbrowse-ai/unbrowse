@@ -33,7 +33,7 @@ on:
 
 concurrency:
   group: pr-steward-${{ github.event.workflow_run.head_branch || inputs.pr }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 permissions: {}
 
@@ -46,11 +46,13 @@ jobs:
     name: Where the agent job runs
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.event == 'pull_request' &&
+      (vars.OPENCODE_STEWARD != 'off' &&
+       github.event.workflow_run.event == 'pull_request' &&
        github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.conclusion != 'startup_failure' &&
        ((github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.name != 'Code review') ||
         (github.event.workflow_run.name == 'Code review' && github.event.workflow_run.conclusion == 'success')))
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: boat-small
     timeout-minutes: 5
     permissions:
       actions: read
@@ -76,8 +78,10 @@ jobs:
     name: Steward
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.event == 'pull_request' &&
+      (vars.OPENCODE_STEWARD != 'off' &&
+       github.event.workflow_run.event == 'pull_request' &&
        github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.conclusion != 'startup_failure' &&
        ((github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.name != 'Code review') ||
         (github.event.workflow_run.name == 'Code review' && github.event.workflow_run.conclusion == 'success')))
     environment: opencode-steward

@@ -1310,8 +1310,9 @@ pub(super) fn page_routes<'a>(routes: &'a [store::Route], goal: &str, url: &str)
     use unbrowse_learn::goal::{self, Shape};
 
     let read = goal::only_reads(goal);
+    let not_write = !goal::asks_a_change(goal);
     let release = goal::fields(goal).iter().any(|field| field.shape == Shape::ReleaseVersion);
-    let reads = if release { release_read(goal) } else { read };
+    let reads = if release { release_read(goal) } else { read || not_write };
     if !reads {
         return Vec::new();
     }
@@ -1328,11 +1329,32 @@ pub(super) fn page_routes<'a>(routes: &'a [store::Route], goal: &str, url: &str)
                 return None;
             }
             let shared = if read { goal::fields(&r.what).into_iter().filter(|f| asked.contains(&f.word)).count() } else { 0 };
-            (document || shared > 0).then_some(((document, shared), r))
+            let path_read = not_write
+                && !release
+                && shared == 0
+                && page.as_ref().is_some_and(|p| !path_inputs(r, p).is_empty())
+                && shares_read_words(&r.what, goal);
+            (document || shared > 0 || path_read).then_some(((document, shared, path_read), r))
         })
         .collect();
     found.sort_by_key(|(priority, _)| std::cmp::Reverse(*priority));
     found.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Whether two read goals have the same content words (at least two, length >= 4, excluding generic verb/frame words),
+/// so a fitting path-template read route is reused even when neither goal names structured field words like "price"
+/// without confusing distinct sub-goals like "arrival status" vs "departure status".
+fn shares_read_words(a: &str, b: &str) -> bool {
+    const STOP: &[&str] = &["this", "that", "with", "from", "into", "list", "find", "show", "read", "page", "site", "first", "results", "current", "about", "what", "when", "where", "which", "their", "have", "been"];
+    let words = |s: &str| -> std::collections::BTreeSet<String> {
+        s.split(|c: char| !c.is_alphabetic())
+            .map(str::to_lowercase)
+            .filter(|w| w.len() >= 4 && !STOP.contains(&w.as_str()))
+            .collect()
+    };
+    let wa = words(a);
+    let wb = words(b);
+    wa.len() >= 2 && wa == wb
 }
 
 /// A document's GET must account for every requested query pair and send no extra ones. The browser reads fragment inputs.

@@ -1,0 +1,26 @@
+{
+  "claim": "The benchmark client is directed to call Unbrowse MCP tools directly and off-node skills remain disallowed.",
+  "test": [
+    "python3",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    "test-banks/gate",
+    "-p",
+    "test_run_gate.py",
+    "-k",
+    "test_the_client_gets_only_the_nodes_tools"
+  ],
+  "inputs": [
+    "test-banks/gate/run_gate.py"
+  ],
+  "verifier_inputs": [
+    "test-banks/gate/test_run_gate.py"
+  ],
+  "qualified": {
+    "at": "2026-11-29T11:11:14.593619+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

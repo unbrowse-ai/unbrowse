@@ -69,6 +69,24 @@ def signing_secrets(text: str, workflow: str) -> set[str]:
     return names if workflow in SIGNERS else names & SIGNING
 
 
+PUBLISH_CMDS = re.compile(r"\b(npm\s+publish|twine\s+upload|gh\s+release)\b|pypi-publish|actions/attest")
+
+
+def is_ci_artifact_oidc_only(job: dict, workflow: str, workflow_permissions) -> bool:
+    """A non-signing workflow job that mints OIDC strictly for R2 ci_artifact.py (or delegates to gate-bank.yml)
+    and runs no package/release publish command."""
+    if workflow in SIGNERS:
+        return False
+    permissions = job["permissions"] if "permissions" in job else workflow_permissions
+    if permissions == "write-all":
+        return False
+    text = yaml.safe_dump(job)
+    if PUBLISH_CMDS.search(text):
+        return False
+    uses = str(job.get("uses") or "")
+    return ".github/scripts/ci_artifact.py" in text or uses == "./.github/workflows/gate-bank.yml"
+
+
 def can_mint_oidc(job: dict, workflow_permissions) -> bool:
     """Whether the job can ask GitHub for an OIDC token (npm's trusted publishing): its own permissions, else the workflow's."""
     permissions = job["permissions"] if "permissions" in job else workflow_permissions
@@ -108,7 +126,7 @@ def problems(folder: pathlib.Path) -> list[str]:
         for name, job in (doc.get("jobs") or {}).items():
             # A job that can publish by OIDC publishes as this workflow, as a signing job signs as it: a run for a
             # ref that doesn't release must never reach it (the `release` environment's branch rule is a second lock).
-            if can_mint_oidc(job, doc.get("permissions")) and not has_ref_check(job):
+            if can_mint_oidc(job, doc.get("permissions")) and not has_ref_check(job) and not is_ci_artifact_oidc_only(job, wf.name, doc.get("permissions")):
                 bad.append(f"{wf.name}: job {name} can publish by OIDC with no ref check: its `if` must name the ref or read the version job's verdict on it")
             text = yaml.safe_dump(job)
             held = signing_secrets(text, wf.name)

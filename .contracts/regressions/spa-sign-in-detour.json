@@ -1,0 +1,26 @@
+{
+  "claim": "pick_and_keep detects client-side SPA sign-in detours from Walk.addresses instead of learning auxiliary metadata/status XHRs",
+  "test": [
+    "cargo",
+    "test",
+    "--release",
+    "--manifest-path",
+    "unbrowse-node/Cargo.toml",
+    "-p",
+    "unbrowse-node-app",
+    "--bin",
+    "unbrowse-node",
+    "a_client_side_spa_redirect_to_sign_in_is_not_learned_from_auxiliary_xhr"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/learn.rs",
+    "unbrowse-node/crates/learn/src/answer.rs"
+  ],
+  "role": "source",
+  "against": "2c4c8216",
+  "qualified": {
+    "at": "2026-11-30T18:57:02.701710+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}

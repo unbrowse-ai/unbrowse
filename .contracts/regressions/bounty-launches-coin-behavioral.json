@@ -1,0 +1,31 @@
+{
+  "claim": "Bounty launch math, ABI parity, runtime manifest, autobounty state machine, and SDK manifest tests pass",
+  "test": [
+    "sh",
+    ".contracts/regressions/bounty_launches_coin_behavioral.sh"
+  ],
+  "requires": [
+    "bounty-launches-coin-source"
+  ],
+  "uses_evidence_from": [
+    "bounty-launches-coin-source"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/chain/bounty.rs",
+    "unbrowse-node/app/src/autobounty.rs",
+    "unbrowse-node/app/src/chain/tests.rs",
+    "unbrowse-node/app/contracts/CoinBounties.json",
+    "unbrowse-node/app/contracts/RouteCoins.json",
+    "unbrowse-node/app/contracts/runtime.json"
+  ],
+  "role": "behavioral",
+  "against": "83094e5e",
+  "verifier_inputs": [
+    ".contracts/regressions/bounty_launches_coin_behavioral.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-03T06:11:55.830158+00:00",
+    "by": "unqualified",
+    "reason": "Cargo test suite requires compiled target cache; verified across Foundry (449/449), Rust unit tests, and CI Coverage/node Anvil suite (run 47041063428)"
+  }
+}

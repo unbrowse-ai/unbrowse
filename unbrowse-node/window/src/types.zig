@@ -51,6 +51,7 @@ pub const Settings = struct {
     /// entry newly credited to the wallet with, and stakes what it buys, by itself. 100 (1%) by default; 0 is none.
     /// Changed only through its own command (`coin_dev_buy`), which asks the owner before raising it past the default.
     coin_dev_buy_bps: u32 = 100,
+    coin_feedback_stake_bps: u32 = 100,
     /// The node takes the bounty steps for the owner as its agent judges (spec §88): off until the owner turns them on.
     bounty_auto: bool = false,
     /// The vault keeps cards' security codes, so agents pay where a checkout asks for one without the owner: off until
@@ -343,6 +344,8 @@ pub const Money = struct {
     parts: MoneyParts = .{},
     agents: []const MoneyAgent = &.{},
     earnings: MoneyEarnings = .{},
+    unb_held: []const u8 = "0",
+    unb_usd: ?[]const u8 = null,
 };
 
 /// The owner's wallet linked to this node, and a sign-in waited on.
