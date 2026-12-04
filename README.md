@@ -81,6 +81,8 @@ The first call walks the page, learns the underlying API route, and returns JSON
 
 ## Connect an agent
 
+[![unbrowse-ai/unbrowse MCP server](https://glama.ai/mcp/servers/unbrowse-ai/unbrowse/badges/score.svg)](https://glama.ai/mcp/servers/unbrowse-ai/unbrowse)
+
 The app's **Agents** screen or `unbrowse connect` handles setup automatically. To connect manually or create a dedicated key for another agent:
 
 ```bash
