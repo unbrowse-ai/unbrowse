@@ -1,5 +1,5 @@
 //! Where a request value came from: an earlier response's JSON, header, `Set-Cookie`, or
-//! text (HTML or JS).
+//! text (HTML or JS), or, when none of those holds it, an earlier request's header or body.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -39,7 +39,7 @@ const DESCRIPTIVE_HEADERS: &[&str] = &[
     "transfer-encoding", "vary",
 ];
 
-/// Where in a response a value is found.
+/// Where a value is found: in an earlier response, or in an earlier request's header or body.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "from", rename_all = "snake_case")]
 pub enum At {
@@ -54,9 +54,22 @@ pub enum At {
     /// (0-based) and ends at `after`. A page lists many files after the same pattern,
     /// so which occurrence matters.
     Text { before: String, after: String, #[serde(default)] nth: usize },
+    /// A header the earlier request sent. The answer's own header is [`At::Header`].
+    RequestHeader { name: String },
+    /// A JSON leaf of the earlier request's body.
+    RequestJson { pointer: String },
+    /// A form field of the earlier request's body.
+    RequestForm { name: String },
+    /// A multipart part of the earlier request's body. `pointer` is empty when the part's whole text is the value.
+    RequestPart { name: String, pointer: String },
 }
 
 impl At {
+    /// Whether this origin reads from the earlier exchange's outbound request rather than its response.
+    pub fn is_request_side(&self) -> bool {
+        matches!(self, At::RequestHeader { .. } | At::RequestJson { .. } | At::RequestForm { .. } | At::RequestPart { .. })
+    }
+
     /// Whether the value read here is a cookie the site set: one cookie of a `Set-Cookie` line, or a `Set-Cookie`
     /// (or `Set-Cookie2`) header read whole, which [`extract`] gives as the raw line, the cookie's value in it. Both
     /// are the session, and go on only in the cookie header of a route this node didn't learn
@@ -72,7 +85,7 @@ impl At {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Origin {
-    /// Index of the exchange whose response holds the value.
+    /// Index of the exchange that holds the value, in its response or in the request it sent.
     pub exchange: usize,
     /// That exchange's URL, for people reading the graph.
     pub url: String,
@@ -433,13 +446,15 @@ fn sightings(trace: &Trace, patterns: &[&str], finder: Option<aho_corasick::AhoC
     first
 }
 
-/// Finds the response before exchange `before` that holds `value`, either exactly or
-/// wrapped in surrounding text (`Bearer g_123` from a response holding `g_123`).
+/// Finds where `value` was held before exchange `before`: an earlier response, exactly or
+/// wrapped in surrounding text (`Bearer g_123` from a response holding `g_123`), or, when
+/// no response and no page text holds it, an earlier request's header or body.
 ///
 /// Structured values (`Set-Cookie`, headers, JSON) prefer the latest issuer, so a
 /// rotating cookie re-fetches from where it was last set. Text prefers the earliest
 /// response: a page's own HTML (`src="/…"`) outlives the minified assets it
-/// references, whose content changes on every deploy.
+/// references, whose content changes on every deploy. A request place is read only
+/// after those, and the latest such request is the one kept.
 pub fn find_origin(trace: &Trace, before: usize, value: &str) -> Option<Origin> {
     find_origin_on(trace, before, value, None)
 }
@@ -448,81 +463,149 @@ pub fn find_origin(trace: &Trace, before: usize, value: &str) -> Option<Origin> 
 /// the route's host and a third party's (ad tech, metrics) takes the route's
 /// host, so the dependency graph doesn't grow steps on other sites.
 pub fn find_origin_on(trace: &Trace, before: usize, value: &str, host: Option<&str>) -> Option<Origin> {
+    find_origin_on_where(trace, before, value, host, |_, _| true)
+}
+
+/// As [`find_origin_on`], keeping only candidate `(exchange, at)` origins accepted by `allow`, while keeping
+/// `before` anchored to the consumer exchange (for read-first preference and [`may_share_request`]).
+pub(crate) fn find_origin_on_where(
+    trace: &Trace,
+    before: usize,
+    value: &str,
+    host: Option<&str>,
+    allow: impl Fn(usize, &At) -> bool,
+) -> Option<Origin> {
     if value.len() < MIN_TRACEABLE || a_plain_word(value) {
         return None;
     }
     // While a memo lives, where the value sits in the walk is read once, whatever request asks ([`Hits`]), and each
     // search below picks from that what reading the answers one by one would have found first.
-    let Some(hits) = hits(trace, value) else { return find_origin_reading_every_answer(trace, before, value, host) };
+    let Some(hits) = hits(trace, value) else {
+        return find_origin_reading_every_answer(trace, before, value, host, &allow);
+    };
     let n = before.min(trace.exchanges.len());
-    let preferred = |i: usize| host.is_none_or(|h| trace.exchanges[i].url.host_str() == Some(h));
     let reads = |i: usize| trace.exchanges.get(i).is_some_and(|e| matches!(e.method.as_str(), "GET" | "HEAD"));
     let found = |(i, at): &(usize, At)| Some(origin(trace, *i, at.clone(), None));
-    if reads(before) {
-        if let Some(hit) = hits.structured.iter().rev().find(|(i, _)| *i < n && preferred(*i) && reads(*i)) {
+    let response_on = |want: Option<&str>| -> Option<Origin> {
+        let preferred = |i: usize| want.is_none_or(|h| trace.exchanges[i].url.host_str() == Some(h));
+        if reads(before) {
+            if let Some(hit) = hits.structured.iter().rev().find(|(i, at)| *i < n && preferred(*i) && reads(*i) && allow(*i, at)) {
+                return found(hit);
+            }
+            if let Some(hit) = hits.text.iter().find(|(i, at)| *i < n && preferred(*i) && reads(*i) && allow(*i, at)) {
+                return found(hit);
+            }
+        }
+        if let Some(hit) = hits.structured.iter().rev().find(|(i, at)| *i < n && preferred(*i) && allow(*i, at)) {
             return found(hit);
         }
-        if let Some(hit) = hits.text.iter().find(|(i, _)| *i < n && preferred(*i) && reads(*i)) {
+        if let Some(hit) = hits.text.iter().find(|(i, at)| *i < n && preferred(*i) && allow(*i, at)) {
             return found(hit);
         }
+        None
+    };
+    // Every earlier response (same host first, then cross-host, then contained) beats any request-side origin so a
+    // same-host outbound header never hides a cross-host auth/refresh response that issued a rotating token.
+    if let Some(o) = response_on(host) {
+        return Some(o);
     }
-    if let Some(hit) = hits.structured.iter().rev().find(|(i, _)| *i < n && preferred(*i)) {
-        return found(hit);
+    if host.is_some() {
+        if let Some(o) = response_on(None) {
+            return Some(o);
+        }
     }
-    if let Some(hit) = hits.text.iter().find(|(i, _)| *i < n && preferred(*i)) {
+    if let Some(o) = hits.contained.iter().find(|(i, at, _)| *i < n && allow(*i, at)).map(|(i, at, wrap)| origin(trace, *i, at.clone(), Some(wrap.clone()))) {
+        return Some(o);
+    }
+    // A request's header or body is an origin only when no earlier response and no page text holds the value. The
+    // latest such request is the one the call reads. The request being classified is not among them (`i < n`).
+    // Never derive request bytes from an echo/report exchange or from an unrelated state-changing write.
+    let preferred = |i: usize| host.is_none_or(|h| trace.exchanges[i].url.host_str() == Some(h));
+    if let Some(hit) = hits.requests.iter().rev().find(|(i, at)| *i < n && preferred(*i) && may_share_request(trace, *i, before, host) && allow(*i, at)) {
         return found(hit);
     }
     if host.is_some() {
-        return find_origin_on(trace, before, value, None);
+        if let Some(hit) = hits.requests.iter().rev().find(|(i, at)| *i < n && may_share_request(trace, *i, before, host) && allow(*i, at)) {
+            return found(hit);
+        }
     }
-    hits.contained.iter().find(|(i, _, _)| *i < n).map(|(i, at, wrap)| origin(trace, *i, at.clone(), Some(wrap.clone())))
+    None
 }
 
 /// [`find_origin_on`] with no memo: each answer before `before` is read in turn until one holds the value.
-fn find_origin_reading_every_answer(trace: &Trace, before: usize, value: &str, host: Option<&str>) -> Option<Origin> {
+fn find_origin_reading_every_answer(
+    trace: &Trace,
+    before: usize,
+    value: &str,
+    host: Option<&str>,
+    allow: &impl Fn(usize, &At) -> bool,
+) -> Option<Origin> {
     let n = before.min(trace.exchanges.len());
-    let preferred = |i: usize| host.is_none_or(|h| trace.exchanges[i].url.host_str() == Some(h));
     // A read takes a value from a read wherever one holds it: a POST that says it back would ride along on every call,
     // sent again for a value any page gave. A step that writes keeps its order: the latest issuer is the session's.
     let reads = |i: usize| trace.exchanges.get(i).is_some_and(|e| matches!(e.method.as_str(), "GET" | "HEAD"));
-    if reads(before) {
-        for i in (0..n).rev().filter(|&i| preferred(i) && reads(i)) {
-            if let Some(at) = find_structured(trace, i, value) {
+    let response_on = |want: Option<&str>| -> Option<Origin> {
+        let preferred = |i: usize| want.is_none_or(|h| trace.exchanges[i].url.host_str() == Some(h));
+        if reads(before) {
+            for i in (0..n).rev().filter(|&i| preferred(i) && reads(i)) {
+                if let Some(at) = find_structured(trace, i, value).filter(|at| allow(i, at)) {
+                    return Some(origin(trace, i, at, None));
+                }
+            }
+            // That holds for what a page's own text says, too: a site that says its address back in every answer would
+            // otherwise hand a read to whichever POST the page happened to send first.
+            for i in (0..n).filter(|&i| preferred(i) && reads(i) && !trace.exchanges[i].is_asset()) {
+                if let Some(at) = find_in_text(trace, i, value).filter(|at| allow(i, at)) {
+                    return Some(origin(trace, i, at, None));
+                }
+            }
+        }
+        for i in (0..n).rev().filter(|&i| preferred(i)) {
+            if let Some(at) = find_structured(trace, i, value).filter(|at| allow(i, at)) {
                 return Some(origin(trace, i, at, None));
             }
         }
-        // That holds for what a page's own text says, too: a site that says its address back in every answer would
-        // otherwise hand a read to whichever POST the page happened to send first.
-        for i in (0..n).filter(|&i| preferred(i) && reads(i) && !trace.exchanges[i].is_asset()) {
-            if let Some(at) = find_in_text(trace, i, value) {
+        for i in (0..n).filter(|&i| preferred(i) && !trace.exchanges[i].is_asset()) {
+            if let Some(at) = find_in_text(trace, i, value).filter(|at| allow(i, at)) {
                 return Some(origin(trace, i, at, None));
             }
         }
-    }
-    for i in (0..n).rev().filter(|&i| preferred(i)) {
-        if let Some(at) = find_structured(trace, i, value) {
-            return Some(origin(trace, i, at, None));
-        }
-    }
-    for i in (0..n).filter(|&i| preferred(i) && !trace.exchanges[i].is_asset()) {
-        if let Some(at) = find_in_text(trace, i, value) {
-            return Some(origin(trace, i, at, None));
-        }
+        None
+    };
+    if let Some(o) = response_on(host) {
+        return Some(o);
     }
     if host.is_some() {
-        return find_origin_reading_every_answer(trace, before, value, None);
+        if let Some(o) = response_on(None) {
+            return Some(o);
+        }
     }
     // Not found whole: look for an earlier response value inside it, as most of it (`Bearer <token>`). A word a long
     // text happens to hold (`Video` inside a GraphQL query) is no part of where the text comes from: rebuilt around
     // that word as a later answer gives it, the text would change on every call.
     for i in (0..n).rev().filter(|&i| !trace.exchanges[i].is_asset()) {
         for (candidate, at) in response_values(trace, i).iter() {
-            if candidate.len() < MIN_TRACEABLE || candidate == value || candidate.len() * 2 < value.len() {
+            if !allow(i, at) || candidate.len() < MIN_TRACEABLE || candidate == value || candidate.len() * 2 < value.len() {
                 continue;
             }
             if let Some(pos) = value.find(candidate.as_str()).filter(|&pos| stands_apart(value, pos, candidate.len())) {
                 let wrap = (value[..pos].to_string(), value[pos + candidate.len()..].to_string());
                 return Some(origin(trace, i, at.clone(), Some(wrap)));
+            }
+        }
+    }
+    // Same order as the memo path: a request place only after every response and page text (across hosts), latest
+    // request first. Never derive request bytes from an echo/report exchange or from an unrelated state-changing write.
+    let preferred = |i: usize| host.is_none_or(|h| trace.exchanges[i].url.host_str() == Some(h));
+    for i in (0..n).rev().filter(|&i| preferred(i) && may_share_request(trace, i, before, host)) {
+        if let Some(at) = find_in_request(trace, i, value).filter(|at| allow(i, at)) {
+            return Some(origin(trace, i, at, None));
+        }
+    }
+    if host.is_some() {
+        for i in (0..n).rev().filter(|&i| may_share_request(trace, i, before, host)) {
+            if let Some(at) = find_in_request(trace, i, value).filter(|at| allow(i, at)) {
+                return Some(origin(trace, i, at, None));
             }
         }
     }
@@ -620,6 +703,9 @@ struct Read {
     holders: HashMap<usize, HashMap<String, Rc<Vec<usize>>>>,
     /// For each trace: every structured value of its answers, with each answer holding it and where (first place).
     structured: HashMap<usize, Rc<HashMap<String, Vec<(usize, At)>>>>,
+    /// For each trace: every value an earlier request sent in a header or a body, with each request holding it and
+    /// where (first place). Not mixed into [`structured`]: a response is read before a request.
+    requests: HashMap<usize, Rc<HashMap<String, Vec<(usize, At)>>>>,
     /// For each trace: the finder for values held inside a longer one ([`Inside`]).
     inside: HashMap<usize, Rc<Inside>>,
     /// Where each value searched for sits in its trace ([`Hits`]).
@@ -645,6 +731,8 @@ struct Hits {
     structured: Vec<(usize, At)>,
     /// Every non-asset answer holding it whole in its text, and where, by answer, ascending.
     text: Vec<(usize, At)>,
+    /// Every earlier request holding it in a header or a body, and its first such place, by request, ascending.
+    requests: Vec<(usize, At)>,
     /// Every non-asset answer holding a shorter value inside it, as most of it: the first such of its values, its
     /// place and what the value wraps it in, by answer, descending.
     contained: Vec<(usize, At, (String, String))>,
@@ -768,12 +856,13 @@ fn hits(trace: &Trace, value: &str) -> Option<Rc<Hits>> {
         return Some(h);
     }
     let structured = structured_index(trace).get(value).cloned().unwrap_or_default();
+    let requests = request_index(trace).get(value).cloned().unwrap_or_default();
     let held = holders(trace, value);
     let text = (0..trace.exchanges.len())
         .filter(|&i| !trace.exchanges[i].is_asset() && held.as_ref().is_none_or(|h| h.binary_search(&i).is_ok()))
         .filter_map(|i| find_in_text(trace, i, value).map(|at| (i, at)))
         .collect();
-    let h = Rc::new(Hits { structured, text, contained: contained(trace, value) });
+    let h = Rc::new(Hits { structured, text, requests, contained: contained(trace, value) });
     MEMO.with(|m| {
         if let Some(r) = m.borrow_mut().as_mut() {
             r.hits.insert(key, h.clone());
@@ -804,6 +893,179 @@ fn structured_index(trace: &Trace) -> Rc<HashMap<String, Vec<(usize, At)>>> {
         }
     });
     ix
+}
+
+/// Every value an earlier request sent in a header or a body, with the requests holding it and its first place in
+/// each. Path, query and cookie are not origins. The first slot of a request wins when a header and a body hold the
+/// same bytes. Not stored in [`structured_index`]: a response is searched before a request.
+fn request_index(trace: &Trace) -> Rc<HashMap<String, Vec<(usize, At)>>> {
+    let key = trace as *const Trace as usize;
+    if let Some(ix) = MEMO.with(|m| m.borrow().as_ref().and_then(|r| r.requests.get(&key).cloned())) {
+        return ix;
+    }
+    let mut ix: HashMap<String, Vec<(usize, At)>> = HashMap::new();
+    for i in 0..trace.exchanges.len() {
+        for (v, at) in request_places(&trace.exchanges[i]) {
+            let list = ix.entry(v).or_default();
+            if list.last().is_none_or(|(j, _)| *j != i) {
+                list.push((i, at));
+            }
+        }
+    }
+    let ix = Rc::new(ix);
+    MEMO.with(|m| {
+        if let Some(r) = m.borrow_mut().as_mut() {
+            r.requests.insert(key, ix.clone());
+        }
+    });
+    ix
+}
+
+/// A request place [`slots`] can read again. Path, query, cookie and the whole address are not origins.
+fn at_of_request(loc: &crate::slots::Loc) -> Option<At> {
+    use crate::slots::Loc;
+    match loc {
+        Loc::Header(name) => Some(At::RequestHeader { name: name.clone() }),
+        Loc::Json(pointer) => Some(At::RequestJson { pointer: pointer.clone() }),
+        Loc::Form(name) => Some(At::RequestForm { name: name.clone() }),
+        Loc::Part(name, pointer) => Some(At::RequestPart { name: name.clone(), pointer: pointer.clone() }),
+        Loc::Path(_) | Loc::Query(_) | Loc::Cookie(_) | Loc::Url => None,
+    }
+}
+
+/// The header and body values request `i` sent that are long enough to trace, in [`crate::slots::slots`] order, so a
+/// header comes before a body when both hold the same bytes. When a request place repeats (such as repeated form
+/// fields `tag=item-111&tag=item-222` or repeated headers), only the first occurrence is indexed because [`extract`]
+/// reads the first matching slot for that place — indexing a later occurrence would cause replay to read the first
+/// value instead.
+fn request_places(ex: &crate::trace::Exchange) -> Vec<(String, At)> {
+    let mut seen_places: Vec<At> = Vec::new();
+    let mut out = Vec::new();
+    for s in crate::slots::slots(ex) {
+        let Some(at) = at_of_request(&s.loc) else { continue };
+        if seen_places.contains(&at) {
+            continue;
+        }
+        seen_places.push(at.clone());
+        if s.value.len() >= MIN_TRACEABLE && !a_plain_word(&s.value) {
+            out.push((s.value, at));
+        }
+    }
+    out
+}
+
+/// The exchange index that supplies `value` from a response (structured, page text, or contained) before `before`,
+/// together with whether that match came from a plain-text span (`At::Text`), using the same preference order as
+/// [`find_origin_on`] but never checking request-side origins. Used by [`may_share_request`] so a writing exchange
+/// only counts as a prerequisite when it is actually the chosen response origin for at least one non-constant value
+/// of `consumer`, not when a read already supplies it or when a single-sighting path segment would be kept constant.
+fn find_response_origin_on(trace: &Trace, before: usize, value: &str, host: Option<&str>) -> Option<(usize, bool)> {
+    if value.len() < MIN_TRACEABLE || a_plain_word(value) {
+        return None;
+    }
+    let n = before.min(trace.exchanges.len());
+    let preferred = |i: usize| host.is_none_or(|h| trace.exchanges[i].url.host_str() == Some(h));
+    let reads = |i: usize| trace.exchanges.get(i).is_some_and(|e| matches!(e.method.as_str(), "GET" | "HEAD"));
+    if let Some(hits) = hits(trace, value) {
+        if reads(before) {
+            if let Some((i, _)) = hits.structured.iter().rev().find(|(i, _)| *i < n && preferred(*i) && reads(*i)) {
+                return Some((*i, false));
+            }
+            if let Some((i, _)) = hits.text.iter().find(|(i, _)| *i < n && preferred(*i) && reads(*i)) {
+                return Some((*i, true));
+            }
+        }
+        if let Some((i, _)) = hits.structured.iter().rev().find(|(i, _)| *i < n && preferred(*i)) {
+            return Some((*i, false));
+        }
+        if let Some((i, _)) = hits.text.iter().find(|(i, _)| *i < n && preferred(*i)) {
+            return Some((*i, true));
+        }
+        if host.is_some() {
+            return find_response_origin_on(trace, before, value, None);
+        }
+        return hits.contained.iter().find(|(i, _, _)| *i < n).map(|(i, at, _)| (*i, matches!(at, At::Text { .. })));
+    }
+    if reads(before) {
+        for i in (0..n).rev().filter(|&i| preferred(i) && reads(i)) {
+            if find_structured(trace, i, value).is_some() {
+                return Some((i, false));
+            }
+        }
+        for i in (0..n).filter(|&i| preferred(i) && reads(i) && !trace.exchanges[i].is_asset()) {
+            if find_in_text(trace, i, value).is_some() {
+                return Some((i, true));
+            }
+        }
+    }
+    for i in (0..n).rev().filter(|&i| preferred(i)) {
+        if find_structured(trace, i, value).is_some() {
+            return Some((i, false));
+        }
+    }
+    for i in (0..n).filter(|&i| preferred(i) && !trace.exchanges[i].is_asset()) {
+        if find_in_text(trace, i, value).is_some() {
+            return Some((i, true));
+        }
+    }
+    if host.is_some() {
+        return find_response_origin_on(trace, before, value, None);
+    }
+    for i in (0..n).rev().filter(|&i| !trace.exchanges[i].is_asset()) {
+        for (candidate, at) in response_values(trace, i).iter() {
+            if candidate.len() < MIN_TRACEABLE || candidate == value || candidate.len() * 2 < value.len() {
+                continue;
+            }
+            if value.find(candidate.as_str()).is_some_and(|pos| stands_apart(value, pos, candidate.len())) {
+                return Some((i, matches!(at, At::Text { .. })));
+            }
+        }
+    }
+    None
+}
+
+/// Whether earlier exchange `issuer`'s request headers/body may serve as a shared-byte origin for exchange `consumer`.
+/// Never derives from an exchange that echoes its own request (a report), and never pulls in an unrelated state-changing
+/// write: a writing exchange may share request bytes only when it is the chosen response-side origin for at least one
+/// traceable value sent by `consumer` (so `issuer` is already a genuine response prerequisite of `consumer`).
+fn may_share_request(trace: &Trace, issuer: usize, consumer: usize, host: Option<&str>) -> bool {
+    let Some(ex) = trace.exchanges.get(issuer) else { return false };
+    if ex.echoes_its_request() {
+        return false;
+    }
+    if !crate::ledger::writes_exchange(ex) {
+        return true;
+    }
+    let Some(target) = trace.exchanges.get(consumer) else { return false };
+    let browsers = crate::slots::BrowsersOwn::of(trace);
+    crate::slots::slots(target)
+        .iter()
+        .filter(|s| {
+            !matches!(
+                &s.loc,
+                crate::slots::Loc::Header(h)
+                    if h.eq_ignore_ascii_case("content-type")
+                        || browsers.carried(h, &s.value)
+                        || crate::slots::is_carried_browser_header(&h.to_ascii_lowercase())
+            ) && !trace.inputs.iter().any(|inp| {
+                if matches!(s.loc, crate::slots::Loc::Path(_)) {
+                    crate::slots::piece_holds(&s.value, &inp.value)
+                } else {
+                    inp.value == s.value
+                }
+            })
+        })
+        .any(|s| {
+            find_response_origin_on(trace, consumer, &s.value, host)
+                .is_some_and(|(ex_id, is_text)| ex_id == issuer && !(matches!(s.loc, crate::slots::Loc::Path(_)) && is_text))
+        })
+}
+
+fn find_in_request(trace: &Trace, i: usize, value: &str) -> Option<At> {
+    if value.len() < MIN_TRACEABLE || a_plain_word(value) {
+        return None;
+    }
+    request_places(&trace.exchanges[i]).into_iter().find(|(v, _)| v == value).map(|(_, at)| at)
 }
 
 /// The answers holding one of their values inside `value`, as most of it, latest first: for each, the first such value
@@ -895,10 +1157,15 @@ fn response_values(trace: &Trace, i: usize) -> Rc<Vec<(String, At)>> {
     v
 }
 
-/// Whether `value` is one this exchange's own request sent ([`sent_by`]), as written or in another case: its answer
-/// saying it back is no source of it.
-fn says_back(ex: &crate::trace::Exchange, value: &str) -> bool {
+/// Whether this exchange's own request already carried `value`, as written or in another case ([`sent_by`]).
+pub(crate) fn request_carried(ex: &crate::trace::Exchange, value: &str) -> bool {
     !value.is_empty() && sent_by(ex).contains(&value.to_lowercase())
+}
+
+/// Whether `value` is one this exchange's own request sent ([`request_carried`]): its answer saying it back is no
+/// source of it.
+fn says_back(ex: &crate::trace::Exchange, value: &str) -> bool {
+    request_carried(ex, value)
 }
 
 /// What this exchange's own request sent, lower-cased, read as every reader of a request's places reads them
@@ -1078,8 +1345,8 @@ fn unique_leaf_named<'v>(docs: &'v [Value], name: &str) -> Option<&'v Value> {
     if docs.iter().all(|doc| unambiguous(doc, name, &mut found)) { found } else { None }
 }
 
-/// Reads the value at `at` from a response: how replay takes a derived value from a fresh
-/// response.
+/// Reads the value at `at` from an exchange: a response's JSON, header, cookie or text, or the request's own header
+/// or body when `at` names one. Replay takes a derived value from the exchange the earlier step recorded.
 pub fn extract(ex: &crate::trace::Exchange, at: &At) -> Option<String> {
     match at {
         At::SetCookie { name } => ex.set_cookies().into_iter().find(|(k, _)| k == name).map(|(_, v)| v),
@@ -1138,11 +1405,17 @@ pub fn extract(ex: &crate::trace::Exchange, at: &At) -> Option<String> {
                     return Some(rest[..end].to_string());
                 }
                 suffix_len -= 1;
-                while suffix_len > 4 && !before.is_char_boundary(before.len() - suffix_len) {
+                while suffix_len >= 4 && !before.is_char_boundary(before.len() - suffix_len) {
                     suffix_len -= 1;
                 }
             }
             None
+        }
+        At::RequestHeader { .. } | At::RequestJson { .. } | At::RequestForm { .. } | At::RequestPart { .. } => {
+            crate::slots::slots(ex).into_iter().find_map(|s| {
+                let place = at_of_request(&s.loc)?;
+                (place == *at).then_some(s.value)
+            })
         }
     }
 }
@@ -1708,5 +1981,191 @@ mod tests {
         let o = find_origin(&trace(vec![learned]), 1, "search-intent").unwrap();
         let fresh = ex(r#"Qy!;const k=await fetch("/g/search-intent/v1/x","#, &[]);
         assert_eq!(extract(&fresh, &o.at).as_deref(), Some("search-intent"));
+    }
+
+    #[test]
+    fn a_read_never_derives_from_an_earlier_write_request_body() {
+        let mut patch = ex(r#"{"ok":true}"#, &[]);
+        patch.method = "PATCH".into();
+        patch.url = "https://shop.example/api/items".parse().unwrap();
+        patch.request_body = Some(r#"{"id":"itm-991122"}"#.into());
+        let mut read = ex(r#"{"item":{"name":"lamp"}}"#, &[]);
+        read.method = "GET".into();
+        read.url = "https://shop.example/api/items?id=itm-991122".parse().unwrap();
+        let t = trace(vec![patch.clone(), read]);
+        assert!(find_origin(&t, 1, "itm-991122").is_none(), "GET must not derive from PATCH body without memo");
+        {
+            let _memo = Memo::start();
+            assert!(find_origin(&t, 1, "itm-991122").is_none(), "GET must not derive from PATCH body with memo");
+        }
+
+        // An unrelated earlier write (e.g. cart increment) is also never pulled into a later write (e.g. flag)
+        // merely because both requests carry the same item ID in their JSON bodies.
+        let mut increment = ex(r#"{"ok":true}"#, &[]);
+        increment.method = "POST".into();
+        increment.url = "https://shop.example/api/cart/increment".parse().unwrap();
+        increment.request_body = Some(r#"{"itemId":"itm-991122"}"#.into());
+        let mut flag = ex(r#"{"flagged":true}"#, &[]);
+        flag.method = "POST".into();
+        flag.url = "https://shop.example/api/items/flag".parse().unwrap();
+        flag.request_body = Some(r#"{"itemId":"itm-991122"}"#.into());
+        let tw = trace(vec![increment, flag]);
+        assert!(find_origin(&tw, 1, "itm-991122").is_none(), "write must not pull unrelated earlier write without memo");
+        {
+            let _memo = Memo::start();
+            assert!(find_origin(&tw, 1, "itm-991122").is_none(), "write must not pull unrelated earlier write with memo");
+        }
+
+        // A cart PATCH that sends a correlation ID and returns a catalog ID also returned by a GET must NOT be pulled
+        // into a target GET that gets the catalog ID from the GET: PATCH is not the chosen response origin.
+        let mut cart_patch = ex(r#"{"catalogId":"cat-44556677"}"#, &[]);
+        cart_patch.method = "PATCH".into();
+        cart_patch.url = "https://shop.example/api/cart".parse().unwrap();
+        cart_patch.request_headers = vec![("x-corr".into(), "corr-88776655".into())];
+        let mut catalog_get = ex(r#"{"catalogId":"cat-44556677"}"#, &[]);
+        catalog_get.method = "GET".into();
+        catalog_get.url = "https://shop.example/api/catalog".parse().unwrap();
+        let mut item_get = ex(r#"{"item":{"name":"lamp"}}"#, &[]);
+        item_get.method = "GET".into();
+        item_get.url = "https://shop.example/api/item?catalogId=cat-44556677".parse().unwrap();
+        item_get.request_headers = vec![("x-corr".into(), "corr-88776655".into())];
+        for ordered in [
+            vec![cart_patch.clone(), catalog_get.clone(), item_get.clone()],
+            vec![catalog_get.clone(), cart_patch.clone(), item_get.clone()],
+        ] {
+            let tc = trace(ordered);
+            assert!(find_origin_on(&tc, 2, "corr-88776655", Some("shop.example")).is_none(), "GET must not derive shared request bytes from PATCH shadowed by GET (no memo)");
+            let _memo = Memo::start();
+            assert!(find_origin_on(&tc, 2, "corr-88776655", Some("shop.example")).is_none(), "GET must not derive shared request bytes from PATCH shadowed by GET (memo)");
+        }
+
+        // By contrast, when a POST IS the actual response origin of a session ID consumed by a poll GET, the poll may
+        // still share request bytes with that POST (which is already a genuine prerequisite of the poll).
+        let mut create_post = ex(r#"{"sessionId":"sess-99887766"}"#, &[]);
+        create_post.method = "POST".into();
+        create_post.url = "https://shop.example/api/search".parse().unwrap();
+        create_post.request_headers = vec![("x-corr".into(), "corr-88776655".into())];
+        let mut poll_get = ex(r#"{"results":[]}"#, &[]);
+        poll_get.method = "GET".into();
+        poll_get.url = "https://shop.example/api/poll?sessionId=sess-99887766".parse().unwrap();
+        poll_get.request_headers = vec![("x-corr".into(), "corr-88776655".into())];
+        let tp = trace(vec![create_post, poll_get]);
+        assert_eq!(find_origin_on(&tp, 1, "corr-88776655", Some("shop.example")).map(|o| o.exchange), Some(0));
+        {
+            let _memo = Memo::start();
+            assert_eq!(find_origin_on(&tp, 1, "corr-88776655", Some("shop.example")).map(|o| o.exchange), Some(0));
+        }
+
+        // When a value returned by an earlier cart write is supplied as an explicit caller input on the later read,
+        // it is NOT a derived dependency of the write and must not let a shared header pull that write into the read.
+        let ti = Trace {
+            exchanges: vec![cart_patch, item_get],
+            inputs: vec![crate::trace::Input::new("catalogId", "cat-44556677")],
+        };
+        assert!(find_origin_on(&ti, 1, "corr-88776655", Some("shop.example")).is_none(), "caller input must not let earlier write look like prerequisite (no memo)");
+        {
+            let _memo = Memo::start();
+            assert!(find_origin_on(&ti, 1, "corr-88776655", Some("shop.example")).is_none(), "caller input must not let earlier write look like prerequisite (memo)");
+        }
+
+        // Multibyte UTF-8 text marker absent from the response must return None without panicking on char boundaries.
+        let utf8_ex = ex("<html>plain response body</html>", &[]);
+        let marker = At::Text { before: "日本".into(), after: "\"".into(), nth: 0 };
+        assert_eq!(extract(&utf8_ex, &marker), None);
+
+        // Coincidental HTTP framing header values (such as Content-Type: application/json) appearing in an earlier
+        // write's JSON response must NOT make that write look like a response prerequisite of a later GET.
+        let mut ct_post = ex(r#"{"mime":"application/json"}"#, &[]);
+        ct_post.method = "POST".into();
+        ct_post.url = "https://shop.example/api/cart".parse().unwrap();
+        ct_post.request_headers = vec![("x-corr".into(), "corr-88776655".into())];
+        let mut ct_get = ex(r#"{"items":[]}"#, &[]);
+        ct_get.method = "GET".into();
+        ct_get.url = "https://shop.example/api/items".parse().unwrap();
+        ct_get.request_headers = vec![
+            ("content-type".into(), "application/json".into()),
+            ("x-corr".into(), "corr-88776655".into()),
+        ];
+        let tct = trace(vec![ct_post, ct_get]);
+        assert!(find_origin_on(&tct, 1, "corr-88776655", Some("shop.example")).is_none(), "Content-Type match must not pull cart POST into GET (no memo)");
+        {
+            let _memo = Memo::start();
+            assert!(find_origin_on(&tct, 1, "corr-88776655", Some("shop.example")).is_none(), "Content-Type match must not pull cart POST into GET (memo)");
+        }
+
+        // A plain-text cart POST response mentioning a path slug must NOT pull that POST into a later GET whose path
+        // contains that slug (since `graph::classify` keeps single-sighting text-in-path segments constant).
+        let mut text_post = ex("Added item desk-lamp-9988 to cart", &[]);
+        text_post.method = "POST".into();
+        text_post.url = "https://shop.example/api/cart".parse().unwrap();
+        text_post.response_mime = "text/plain".into();
+        text_post.request_headers = vec![("x-corr".into(), "corr-88776655".into())];
+        let mut slug_get = ex(r#"{"name":"desk lamp"}"#, &[]);
+        slug_get.method = "GET".into();
+        slug_get.url = "https://shop.example/api/items/desk-lamp-9988".parse().unwrap();
+        slug_get.request_headers = vec![("x-corr".into(), "corr-88776655".into())];
+        let tslug = trace(vec![text_post, slug_get]);
+        assert!(find_origin_on(&tslug, 1, "corr-88776655", Some("shop.example")).is_none(), "plain-text slug in path must not pull cart POST into GET (no memo)");
+        {
+            let _memo = Memo::start();
+            assert!(find_origin_on(&tslug, 1, "corr-88776655", Some("shop.example")).is_none(), "plain-text slug in path must not pull cart POST into GET (memo)");
+        }
+
+        // Repeated form fields (`tag=item-111&tag=item-222`): only the first occurrence matches `extract` for
+        // `At::RequestForm { name: "tag" }`, so a later request sending `item-222` must NOT bind to `tag`.
+        let mut form_post = ex(r#"{"token":"tok-884211"}"#, &[]);
+        form_post.method = "POST".into();
+        form_post.url = "https://shop.example/api/submit".parse().unwrap();
+        form_post.request_headers = vec![("content-type".into(), "application/x-www-form-urlencoded".into())];
+        form_post.request_body = Some("tag=item-111&tag=item-222".into());
+        let mut later_get = ex(r#"{"ok":true}"#, &[]);
+        later_get.method = "GET".into();
+        later_get.url = "https://shop.example/api/next?tok=tok-884211&second=item-222&first=item-111".parse().unwrap();
+        let tform = trace(vec![form_post, later_get]);
+        let first_origin = find_origin_on(&tform, 1, "item-111", Some("shop.example")).expect("first form value is traceable");
+        assert_eq!(first_origin.at, At::RequestForm { name: "tag".into() });
+        assert_eq!(extract(&tform.exchanges[0], &first_origin.at).as_deref(), Some("item-111"));
+        assert!(find_origin_on(&tform, 1, "item-222", Some("shop.example")).is_none(), "second repeated form occurrence must not bind to name-only RequestForm (no memo)");
+        let _memo = Memo::start();
+        assert_eq!(find_origin_on(&tform, 1, "item-111", Some("shop.example")).map(|o| o.at), Some(At::RequestForm { name: "tag".into() }));
+        assert!(find_origin_on(&tform, 1, "item-222", Some("shop.example")).is_none(), "second repeated form occurrence must not bind to name-only RequestForm (memo)");
+
+        // A caller-supplied path input matched case-insensitively (`product-123` vs `/items/Product-123`) is an input,
+        // NOT a value produced by an earlier cart PATCH, so a shared trace header must NOT pull the PATCH into the GET.
+        let mut cart_patch = ex(r#"{"sku":"Product-123"}"#, &[]);
+        cart_patch.method = "PATCH".into();
+        cart_patch.url = "https://shop.example/api/cart".parse().unwrap();
+        cart_patch.request_headers = vec![("x-trace".into(), "trc-88776655".into())];
+        let mut item_get = ex(r#"{"name":"Lamp"}"#, &[]);
+        item_get.method = "GET".into();
+        item_get.url = "https://shop.example/items/Product-123".parse().unwrap();
+        item_get.request_headers = vec![("x-trace".into(), "trc-88776655".into())];
+        let tcase = Trace {
+            exchanges: vec![cart_patch, item_get],
+            inputs: vec![crate::trace::Input::new("item", "product-123")],
+        };
+        assert!(find_origin_on(&tcase, 1, "trc-88776655", Some("shop.example")).is_none(), "case-insensitive path input must not pull cart PATCH into GET (memo)");
+
+        // A cross-host auth response returning a live token must beat an earlier same-host outbound request header
+        // carrying that token (both without and with memo).
+        let mut same_host_get = ex(r#"{"page":1}"#, &[]);
+        same_host_get.method = "GET".into();
+        same_host_get.url = "https://app.example/boot".parse().unwrap();
+        same_host_get.request_headers = vec![("x-live-tok".into(), "tok-rotating-9911".into())];
+        let mut auth_resp = ex(r#"{"ok":true}"#, &[("x-live-tok", "tok-rotating-9911")]);
+        auth_resp.method = "GET".into();
+        auth_resp.url = "https://auth.app.example/refresh".parse().unwrap();
+        let mut target_get = ex(r#"{"items":[]}"#, &[]);
+        target_get.method = "GET".into();
+        target_get.url = "https://app.example/api/items".parse().unwrap();
+        target_get.request_headers = vec![("x-live-tok".into(), "tok-rotating-9911".into())];
+        let tauth = trace(vec![same_host_get, auth_resp, target_get]);
+        let picked_memo = find_origin_on(&tauth, 2, "tok-rotating-9911", Some("app.example")).expect("token origin found (memo)");
+        assert_eq!(picked_memo.exchange, 1, "auth subdomain response must beat earlier same-host outbound request header (memo): {picked_memo:?}");
+        assert_eq!(picked_memo.at, At::Header { name: "x-live-tok".into() });
+        drop(_memo);
+        let picked_plain = find_origin_on(&tauth, 2, "tok-rotating-9911", Some("app.example")).expect("token origin found (no memo)");
+        assert_eq!(picked_plain.exchange, 1, "auth subdomain response must beat earlier same-host outbound request header (no memo): {picked_plain:?}");
+        assert_eq!(picked_plain.at, At::Header { name: "x-live-tok".into() });
     }
 }

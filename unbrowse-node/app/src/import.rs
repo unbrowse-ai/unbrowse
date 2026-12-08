@@ -314,7 +314,13 @@ pub fn owner_lets(site: &str, who: &str, ask: impl FnOnce(String) -> Result<(), 
 pub fn ask_in_the_nodes_window(node: Option<&crate::Node>, question: String) -> Result<(), String> {
     let node = node.ok_or("no one to ask")?;
     let handle = tokio::runtime::Handle::try_current().map_err(|_| "no one to ask".to_string())?;
-    handle.block_on(crate::owner_dialog::ask(node.key().ok(), question))
+    handle.block_on(crate::owner_dialog::ask_or_yolo(
+        node.key().ok(),
+        "vault",
+        "",
+        "Auto-approved browser session import",
+        question,
+    ))
 }
 
 /// Whether the node reaches for `site`'s session now, `tried` holding when it last did for each site: not within

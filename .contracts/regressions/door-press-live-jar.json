@@ -1,0 +1,31 @@
+{
+  "claim": "A door credential the jar still holds inside its life is still held, and a lapsed or absent one is not",
+  "test": [
+    "sh",
+    ".contracts/regressions/learn_test.sh",
+    "client::tests::a_live_credential_costs_no_browser"
+  ],
+  "requires": [
+    "door-press-recorded"
+  ],
+  "uses_evidence_from": [
+    "door-press-recorded"
+  ],
+  "inputs": [
+    "unbrowse-node/crates/learn/src/client.rs"
+  ],
+  "cache": true,
+  "role": "behavioral",
+  "against": "1199de08",
+  "verifier_inputs": [
+    ".contracts/regressions/learn_test.sh",
+    ".contracts/regressions/break_door_press.py"
+  ],
+  "repair": "review",
+  "qualified": {
+    "at": "2026-12-05T12:24:08.340171+00:00",
+    "by": "control",
+    "control": "python3 .contracts/regressions/break_door_press.py live",
+    "exit": 1
+  }
+}

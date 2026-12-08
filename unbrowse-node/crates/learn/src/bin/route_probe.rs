@@ -267,6 +267,11 @@ impl Fetch for Runner {
         Ok(ex)
     }
 
+    fn browser_made(&self, exchange: usize) -> bool {
+        (self.browser.is_some() && self.browser_exchanges.contains(&exchange))
+            || self.seeded.as_ref().is_some_and(|(e, _)| *e == exchange)
+    }
+
     fn minted(&self, name: &str) -> Option<String> {
         self.jar.get(name).cloned()
     }

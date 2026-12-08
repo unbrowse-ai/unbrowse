@@ -30,7 +30,7 @@ fn a_shop_walk(id: &str) -> (Walks, String, usize, usize) {
     let search = seen("GET", "https://shop.example/api/search?q=lamp", &serde_json::json!({ "results": records }).to_string(), false);
     let trace = Trace { exchanges: vec![page, suggest, search], inputs: Vec::new() };
     let walks = Walks::default();
-    walks.0.locked().insert(id.to_string(), Walk { url: url.clone(), trace: trace.into(), probes: Vec::new(), recording: None, at: std::time::Instant::now(), addresses: None });
+    walks.0.locked().insert(id.to_string(), Walk { url: url.clone(), trace: trace.into(), probes: Vec::new(), recording: None, at: std::time::Instant::now(), addresses: None, press: None });
     (walks, url, 1, 2)
 }
 
@@ -310,7 +310,7 @@ fn browsing_read_from_a_place_in_its_log_skips_what_is_before_it() {
 
 fn walks_of(id: &str, url: &str, exchanges: Vec<Exchange>) -> Walks {
     let walks = Walks::default();
-    walks.0.locked().insert(id.to_string(), Walk { url: url.to_string(), trace: Trace { exchanges, inputs: Vec::new() }.into(), probes: Vec::new(), recording: None, at: std::time::Instant::now(), addresses: None });
+    walks.0.locked().insert(id.to_string(), Walk { url: url.to_string(), trace: Trace { exchanges, inputs: Vec::new() }.into(), probes: Vec::new(), recording: None, at: std::time::Instant::now(), addresses: None, press: None });
     walks
 }
 

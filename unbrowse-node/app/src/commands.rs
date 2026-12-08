@@ -51,8 +51,12 @@ fn args(properties: Value, required: &[&str]) -> Value {
 /// so saving an unrelated setting never silently re-enables feedback staking after the owner turned it off.
 fn decode_settings(raw: &Value) -> Result<store::Settings, String> {
     let mut s: store::Settings = serde_json::from_value(raw.clone()).map_err(|e| format!("settings: {e}"))?;
+    let kept = store::load_settings();
     if raw.get("coin_feedback_stake_bps").is_none() {
-        s.coin_feedback_stake_bps = store::load_settings().coin_feedback_stake_bps;
+        s.coin_feedback_stake_bps = kept.coin_feedback_stake_bps;
+    }
+    if raw.get("listing_budget_usdc_per_day").is_none() {
+        s.listing_budget_usdc_per_day = kept.listing_budget_usdc_per_day;
     }
     Ok(s)
 }
@@ -236,6 +240,10 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
         "remote_answers" if a.get("on").and_then(Value::as_bool) == Some(true) => Some(format!(
             "Something on this computer is asking Unbrowse to let a program holding the owner token answer agents' sign-in and code asks from another device: a code you send there is typed into the page, never shown to the agent. Any program running as you on this computer could then answer an ask that waits. `remote_answers` off turns it back. {only}"
         )),
+        // Turning persistent --yolo auto-approve on always asks the owner once in the dialog; off asks nothing.
+        "yolo" if a.get("on").and_then(Value::as_bool) == Some(true) => Some(format!(
+            "Something on this computer is asking Unbrowse to turn on persistent auto-approve (--yolo): routine prompts (browser session imports, agent grants, passkey sign-ins, vault actions, and routine settings) will proceed automatically and be logged in activity. Card checkouts and wallet sends or exports will still ask you. `unbrowse-node yolo off` turns it back off. {only}"
+        )),
         // The two commands that set what `save_settings` asks about one at a time ask the same.
         "bounty_auto" if a.get("on").and_then(Value::as_bool) == Some(true) && !store::load_settings().bounty_auto => {
             Some(format!("Something on this computer is asking Unbrowse to take bounty steps for you. {only}"))
@@ -276,6 +284,61 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
         }),
         _ => None,
     }
+}
+
+/// Whether an owner command's dialog may be auto-approved when opt-in `--yolo` is active.
+/// Default-deny: card checkout payment controls, wallet exports/sends/restores/links, coin/chain/bounty
+/// spends, and persisting `yolo` on always remain hard-guarded and ask the owner.
+pub fn yolo_allows_command(cmd: &str, a: &Value) -> bool {
+    match cmd {
+        "agent_connect"
+        | "agent_create"
+        | "agent_set_cap"
+        | "remote_key_create"
+        | "remote_answers"
+        | "import_session"
+        | "passkey_use"
+        | "passkey_enrol"
+        | "passkey_remove"
+        | "vault_reveal"
+        | "vault_remove"
+        | "vault_rotate"
+        | "vault_card_remove"
+        | "card_limit"
+        | "checkout_release"
+        | "bounty_auto"
+        | "report_send" => true,
+        "save_settings" => save_settings_allowed_in_yolo(a.get("settings")),
+        _ => false,
+    }
+}
+
+/// Hard-guarded settings keys that touch card security codes or irreversible wallet/coin/chain routing;
+/// loosening any of these still opens the owner's dialog even when `--yolo` is active.
+const YOLO_GUARDED_SETTINGS: &[&str] = &[
+    "coin_dev_buy_bps",
+    "coin_feedback_stake_bps",
+    "coin_complete_others",
+    "deposit_floor_usdc",
+    "chain",
+    "check_rpc",
+];
+
+fn save_settings_allowed_in_yolo(settings: Option<&Value>) -> bool {
+    let Some(to) = settings else { return false };
+    let kept = store::load_settings();
+    if !kept.keep_card_codes && to.get("keep_card_codes").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    let Ok(now) = serde_json::to_value(&kept) else { return false };
+    for key in YOLO_GUARDED_SETTINGS {
+        let Some(candidate) = to.get(*key) else { continue };
+        let one = json!({ (*key): candidate });
+        if !store::loosened(&now, &one).is_empty() {
+            return false;
+        }
+    }
+    true
 }
 
 /// What `settings` loosens of what bounds the node's spending (`store::SPENDING`), said for the owner; `None` when it
@@ -344,12 +407,17 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "link_start",
-        description: "Opens the website's sign-in in the owner's browser and waits for the wallet the owner signs with there.",
-        input: none,
+        description: "Opens the website's sign-up or login page in the owner's browser and waits for the wallet the owner signs with there. Optional mode ('signup' or 'login') hints the page's initial framing.",
+        input: || args(json!({ "mode": { "type": ["string", "null"] } }), &[]),
         returns: || r("LinkStart"),
         sdk_ts: "linkStart",
         sdk_py: "link_start",
-        run: |node, _| Box::pin(async move { out(link::start(node).await?) }),
+        run: |node, a| {
+            Box::pin(async move {
+                let mode = link::AuthMode::parse(arg::<Option<String>>(a, "mode")?.as_deref())?;
+                out(link::start_with(node, mode).await?)
+            })
+        },
     },
     OwnerCommand {
         name: "link_message",
@@ -1564,6 +1632,31 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         }),
     },
     OwnerCommand {
+        name: "yolo",
+        description: "Opt-in auto-approve mode (`--yolo`): off by default. When on (via `--yolo` at launch or the sealed `owner.yolo` record on disk), routine approvals (browser session imports, agent grants, passkey sign-ins, vault actions, and routine settings) proceed automatically and are logged in activity. Card checkouts, wallet sends/exports/restores/links, coin/chain spends, and turning `yolo` on always ask in the dialog. `on` seals or removes `owner.yolo`; null only reads current status.",
+        input: || args(json!({ "on": { "type": ["boolean", "null"] } }), &[]),
+        returns: || json!({
+            "type": "object",
+            "properties": {
+                "on": { "type": "boolean" },
+                "sealed": { "type": "boolean" },
+                "flag": { "type": "boolean" },
+                "since": { "type": "integer" }
+            },
+            "required": ["on", "sealed", "flag"],
+            "additionalProperties": false
+        }),
+        sdk_ts: "yolo",
+        sdk_py: "yolo",
+        run: |node, a| Box::pin(async move {
+            let keys = node.key()?;
+            match arg::<Option<bool>>(a, "on")? {
+                Some(on) => out(crate::owner_dialog::set_yolo_sealed(keys, on, "You")?),
+                None => out(crate::owner_dialog::yolo_status(Some(keys as &dyn unbrowse_core::KeyStore))),
+            }
+        }),
+    },
+    OwnerCommand {
         name: "hands_answer",
         description: "Answers an agent's ask with what the owner sent from another device (`remote_answers` on): `text`, a two-step code, is typed into the page's code field as the owner's own typing, said as [typed by the owner] in anything the browser returns to an agent and kept out of the walk record, then Enter is pressed (`submit` false skips it) and the page is given back with done. `ask` names the ask (`hands` lists them); one that no longer waits, or is a card payment, is refused and nothing is typed. The code is never logged or answered.",
         input: || args(json!({ "site": s(), "ask": s(), "text": s(), "submit": { "type": ["boolean", "null"] }, "via": { "type": ["string", "null"] } }), &["site", "ask", "text"]),
@@ -1899,7 +1992,7 @@ mod tests {
         let route = json!({
             "id": "r", "site": "shop.example", "what": "search items", "method": "GET", "path": "/api/items", "root": "https://shop.example/",
             "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
-            "local": false, "share": true, "stats": { "calls": 3, "passed": 3 },
+            "local": false, "share": null, "stats": { "calls": 5, "passed": 5 },
             "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/items", "needs_browser": false, "fields": [] }] }
         });
         store::save_route(&serde_json::from_value(route).unwrap()).unwrap();
@@ -2071,6 +2164,8 @@ mod tests {
             ("payment_approver", json!({ "approver": "dialog" })),
             ("remote_answers", json!({ "on": null })),
             ("remote_answers", json!({ "on": false })),
+            ("yolo", json!({ "on": null })),
+            ("yolo", json!({ "on": false })),
             ("remote_status", json!({})),
             ("remote_set", json!({ "on": true, "gateway": "https://gateway.example" })),
             ("remote_key_create", json!({ "name": "laptop" })),
@@ -2339,10 +2434,14 @@ mod tests {
         // An older client that omits `coin_feedback_stake_bps` keeps the stored 0 rather than silently resetting to 100.
         let mut off = store::load_settings();
         off.coin_feedback_stake_bps = 0;
+        off.listing_budget_usdc_per_day = Some(5.0);
         store::save_settings(&off).unwrap();
         let mut omitted = serde_json::to_value(&off).unwrap();
         omitted.as_object_mut().unwrap().remove("coin_feedback_stake_bps");
-        assert_eq!(decode_settings(&omitted).unwrap().coin_feedback_stake_bps, 0, "omitted field preserves stored zero");
+        omitted.as_object_mut().unwrap().remove("listing_budget_usdc_per_day");
+        let decoded = decode_settings(&omitted).unwrap();
+        assert_eq!(decoded.coin_feedback_stake_bps, 0, "omitted field preserves stored zero");
+        assert_eq!(decoded.listing_budget_usdc_per_day, Some(5.0), "omitted listing budget preserves stored cap");
         store::save_settings(&kept).unwrap();
         // Nor does a switch that lets routes reach this computer's network or puts the stake behind the node's own acts
         // go on, or the coin listing default go up, without the owner's yes (external security review round 4).
@@ -2775,6 +2874,157 @@ mod tests {
         assert_eq!((kept[0]["key"].as_str(), kept[0]["nonce"].as_u64(), kept[0]["amount"].as_f64(), kept[0]["changed"].clone()), (Some("deposit"), Some(7), Some(5.0), Value::Null), "{kept}");
         assert_eq!(kept.as_array().map(Vec::len), Some(1));
         assert_eq!(run("coin_rank", json!({ "entries": ["not an entry", " "] })), json!({}), "an id that isn't one names no rank");
+    }
+
+    #[test]
+    fn yolo_owner_command_partition_keeps_cards_and_wallet_hard_guarded() {
+        let _home = store::scratch_home("yolo-partition");
+        let mut routine_settings = serde_json::to_value(store::load_settings()).unwrap();
+        routine_settings["max_fetch_usdc"] = json!(store::load_settings().max_fetch_usdc + 1.0);
+        let routine_args = json!({ "settings": routine_settings });
+
+        let hard_guarded = [
+            "bounty_confirm",
+            "chain_kept_release",
+            "coin_buy",
+            "coin_dev_buy",
+            "coin_launch",
+            "coin_sell",
+            "keep_card_codes",
+            "link_wallet",
+            "payment_approver",
+            "wallet_export",
+            "wallet_import",
+            "wallet_phrase",
+            "wallet_restore",
+            "wallet_send",
+            "yolo",
+        ];
+        for cmd in hard_guarded {
+            assert!(!yolo_allows_command(cmd, &routine_args), "{cmd} must stay hard-guarded under --yolo");
+        }
+        let routine = [
+            "agent_connect",
+            "agent_create",
+            "agent_set_cap",
+            "bounty_auto",
+            "card_limit",
+            "checkout_release",
+            "import_session",
+            "passkey_enrol",
+            "passkey_remove",
+            "passkey_use",
+            "remote_answers",
+            "remote_key_create",
+            "report_send",
+            "save_settings",
+            "vault_card_remove",
+            "vault_remove",
+            "vault_reveal",
+            "vault_rotate",
+        ];
+        for cmd in routine {
+            assert!(yolo_allows_command(cmd, &routine_args), "{cmd} should auto-approve under --yolo");
+        }
+        // Every command in OWNER_COMMANDS that can ask must appear in one of the two lists above.
+        let mut raised = serde_json::to_value(store::load_settings()).unwrap();
+        raised["max_fetch_usdc"] = json!(store::load_settings().max_fetch_usdc + 1.0);
+        let every = json!({
+            "index": 1, "cap_usdc": 20.0, "site": "a.example", "account": "me", "words": "w", "backup": "b", "passphrase": "p",
+            "name": "n", "days": 7, "owner": "0x0000000000000000000000000000000000000001", "nonce": "00", "signature": "00",
+            "settings": raised, "id": 1, "report": 1, "on": true, "approver": "sdk", "cdp": "9222",
+            "entry": format!("{:#x}", alloy::primitives::FixedBytes::<32>::repeat_byte(1)), "unb": 50.0, "coins": 3.0,
+            "bps": store::COIN_DEV_BUY_BPS + 50,
+        });
+        for c in OWNER_COMMANDS {
+            if asks_the_owner(c.name, &every).is_some() {
+                assert!(
+                    hard_guarded.contains(&c.name) || routine.contains(&c.name),
+                    "asked command {} missing from yolo partition test",
+                    c.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn yolo_save_settings_still_asks_for_card_codes_and_coin_or_chain_spend() {
+        let _home = store::scratch_home("yolo-settings");
+        let base = serde_json::to_value(store::load_settings()).unwrap();
+        assert!(yolo_allows_command("save_settings", &json!({ "settings": { "serve_kept": true } })));
+        assert!(yolo_allows_command("save_settings", &json!({ "settings": { "max_fetch_usdc": base["max_fetch_usdc"].as_f64().unwrap_or(0.0) + 1.0 } })));
+        assert!(!yolo_allows_command("save_settings", &json!({ "settings": { "keep_card_codes": true } })));
+        assert!(!yolo_allows_command("save_settings", &json!({ "settings": { "coin_dev_buy_bps": store::COIN_DEV_BUY_BPS + 50 } })));
+        assert!(!yolo_allows_command("save_settings", &json!({ "settings": { "coin_complete_others": true } })));
+        assert!(!yolo_allows_command("save_settings", &json!({ "settings": { "deposit_floor_usdc": 999.0 } })));
+        assert!(!yolo_allows_command("save_settings", &json!({ "settings": { "chain": "arc-testnet" } })));
+        assert!(!yolo_allows_command("save_settings", &json!({})));
+    }
+
+    #[test]
+    fn yolo_owner_rpc_seals_verifies_rejects_tamper_and_unseals() {
+        let home = store::scratch_home("yolo-rpc");
+        let (rt, node) = scratch_node(&home);
+        crate::owner_dialog::set_yolo_flag(false);
+        rt.block_on(async {
+            let init = owner(&node, "yolo", json!({})).await.ok().unwrap();
+            assert_eq!((init["on"].as_bool(), init["sealed"].as_bool(), init["flag"].as_bool()), (Some(false), Some(false), Some(false)));
+
+            // Declining the dialog refuses persisting yolo ON.
+            crate::owner_dialog::answer_in_test(Some(false));
+            assert!(owner(&node, "yolo", json!({ "on": true })).await.is_err());
+            assert_eq!(owner(&node, "yolo", json!({})).await.ok().unwrap()["on"], false);
+
+            // Hand-edited / forged owner.yolo file is ignored.
+            std::fs::write(crate::owner_dialog::yolo_file(), r#"{"approver":"on","since":1,"mac":"00"}"#).unwrap();
+            assert_eq!(owner(&node, "yolo", json!({})).await.ok().unwrap()["on"], false, "unsealed file rejected");
+
+            // Approving once seals owner.yolo and enables routine auto-approval.
+            crate::owner_dialog::answer_in_test(Some(true));
+            let asked_before = crate::owner_dialog::asked_in_test().len();
+            let on = owner(&node, "yolo", json!({ "on": true })).await.ok().unwrap();
+            assert_eq!((on["on"].as_bool(), on["sealed"].as_bool(), on["flag"].as_bool()), (Some(true), Some(true), Some(false)));
+            assert_eq!(crate::owner_dialog::asked_in_test().len(), asked_before + 1, "turning yolo on asks once");
+
+            // Routine command (vault_reveal) auto-approves without opening a dialog and logs activity.
+            owner(&node, "vault_add", json!({ "site": "example.com", "account": "me", "kind": "stored", "password": "pw" })).await.ok().unwrap();
+            crate::owner_dialog::answer_in_test(Some(false));
+            let before_reveal = crate::owner_dialog::asked_in_test().len();
+            assert!(owner(&node, "vault_reveal", json!({ "site": "example.com", "account": "me" })).await.is_ok(), "routine vault_reveal auto-approved");
+            assert_eq!(crate::owner_dialog::asked_in_test().len(), before_reveal, "no dialog opened for routine vault_reveal");
+            let log = std::fs::read_to_string(home.join("activity.jsonl")).unwrap_or_default();
+            assert!(log.contains("auto-approved (--yolo)"), "activity logs auto-approval: {log}");
+
+            // Hard-guarded command (wallet_phrase) STILL asks the owner dialog and fails when declined.
+            let before_phrase = crate::owner_dialog::asked_in_test().len();
+            assert!(owner(&node, "wallet_phrase", json!({})).await.is_err(), "wallet_phrase stays hard-guarded");
+            assert_eq!(crate::owner_dialog::asked_in_test().len(), before_phrase + 1, "dialog opened for wallet_phrase");
+
+            // Turning yolo off asks nothing and deletes owner.yolo.
+            let before_off = crate::owner_dialog::asked_in_test().len();
+            let off = owner(&node, "yolo", json!({ "on": false })).await.ok().unwrap();
+            assert_eq!((off["on"].as_bool(), off["sealed"].as_bool()), (Some(false), Some(false)));
+            assert_eq!(crate::owner_dialog::asked_in_test().len(), before_off, "turning yolo off asks nothing");
+            assert!(!crate::owner_dialog::yolo_file().exists());
+        });
+    }
+
+    #[test]
+    fn yolo_flag_auto_approves_routine_but_keeps_wallet_and_yolo_persist_guarded() {
+        let home = store::scratch_home("yolo-flag");
+        let (rt, node) = scratch_node(&home);
+        crate::owner_dialog::set_yolo_flag(true);
+        rt.block_on(async {
+            let st = owner(&node, "yolo", json!({})).await.ok().unwrap();
+            assert_eq!((st["on"].as_bool(), st["sealed"].as_bool(), st["flag"].as_bool()), (Some(true), Some(false), Some(true)));
+            owner(&node, "vault_add", json!({ "site": "flag.example", "account": "me", "kind": "stored", "password": "pw" })).await.ok().unwrap();
+            crate::owner_dialog::answer_in_test(Some(false));
+            assert!(owner(&node, "vault_reveal", json!({ "site": "flag.example", "account": "me" })).await.is_ok());
+            assert!(owner(&node, "wallet_phrase", json!({})).await.is_err(), "wallet_phrase stays hard-guarded under --yolo flag");
+            assert!(owner(&node, "payment_approver", json!({ "approver": "sdk" })).await.is_err(), "payment_approver stays hard-guarded under --yolo flag");
+            assert!(owner(&node, "yolo", json!({ "on": true })).await.is_err(), "sealing persistent yolo still asks once");
+        });
+        crate::owner_dialog::set_yolo_flag(false);
     }
 }
 

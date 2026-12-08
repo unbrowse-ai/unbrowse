@@ -217,16 +217,42 @@ pub(super) fn said_in(text: &str) -> Vec<Said> {
         .collect()
 }
 
-/// Whether `is` is something that can be said of a value: `keep`, `fixed`, `drop`, `session`, `input:<name>`, or
-/// `from:<step>:<pointer>` (read from the JSON answer of an earlier step, at that pointer).
+/// Whether `is` is something that can be said of a value: `keep`, `fixed`, `drop`, `session`, `clock`,
+/// `input:<name>`, or `from:<step>:<spec>` (JSON pointer, `text:<before>|<after>`, `header:<name>`,
+/// `req_header:<name>`, or `req_json:<pointer>`).
 fn a_saying(is: &str) -> bool {
-    matches!(is, "keep" | "fixed" | "drop" | "session") || is.starts_with("input:") || read_from(is).is_some()
+    matches!(is, "keep" | "fixed" | "drop" | "session" | "clock") || is.starts_with("input:") || read_from(is).is_some()
 }
 
-/// The step and the JSON pointer of a `from:<step>:<pointer>`, the step as the chain numbers it from 0.
+/// Parses the `<spec>` part of a `from:<step>:<spec>` into the provenance extractor [`unbrowse_learn::provenance::At`].
+fn parse_from_at(spec: &str) -> Option<unbrowse_learn::provenance::At> {
+    use unbrowse_learn::provenance::At;
+    if spec.is_empty() || spec.starts_with('/') {
+        return Some(At::Json { pointer: spec.to_string() });
+    }
+    if let Some(rest) = spec.strip_prefix("text:") {
+        let (before, after) = rest.split_once('|')?;
+        return (!before.is_empty()).then(|| At::Text { before: before.to_string(), after: after.to_string(), nth: 0 });
+    }
+    if let Some(name) = spec.strip_prefix("header:") {
+        let name = name.trim();
+        return (!name.is_empty()).then(|| At::Header { name: name.to_ascii_lowercase() });
+    }
+    if let Some(name) = spec.strip_prefix("req_header:") {
+        let name = name.trim();
+        return (!name.is_empty()).then(|| At::RequestHeader { name: name.to_ascii_lowercase() });
+    }
+    if let Some(pointer) = spec.strip_prefix("req_json:") {
+        return (pointer.is_empty() || pointer.starts_with('/')).then(|| At::RequestJson { pointer: pointer.to_string() });
+    }
+    None
+}
+
+/// The step and the extractor spec of a `from:<step>:<spec>`, the step as the chain numbers it from 0.
 fn read_from(is: &str) -> Option<(usize, &str)> {
-    let (step, pointer) = is.strip_prefix("from:")?.split_once(':')?;
-    (pointer.is_empty() || pointer.starts_with('/')).then_some((step.trim().parse().ok()?, pointer))
+    let (step, spec) = is.strip_prefix("from:")?.split_once(':')?;
+    parse_from_at(spec)?;
+    Some((step.trim().parse().ok()?, spec))
 }
 
 impl Said {
@@ -266,7 +292,7 @@ pub(super) fn applied(graph: &Graph, walked: &Trace, stored: &unbrowse_learn::sa
                 step.page_producers.retain(|p| p.loc != loc);
                 match step.fields.iter_mut().find(|f| f.loc == loc) {
                     Some(f) => f.class = Class::Unconfirmed { value },
-                    None => step.fields.push(Field { loc, class: Class::Unconfirmed { value } }),
+                    None => step.fields.push(Field { description: None, loc, class: Class::Unconfirmed { value } }),
                 }
             }
             // A reading of the clock the call makes for itself: the walked value, read anew on each call where the
@@ -279,7 +305,7 @@ pub(super) fn applied(graph: &Graph, walked: &Trace, stored: &unbrowse_learn::sa
                 let class = Class::Fresh { value, id, clock };
                 match step.fields.iter_mut().find(|f| f.loc == loc) {
                     Some(f) => f.class = class,
-                    None => step.fields.push(Field { loc, class }),
+                    None => step.fields.push(Field { description: None, loc, class }),
                 }
             }
             // The session's: only a header, and only where the page's own storage holds exactly what the walk sent.
@@ -294,27 +320,28 @@ pub(super) fn applied(graph: &Graph, walked: &Trace, stored: &unbrowse_learn::sa
                 step.page_producers.retain(|p| p.loc != loc);
                 match step.fields.iter_mut().find(|f| f.loc == loc) {
                     Some(f) => f.class = class,
-                    None => step.fields.push(Field { loc: loc.clone(), class }),
+                    None => step.fields.push(Field { description: None, loc: loc.clone(), class }),
                 }
             }
-            // Read from an earlier step's answer: only where the walk bears it out. That step's answer, at that place,
-            // must hold exactly what the walk then sent here. A tie nobody saw is not written on anyone's word.
+            // Read from an earlier step's answer or request: only where the walk bears it out through the one
+            // provenance extractor (`provenance::extract`). A tie nobody saw is not written on anyone's word.
             from if read_from(from).is_some() => {
-                let Some((source, pointer)) = read_from(from) else { continue };
+                let Some((source, spec)) = read_from(from) else { continue };
+                let Some(at) = parse_from_at(spec) else { continue };
                 if source >= s.step {
                     continue;
                 }
                 let Some(sent) = walked_at(walked, &graph.steps[s.step], &loc) else { continue };
                 let Some(origin) = graph.steps.get(source) else { continue };
-                let held = sighting(walked, origin).and_then(|e| e.own_json()).and_then(|answer| answer.pointer(pointer).map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())));
+                let held = sighting(walked, origin).and_then(|e| unbrowse_learn::provenance::extract(e, &at));
                 if held.as_deref() != Some(sent.as_str()) {
                     continue;
                 }
-                let class = Class::Derived { origin: unbrowse_learn::provenance::Origin { exchange: origin.exchange, url: origin.url.split('?').next().unwrap_or_default().to_string(), at: unbrowse_learn::provenance::At::Json { pointer: pointer.to_string() }, wrap: None } };
+                let class = Class::Derived { origin: unbrowse_learn::provenance::Origin { exchange: origin.exchange, url: origin.url.split('?').next().unwrap_or_default().to_string(), at, wrap: None } };
                 step.page_producers.retain(|p| p.loc != loc);
                 match step.fields.iter_mut().find(|f| f.loc == loc) {
                     Some(f) => f.class = class,
-                    None => step.fields.push(Field { loc, class }),
+                    None => step.fields.push(Field { description: None, loc, class }),
                 }
             }
             named if named.starts_with("input:") => {
@@ -325,7 +352,7 @@ pub(super) fn applied(graph: &Graph, walked: &Trace, stored: &unbrowse_learn::sa
                 step.page_producers.retain(|p| p.loc != loc);
                 match step.fields.iter_mut().find(|f| f.loc == loc) {
                     Some(f) => f.class = class,
-                    None => step.fields.push(Field { loc, class }),
+                    None => step.fields.push(Field { description: None, loc, class }),
                 }
             }
             _ => {}
@@ -338,6 +365,12 @@ pub(super) fn applied(graph: &Graph, walked: &Trace, stored: &unbrowse_learn::sa
     }
     let Some(target) = g.steps.last().map(|s| s.exchange) else { return g };
     let mut needed = vec![target];
+    // Preserve independent answer joins (and their transitive prerequisites) when rewiring unrelated fields on `target`.
+    for &joined in &g.joined {
+        if !needed.contains(&joined) && g.steps.iter().any(|s| s.exchange == joined) {
+            needed.push(joined);
+        }
+    }
     let mut at = 0;
     while at < needed.len() {
         // A step the page still makes takes the page's own request whole: nothing before it feeds it.
@@ -353,6 +386,7 @@ pub(super) fn applied(graph: &Graph, walked: &Trace, stored: &unbrowse_learn::sa
         at += 1;
     }
     g.steps.retain(|s| needed.contains(&s.exchange));
+    g.joined.retain(|j| needed.contains(j));
     // What a kept step read from one now left out: the walked value where the walk shows it (the step is found
     // among the page's calls by its address and its names), else not sent.
     for step in g.steps.iter_mut() {
@@ -612,6 +646,9 @@ pub(super) fn by_an_agent(mut route: Route, walked: &Trace, stored: &unbrowse_le
         return Err("a route that writes is not wired by trial: nothing is sent to try it".into());
     }
     let graph = applied(&route.graph, walked, stored, said);
+    if has_earlier_write(&graph) {
+        return Err("a route whose wired steps include an earlier write is not wired by trial: nothing is sent to try it".into());
+    }
     // What was said took effect only where the graph differs from the same graph with nothing said: applying
     // nothing still drops the steps that feed nothing.
     if serde_json::to_value(&graph).ok() == serde_json::to_value(applied(&route.graph, walked, stored, &[])).ok() {
@@ -646,18 +683,20 @@ pub(super) fn walks_of(walks: &Walks, route: &Route) -> Option<(Trace, Option<Tr
 /// `unbrowse_inspect` numbers it (from 1), the value's place (`at`), and what it is. `word` is the second value the
 /// agent would ask the site; else the one the route already answered, or the one the page was walked for again.
 pub(super) fn wired_by_an_agent(walks: &Walks, route: Route, links: &[(usize, String, String)], word: Option<&str>) -> Result<Route, String> {
-    let said: Vec<Said> = links.iter().filter_map(|(step, at, is)| Said::new(step.checked_sub(1)?, at, is)).collect();
-    if said.len() != links.len() {
-        return Err("each link is a step (as unbrowse_inspect numbers them, from 1), a place (at, as unbrowse_inspect names it) and what the value is: keep, fixed, drop, session, input:<name>, or from:<step>:<json pointer>".into());
-    }
-    // A `from` names its step as the agent counts them; the chain counts from 0.
-    let said: Vec<Said> = said
-        .into_iter()
-        .map(|s| match read_from(&s.is) {
-            Some((step, pointer)) if step >= 1 => Said { is: format!("from:{}:{pointer}", step - 1), ..s },
-            _ => s,
+    let said: Vec<Said> = links
+        .iter()
+        .filter_map(|(step, at, is)| {
+            let s = Said::new(step.checked_sub(1)?, at, is)?;
+            match read_from(&s.is) {
+                Some((0, _)) => None,
+                Some((from_step, spec)) => Some(Said { is: format!("from:{}:{spec}", from_step - 1), ..s }),
+                None => Some(s),
+            }
         })
         .collect();
+    if said.len() != links.len() {
+        return Err("each link is a step (as unbrowse_inspect numbers them, from 1), a place (at, as unbrowse_inspect names it) and what the value is: keep, fixed, drop, session, clock, input:<name>, or from:<step>:<pointer|text:a|b|header:h|req_header:h|req_json:p>".into());
+    }
     let Some((walked, again)) = walks_of(walks, &route) else {
         return Err("the node no longer holds the walk this route was learned from: learn the page again (unbrowse_do with its url), then say it".into());
     };
@@ -678,7 +717,7 @@ pub(super) fn wired_by_an_agent(walks: &Walks, route: Route, links: &[(usize, St
         tried.id = format!("trial-{}", trial_of.id);
         tried.steps = g.steps.len();
         tried.graph = g.clone();
-        let called = crate::run::call_watched(tried, &crate::vault::Filled { values: i.clone(), secrets: Vec::new(), held: Vec::new() }, "the node", None, &["*".to_string()], None).ok()?;
+        let called = crate::run::call_watched(tried, &crate::vault::Filled { values: i.clone(), ..Default::default() }, "the node", None, &["*".to_string()], None).ok()?;
         called.data.filter(|_| called.ok)
     };
     let route = by_an_agent(route, &walked, &stored, &said, &asked, &word, &mut answers)?;
@@ -717,7 +756,16 @@ fn added_to(jar: &mut std::collections::BTreeMap<String, String>, handed: &[(Str
 
 /// Whether the site bears `graph` out as `route`'s chain: asked as walked it answers, and asked a second `word` in
 /// place of each of `asked` it answers with an answer of its own. Why not, otherwise.
+/// Whether `graph` retains any write step before its target (`route.write` governs the target step itself).
+fn has_earlier_write(graph: &Graph) -> bool {
+    let n = graph.steps.len();
+    n > 1 && graph.steps[..n - 1].iter().any(unbrowse_learn::ledger::writes)
+}
+
 fn borne_out(graph: &Graph, route: &Route, asked: &[String], word: &str, answers: &mut impl FnMut(&Graph, &HashMap<String, String>) -> Option<serde_json::Value>) -> Result<(), &'static str> {
+    if has_earlier_write(graph) {
+        return Err("the wired graph still contains an earlier write step and is not trialed");
+    }
     let was: HashMap<String, String> = route.inputs.iter().filter_map(|i| i.default.clone().map(|d| (i.name.clone(), d))).collect();
     let mut moved = was.clone();
     let probed = words_asked(route, asked);
@@ -829,7 +877,7 @@ pub(super) fn with_proposed_links(route: Route, walked: &Trace, again: Option<&T
         tried.graph = g.clone();
         // The trial is of this graph: a body beside the route's own is not what is tried.
         tried.body = None;
-        let called = crate::run::call_watched(tried, &crate::vault::Filled { values: i.clone(), secrets: Vec::new(), held: Vec::new() }, "the node", None, &["*".to_string()], None).ok()?;
+        let called = crate::run::call_watched(tried, &crate::vault::Filled { values: i.clone(), ..Default::default() }, "the node", None, &["*".to_string()], None).ok()?;
         called.data.filter(|_| called.ok)
     };
     let id = route.id.clone();
@@ -1070,8 +1118,8 @@ mod tests {
         under_itself.session.insert("visitor".into(), "v-55aa66bb77cc".into());
         let mut sends = chain();
         let n2 = sends.steps.len() - 1;
-        sends.steps[n2].fields.push(unbrowse_learn::graph::Field { loc: Loc::Header("x-auth".into()), class: Class::Unconfirmed { value: kept.into() } });
-        sends.steps[n2].fields.push(unbrowse_learn::graph::Field { loc: Loc::Header("x-visit".into()), class: Class::Unconfirmed { value: "v-55aa66bb77cc".into() } });
+        sends.steps[n2].fields.push(unbrowse_learn::graph::Field { description: None, loc: Loc::Header("x-auth".into()), class: Class::Unconfirmed { value: kept.into() } });
+        sends.steps[n2].fields.push(unbrowse_learn::graph::Field { description: None, loc: Loc::Header("x-visit".into()), class: Class::Unconfirmed { value: "v-55aa66bb77cc".into() } });
         let shown = chain_of(&sends, &walked, None, &under_itself, "search stays").to_string();
         assert!(!shown.contains(kept) && shown.contains(r#""page_keeps_it_as":"{session}""#) && shown.contains(r#""page_keeps_it_as":"visitor""#), "{shown}");
 
@@ -1114,7 +1162,7 @@ mod tests {
         let mut same = walk();
         same.exchanges[0].request_headers = vec![("x-city".into(), "Paris".into())];
         let mut with_header = chain();
-        with_header.steps[2].fields.push(Field { loc: Loc::Header("x-city".into()), class: Class::Unconfirmed { value: "Paris".into() } });
+        with_header.steps[2].fields.push(Field { description: None, loc: Loc::Header("x-city".into()), class: Class::Unconfirmed { value: "Paris".into() } });
         let named = applied(&with_header, &same, &Default::default(), &said_in(r#"{"fields":[{"step":2,"at":"header:x-city","is":"input:dest"}]}"#));
         assert!(named.steps.last().unwrap().fields.iter().any(|f| f.loc == Loc::Header("x-city".into()) && matches!(&f.class, Class::Input { name, .. } if name == "dest")));
 
@@ -1174,7 +1222,7 @@ mod tests {
         let walked = at(r#"{"distance":50,"dest":"paris","now":1793383794120}"#, "Fri, 30 Oct 2026 18:09:54 GMT");
         let again = at(r#"{"distance":50,"dest":"tokyo","now":1793384034733}"#, "Fri, 30 Oct 2026 18:13:54 GMT");
         let mut graph = chain();
-        graph.steps[2].fields.push(Field { loc: Loc::Json("/now".into()), class: Class::Unconfirmed { value: "1793383794120".into() } });
+        graph.steps[2].fields.push(Field { description: None, loc: Loc::Json("/now".into()), class: Class::Unconfirmed { value: "1793383794120".into() } });
         let asked = vec!["paris".to_string()];
         let said = measured(&graph, &walked, &again, &Default::default(), &asked, "tokyo");
         assert!(said.iter().any(|s| s.step == 2 && s.at == "json:/now" && s.is == "clock"), "{:?}", said.iter().map(|s| format!("{} {} {}", s.step, s.at, s.is)).collect::<Vec<_>>());
@@ -1242,7 +1290,7 @@ mod tests {
         // from that answer. Two walks show it is the first's with the other word where the first's sat, in a value
         // the step writes the caller's word into. It is the caller's, sent as walked, and needs no earlier step.
         let mut echoed = chain();
-        echoed.steps[2].fields.push(Field { loc: Loc::Header("x-from".into()), class: serde_json::from_value(serde_json::json!({ "class": "derived", "origin": { "exchange": 0, "url": "https://www.stay.example/search", "at": { "from": "json", "pointer": "/from" } } })).unwrap() });
+        echoed.steps[2].fields.push(Field { description: None, loc: Loc::Header("x-from".into()), class: serde_json::from_value(serde_json::json!({ "class": "derived", "origin": { "exchange": 0, "url": "https://www.stay.example/search", "at": { "from": "json", "pointer": "/from" } } })).unwrap() });
         echoed.steps[2].held = serde_json::from_value(serde_json::json!([{ "loc": { "in": "header", "key": "x-from" }, "input": "dest", "sits": "paris", "written": "plain" }])).unwrap();
         let (mut from_a, mut from_b) = (read_a.clone(), read_b.clone());
         from_a.exchanges[0].response_body = Some(r#"{"props":{"signature":"abc12345"},"from":"/search?dest=paris"}"#.into());
@@ -1488,7 +1536,7 @@ mod tests {
     }
 
     fn walk_held(trace: &Trace, url: &str, age: u64) -> Walk {
-        Walk { url: url.into(), trace: trace.clone().into(), probes: Vec::new(), recording: None, at: std::time::Instant::now() - std::time::Duration::from_secs(age), addresses: None }
+        Walk { url: url.into(), trace: trace.clone().into(), probes: Vec::new(), recording: None, at: std::time::Instant::now() - std::time::Duration::from_secs(age), addresses: None, press: None }
     }
 
     /// The walk a route was learned from is the newest one the node holds that made every call of it; the same page
@@ -1615,5 +1663,140 @@ mod tests {
         let mut writes = route();
         writes.write = true;
         assert!(super::trial::with_a_proposer(&program, || with_proposed_fields(writes, &lamp, Some(&kettle), "search pictures")).fields.is_empty());
+    }
+
+    /// Wiring a read route whose graph contains an earlier write (`POST /reserve` before `GET /receipt`) via
+    /// `req_header`/`req_json` must refuse BEFORE invoking trial requests so the write is never sent twice.
+    #[test]
+    fn wiring_a_read_to_an_earlier_write_refuses_without_trialing() {
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [
+                {
+                    "exchange": 0,
+                    "method": "POST",
+                    "status": 200,
+                    "url": "https://shop.example/api/reserve",
+                    "needs_browser": false,
+                    "fields": [
+                        { "loc": { "in": "header", "key": "x-trace" }, "class": "constant", "value": "trc-884211" }
+                    ]
+                },
+                {
+                    "exchange": 1,
+                    "method": "GET",
+                    "status": 200,
+                    "url": "https://shop.example/api/receipt?q={q}",
+                    "needs_browser": false,
+                    "fields": [
+                        { "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamp" },
+                        { "loc": { "in": "header", "key": "x-trace" }, "class": "unconfirmed", "value": "trc-884211" }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        let mut route = Route::from_graph("links-write-guard".into(), "receipt".into(), "https://shop.example/r".into(), graph).unwrap();
+        // Matches an own HTTP route whose final target is a GET.
+        route.write = false;
+        let walked = Trace {
+            exchanges: vec![
+                Exchange {
+                    method: "POST".into(),
+                    url: url::Url::parse("https://shop.example/api/reserve").unwrap(),
+                    request_headers: vec![("x-trace".into(), "trc-884211".into())],
+                    request_body: Some(r#"{"item":"sku-1"}"#.into()),
+                    status: 200,
+                    response_headers: vec![],
+                    response_body: Some(r#"{"ok":true}"#.into()),
+                    response_mime: "application/json".into(),
+                    resource_type: Some("Fetch".into()),
+                    main_frame: Some(false),
+                },
+                Exchange {
+                    method: "GET".into(),
+                    url: url::Url::parse("https://shop.example/api/receipt?q=lamp").unwrap(),
+                    request_headers: vec![("x-trace".into(), "trc-884211".into())],
+                    request_body: None,
+                    status: 200,
+                    response_headers: vec![],
+                    response_body: Some(r#"{"status":"ok"}"#.into()),
+                    response_mime: "application/json".into(),
+                    resource_type: Some("Fetch".into()),
+                    main_frame: Some(false),
+                },
+            ],
+            inputs: vec![],
+        };
+        let said = vec![Said::new(1, "header:x-trace", "from:0:req_header:x-trace").unwrap()];
+        let mut called = 0usize;
+        let res = by_an_agent(route, &walked, &Default::default(), &said, &["q".into()], "kettle", &mut |_, _| {
+            called += 1;
+            Some(serde_json::json!({ "status": "ok" }))
+        });
+        assert!(res.is_err(), "wiring that retains an earlier POST write must be refused");
+        assert_eq!(called, 0, "trial callback must never fire when wired graph contains a write step");
+
+        // Rewiring a field on a price route that carries an independent joined reviews GET must preserve both the
+        // joined step and `graph.joined` instead of pruning it as unused by `target`.
+        let joined_graph: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "joined": [0],
+            "steps": [
+                {
+                    "exchange": 0,
+                    "method": "GET",
+                    "status": 200,
+                    "url": "https://shop.example/api/reviews?id=sku-1",
+                    "needs_browser": false,
+                    "fields": [{ "loc": { "in": "query", "key": "id" }, "class": "constant", "value": "sku-1" }]
+                },
+                {
+                    "exchange": 1,
+                    "method": "GET",
+                    "status": 200,
+                    "url": "https://shop.example/api/price?q={q}",
+                    "needs_browser": false,
+                    "fields": [
+                        { "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamp" },
+                        { "loc": { "in": "header", "key": "x-ver" }, "class": "unconfirmed", "value": "v2" }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        let joined_walk = Trace {
+            exchanges: vec![
+                Exchange {
+                    method: "GET".into(),
+                    url: url::Url::parse("https://shop.example/api/reviews?id=sku-1").unwrap(),
+                    request_headers: vec![],
+                    request_body: None,
+                    status: 200,
+                    response_headers: vec![],
+                    response_body: Some(r#"{"reviews":[{"id":"sku-1","rating":4.8}]}"#.into()),
+                    response_mime: "application/json".into(),
+                    resource_type: Some("Fetch".into()),
+                    main_frame: Some(false),
+                },
+                Exchange {
+                    method: "GET".into(),
+                    url: url::Url::parse("https://shop.example/api/price?q=lamp").unwrap(),
+                    request_headers: vec![("x-ver".into(), "v2".into())],
+                    request_body: None,
+                    status: 200,
+                    response_headers: vec![],
+                    response_body: Some(r#"{"items":[{"id":"sku-1","price":12}]}"#.into()),
+                    response_mime: "application/json".into(),
+                    resource_type: Some("Fetch".into()),
+                    main_frame: Some(false),
+                },
+            ],
+            inputs: vec![],
+        };
+        let fixed_ver = vec![Said::new(1, "header:x-ver", "fixed").unwrap()];
+        let rewired = applied(&joined_graph, &joined_walk, &Default::default(), &fixed_ver);
+        assert_eq!(rewired.steps.iter().map(|s| s.exchange).collect::<Vec<_>>(), vec![0, 1], "rewiring target must retain independent joined reviews step");
+        assert_eq!(rewired.joined, vec![0], "rewiring target must preserve Graph::joined");
     }
 }

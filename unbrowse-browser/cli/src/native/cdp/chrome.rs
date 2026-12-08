@@ -453,7 +453,8 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
     // a preset feature off, pass --disable-features=<name>, which Chrome
     // resolves as disabled.
     let mut user_args: Vec<String> = Vec::new();
-    for arg in &options.args {
+    // Unbrowse fork: FedCM off, the blink-feature switches merged into one (`unbrowse::launch`).
+    for arg in &super::super::unbrowse::launch::args(&options.args) {
         if let Some(values) = arg.strip_prefix("--enable-features=") {
             for feature in values.split(',').map(str::trim).filter(|f| !f.is_empty()) {
                 if !enable_features.iter().any(|f| f == feature) {
@@ -2286,6 +2287,21 @@ exec sleep 60
             .args
             .iter()
             .any(|a| a.contains("--disable-features") && a.contains("Translate")));
+        if let Some(ref dir) = result.temp_user_data_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    // Unbrowse fork: a site's "Sign in with Google" window must have an opener (`unbrowse::launch`).
+    #[test]
+    fn test_build_args_turn_fedcm_off_in_the_one_blink_switch() {
+        let opts = LaunchOptions {
+            args: vec!["--disable-blink-features=AutomationControlled".to_string()],
+            ..Default::default()
+        };
+        let result = build_chrome_args(&opts).unwrap();
+        let blink: Vec<&String> = result.args.iter().filter(|a| a.starts_with("--disable-blink-features=")).collect();
+        assert_eq!(blink, vec!["--disable-blink-features=AutomationControlled,FedCm"], "{:?}", result.args);
         if let Some(ref dir) = result.temp_user_data_dir {
             let _ = std::fs::remove_dir_all(dir);
         }

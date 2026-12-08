@@ -80,7 +80,7 @@ pub fn status(node: &Arc<Node>) -> Value {
         true,
         match &owner {
             Some(o) => format!("signed in as {o}"),
-            None => "not signed in: the node works without it, and signing in lets it list and earn under your account".into(),
+            None => "not signed in (optional): the node works without an account; sign up or log in anytime to link this node and earn under your account".into(),
         },
         Some("sign_in"),
     ));
@@ -211,7 +211,7 @@ pub async fn act(node: &Arc<Node>, agent: &str, what: &str, host: Option<&str>) 
             let person = json!({
                 "kind": "link",
                 "url": url,
-                "say": "Sign in to Unbrowse on this page. Unbrowse then asks you on your computer's screen to link it.",
+                "say": "Sign up or log in to Unbrowse on this page. Unbrowse then asks you on your computer's screen to link it.",
             });
             Ok(answered(node, what, true, if opened { "the sign-in page is open in the person's browser".into() } else { "give the person the sign-in page".into() }, Some(person)))
         }

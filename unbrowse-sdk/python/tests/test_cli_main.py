@@ -459,6 +459,15 @@ class Cli(unittest.TestCase):
         self.assertEqual(execv.call_args_list[0].args, (str(found), [str(found), "whoami"]))
         self.assertEqual(execv.call_args_list[1].args, ("unbrowse-node", ["unbrowse-node"]), "found nowhere: its bare name, for the system to say")
 
+    def test_unb_wrapper_on_path_never_self_execs_when_no_programs_folder_exists(self):
+        path_dir = self.tmp / "shim"
+        wrapper = self.script(path_dir / "unb", "exit 0\n")
+        os.environ["PATH"] = str(path_dir)
+        with mock.patch.object(cli.sys, "argv", [str(wrapper), "mcp"]):
+            code, out, err = self.main("mcp")
+        self.assertEqual((code, out), (127, ""))
+        self.assertIn("unbrowse: can't run unb", err)
+
     def test_a_program_that_is_not_there_is_said_plainly_with_the_exit_code_127(self):
         os.environ["UNBROWSE_BIN"] = str(self.tmp / "nowhere")
         code, out, err = self.main("whoami")
@@ -485,6 +494,15 @@ class Cli(unittest.TestCase):
                 self.assertEqual((code, err), (0, ""))
                 self.assertEqual(out, cli.USAGE + "\n")
         self.assertIn("usage: unbrowse app | unbrowse start", cli.USAGE)
+
+    # 4 Dec 2026 fresh-install benchmark (UNB-372), Fix A item 1:
+    def test_version_flag_prints_version_and_returns_0_without_an_agent_token(self):
+        from unbrowse import __version__
+        for flag in ("--version", "-V"):
+            with self.subTest(flag):
+                code, out, err = self.main(flag)
+                self.assertEqual((code, err), (0, ""))
+                self.assertEqual(out, f"unbrowse {__version__}\n")
 
     def test_an_unchecked_app_is_warned_of_on_every_run_even_one_that_only_prints_the_usage(self):
         os.environ["UNBROWSE_UNCHECKED_APP"] = str(self.app("mine", "2.0.0"))

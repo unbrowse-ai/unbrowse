@@ -1,0 +1,21 @@
+{
+  "claim": "The node reads Google's 200 refusal of a windowless browser (/signin/rejected) from the browsing log, from where its last read stopped, and launches that site's browser again in a window",
+  "test": [
+    "sh",
+    ".contracts/regressions/verify_google_signin_no_window.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/browse.rs",
+    "unbrowse-node/app/src/api/browse.rs"
+  ],
+  "role": "source",
+  "against": "1b8f2ebc",
+  "verifier_inputs": [
+    ".contracts/regressions/verify_google_signin_no_window.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-04T03:26:35.012430+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

@@ -70,6 +70,7 @@ pub fn types() -> Map<String, Value> {
         // A step of a route besides its last that may change something on the site: never an input of the agent's.
         ("RouteStep", all(json!({ "method": s(), "host": s(), "path": s() }))),
         ("RouteInput", obj(json!({ "name": s(), "default": s_null(), "secret": yes(), "kind": one_of(&["text", "file"]), "optional": yes(), "supply": yes(),
+            "description": s(),
             "options": list(obj(json!({ "value": s(), "label": s() }), &["value"])) }), &["name", "default", "secret"])),
         (
             "Route",
@@ -105,7 +106,7 @@ pub fn types() -> Map<String, Value> {
         ("AnswerField", obj(json!({ "path": s(), "kind": one_of(&["text", "long text", "number", "true/false", "money", "link", "date", "address", "list", "object", "empty"]), "example": s() }), &["path", "kind"])),
         (
             "Fields",
-            obj(json!({ "returned": list(s()), "more": list(r("AnswerField")), "more_total": int(), "whole": yes(), "add": s(), "copies": list(s()) }), &["returned", "more", "more_total", "whole"]),
+            obj(json!({ "returned": list(s()), "more": list(r("AnswerField")), "more_total": int(), "whole": yes(), "add": s(), "copies": list(s()), "goal_left_out": list(s()) }), &["returned", "more", "more_total", "whole"]),
         ),
         (
             "CallResult",
@@ -116,7 +117,7 @@ pub fn types() -> Map<String, Value> {
                     "ignored_inputs": list(s()), "inputs": list(s()), "also_sends": list(r("RouteStep")), "notes": list(s()), "more": { "type": "object", "additionalProperties": s() },
                     "records": { "type": ["integer", "null"], "description": "How many records the answer holds where a confirming browse saw this route's records, read on the answer whole before the reply chose its fields or cut it: 0 is the site finding nothing, null an answer without that place. Absent where no place was seen." },
                     "bounties": r("BountyAsks"),
-                    "browser": yes(), "route_id": s(), "replaced": s(), "learned_again": s(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "ask": s(), "network": all(json!({ "entry_id": s(), "content_id": s(), "contributor": s_null(), "served_by": s_null(), "cached": yes(),
+                    "browser": yes(), "route_id": s(), "replaced": s(), "learned_again": s(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "ask": s(), "session_refs": list(s()), "network": all(json!({ "entry_id": s(), "content_id": s(), "contributor": s_null(), "served_by": s_null(), "cached": yes(),
                         "listed_as": s(), "ran_on": s() })) }),
                 &["ok", "ms", "data", "error", "paid_usdc", "paid_unb", "possible_commit", "retry", "truncated"],
             ),
@@ -270,7 +271,7 @@ pub fn types() -> Map<String, Value> {
         ),
         (
             "FirstBuy",
-            all(json!({ "entry": s(), "coin": s(), "bps": int(), "unb": num(), "coins": num(), "units": s(), "delay": int(),
+            all(json!({ "entry": s(), "coin": s(), "site": s_null(), "what": s_null(), "bps": int(), "unb": num(), "coins": num(), "units": s(), "delay": int(),
                 "launch_tx": s_null(), "stake_tx": s_null(), "at": int() })),
         ),
         ("AddFunds", all(json!({ "url": s(), "opened": yes() }))),
@@ -308,7 +309,15 @@ pub fn types() -> Map<String, Value> {
         ),
         (
             "ShareStatus",
-            all(json!({ "mode": r("ShareMode"), "per_day": int(), "listed_today": int(), "blocked": or_null(r("ShareBlocked")), "routes": list(r("ShareRoute")) })),
+            all(json!({
+                "mode": r("ShareMode"),
+                "per_day": int_null(),
+                "listed_today": int(),
+                "listing_budget_usdc_per_day": num_null(),
+                "listing_spent_today_usdc": num(),
+                "blocked": or_null(r("ShareBlocked")),
+                "routes": list(r("ShareRoute"))
+            })),
         ),
         ("NodeInfo", all(json!({ "name": s(), "version": s(), "api_port": int(), "dev": yes(), "terms_version": s() }))),
         ("TermsText", all(json!({ "version": s(), "terms": s(), "privacy": s() }))),
@@ -349,7 +358,7 @@ pub fn types() -> Map<String, Value> {
         ("CoinLot", all(json!({ "delay": int(), "earning": num(), "pending": num(), "unstaking": num(), "ready_at": int() }))),
         (
             "Holding",
-            all(json!({ "coin": s(), "entry": s(), "state": one_of(&["trading", "not launched"]), "held": num(), "lots": list(r("CoinLot")),
+            all(json!({ "coin": s(), "entry": s(), "site": s_null(), "what": s_null(), "route_id": s_null(), "state": one_of(&["trading", "not launched"]), "held": num(), "lots": list(r("CoinLot")),
                 "owed_usdc": num(), "parked_usdc": num(), "checked": yes(), "latest_passed": yes(), "price": num(), "value_unb": num(), "value_usd": num_null() })),
         ),
         ("Holdings", all(json!({ "wallet": s(), "coins": list(r("Holding")), "owed_as_contributor_usdc": num(), "fetch_delay": int(), "unb_usd": num_null() }))),
@@ -526,7 +535,7 @@ pub fn types() -> Map<String, Value> {
 /// read past.
 pub fn settings(taking: bool) -> Value {
     let (s, int, num, yes) = (json!({ "type": "string" }), json!({ "type": "integer" }), json!({ "type": "number" }), json!({ "type": "boolean" }));
-    let props = json!({
+    let mut props = json!({
         "map_while_browsing": yes, "hold_routes": yes, "signed_in_calls": yes, "paused": yes, "api_port": int, "storage_gb": num,
         "excluded": list(s.clone()),
         "proxies": { "type": "object", "additionalProperties": { "type": "string" } },
@@ -541,6 +550,7 @@ pub fn settings(taking: bool) -> Value {
         "passkeys": yes, "passkeys_never": list(s.clone()), "chain": s, "chain_chosen": yes, "max_fetch_usdc": num, "deposit_floor_usdc": num, "coin_dev_buy_bps": { "type": "integer" }, "coin_feedback_stake_bps": { "type": "integer" }, "coin_complete_others": yes,
         "gas_reserve_usdc": num, "max_gas_price_gwei": num, "gas_budget_usdc_per_day": num, "check_rpc": { "type": ["string", "null"] }, "claim_gas_share": num, "bounty_auto": yes, "keep_card_codes": yes, "accept_bearer": yes
     });
+    props.as_object_mut().unwrap().insert("listing_budget_usdc_per_day".into(), json!({ "type": ["number", "null"] }));
     if taking {
         return open(props, &["map_while_browsing", "hold_routes", "signed_in_calls", "paused", "api_port", "storage_gb", "excluded"]);
     }

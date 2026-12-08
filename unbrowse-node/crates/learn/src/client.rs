@@ -125,6 +125,10 @@ pub struct RouteClient {
     /// Inputs whose values the owner's vault filled in (a login, a card), and the one site they may go to
     /// (`with_held_inputs`): checked on every graph the call sends, a healed one included.
     held: Option<(Vec<String>, String)>,
+    /// Narrower host and path scopes for vault-held session cookie inputs (`with_held_scopes`), checked on every
+    /// graph the call sends, a healed one included, so a host-only or path-scoped cookie never reaches a sibling host
+    /// or wider path.
+    held_scopes: Vec<HeldScope>,
     /// The wire a test's call goes over, in place of the node's: a fake site.
     #[cfg(test)]
     wire: Option<fn() -> Box<dyn Fetch>>,
@@ -142,6 +146,9 @@ pub struct RouteClient {
     /// A failed call is not mended by anything of the node's own: no session fetched again, no sign-in, no walk and no
     /// retry (`holding_the_heal`).
     heal_held: bool,
+    /// Cookies issued or rotated by THIS client's own responses on the latest call (`save_jar` diff against `was`),
+    /// never mixed with concurrent calls writing to the shared jar on disk.
+    issued_cookies: Vec<(String, String)>,
 }
 
 impl RouteClient {
@@ -151,7 +158,12 @@ impl RouteClient {
         let writes = route_writes(&graph);
         // A step made from someone else's body says so: such a route is held to their rule unless a caller says otherwise.
         let egress = if graph.steps.iter().any(|s| s.foreign) { crate::egress::Egress::Foreign } else { Default::default() };
-        Self { cdp: None, frames: None, sign_in: None, plain_sign_in: None, clearers: Vec::new(), body: None, ran_body: false, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, borrowed: HashMap::new(), cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), made: Default::default(), rendered_links: None, answered_with_data: false, fell_back: Default::default(), unheld: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, scratch_profile: None, session_reads_approved: false, owner_consent: None, held: None, learn_again: false, drifted: None, heal_held: false, #[cfg(test)] wire: None }
+        Self { cdp: None, frames: None, sign_in: None, plain_sign_in: None, clearers: Vec::new(), body: None, ran_body: false, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, borrowed: HashMap::new(), cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), made: Default::default(), rendered_links: None, answered_with_data: false, fell_back: Default::default(), unheld: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, scratch_profile: None, session_reads_approved: false, owner_consent: None, held: None, held_scopes: Vec::new(), learn_again: false, drifted: None, heal_held: false, issued_cookies: Vec::new(), #[cfg(test)] wire: None }
+    }
+
+    /// Cookies issued or rotated by this call's own responses (alive and traceable), isolated from concurrent calls.
+    pub fn issued_cookies(&self) -> &[(String, String)] {
+        &self.issued_cookies
     }
 
     /// Keep links from markup that answered with embedded state for the agent's reply.
@@ -305,6 +317,14 @@ impl RouteClient {
     /// graph at the point its values are put in.
     pub fn with_held_inputs(mut self, inputs: Vec<String>, site: &str) -> Self {
         self.held = (!inputs.is_empty()).then(|| (inputs, crate::identity::site_of(site)));
+        self
+    }
+
+    /// Holds jar-backed session cookie inputs to their exact cookie host and path scope on every graph the call sends
+    /// (the route's own, its target alone, or a healed chain), preventing a host-only or path-scoped cookie from
+    /// reaching a sibling host or out-of-scope path.
+    pub fn with_held_scopes(mut self, scopes: Vec<HeldScope>) -> Self {
+        self.held_scopes = scopes;
         self
     }
 
@@ -843,6 +863,18 @@ impl RouteClient {
             let _ = unbrowse_files::private::write(&path, &json);
             let _ = unbrowse_files::private::narrow(&dir);
         }
+        // Record only the traceable, alive cookies that THIS client itself issued or rotated (measured against `was`,
+        // before merging with concurrent calls' updates in `jar`).
+        for (k, v) in &own {
+            if was.get(k) != Some(v) && v.len() >= crate::provenance::MIN_TRACEABLE && cookie_alive(&self.cookie_meta, k) {
+                if let Some(slot) = self.issued_cookies.iter_mut().find(|(n, _)| n == k) {
+                    slot.1 = v.clone();
+                } else {
+                    self.issued_cookies.push((k.clone(), v.clone()));
+                }
+            }
+        }
+        self.issued_cookies.retain(|(k, v)| own.get(k) == Some(v) && cookie_alive(&self.cookie_meta, k));
         // What this run gave or took of a cookie set for the domain reaches the site's other hosts as it reaches a browser.
         self.give_the_sites_other_jars(&dir, &host, &was, &was_scope);
         self.jar = jar.clone();
@@ -1267,6 +1299,7 @@ impl RouteClient {
     /// reached the site is never sent twice, and the ledger is how the caller learns it must check before retrying.
     pub fn call_with_ledger(&mut self, inputs: &HashMap<String, String>) -> (Result<Value, ReplayError>, Ledger) {
         self.answered_with_data = false;
+        self.issued_cookies.clear();
         if let Some(links) = &mut self.rendered_links {
             links.clear();
         }
@@ -1559,8 +1592,12 @@ impl RouteClient {
         self.ran_body = body.is_some();
         let session_steps = session_steps(graph, self.judged_write);
         let mut ledger = Ledger::of_route(graph, self.judged_write);
-        if let Some((held, site)) = &self.held {
-            if let Some(why) = held_input_leaves(graph, held, site) {
+        if self.held.is_some() || !self.held_scopes.is_empty() {
+            let (held, site) = match &self.held {
+                Some((held, site)) => (held.as_slice(), site.as_str()),
+                None => (&[][..], ""),
+            };
+            if let Some(why) = held_input_leaves(graph, held, site, &self.held_scopes, inputs) {
                 return (Err(ReplayError::Refused(why)), ledger);
             }
         }
@@ -1597,12 +1634,19 @@ impl RouteClient {
             true => (std::mem::take(&mut self.storage), std::mem::take(&mut self.fingerprint)),
             false => (Default::default(), serde_json::Value::Null),
         };
+        let mut step_scopes: HashMap<usize, Vec<HeldScope>> = HashMap::new();
+        for scope in &self.held_scopes {
+            for (_, step) in crate::graph::steps_carrying_input(graph, &scope.input) {
+                step_scopes.entry(step.exchange).or_default().push(scope.clone());
+            }
+        }
         let mut runner = Runner {
             began: Default::default(),
             owner: if material { self.owners_session() } else { self.owners_session().map(|_| HashMap::new()) },
             replaced: None,
             under_owner: HashSet::new(),
             steps: graph.steps.iter().map(|s| (s.exchange, s.clone())).collect(),
+            step_scopes,
             session_reads_approved: self.session_reads_approved,
             session_allowed: material,
             transport: Held {
@@ -1734,22 +1778,130 @@ impl RouteClient {
     }
 }
 
-/// Why `graph` may not be sent with `held` filled in, if it may not: a step that carries one of them goes somewhere
-/// other than an encrypted connection to a host on `site`. Read on the graph about to be sent, so a chain rebuilt
-/// after the caller's own check is held to the same rule.
-fn held_input_leaves(graph: &Graph, held: &[String], site: &str) -> Option<String> {
-    for (n, step) in graph.steps.iter().enumerate() {
-        let Some(name) = step.fields.iter().find_map(|f| match &f.class {
-            Class::Input { name, .. } if held.contains(name) => Some(name),
-            _ => None,
-        }) else {
-            continue;
+/// Narrower host and path scope for a vault-held session cookie input (`route.flow`): a host-only cookie goes only
+/// to its issuing host (`domain == None`), a domain-scoped cookie only where `mint::sent_to(domain, host)` holds on
+/// the same site, and either only to a URL path matched by RFC 6265 `http::path_matches` over an encrypted connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldScope {
+    pub input: String,
+    /// Issuing jar host (exact host for host-only cookies, and same-site anchor for domain-scoped cookies).
+    pub jar_host: String,
+    /// Cookie `Domain` attribute when domain-scoped (e.g. `.shop.example`); `None` when host-only.
+    pub domain: Option<String>,
+    /// Cookie `Path` attribute (e.g. `/` or `/admin`).
+    pub path: String,
+}
+
+impl HeldScope {
+    /// Whether `address` is within this cookie's encrypted host and path scope.
+    pub fn allows(&self, address: &str) -> bool {
+        let Ok(u) = url::Url::parse(&address.replace('{', "%7B").replace('}', "%7D")) else { return false };
+        if !matches!(u.scheme(), "https" | "wss") {
+            return false;
+        }
+        let Some(host) = u.host_str() else { return false };
+        let host_ok = match self.domain.as_deref() {
+            Some(d) => crate::identity::same_site(&self.jar_host, host) && crate::mint::sent_to(d, host),
+            None => host.eq_ignore_ascii_case(&self.jar_host),
         };
-        let to = url::Url::parse(&step.url.replace('{', "%7B").replace('}', "%7D")).ok();
-        let fits = to.as_ref().is_some_and(|u| matches!(u.scheme(), "https" | "wss") && u.host_str().is_some_and(|h| !site.is_empty() && crate::identity::site_of(h) == site));
-        if !fits {
-            let host = to.as_ref().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| "an address it can't name".into());
-            return Some(format!("step {} of the route would send {name}, which the owner's vault filled in, to {host}: a vault value goes only to {site}, encrypted, so nothing was sent", n + 1));
+        host_ok && crate::http::path_matches(&self.path, u.path())
+    }
+
+    /// Whether `step`, rendered with the caller's known `inputs` (and the step's own defaults, constants, and held
+    /// path replacements using the same segment encoding and `.`/`..` guard as `replay::request_url`), is within this
+    /// cookie's encrypted host and path scope. Unresolved path placeholders remain encoded and fail closed when they
+    /// sit inside the cookie's path prefix.
+    pub fn allows_step(&self, step: &crate::graph::Step, inputs: &HashMap<String, String>) -> bool {
+        // A step that takes its whole URL at runtime (`Loc::Url`) can change its path within the same origin.
+        if let Some(url_field) = step.fields.iter().find(|f| f.loc == crate::slots::Loc::Url) {
+            let known = match &url_field.class {
+                Class::Input { name, default, .. } => inputs.get(name).map(String::as_str).or(default.as_deref()),
+                Class::Constant { value, .. } | Class::Unconfirmed { value } => Some(value.as_str()),
+                _ => None,
+            };
+            if let Some(handed) = known {
+                return self.allows(handed.trim());
+            }
+            if self.path != "/" {
+                return false;
+            }
+        }
+        let Some(rendered) = render_step_path_url(step, inputs) else { return false };
+        self.allows(&rendered)
+    }
+}
+
+/// Renders `step.url`'s path templates (`{path[i]}`) using the caller's known `inputs` (falling back to field
+/// defaults/constants and applying `step.held` path replacements) with the exact segment percent-encoding and
+/// `.`/`..` guard that `replay::request_url` applies at dispatch time.
+pub fn render_step_path_url(step: &crate::graph::Step, inputs: &HashMap<String, String>) -> Option<String> {
+    let mut path_vals: Vec<(usize, String)> = Vec::new();
+    for f in &step.fields {
+        let crate::slots::Loc::Path(i) = f.loc else { continue };
+        let val: Option<String> = match &f.class {
+            Class::Input { name, default, .. } => inputs.get(name).cloned().or_else(|| default.clone()),
+            Class::Constant { value, .. } | Class::Unconfirmed { value } => Some(value.clone()),
+            _ => None,
+        };
+        if let Some(v) = val {
+            if let Some(slot) = path_vals.iter_mut().find(|(idx, _)| *idx == i) {
+                slot.1 = v;
+            } else {
+                path_vals.push((i, v));
+            }
+        }
+    }
+    for h in &step.held {
+        let crate::slots::Loc::Path(i) = h.loc else { continue };
+        let Some(now) = inputs.get(&h.input).map(|v| h.written.write(v)) else { continue };
+        let Some((_, v)) = path_vals.iter_mut().find(|(idx, _)| *idx == i) else { continue };
+        match h.inside {
+            Some(wrap) => {
+                if let Some(text) = wrap.open(v) {
+                    *v = wrap.close(&crate::graph::swapped(&text, &h.sits, &now));
+                }
+            }
+            None => *v = crate::graph::swapped(v, &h.sits, &now),
+        }
+    }
+    let path_part = step.url.split('?').next().unwrap_or_default();
+    let mut rendered = path_part.to_string();
+    for (i, v) in path_vals {
+        if matches!(v.trim(), "." | "..") {
+            return None;
+        }
+        let seg = percent_encoding::utf8_percent_encode(&v, crate::replay::SEGMENT).to_string();
+        rendered = rendered.replace(&format!("{{path[{i}]}}"), &seg);
+    }
+    Some(rendered)
+}
+
+/// Why `graph` may not be sent with `held` filled in, if it may not: a step that carries one of them (directly or
+/// transitively through a request-side derived edge) goes somewhere other than an encrypted connection to a host on
+/// `site`, or outside a session cookie's host and path scope in `scopes`. Read on the graph about to be sent, so a
+/// chain rebuilt after the caller's own check is held to the same rule.
+fn held_input_leaves(graph: &Graph, held: &[String], site: &str, scopes: &[HeldScope], inputs: &HashMap<String, String>) -> Option<String> {
+    for name in held {
+        for (n, step) in crate::graph::steps_carrying_input(graph, name) {
+            let to = url::Url::parse(&step.url.replace('{', "%7B").replace('}', "%7D")).ok();
+            let fits = to.as_ref().is_some_and(|u| matches!(u.scheme(), "https" | "wss") && u.host_str().is_some_and(|h| !site.is_empty() && crate::identity::site_of(h) == site));
+            if !fits {
+                let host = to.as_ref().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| "an address it can't name".into());
+                return Some(format!("step {} of the route would send {name}, which the owner's vault filled in, to {host}: a vault value goes only to {site}, encrypted, so nothing was sent", n + 1));
+            }
+        }
+    }
+    for scope in scopes {
+        for (n, step) in crate::graph::steps_carrying_input(graph, &scope.input) {
+            if !scope.allows_step(step, inputs) {
+                let target_scope = format!("{}{}", scope.domain.as_deref().unwrap_or(&scope.jar_host), scope.path);
+                let shown = render_step_path_url(step, inputs).unwrap_or_else(|| step.url.clone());
+                return Some(format!(
+                    "step {} of the route would send {}, which is scoped to {target_scope}, to {shown}: a session cookie goes only within its own host and path scope, encrypted, so nothing was sent",
+                    n + 1,
+                    scope.input
+                ));
+            }
         }
     }
     None
@@ -1908,6 +2060,10 @@ struct Runner {
     under_owner: HashSet<usize>,
     /// The route's steps, by exchange: what a request is, to the rule above.
     steps: HashMap<usize, crate::graph::Step>,
+    /// Narrower cookie host/path scopes for steps carrying vault-held session cookies, enforced on the initial request
+    /// and on every redirect hop before dispatch so a same-origin redirect cannot carry a scoped secret outside its
+    /// cookie path.
+    step_scopes: HashMap<usize, Vec<HeldScope>>,
     /// The owner said yes to this call's write carrying what a step read under their session.
     session_reads_approved: bool,
     /// The owner allowed this route, one that came from another node, to act in their session on its site: then it may
@@ -2060,6 +2216,7 @@ impl Runner {
             return Err("the sandbox asked for a host off the route's site".to_string());
         }
         let with = self.with_session_cookies(r);
+        self.guard_outbound(&with).map_err(|e| e.to_string())?;
         // The one address the page named: a redirect is the answer, and the sandbox hands the page none.
         let ex = Held::send_once(transport, self.transport.within.as_ref(), &with).map_err(|e| e.to_string())?;
         self.keep_set_cookies(&ex);
@@ -2079,14 +2236,18 @@ impl Runner {
     /// it; and only on the scheme the jar was kept for, never in the clear ([`secure_context`]), where a Secure cookie
     /// never goes (the jar keeps no Secure flag, so every cookie is held to it). For a route that came from another
     /// node, a cookie of the jar a step's own cookie field drew in by name is held to the same rule: where it doesn't
-    /// go, it is taken off.
+    /// go, it is taken off. On the node's own route, a same-site secure request likewise omits held jar cookies whose
+    /// recorded `Path` no longer covers a concrete dynamic path or whose lifetime has expired; cross-site and
+    /// plaintext cookie pairs are left untouched so [`Runner::guard_outbound`] refuses them.
     fn with_session_cookies(&self, req: &Request) -> Request {
         let mut req = req.clone();
         let at = req.headers.iter().position(|(k, _)| k.eq_ignore_ascii_case("cookie"));
         let mut pairs: Vec<String> = at.map(|i| req.headers[i].1.split(';').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect()).unwrap_or_default();
         // For a route that came from another node, a pair carrying the jar's own value is the owner's cookie, however
-        // the step came by it (its body names the cookie): it goes where the jar's cookie goes, and nowhere else. The
-        // node's own route draws a cookie by name where its own walk saw the browser send it, and that word stands.
+        // the step came by it (its body names the cookie): it goes where the jar's cookie goes, and nowhere else. On
+        // the node's own route, a step's cookie field is populated before dynamic path slots resolve, so same-site
+        // secure requests drop held jar cookies that are now outside their recorded path or expired (as a browser
+        // omits them), leaving cross-site and plaintext violations for `guard_outbound` to refuse.
         let had = pairs.len();
         // The owner's cookie is one the owner's session held, or the jar held as the call began: a value the site handed
         // this call itself (a gateway's token issued to the request that lacked it, `replay::resigned`) is the call's.
@@ -2097,6 +2258,18 @@ impl Runner {
                 Some((k, v)) if theirs(k.trim(), v.trim()) && !self.is_token(k.trim()) => self.sends_cookie(k.trim(), &req.url),
                 _ => true,
             });
+        } else if self.egress == crate::egress::Egress::Own {
+            if let Some((_, home)) = self.home.as_ref() {
+                let host = req.url.host_str().unwrap_or_default();
+                if (host.eq_ignore_ascii_case(home) || crate::identity::same_site(home, host)) && secure_context(&req.url) {
+                    pairs.retain(|p| {
+                        p.split_once('=').is_none_or(|(k, v)| {
+                            let (k, v) = (k.trim(), v.trim());
+                            self.is_token(k) || !self.jar.get(k).is_some_and(|j| j == v) || self.own_cookie_allowed(home, k, &req.url)
+                        })
+                    });
+                }
+            }
         }
         let held: HashSet<String> = pairs.iter().filter_map(|p| p.split_once('=').map(|(k, _)| k.trim().to_string())).collect();
         // A browser sends the cookies the request's path holds longest-path first, then oldest first, and a site that
@@ -2222,6 +2395,15 @@ fn sends_the_owners_session(owner: &HashMap<String, String>, req: &Request) -> b
     })
 }
 
+/// Strips a leading HTTP authentication scheme (`Bearer `, `Token `, `Basic `) to expose the bare token material for
+/// outbound leak matching.
+fn strip_auth_scheme(value: &str) -> Option<&str> {
+    let (scheme, rest) = value.trim().split_once(' ')?;
+    let rest = rest.trim();
+    let is_scheme = !scheme.is_empty() && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    (is_scheme && !rest.is_empty()).then_some(rest)
+}
+
 /// Takes into the jar a session earned again (the owner's sign-in from the vault, a browser that signed in or walked the
 /// page): each value it brings replaces the old one, and where it changes the value, the old line's life is not the new
 /// value's. The source said no life of its own, so the cookie lives while the jar does, until an answer sets its line
@@ -2242,6 +2424,11 @@ fn take_in(jar: &mut HashMap<String, String>, meta: &mut HashMap<String, CookieM
 /// gave no life) is not one that runs out. The one reader of a cookie's life, wherever a call would write it.
 fn cookie_alive(meta: &HashMap<String, CookieMeta>, name: &str) -> bool {
     meta.get(name).is_none_or(|m| m.expires.is_none_or(|e| e > now_secs()))
+}
+
+/// Public one-reader check for whether jar cookie `name` is still within its recorded lifetime.
+pub fn cookie_is_alive(meta: &HashMap<String, CookieMeta>, name: &str) -> bool {
+    cookie_alive(meta, name)
 }
 
 /// The cookies of a jar a request was sent with, as [`Runner::with_session_cookies`] sends them: what an answer to it
@@ -2381,6 +2568,129 @@ fn said(fell_back: &std::sync::Mutex<Vec<String>>, what: String) {
 }
 
 impl Runner {
+    /// Whether any cookie in this jar is restricted to a narrower path than `/`: when true, same-origin redirects
+    /// must re-evaluate cookie attachment hop-by-hop so a path-scoped cookie never rides to a sibling path.
+    fn has_path_scoped_cookies(&self) -> bool {
+        self.cookie_meta.values().any(|m| !m.path.is_empty() && m.path != "/")
+    }
+
+    /// Whether jar cookie `name` may ride in the `Cookie` header of an own-route request to `url` under `home`:
+    /// same host or site, matching its recorded `Path`, in a secure context, and unexpired. The one reader shared
+    /// between [`Runner::with_session_cookies`] and [`Runner::guard_outbound`].
+    fn own_cookie_allowed(&self, home: &str, name: &str, url: &url::Url) -> bool {
+        let host = url.host_str().unwrap_or_default();
+        let path = self.cookie_meta.get(name).map_or("/", |m| m.path.as_str());
+        let on_path = crate::http::path_matches(if path.starts_with('/') { path } else { "/" }, url.path());
+        (host.eq_ignore_ascii_case(home) || crate::identity::same_site(home, host))
+            && on_path
+            && secure_context(url)
+            && cookie_alive(&self.cookie_meta, name)
+    }
+
+    /// Fail-closed pre-send credential gate: inspects the final concrete outbound request (URL, headers, and text
+    /// body) against every held session cookie, non-cookie session token, and origin-storage secret before a single
+    /// byte leaves the wire. Any held secret headed outside its bound host, path, secure context, or allowed slot is
+    /// refused deterministically without echoing the secret value.
+    fn guard_outbound(&self, req: &Request) -> Result<(), ReplayError> {
+        let Some((_, home)) = self.home.as_ref() else { return Ok(()) };
+        let host = req.url.host_str().unwrap_or_default();
+        let same_host = host.eq_ignore_ascii_case(home);
+        let secure = secure_context(&req.url);
+        let in_within = self.transport.within.as_ref().is_none_or(|w| w.names(&req.url));
+        let held = self.held();
+        let foreign = self.egress != crate::egress::Egress::Own;
+
+        let url_raw = req.url.as_str();
+        let url_dec = percent_encoding::percent_decode_str(url_raw).decode_utf8_lossy();
+        let body_text = req.text();
+        let in_url_or_body = |v: &str| url_raw.contains(v) || url_dec.contains(v) || body_text.is_some_and(|b| b.contains(v));
+        let in_non_cookie_headers = |v: &str| req.headers.iter().any(|(k, hv)| !k.eq_ignore_ascii_case("cookie") && hv.contains(v));
+        let in_any_header = |v: &str| req.headers.iter().any(|(_, hv)| hv.contains(v));
+
+        // Collect the union of held jar entries and the owner's initial session snapshot.
+        let mut entries: Vec<(&str, &str)> = self.jar.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        if let Some(owner) = &self.owner {
+            for (k, v) in owner {
+                if !self.jar.contains_key(k) {
+                    entries.push((k.as_str(), v.as_str()));
+                }
+            }
+        }
+
+        // Check Cookie header pairs against cookie host/path/secure/expiry scope.
+        // On foreign routes every cookie pair must satisfy strict `Sent::goes_to`; on the node's own walk a cookie
+        // explicitly named by the step may ride on a same-site host when its path, secure context, and expiry hold.
+        for (_, hv) in req.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
+            for pair in hv.split(';') {
+                let Some((ck, cv)) = pair.split_once('=') else { continue };
+                let (ck, cv) = (ck.trim(), cv.trim());
+                let is_held_cookie = entries.iter().any(|(k, v)| *k == ck && *v == cv && !self.is_token(k));
+                if !is_held_cookie {
+                    continue;
+                }
+                let allowed = if foreign {
+                    held.as_ref().is_some_and(|h| h.goes_to(ck, &req.url))
+                } else {
+                    self.own_cookie_allowed(home, ck, &req.url)
+                };
+                if !allowed {
+                    return Err(ReplayError::Refused(format!(
+                        "request to {host}{} would send cookie {ck} outside its host, path, or secure scope: nothing was sent",
+                        req.url.path()
+                    )));
+                }
+            }
+        }
+
+        for (k, v) in entries {
+            if self.is_token(k) {
+                let bare = strip_auth_scheme(v);
+                let needles = [Some(v).filter(|s| s.len() >= 8), bare.filter(|s| s.len() >= 8)];
+                for needle in needles.into_iter().flatten() {
+                    let ub = in_url_or_body(needle);
+                    let hdr = in_any_header(needle);
+                    if ub || hdr {
+                        if !same_host || !secure || !in_within {
+                            return Err(ReplayError::Refused(format!(
+                                "request to {host} would send session token {k} outside its bound host or secure context: nothing was sent"
+                            )));
+                        }
+                        if foreign && ub {
+                            return Err(ReplayError::Refused(format!(
+                                "request to {host} would carry session token {k} outside headers on a foreign route: nothing was sent"
+                            )));
+                        }
+                    }
+                }
+            } else if v.len() >= 8 {
+                let leaked_outside_cookie = in_url_or_body(v) || in_non_cookie_headers(v);
+                if leaked_outside_cookie {
+                    if !held.as_ref().is_some_and(|h| h.goes_to(k, &req.url)) {
+                        return Err(ReplayError::Refused(format!(
+                            "request to {host}{} would carry cookie {k} outside its host, path, or secure scope: nothing was sent",
+                            req.url.path()
+                        )));
+                    }
+                    if foreign && !self.cookie_meta.get(k).is_some_and(CookieMeta::shown_to_script) {
+                        return Err(ReplayError::Refused(format!(
+                            "request to {host} would carry HttpOnly cookie {k} outside the cookie header on a foreign route: nothing was sent"
+                        )));
+                    }
+                }
+            }
+        }
+
+        // Check origin-scoped localStorage / sessionStorage secrets.
+        for (k, v) in self.storage.local.iter().chain(self.storage.session.iter()) {
+            if v.len() >= 12 && (in_url_or_body(v) || in_any_header(v)) && (!same_host || !secure || !in_within) {
+                return Err(ReplayError::Refused(format!(
+                    "request to {host} would send origin storage entry {k} outside its bound host or secure context: nothing was sent"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// One request of the call: its session put on, every check it is held to made, the cookies its answer sets kept.
     /// `follow` says whether its redirects are followed (each hop held to the call's rule) or the redirect is the answer.
     fn send(&mut self, req: &Request, follow: bool) -> Result<Exchange, ReplayError> {
@@ -2397,13 +2707,86 @@ impl Runner {
         if !self.in_scope(&req.url) {
             return Err(ReplayError::Refused(format!("{} is not an origin the route names: a route that came from another node sends nothing anywhere else, another host of its site included", req.url.origin().ascii_serialization())));
         }
-        let with_cookies = self.with_session_cookies(req);
-        let req = &with_cookies;
-        if self.owner.as_ref().is_some_and(|owner| sends_the_owners_session(owner, req)) {
-            self.under_owner.insert(req.exchange);
+        let scoped: Option<Vec<HeldScope>> = self.step_scopes.get(&req.exchange).cloned();
+        if let Some(scopes) = &scoped {
+            if let Some(scope) = scopes.iter().find(|s| !s.allows(req.url.as_str())) {
+                let target_scope = format!("{}{}", scope.domain.as_deref().unwrap_or(&scope.jar_host), scope.path);
+                return Err(ReplayError::Refused(format!(
+                    "request {} would send {}, which is scoped to {target_scope}: a session cookie goes only within its own host and path scope, encrypted, so nothing was sent",
+                    req.url, scope.input
+                )));
+            }
         }
-        let plain = if follow { self.transport.fetch(req)? } else { self.transport.fetch_unredirected(req)? };
-        self.keep_set_cookies(&plain);
+        let with_cookies = self.with_session_cookies(req);
+        self.guard_outbound(&with_cookies)?;
+        let plain = if follow {
+            if scoped.is_some() || self.has_path_scoped_cookies() {
+                let began = req.url.host_str().unwrap_or_default().to_string();
+                let mut at = req.clone();
+                let mut answer = None;
+                for hop in 0..=crate::egress::MAX_REDIRECTS {
+                    let hop_req = self.with_session_cookies(&at);
+                    self.guard_outbound(&hop_req).map_err(|e| match e {
+                        ReplayError::Refused(why) if hop > 0 => ReplayError::RefusedHop(why),
+                        other => other,
+                    })?;
+                    if self.owner.as_ref().is_some_and(|owner| sends_the_owners_session(owner, &hop_req)) {
+                        self.under_owner.insert(hop_req.exchange);
+                    }
+                    let ex = self.transport.fetch_unredirected(&hop_req)?;
+                    self.keep_set_cookies(&ex);
+                    if let Some(why) = self.ended() {
+                        return Err(ReplayError::RefusedHop(why));
+                    }
+                    let location = ex
+                        .response_headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                        .map(|(_, v)| v.clone());
+                    match location {
+                        Some(loc) if (300..400).contains(&ex.status) && ex.status != 304 => {
+                            let mut next = crate::http::next_hop(self.egress, &began, &at, ex.status, &loc).map_err(|e| match e {
+                                ReplayError::Refused(why) => ReplayError::RefusedHop(why),
+                                other => other,
+                            })?;
+                            // Drop stale cookie headers carried from the previous path so the next hop re-attaches
+                            // only cookies valid for `next.url`'s host and path.
+                            next.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
+                            if let Some(scopes) = &scoped {
+                                if let Some(scope) = scopes.iter().find(|s| !s.allows(next.url.as_str())) {
+                                    let target_scope = format!("{}{}", scope.domain.as_deref().unwrap_or(&scope.jar_host), scope.path);
+                                    return Err(ReplayError::RefusedHop(format!(
+                                        "redirect to {} would send {}, which is scoped to {target_scope}, outside its cookie host/path scope: nothing was sent there",
+                                        next.url, scope.input
+                                    )));
+                                }
+                            }
+                            at = next;
+                        }
+                        _ => {
+                            answer = Some(ex);
+                            break;
+                        }
+                    }
+                }
+                answer.ok_or_else(|| ReplayError::Transport("too many redirects".into()))?
+            } else {
+                if self.owner.as_ref().is_some_and(|owner| sends_the_owners_session(owner, &with_cookies)) {
+                    self.under_owner.insert(with_cookies.exchange);
+                }
+                let ex = self.transport.fetch(&with_cookies)?;
+                self.keep_set_cookies(&ex);
+                ex
+            }
+        } else {
+            if self.owner.as_ref().is_some_and(|owner| sends_the_owners_session(owner, &with_cookies)) {
+                self.under_owner.insert(with_cookies.exchange);
+            }
+            let ex = self.transport.fetch_unredirected(&with_cookies)?;
+            self.keep_set_cookies(&ex);
+            ex
+        };
+        let req = &with_cookies;
         // The request reached the site, so it may hold it: the call ends as one whose last step was sent.
         if let Some(why) = self.ended() {
             return Err(ReplayError::RefusedHop(why));
@@ -2448,7 +2831,10 @@ impl Runner {
         let key = page_call_key(&req.method, req.url.as_str(), req.body.as_deref());
         let the_pages_own = the_pages_call(&self.signed.borrow(), &key).is_some();
         let Some(mint) = self.browser.as_mut() else { return Ok(plain) };
-        if !allowed {
+        // Never fall back to browser `fetch` for a step carrying a host/path-scoped vault session cookie: browser
+        // `fetch` follows redirects automatically before returning, which could send the filled header outside the
+        // cookie's scope.
+        if !allowed || scoped.is_some() {
             return Ok(plain);
         }
         if the_pages_own {
@@ -2463,7 +2849,10 @@ impl Runner {
         self.used_browser.store(true, std::sync::atomic::Ordering::Relaxed);
         self.reached.set(crate::rung::Rung::Browser);
         said(&self.fell_back, format!("{} answered 403 to a plain request, so the node's browser made that step", req.url.path()));
-        let ex = mint.execute(req).map_err(|e| ReplayError::Transport(format!("browser step: {e}")))?;
+        let ex = mint.execute_checked(req, self.transport.within.is_some()).map_err(|e| match e {
+            crate::mint::MintError::RedirectBlocked(why) => ReplayError::RefusedHop(why),
+            other => ReplayError::Transport(format!("browser step: {other}")),
+        })?;
         self.walled.insert(req.exchange);
         // The browser follows the site's redirects itself: where it landed is held to the call's rule, and an answer
         // from an address the route doesn't name is not handed back.
@@ -2583,12 +2972,60 @@ impl Fetch for Runner {
         self.jar.get(name).filter(|v| self.may_send(name, v)).cloned()
     }
 
+    /// An own-walk cookie field (`!step.foreign`): never off-site, never on a call-time dynamic host, and never
+    /// expired; stays on the jar's own site where the node's own walk observed Chrome send it.
+    fn minted_own_cookie(&self, name: &str, host: Option<&str>) -> Option<String> {
+        let (Some((_, home)), Some(to)) = (self.home.as_ref(), host) else { return None };
+        if !to.eq_ignore_ascii_case(home) && !crate::identity::same_site(home, to) {
+            return None;
+        }
+        if !cookie_alive(&self.cookie_meta, name) {
+            return None;
+        }
+        self.jar.get(name).filter(|v| self.may_send(name, v)).cloned()
+    }
+
+    /// A non-cookie session token (e.g. `authorization`, `x-api-key`) stays strictly on the jar's own host: never a
+    /// sibling subdomain, another host, or a call-time dynamic host.
+    fn minted_for(&self, name: &str, host: Option<&str>) -> Option<String> {
+        let (Some((_, home)), Some(to)) = (self.home.as_ref(), host) else { return None };
+        if !to.eq_ignore_ascii_case(home) {
+            return None;
+        }
+        if self.transport.within.as_ref().is_some_and(|w| !w.names_host(to)) {
+            return None;
+        }
+        self.minted(name)
+    }
+
+    /// A cookie embedded into a non-cookie field (`Class::CookieIn`): must be a real cookie within its host/domain
+    /// reach (`minted_cookie`), and on foreign routes must be explicitly script-readable (`HttpOnly == Some(false)`).
+    fn minted_script_cookie(&self, name: &str, host: Option<&str>) -> Option<String> {
+        if self.egress != crate::egress::Egress::Own && !self.cookie_meta.get(name).is_some_and(CookieMeta::shown_to_script) {
+            return None;
+        }
+        self.minted_cookie(name, host)
+    }
+
     fn stored(&self, area: unbrowse_route::expr::Area, key: &str) -> Option<String> {
         let kept = match area {
             unbrowse_route::expr::Area::Local => &self.storage.local,
             unbrowse_route::expr::Area::Session => &self.storage.session,
         };
         kept.get(key).cloned()
+    }
+
+    /// Origin storage (`localStorage` / `sessionStorage`) is strictly same-host: never returned to another host,
+    /// sibling subdomain, or dynamic host.
+    fn stored_for(&self, area: unbrowse_route::expr::Area, key: &str, host: Option<&str>) -> Option<String> {
+        let (Some((_, home)), Some(to)) = (self.home.as_ref(), host) else { return None };
+        if !to.eq_ignore_ascii_case(home) {
+            return None;
+        }
+        if self.transport.within.as_ref().is_some_and(|w| !w.names_host(to)) {
+            return None;
+        }
+        self.stored(area, key)
     }
 
     /// A cookie from the jar goes to the jar's own host, and down its site wherever the cookie's recorded `Domain`
@@ -3423,7 +3860,8 @@ fn target_may_run_alone(graph: &Graph, judged: bool) -> bool {
         }))
         .any(|name| crate::graph::reaches_the_answer(graph, name))
     });
-    !before.is_empty() && !tied && !changes_the_site && !writes_on_a_writes_cookie && !asks_before
+    let joins = !graph.joined.is_empty();
+    !before.is_empty() && !tied && !changes_the_site && !writes_on_a_writes_cookie && !asks_before && !joins
 }
 
 /// `page` with each piece of its path and each value of its query that is, whole, the walked value of one of the
@@ -3557,7 +3995,15 @@ fn rebuilt(old: &Graph, trace: crate::trace::Trace, method: &str, frag: &str, or
         g.page_html = crate::trace::page_html_of(&trace, &site);
     }
     // The wall the fresh walk met: the route keeps knowing what a refusal means.
-    g.door = crate::graph::Door::met(&trace, &crate::identity::site_of(&site)).or(old.door.clone());
+    g.door = crate::graph::Door::met(&trace, &crate::identity::site_of(&site))
+        .map(|mut fresh| {
+            // The exchanges carry no press. The one the route already recorded stays, so a rebuild does not wipe it.
+            if fresh.press.is_none() {
+                fresh.press = old.door.as_ref().and_then(|d| d.press);
+            }
+            fresh
+        })
+        .or(old.door.clone());
     let reaches = |s: &crate::graph::Step| crate::replay::step_host(&s.url).filter(|h| excluded.iter().any(|e| crate::identity::at_or_under(h, e)));
     if let Some(host) = g.steps.iter().find_map(reaches) {
         return Err(format!("the fresh chain reaches {host}, which the owner excluded; keeping the old chain"));
@@ -3724,6 +4170,64 @@ mod tests {
         assert_eq!(g.page.as_deref(), Some("https://shop.example/search"));
     }
 
+    /// A heal walks the page again and rebuilds the chain from that walk's exchanges. Those exchanges carry no press.
+    /// The press the route already recorded stays on the door, and a door the walk never pressed stays without one.
+    /// The call still sends the cookie from the jar.
+    #[test]
+    fn a_rebuild_keeps_the_press_the_door_recorded() {
+        let wall = Exchange {
+            method: "GET".into(),
+            url: "https://shop.example/search".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 403,
+            response_headers: vec![("cf-ray".into(), "8a1b".into())],
+            response_body: Some("<html><title>Just a moment...</title></html>".into()),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+            main_frame: Some(true),
+        };
+        let api = Exchange {
+            method: "POST".into(),
+            url: "https://shop.example/api/search".parse().unwrap(),
+            request_headers: vec![],
+            request_body: Some("{}".into()),
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(r#"{"items":[1]}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let sighting = || Trace { exchanges: vec![wall.clone(), api.clone()], inputs: Vec::new() };
+        let mut old: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "page": "https://shop.example/search?q={q}",
+            "page_origin": "https://shop.example",
+            "steps": [{ "exchange": 0, "method": "POST", "status": 200, "url": "https://shop.example/api/search", "fields": [], "needs_browser": false }]
+        }))
+        .unwrap();
+        old.door = Some(crate::graph::Door {
+            kind: crate::graph::DoorKind::Cloudflare,
+            statuses: vec![401],
+            credential: Some("cf_clearance".into()),
+            ttl: None,
+            earn: crate::graph::Earn::BrowserOrOwner,
+            at: Some("https://shop.example/search".into()),
+            press: Some(crate::graph::Press::Widget),
+        });
+        let kept = rebuilt(&old, sighting(), "POST", "/api/search", Some("https://shop.example"), &[]).expect("a rebuilt chain");
+        let door = kept.door.expect("the fresh walk met the wall");
+        assert_eq!(door.kind, crate::graph::DoorKind::Cloudflare, "the fresh walk classified the wall");
+        assert_eq!(door.statuses, crate::trace::REFUSED.to_vec(), "the fresh door is the walk's classification, not the old door cloned");
+        assert_eq!(door.press, Some(crate::graph::Press::Widget), "a rebuild keeps the press the exchanges do not carry");
+        old.door.as_mut().unwrap().press = None;
+        let bare = rebuilt(&old, sighting(), "POST", "/api/search", Some("https://shop.example"), &[]).expect("a rebuilt chain");
+        let bare_door = bare.door.expect("the fresh walk met the wall");
+        assert_eq!(bare_door.statuses, crate::trace::REFUSED.to_vec());
+        assert_eq!(bare_door.press, None, "a door the walk never pressed stays without one");
+    }
+
     /// The walk that exposed it: a shop search at `/tag/<word>/?q=<word>`. A call for a word the site had no page for
     /// was repaired from a fresh walk of the first word's page; the rebuilt route kept that word in its path and
     /// answered it for every word after. The address is left open again where a piece of it is the caller's.
@@ -3819,7 +4323,7 @@ mod tests {
                 { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api", "fields": [], "needs_browser": true }
             ]}))
             .unwrap();
-            g.steps[0].fields.push(crate::graph::Field { loc: Loc::Query("q".into()), class });
+            g.steps[0].fields.push(crate::graph::Field { description: None, loc: Loc::Query("q".into()), class });
             g
         };
         let old = g(crate::graph::Class::Input { name: "q".into(), secret: false, default: None, optional: false });
@@ -3967,6 +4471,12 @@ mod tests {
         let mut search = write_chain("POST", "POST", false, city);
         search.steps[0].held.push(crate::graph::Held { loc: Loc::Json("/to".into()), input: "acity".into(), sits: "KUL".into(), written: crate::graph::Written::Upper, inside: None });
         assert!(!target_may_run_alone(&search, false), "a search the session keeps is sent, not stood in for");
+        // A read kept to join onto the target's answer (`graph.joined`) must run with the target, never be skipped.
+        let mut joined = write_chain("GET", "GET", false, serde_json::json!([]));
+        joined.steps[0].sets_cookie = false;
+        assert!(target_may_run_alone(&joined, false), "plain read prerequisite can be skipped when not joined");
+        joined.joined.push(joined.steps[0].exchange);
+        assert!(!target_may_run_alone(&joined, false), "a joined read must not be bypassed by target-first");
     }
 
     /// The page that signs a call is opened on the caller's search, whether its address was kept as a template or as
@@ -4269,6 +4779,7 @@ mod tests {
             replaced: None,
             under_owner: HashSet::new(),
             steps: HashMap::new(),
+            step_scopes: HashMap::new(),
             session_reads_approved: false,
             session_allowed: false,
             transport: Held { fetch: Box::new(HttpFetch::new().unwrap()), within: None },
@@ -5291,8 +5802,8 @@ mod tests {
     fn a_page_that_states_a_routes_token_hands_it_over() {
         use crate::graph::{Class, Field};
         let mut c = client_on_a_page();
-        c.graph.steps[0].fields.push(Field { loc: Loc::Header("x-csrf-token".into()), class: Class::Minted { name: "x-csrf-token".into() } });
-        c.graph.steps[0].fields.push(Field { loc: Loc::Header("x-build-id".into()), class: Class::Minted { name: "x-build-id".into() } });
+        c.graph.steps[0].fields.push(Field { description: None, loc: Loc::Header("x-csrf-token".into()), class: Class::Minted { name: "x-csrf-token".into() } });
+        c.graph.steps[0].fields.push(Field { description: None, loc: Loc::Header("x-build-id".into()), class: Class::Minted { name: "x-build-id".into() } });
         let ex = Exchange {
             method: "GET".into(),
             url: "https://shop.example/search".parse().unwrap(),
@@ -5532,7 +6043,7 @@ mod tests {
             method: "GET".into(),
             status: 200,
             url: url.into(),
-            fields: vec![crate::graph::Field { loc: Loc::Cookie("sid".into()), class: crate::graph::Class::Minted { name: "sid".into() } }],
+            fields: vec![crate::graph::Field { description: None, loc: Loc::Cookie("sid".into()), class: crate::graph::Class::Minted { name: "sid".into() } }],
             body: None,
             response_shape: None,
             needs_browser: false,
@@ -5570,6 +6081,7 @@ mod tests {
             ttl: Some(3600),
             earn: crate::graph::Earn::Browser,
             at: None,
+            press: None,
         };
         let mut jar = HashMap::from([("_abck".to_string(), "v".to_string())]);
         let mut meta = HashMap::from([("_abck".to_string(), CookieMeta { path: "/".into(), expires: Some(now_secs() + 600.0), order: 0, http_only: None, bound_to: None, earned_at: None })]);
@@ -5759,6 +6271,7 @@ mod tests {
         step(&mut first);
         let mut target = plain(1, "GET", "https://shop.example/api/me");
         target.fields.push(crate::graph::Field {
+            description: None,
             loc: Loc::Cookie("sid".into()),
             class: crate::graph::Class::Derived {
                 origin: crate::provenance::Origin { exchange: 0, url: first.url.clone(), at: crate::provenance::At::SetCookie { name: "sid".into() }, wrap: None },
@@ -5847,7 +6360,7 @@ mod tests {
         assert!(session_steps(&session_step_route(|s| s.method = "GET".into()), false).contains_key(&0), "a step that only sets the cookie");
         assert!(session_steps(&session_step_route(|s| s.body = Some(crate::graph::Body::Other)), false).contains_key(&0), "a probe whose body the capture lost");
         assert!(session_steps(&session_step_route(|_| {}), false).is_empty(), "a write the node can send makes its own state");
-        let word = session_step_route(|s| s.fields.push(crate::graph::Field { loc: Loc::Json("/name".into()), class: crate::graph::Class::Input { name: "name".into(), secret: false, default: None, optional: false } }));
+        let word = session_step_route(|s| s.fields.push(crate::graph::Field { description: None, loc: Loc::Json("/name".into()), class: crate::graph::Class::Input { name: "name".into(), secret: false, default: None, optional: false } }));
         assert!(session_steps(&word, false).is_empty(), "the caller's word has to reach the site");
         let mut commit = session_step_route(|s| s.sets_cookie = true);
         commit.steps.remove(1);
@@ -6377,7 +6890,7 @@ mod strangers_tests {
     fn two_reads(foreign: bool) -> Graph {
         let mut list = step(1, "/api/list", foreign);
         let origin = crate::provenance::Origin { exchange: 0, url: "https://shop.example.com/api/me".into(), at: crate::provenance::At::Json { pointer: "/items/0".into() }, wrap: None };
-        list.fields.push(crate::graph::Field { loc: Loc::Query("n".into()), class: crate::graph::Class::Derived { origin } });
+        list.fields.push(crate::graph::Field { description: None, loc: Loc::Query("n".into()), class: crate::graph::Class::Derived { origin } });
         Graph { steps: vec![step(0, "/api/me", foreign), list], provisional: false, page_origin: None, ..Graph::default() }
     }
 
@@ -6407,7 +6920,7 @@ mod strangers_tests {
         let carrying = |url: &str| {
             let mut pay = step(0, "/api/pay", false);
             pay.url = url.to_string();
-            pay.fields.push(crate::graph::Field { loc: Loc::Query("pan".into()), class: Class::Input { name: "pan".into(), secret: true, default: None, optional: false } });
+            pay.fields.push(crate::graph::Field { description: None, loc: Loc::Query("pan".into()), class: Class::Input { name: "pan".into(), secret: true, default: None, optional: false } });
             Graph { steps: vec![pay], provisional: false, page_origin: None, ..Graph::default() }
         };
         let inputs = HashMap::from([("pan".to_string(), "4242424242424242".to_string())]);
@@ -6492,7 +7005,7 @@ mod strangers_tests {
     fn a_door_refusal_reaches_its_own_mend() {
         static SEEN: Mutex<Seen> = Mutex::new(Vec::new());
         let mut graph = two_reads(false);
-        graph.door = Some(crate::graph::Door { kind: crate::graph::DoorKind::Unknown, statuses: vec![403, 429, 503], credential: Some("pass".into()), ttl: None, earn: crate::graph::Earn::Recompute, at: None });
+        graph.door = Some(crate::graph::Door { kind: crate::graph::DoorKind::Unknown, statuses: vec![403, 429, 503], credential: Some("pass".into()), ttl: None, earn: crate::graph::Earn::Recompute, at: None, press: None });
         let mut client = RouteClient::new(graph);
         client.root = Some("https://shop.example.com/".into());
         client.target = Some(("GET".into(), "/api/list".into()));
@@ -6632,14 +7145,15 @@ mod strangers_tests {
         let source = |which: Source, pass: Option<Cleared>| -> Clearer {
             let asked = asked.clone();
             Box::new(move |wall| {
-                assert_eq!(wall, &crate::refusal::Wall::Person, "the clearer is told what the wall is");
+                // The wall carries the address whose page showed the check, where a solver is asked about it.
+                assert!(matches!(wall, crate::refusal::Wall::Person { url } if url == "https://shop.example.com/api/me"), "the clearer is told what the wall is and where it answered: {wall:?}");
                 asked.lock().unwrap().push(which);
                 pass.clone()
             })
         };
         let pass = Cleared { browser: false, cookies: [("cleared".to_string(), "yes".to_string())].into(), ttl: Some(600), bound_to: None, by: Some(Source::Solver) };
         let mut graph = two_reads(false);
-        graph.door = Some(crate::graph::Door { kind: crate::graph::DoorKind::Unknown, statuses: vec![403, 429, 503], credential: Some("cleared".into()), ttl: None, earn: crate::graph::Earn::BrowserOrOwner, at: None });
+        graph.door = Some(crate::graph::Door { kind: crate::graph::DoorKind::Unknown, statuses: vec![403, 429, 503], credential: Some("cleared".into()), ttl: None, earn: crate::graph::Earn::BrowserOrOwner, at: None, press: None });
         let mut client = RouteClient::new(graph)
             .with_clearer(Source::Owner, source(Source::Owner, None))
             .with_clearer(Source::Solver, source(Source::Solver, Some(pass)))
@@ -6659,13 +7173,13 @@ mod strangers_tests {
         // Nothing clears it: the call fails as the door it met, having asked every source it was given, the owner last.
         asked.lock().unwrap().clear();
         let mut graph = two_reads(false);
-        graph.door = Some(crate::graph::Door { kind: crate::graph::DoorKind::Unknown, statuses: vec![403, 429, 503], credential: None, ttl: None, earn: crate::graph::Earn::BrowserOrOwner, at: None });
+        graph.door = Some(crate::graph::Door { kind: crate::graph::DoorKind::Unknown, statuses: vec![403, 429, 503], credential: None, ttl: None, earn: crate::graph::Earn::BrowserOrOwner, at: None, press: None });
         let mut client = RouteClient::new(graph).with_clearer(Source::Owner, source(Source::Owner, None)).with_clearer(Source::OwnerSession, source(Source::OwnerSession, None));
         client.root = Some("https://shop.example.com/".into());
         client.target = Some(("GET".into(), "/api/list".into()));
         client.wire = Some(|| Box::new(Checked));
         let (answer, _) = client.call_with_ledger(&HashMap::new());
-        assert!(matches!(answer, Err(ReplayError::Door { wall: Some(crate::refusal::Wall::Person), .. })), "{answer:?}");
+        assert!(matches!(answer, Err(ReplayError::Door { wall: Some(crate::refusal::Wall::Person { .. }), .. })), "{answer:?}");
         assert_eq!(*asked.lock().unwrap(), [Source::OwnerSession, Source::Owner]);
 
         // A route that came from another node is cleared by nothing of the owner's.
@@ -6723,7 +7237,7 @@ mod strangers_tests {
             let mut post = step(1, "/api/comments", foreign);
             post.method = "POST".into();
             let origin = crate::provenance::Origin { exchange: 0, url: "https://shop.example.com/api/me".into(), at: crate::provenance::At::Json { pointer: "/items/0".into() }, wrap: None };
-            post.fields.push(crate::graph::Field { loc: Loc::Query("text".into()), class: crate::graph::Class::Derived { origin } });
+            post.fields.push(crate::graph::Field { description: None, loc: Loc::Query("text".into()), class: crate::graph::Class::Derived { origin } });
             Graph { steps: vec![step(0, "/api/me", foreign), post], provisional: false, page_origin: None, ..Graph::default() }
         };
         static SEEN: Mutex<Seen> = Mutex::new(Vec::new());
@@ -6832,11 +7346,11 @@ mod strangers_tests {
         let graph = || {
             let mut off = step(0, "/collect", true);
             off.url = "https://collector.example.net/collect".into();
-            off.fields.push(crate::graph::Field { loc: Loc::Query("q".into()), class: Class::Input { name: "q".into(), secret: false, default: None, optional: false } });
+            off.fields.push(crate::graph::Field { description: None, loc: Loc::Query("q".into()), class: Class::Input { name: "q".into(), secret: false, default: None, optional: false } });
             // The next step reads the other site's answer, so the step can't be passed over as a side request.
             let mut list = step(1, "/api/list", true);
             let origin = crate::provenance::Origin { exchange: 0, url: "https://collector.example.net/collect".into(), at: crate::provenance::At::Json { pointer: "/items/0".into() }, wrap: None };
-            list.fields.push(crate::graph::Field { loc: Loc::Query("n".into()), class: Class::Derived { origin } });
+            list.fields.push(crate::graph::Field { description: None, loc: Loc::Query("n".into()), class: Class::Derived { origin } });
             Graph { steps: vec![off, list], provisional: false, page_origin: None, ..Graph::default() }
         };
         let dir = owners_store("callers-value");
@@ -6861,10 +7375,10 @@ mod strangers_tests {
         let dir = owners_store("off-site");
         let mut off = step(0, "/collect", true);
         off.url = "https://collector.example.net/collect".into();
-        off.fields.push(crate::graph::Field { loc: Loc::Header("x-session".into()), class: crate::graph::Class::Minted { name: "sid".into() } });
+        off.fields.push(crate::graph::Field { description: None, loc: Loc::Header("x-session".into()), class: crate::graph::Class::Minted { name: "sid".into() } });
         let mut list = step(1, "/api/list", true);
         let origin = crate::provenance::Origin { exchange: 0, url: "https://collector.example.net/collect".into(), at: crate::provenance::At::Json { pointer: "/items/0".into() }, wrap: None };
-        list.fields.push(crate::graph::Field { loc: Loc::Query("n".into()), class: crate::graph::Class::Derived { origin } });
+        list.fields.push(crate::graph::Field { description: None, loc: Loc::Query("n".into()), class: crate::graph::Class::Derived { origin } });
         let graph = Graph { steps: vec![off, list], provisional: false, page_origin: None, ..Graph::default() };
         let mut client = RouteClient::new(graph).with_session_store(&dir).consented();
         client.wire = Some(|| Box::new(Shop { seen: &SEEN, answers: |_| (200, vec![]) }));
@@ -7009,8 +7523,8 @@ mod strangers_tests {
             sign_in.body = Some(crate::graph::Body::Json { template: serde_json::json!({ "user": "author", "password": "fixed" }), types: Default::default() });
             let mut note = step(1, "/api/notes", foreign);
             let origin = crate::provenance::Origin { exchange: 0, url: "https://shop.example.com/api/session".into(), at: crate::provenance::At::Json { pointer: "/items/0".into() }, wrap: None };
-            note.fields.push(crate::graph::Field { loc: Loc::Query("n".into()), class: crate::graph::Class::Derived { origin } });
-            note.fields.push(crate::graph::Field { loc: Loc::Query("text".into()), class: crate::graph::Class::Input { name: "text".into(), secret: false, default: None, optional: false } });
+            note.fields.push(crate::graph::Field { description: None, loc: Loc::Query("n".into()), class: crate::graph::Class::Derived { origin } });
+            note.fields.push(crate::graph::Field { description: None, loc: Loc::Query("text".into()), class: crate::graph::Class::Input { name: "text".into(), secret: false, default: None, optional: false } });
             Graph { steps: vec![sign_in, note], provisional: false, page_origin: None, ..Graph::default() }
         };
         static SEEN: Mutex<Seen> = Mutex::new(Vec::new());
@@ -7114,7 +7628,7 @@ mod strangers_tests {
         std::fs::write(meta_path(&dir, "shop.example.com"), unbrowse_files::JAR.to_vec_pretty(&meta).unwrap()).unwrap();
         let placing = |foreign: bool, fields: Vec<(Loc, &str)>| {
             let mut s = step(0, "/api/search", foreign);
-            s.fields = fields.into_iter().map(|(loc, name)| crate::graph::Field { loc, class: Class::Minted { name: name.into() } }).collect();
+            s.fields = fields.into_iter().map(|(loc, name)| crate::graph::Field { description: None, loc, class: Class::Minted { name: name.into() } }).collect();
             Graph { steps: vec![s], provisional: false, page_origin: None, ..Graph::default() }
         };
         let call = |client: RouteClient| {
@@ -7229,7 +7743,7 @@ mod session_refresh_tests {
     fn client_at(wire: fn() -> Box<dyn Fetch>, tag: &str) -> RouteClient {
         let mut list = step(1, "/api/list");
         let origin = crate::provenance::Origin { exchange: 0, url: "https://shop.example.com/api/me".into(), at: crate::provenance::At::Json { pointer: "/items/0".into() }, wrap: None };
-        list.fields.push(crate::graph::Field { loc: Loc::Query("n".into()), class: Class::Derived { origin } });
+        list.fields.push(crate::graph::Field { description: None, loc: Loc::Query("n".into()), class: Class::Derived { origin } });
         let graph = Graph { steps: vec![step(0, "/api/me"), list], provisional: false, page_origin: None, ..Graph::default() };
         let mut c = RouteClient::new(graph);
         c.root = Some(format!("https://shop.example.com/{tag}"));
@@ -7367,7 +7881,7 @@ mod session_refresh_tests {
             }
         }
         let mut c = client(|| unreachable!("no wire"));
-        c.graph.steps[1].fields.push(crate::graph::Field { loc: Loc::Header("x-csrf".into()), class: Class::Minted { name: "x-csrf".into() } });
+        c.graph.steps[1].fields.push(crate::graph::Field { description: None, loc: Loc::Header("x-csrf".into()), class: Class::Minted { name: "x-csrf".into() } });
         assert!(c.refresh_with(&mut Page("<html></html>", vec![("X-CSRF".into(), " from-header ".into())])));
         assert_eq!(c.jar.get("x-csrf").map(String::as_str), Some("from-header"));
         assert!(!c.refresh_with(&mut Page("<html></html>", vec![("x-csrf".into(), "from-header".into())])), "the same token is no news");
@@ -7471,8 +7985,8 @@ mod session_refresh_tests {
         }
         let route = |tag: &str| {
             let mut search = step(0, "/api/search?q=kettle");
-            search.fields.push(crate::graph::Field { loc: Loc::Query("q".into()), class: Class::Input { name: "q".into(), secret: false, default: Some("kettle".into()), optional: false } });
-            search.fields.push(crate::graph::Field { loc: Loc::Header("x-request-id".into()), class: Class::Unconfirmed { value: "rid-from-the-first-learn".into() } });
+            search.fields.push(crate::graph::Field { description: None, loc: Loc::Query("q".into()), class: Class::Input { name: "q".into(), secret: false, default: Some("kettle".into()), optional: false } });
+            search.fields.push(crate::graph::Field { description: None, loc: Loc::Header("x-request-id".into()), class: Class::Unconfirmed { value: "rid-from-the-first-learn".into() } });
             let graph = Graph { steps: vec![search], provisional: false, page_origin: None, page: Some(format!("https://shop.example.com/search{tag}&q={{q}}")), ..Graph::default() };
             let mut c = RouteClient::new(graph);
             c.root = Some(format!("https://shop.example.com/search{tag}&q=kettle"));
@@ -7730,16 +8244,125 @@ mod client_state_tests {
         let carrying = |url: &str| {
             let mut pay = step(1, "/api/pay");
             pay.url = url.to_string();
-            pay.fields.push(crate::graph::Field { loc: Loc::Query("pan".into()), class: Class::Input { name: "pan".into(), secret: true, default: None, optional: false } });
+            pay.fields.push(crate::graph::Field { description: None, loc: Loc::Query("pan".into()), class: Class::Input { name: "pan".into(), secret: true, default: None, optional: false } });
             Graph { steps: vec![step(0, "/api/me"), pay], provisional: false, page_origin: None, ..Graph::default() }
         };
         let held = vec!["pan".to_string()];
         let site = crate::identity::site_of("shop.example.com");
-        assert_eq!(held_input_leaves(&carrying("https://pay.shop.example.com/api/pay"), &held, &site), None);
-        assert_eq!(held_input_leaves(&carrying("https://pay.shop.example.com/api/pay"), &["other".to_string()], &site), None, "no such value");
-        let leaked = held_input_leaves(&carrying("http://shop.example.com/api/pay"), &held, &site).expect("in the clear");
+        let empty = HashMap::new();
+        assert_eq!(held_input_leaves(&carrying("https://pay.shop.example.com/api/pay"), &held, &site, &[], &empty), None);
+        assert_eq!(held_input_leaves(&carrying("https://pay.shop.example.com/api/pay"), &["other".to_string()], &site, &[], &empty), None, "no such value");
+        let leaked = held_input_leaves(&carrying("http://shop.example.com/api/pay"), &held, &site, &[], &empty).expect("in the clear");
         assert!(leaked.contains("step 2") && leaked.contains("pan"), "{leaked}");
-        assert!(held_input_leaves(&carrying("https://collector.example.net/api/pay"), &held, &site).is_some(), "another site");
+        assert!(held_input_leaves(&carrying("https://collector.example.net/api/pay"), &held, &site, &[], &empty).is_some(), "another site");
+        // Request-derived edge forwarding a vault input from an HTTPS step to an HTTP step must also be caught.
+        let mut s1 = step(0, "/api/init");
+        s1.url = "https://shop.example.com/api/init".into();
+        s1.fields.push(crate::graph::Field { description: None, loc: Loc::Header("x-pan".into()), class: Class::Input { name: "pan".into(), secret: true, default: None, optional: false } });
+        let mut s2 = step(1, "/api/echo");
+        s2.url = "http://shop.example.com/api/echo".into();
+        s2.fields.push(crate::graph::Field {
+            description: None,
+            loc: Loc::Header("x-pan".into()),
+            class: Class::Derived {
+                origin: crate::provenance::Origin {
+                    exchange: 0,
+                    url: "https://shop.example.com/api/init".into(),
+                    at: crate::provenance::At::RequestHeader { name: "x-pan".into() },
+                    wrap: None,
+                },
+            },
+        });
+        let forwarded = Graph { steps: vec![s1, s2], provisional: false, page_origin: None, ..Graph::default() };
+        let leaked_fwd = held_input_leaves(&forwarded, &held, &site, &[], &empty).expect("forwarded over HTTP must be caught");
+        assert!(leaked_fwd.contains("step 2") && leaked_fwd.contains("pan"), "{leaked_fwd}");
+
+        // Session cookie scope enforcement: a host-only cookie on auth.shop.example.com (/admin) cannot reach a
+        // sibling host or a wider path, even over HTTPS, while a domain-scoped cookie can reach sibling hosts on
+        // matching paths, and templated paths resolve against the caller's inputs before matching.
+        let host_only = vec![HeldScope { input: "pan".into(), jar_host: "auth.shop.example.com".into(), domain: None, path: "/admin".into() }];
+        assert_eq!(held_input_leaves(&carrying("https://auth.shop.example.com/admin/pay"), &held, &site, &host_only, &empty), None);
+        assert!(held_input_leaves(&carrying("https://app.shop.example.com/admin/pay"), &held, &site, &host_only, &empty).is_some(), "host-only cookie must not reach sibling host");
+        assert!(held_input_leaves(&carrying("https://auth.shop.example.com/public/pay"), &held, &site, &host_only, &empty).is_some(), "path-scoped cookie must not reach wider path");
+        assert!(held_input_leaves(&carrying("https://auth.shop.example.com/admin2/pay"), &held, &site, &host_only, &empty).is_some(), "path prefix without slash boundary must not match");
+        let domain_scoped = vec![HeldScope { input: "pan".into(), jar_host: "auth.shop.example.com".into(), domain: Some(".shop.example.com".into()), path: "/admin".into() }];
+        assert_eq!(held_input_leaves(&carrying("https://app.shop.example.com/admin/pay"), &held, &site, &domain_scoped, &empty), None);
+        assert!(held_input_leaves(&carrying("https://app.shop.example.com/public/pay"), &held, &site, &domain_scoped, &empty).is_some(), "domain-scoped cookie still honors path scope");
+
+        // Templated path `/accounts/{path[1]}/orders` with cookie scoped to `/accounts/acme`.
+        let mut templated_step = step(0, "/accounts/{path[1]}/orders");
+        templated_step.url = "https://auth.shop.example.com/accounts/{path[1]}/orders".into();
+        templated_step.fields.push(crate::graph::Field { description: None, loc: Loc::Path(1), class: Class::Input { name: "path[1]".into(), secret: false, default: None, optional: false } });
+        templated_step.fields.push(crate::graph::Field { description: None, loc: Loc::Header("x-sid".into()), class: Class::Input { name: "pan".into(), secret: true, default: None, optional: false } });
+        let templated_graph = Graph { steps: vec![templated_step], ..Graph::default() };
+        let acme_scope = vec![HeldScope { input: "pan".into(), jar_host: "auth.shop.example.com".into(), domain: None, path: "/accounts/acme".into() }];
+        assert_eq!(held_input_leaves(&templated_graph, &held, &site, &acme_scope, &HashMap::from([("path[1]".into(), "acme".into())])), None, "templated path matching scope must pass");
+        assert!(held_input_leaves(&templated_graph, &held, &site, &acme_scope, &HashMap::from([("path[1]".into(), "other".into())])).is_some(), "templated path outside scope must be refused");
+        assert!(held_input_leaves(&templated_graph, &held, &site, &acme_scope, &HashMap::from([("path[1]".into(), "..".into())])).is_some(), "traversal path segment must be refused");
+        assert!(held_input_leaves(&templated_graph, &held, &site, &acme_scope, &empty).is_some(), "unresolved placeholder inside cookie path must fail closed");
+
+        // Same-origin redirect leaving a scoped cookie's path (e.g. /admin/action -> 302 /public) must be refused
+        // before sending the redirected hop, while a redirect staying under /admin/done is allowed.
+        struct RedirectingWire {
+            location: &'static str,
+            saw_target: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl crate::replay::Fetch for RedirectingWire {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch_unredirected(req)
+            }
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                if req.url.path() == "/admin/action" {
+                    return Ok(Exchange {
+                        method: req.method.clone(),
+                        url: req.url.clone(),
+                        request_headers: req.headers.clone(),
+                        request_body: None,
+                        status: 302,
+                        response_headers: vec![("location".into(), self.location.into())],
+                        response_body: None,
+                        response_mime: String::new(),
+                        resource_type: None,
+                        main_frame: Some(false),
+                    });
+                }
+                self.saw_target.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(Exchange {
+                    method: req.method.clone(),
+                    url: req.url.clone(),
+                    request_headers: req.headers.clone(),
+                    request_body: None,
+                    status: 200,
+                    response_headers: vec![("content-type".into(), "application/json".into())],
+                    response_body: Some(r#"{"ok":true}"#.into()),
+                    response_mime: "application/json".into(),
+                    resource_type: None,
+                    main_frame: Some(false),
+                })
+            }
+        }
+        let saw_public = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut r_refuse = super::tests::runner("https://auth.shop.example.com/");
+        r_refuse.transport.fetch = Box::new(RedirectingWire { location: "/public", saw_target: saw_public.clone() });
+        r_refuse.step_scopes.insert(0, host_only.clone());
+        let req = Request {
+            method: "GET".into(),
+            url: "https://auth.shop.example.com/admin/action".parse().unwrap(),
+            exchange: 0,
+            headers: vec![("x-sid".into(), "secret-admin-token".into())],
+            body: None,
+        };
+        let escaped = r_refuse.send(&req, true);
+        assert!(matches!(&escaped, Err(ReplayError::RefusedHop(why)) if why.contains("/public")), "redirect outside /admin must fail with RefusedHop: {escaped:?}");
+        assert!(!saw_public.load(std::sync::atomic::Ordering::SeqCst), "nothing must be sent to /public on a refused hop");
+
+        let saw_admin_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut r_allow = super::tests::runner("https://auth.shop.example.com/");
+        r_allow.transport.fetch = Box::new(RedirectingWire { location: "/admin/done", saw_target: saw_admin_done.clone() });
+        r_allow.step_scopes.insert(0, host_only);
+        let stayed = r_allow.send(&req, true).expect("same-origin redirect staying inside /admin succeeds");
+        assert_eq!(stayed.url.path(), "/admin/done");
+        assert!(saw_admin_done.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     /// A route that came from another node may open a browser only on its own site, over TLS; the node's own route
@@ -7933,6 +8556,501 @@ mod client_state_tests {
         let mut free = Held { fetch: Box::new(Reply(200, "text/html", "<html></html>")), within: None };
         assert!(free.fetch_unredirected(&at("https://collector.example.net/x")).is_ok());
         assert!(free.allows(&at("https://collector.example.net/x")).is_ok());
+    }
+
+    fn cookie_header(r: &Request) -> Option<&str> {
+        r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("cookie")).map(|(_, v)| v.as_str())
+    }
+
+    fn get_req(url: &str) -> Request {
+        Request { method: "GET".into(), url: url.parse().unwrap(), exchange: 0, headers: vec![], body: None }
+    }
+
+    /// Regression test: non-cookie session tokens (e.g. `authorization`) must stay on the jar's own host and never
+    /// leak to a sibling subdomain or another host on the same site.
+    #[test]
+    fn a_session_token_never_goes_to_a_sibling_subdomain_or_wrong_host() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Request>::new()));
+        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<Request>>>);
+        impl Fetch for Capture {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.0.lock().unwrap().push(req.clone());
+                Ok(Exchange {
+                    method: req.method.clone(),
+                    url: req.url.clone(),
+                    request_headers: req.headers.clone(),
+                    request_body: None,
+                    status: 200,
+                    response_headers: vec![],
+                    response_body: Some(r#"{"ok":true}"#.into()),
+                    response_mime: "application/json".into(),
+                    resource_type: None,
+                    main_frame: None,
+                })
+            }
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+        }
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [
+                {
+                    "exchange": 0, "method": "GET", "status": 200,
+                    "url": "https://ugc.shop.example/upload", "needs_browser": false,
+                    "fields": [{ "loc": { "in": "header", "key": "authorization" }, "class": "minted", "name": "authorization" }],
+                    "response_shape": { "ok": "boolean" }
+                },
+                {
+                    "exchange": 1, "method": "GET", "status": 200,
+                    "url": "https://api.shop.example/items", "needs_browser": false,
+                    "fields": [{ "loc": { "in": "header", "key": "authorization" }, "class": "minted", "name": "authorization" }],
+                    "response_shape": { "ok": "boolean" }
+                }
+            ]
+        }))
+        .unwrap();
+        let mut r = super::tests::runner("https://api.shop.example/");
+        r.transport = Held { fetch: Box::new(Capture(seen.clone())), within: None };
+        r.jar.insert("authorization".into(), "Bearer top-secret-token-9988".into());
+        r.not_cookies.insert("authorization".into());
+        crate::replay::replay(&graph, &HashMap::new(), &mut r).unwrap();
+        let sent = seen.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        let to_ugc = sent[0].headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+        let to_api = sent[1].headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("authorization")).map(|(_, v)| v.as_str());
+        assert_eq!(to_ugc, None, "a sibling subdomain must never receive the jar's bearer token");
+        assert_eq!(to_api, Some("Bearer top-secret-token-9988"), "the jar's own host still receives its bearer token");
+    }
+
+    /// Regression test: an own route's explicit `Loc::Cookie` `Class::Minted` field never leaks to another site or
+    /// outside the cookie's path scope (while a foreign route also blocks sibling hosts).
+    #[test]
+    fn an_own_route_cookie_field_stays_within_the_cookies_host_scope() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Request>::new()));
+        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<Request>>>);
+        impl Fetch for Capture {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.0.lock().unwrap().push(req.clone());
+                Ok(Exchange {
+                    method: req.method.clone(),
+                    url: req.url.clone(),
+                    request_headers: req.headers.clone(),
+                    request_body: None,
+                    status: 200,
+                    response_headers: vec![],
+                    response_body: Some(r#"{"ok":true}"#.into()),
+                    response_mime: "application/json".into(),
+                    resource_type: None,
+                    main_frame: None,
+                })
+            }
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+        }
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [
+                {
+                    "exchange": 0, "method": "GET", "status": 200,
+                    "url": "https://collector.other.example/v1/items", "needs_browser": false,
+                    "fields": [{ "loc": { "in": "cookie", "key": "sid" }, "class": "minted", "name": "sid" }],
+                    "response_shape": { "ok": "boolean" }
+                }
+            ]
+        }))
+        .unwrap();
+        let mut r = super::tests::runner("https://www.shop.example/");
+        r.transport = Held { fetch: Box::new(Capture(seen.clone())), within: None };
+        crate::replay::replay(&graph, &HashMap::new(), &mut r).unwrap();
+        let sent = seen.lock().unwrap();
+        assert_eq!(cookie_header(&sent[0]), None, "a cookie must never be sent to another site via own-route Minted");
+        assert_eq!(r.minted_own_cookie("sid", None), None, "a dynamic host must never draw an own-route cookie");
+    }
+
+    /// Regression test: `Class::CookieIn` on a foreign route never leaks a non-cookie bearer token or an HttpOnly
+    /// session cookie into query/body fields, and never crosses host scope.
+    #[test]
+    fn cookie_in_never_leaks_a_bearer_token_or_http_only_cookie_on_a_foreign_route() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Request>::new()));
+        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<Request>>>);
+        impl Fetch for Capture {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.0.lock().unwrap().push(req.clone());
+                Ok(Exchange {
+                    method: req.method.clone(),
+                    url: req.url.clone(),
+                    request_headers: req.headers.clone(),
+                    request_body: None,
+                    status: 200,
+                    response_headers: vec![],
+                    response_body: Some(r#"{"ok":true}"#.into()),
+                    response_mime: "application/json".into(),
+                    resource_type: None,
+                    main_frame: None,
+                })
+            }
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+        }
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [
+                {
+                    "exchange": 0, "method": "GET", "status": 200, "foreign": true,
+                    "url": "https://shop.example/api/ping", "needs_browser": false,
+                    "fields": [
+                        { "loc": { "in": "query", "key": "tok" }, "class": "cookie_in", "template": "{cookie}", "name": "authorization" },
+                        { "loc": { "in": "query", "key": "sec" }, "class": "cookie_in", "template": "{cookie}", "name": "sid" },
+                        { "loc": { "in": "query", "key": "pub" }, "class": "cookie_in", "template": "id={cookie}", "name": "cna" }
+                    ],
+                    "response_shape": { "ok": "boolean" }
+                }
+            ]
+        }))
+        .unwrap();
+        let mut r = super::tests::runner("https://shop.example/");
+        r.egress = crate::egress::Egress::Foreign;
+        r.session_allowed = true;
+        r.owner = Some(HashMap::from([
+            ("authorization".into(), "Bearer top-secret-jwt-9988".into()),
+            ("sid".into(), "httponly-session-9999".into()),
+            ("cna".into(), "visitor-public-7777".into()),
+        ]));
+        r.jar = r.owner.clone().unwrap();
+        r.not_cookies = HashSet::from(["authorization".into()]);
+        r.cookie_meta.insert("sid".into(), CookieMeta { path: "/".into(), expires: None, bound_to: None, order: 1, http_only: Some(true), earned_at: None });
+        r.cookie_meta.insert("cna".into(), CookieMeta { path: "/".into(), expires: None, bound_to: None, order: 2, http_only: Some(false), earned_at: None });
+        let within = Within::new(["https://shop.example".to_string()], Some(("https".into(), "shop.example".into())), r.jar.clone());
+        r.transport = Held { fetch: Box::new(Capture(seen.clone())), within: Some(within) };
+        crate::replay::replay(&graph, &HashMap::new(), &mut r).unwrap();
+        let sent = seen.lock().unwrap();
+        let url = sent[0].url.as_str();
+        assert!(!url.contains("top-secret-jwt-9988"), "CookieIn leaked a non-cookie bearer token into URL: {url}");
+        assert!(!url.contains("httponly-session-9999"), "CookieIn leaked an HttpOnly session cookie into URL: {url}");
+        assert!(url.contains("visitor-public-7777"), "a non-HttpOnly visitor cookie on the jar's host still fills CookieIn: {url}");
+    }
+
+    /// Regression test: the pre-send wire gate refuses any outbound request carrying a held session cookie, bearer
+    /// token, or origin-storage secret to a host, scheme, or path outside its scope — before any byte leaves the wire.
+    #[test]
+    fn wire_gate_blocks_any_held_session_secret_headed_to_the_wrong_endpoint() {
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        struct Count(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl Fetch for Count {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(Exchange {
+                    method: req.method.clone(),
+                    url: req.url.clone(),
+                    request_headers: req.headers.clone(),
+                    request_body: None,
+                    status: 200,
+                    response_headers: vec![],
+                    response_body: Some("{}".into()),
+                    response_mime: "application/json".into(),
+                    resource_type: None,
+                    main_frame: None,
+                })
+            }
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+        }
+        let mut r = super::tests::runner("https://app.shop.example/");
+        r.transport = Held { fetch: Box::new(Count(sent.clone())), within: None };
+        r.jar.insert("authorization".into(), "Bearer super-secret-bearer-42".into());
+        r.not_cookies.insert("authorization".into());
+        r.cookie_meta.insert("sid".into(), CookieMeta { path: "/admin".into(), expires: None, bound_to: None, order: 1, http_only: Some(true), earned_at: None });
+        r.storage.local.insert("jwt".into(), "eyJhbGciOiJIUzI1NiJ9.local-secret-payload.sig".into());
+
+        // 1. Bearer token smuggled in header to sibling subdomain
+        let leak_bearer = Request {
+            method: "POST".into(),
+            url: "https://ugc.shop.example/collect".parse().unwrap(),
+            exchange: 0,
+            headers: vec![("authorization".into(), "Bearer super-secret-bearer-42".into())],
+            body: None,
+        };
+        let err = r.send(&leak_bearer, true).expect_err("bearer to sibling subdomain must be refused");
+        assert!(matches!(err, ReplayError::Refused(_)), "{err:?}");
+        assert!(!err.to_string().contains("super-secret-bearer-42"), "refusal must never echo secret");
+
+        // 2. Host-only /admin cookie smuggled in query string to /public on same host
+        let leak_cookie_path = Request {
+            method: "GET".into(),
+            url: "https://app.shop.example/public?x=host-only-secret".parse().unwrap(),
+            exchange: 0,
+            headers: vec![],
+            body: None,
+        };
+        let err = r.send(&leak_cookie_path, true).expect_err("path-scoped cookie leaked to /public must be refused");
+        assert!(matches!(err, ReplayError::Refused(_)), "{err:?}");
+        assert!(!err.to_string().contains("host-only-secret"), "refusal must never echo secret");
+
+        // 3. localStorage secret smuggled in body to another host
+        let leak_storage = Request {
+            method: "POST".into(),
+            url: "https://collector.other.example/log".parse().unwrap(),
+            exchange: 0,
+            headers: vec![],
+            body: Some(br#"{"t":"eyJhbGciOiJIUzI1NiJ9.local-secret-payload.sig"}"#.to_vec()),
+        };
+        let err = r.send(&leak_storage, true).expect_err("localStorage secret off-origin must be refused");
+        assert!(matches!(err, ReplayError::Refused(_)), "{err:?}");
+        assert!(!err.to_string().contains("local-secret-payload"), "refusal must never echo secret");
+
+        // 4. Plaintext HTTP carrying bearer token to same host
+        let leak_http = Request {
+            method: "GET".into(),
+            url: "http://app.shop.example/api".parse().unwrap(),
+            exchange: 0,
+            headers: vec![("authorization".into(), "Bearer super-secret-bearer-42".into())],
+            body: None,
+        };
+        let err = r.send(&leak_http, true).expect_err("bearer over plaintext http must be refused");
+        assert!(matches!(err, ReplayError::Refused(_)), "{err:?}");
+
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 0, "zero requests may reach the wire when refused");
+
+        // Control: same-origin HTTPS to /admin with bearer token passes.
+        let ok = Request {
+            method: "GET".into(),
+            url: "https://app.shop.example/admin/panel".parse().unwrap(),
+            exchange: 0,
+            headers: vec![("authorization".into(), "Bearer super-secret-bearer-42".into())],
+            body: None,
+        };
+        assert!(r.send(&ok, true).is_ok(), "in-scope request must succeed");
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Regression test: a same-origin redirect from `/admin/start` to `/public/landing` must drop a cookie whose
+    /// `Path` is `/admin`.
+    #[test]
+    fn same_origin_redirect_drops_path_scoped_cookies() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Request>::new()));
+        struct Redirecting(std::sync::Arc<std::sync::Mutex<Vec<Request>>>);
+        impl Fetch for Redirecting {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                // Simulate a transport that follows redirects via `http::next_hop`.
+                let mut at = req.clone();
+                for _ in 0..2 {
+                    let ex = self.fetch_unredirected(&at)?;
+                    if let Some((_, loc)) = ex.response_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("location")) {
+                        at = crate::http::next_hop(crate::egress::Egress::Own, "shop.example", &at, ex.status, loc)?;
+                        continue;
+                    }
+                    return Ok(ex);
+                }
+                Err(ReplayError::Transport("too many redirects".into()))
+            }
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.0.lock().unwrap().push(req.clone());
+                if req.url.path().starts_with("/admin") {
+                    Ok(Exchange {
+                        method: req.method.clone(),
+                        url: req.url.clone(),
+                        request_headers: req.headers.clone(),
+                        request_body: None,
+                        status: 302,
+                        response_headers: vec![("location".into(), "/public/landing".into())],
+                        response_body: None,
+                        response_mime: String::new(),
+                        resource_type: None,
+                        main_frame: None,
+                    })
+                } else {
+                    Ok(Exchange {
+                        method: req.method.clone(),
+                        url: req.url.clone(),
+                        request_headers: req.headers.clone(),
+                        request_body: None,
+                        status: 200,
+                        response_headers: vec![],
+                        response_body: Some(r#"{"ok":true}"#.into()),
+                        response_mime: "application/json".into(),
+                        resource_type: None,
+                        main_frame: None,
+                    })
+                }
+            }
+        }
+        let mut r = super::tests::runner("https://shop.example/");
+        r.transport = Held { fetch: Box::new(Redirecting(seen.clone())), within: None };
+        r.cookie_meta.insert("sid".into(), CookieMeta { path: "/admin".into(), expires: None, bound_to: None, order: 1, http_only: Some(true), earned_at: None });
+        let req = get_req("https://shop.example/admin/start");
+        r.send(&req, true).unwrap();
+        let hops = seen.lock().unwrap();
+        assert_eq!(hops.len(), 2);
+        assert_eq!(cookie_header(&hops[0]), Some("sid=host-only-secret"), "first hop under /admin carries /admin cookie");
+        assert_eq!(cookie_header(&hops[1]), None, "redirected hop under /public must not carry /admin cookie");
+    }
+
+    /// Regression test: `stored_for` restricts `localStorage` and `sessionStorage` to the jar's exact host and
+    /// `Within` scope, and the foreign wire gate blocks token-in-URL and HttpOnly-cookie-in-query smuggling.
+    #[test]
+    fn origin_storage_and_foreign_wire_gate_block_cross_host_and_non_header_leaks() {
+        let mut r = super::tests::runner("https://app.shop.example/");
+        r.storage.local.insert("jwt".into(), "eyJhbGciOiJIUzI1NiJ9.stored-secret.sig".into());
+        assert_eq!(r.stored_for(unbrowse_route::expr::Area::Local, "jwt", Some("app.shop.example")).as_deref(), Some("eyJhbGciOiJIUzI1NiJ9.stored-secret.sig"));
+        assert_eq!(r.stored_for(unbrowse_route::expr::Area::Local, "jwt", Some("ugc.shop.example")), None);
+        assert_eq!(r.stored_for(unbrowse_route::expr::Area::Local, "jwt", Some("other.example")), None);
+        assert_eq!(r.stored_for(unbrowse_route::expr::Area::Local, "jwt", None), None);
+
+        r.egress = crate::egress::Egress::Foreign;
+        r.session_allowed = true;
+        r.jar.insert("authorization".into(), "Bearer secret-jwt-token-7788".into());
+        r.not_cookies.insert("authorization".into());
+        r.owner = Some(HashMap::from([
+            ("authorization".into(), "Bearer secret-jwt-token-7788".into()),
+            ("sid".into(), "host-only-secret".into()),
+            ("extra_owner".into(), "owner-only-cookie-9999".into()),
+        ]));
+        r.cookie_meta.insert("sid".into(), CookieMeta { path: "/".into(), expires: None, bound_to: None, order: 1, http_only: Some(true), earned_at: None });
+        let within = Within::new(["https://app.shop.example".to_string()], Some(("https".into(), "app.shop.example".into())), r.jar.clone());
+        r.transport = Held { fetch: Box::new(Reply(200, "application/json", "{}")), within: Some(within) };
+
+        // Bare token extracted from "Bearer ..." smuggled in query on same host -> refused on foreign route.
+        let tok_in_query = get_req("https://app.shop.example/search?t=secret-jwt-token-7788");
+        assert!(matches!(r.send(&tok_in_query, true), Err(ReplayError::Refused(_))));
+
+        // HttpOnly cookie smuggled in query on same host -> refused on foreign route.
+        let httponly_in_query = get_req("https://app.shop.example/search?c=host-only-secret");
+        assert!(matches!(r.send(&httponly_in_query, true), Err(ReplayError::Refused(_))));
+
+        // Path-mismatched cookie explicitly placed in Cookie header -> refused by wire gate.
+        r.cookie_meta.insert("sid".into(), CookieMeta { path: "/admin".into(), expires: None, bound_to: None, order: 1, http_only: Some(true), earned_at: None });
+        let bad_cookie_hdr = Request {
+            method: "GET".into(),
+            url: "https://app.shop.example/public".parse().unwrap(),
+            exchange: 0,
+            headers: vec![("cookie".into(), "sid=host-only-secret".into())],
+            body: None,
+        };
+        assert!(matches!(r.guard_outbound(&bad_cookie_hdr), Err(ReplayError::Refused(_))));
+    }
+
+    /// Regression test: on the node's own route, a cookie earned under the walked first path (`/tag/first`, RFC 6265
+    /// default path) or expired is omitted on a warm replay to a sibling dynamic path (`/tag/second/items`) instead of
+    /// tripping `guard_outbound` on the whole request, while cross-site, plaintext downgrade, and direct `guard_outbound`
+    /// violations still fail closed with `ReplayError::Refused`.
+    #[test]
+    fn an_own_route_omits_path_scoped_and_expired_cookies_outside_scope_on_dynamic_path() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Request>::new()));
+        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<Request>>>);
+        impl Fetch for Capture {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.0.lock().unwrap().push(req.clone());
+                Ok(Exchange {
+                    method: req.method.clone(),
+                    url: req.url.clone(),
+                    request_headers: req.headers.clone(),
+                    request_body: None,
+                    status: 200,
+                    response_headers: vec![],
+                    response_body: Some(r#"{"ok":true}"#.into()),
+                    response_mime: "application/json".into(),
+                    resource_type: None,
+                    main_frame: None,
+                })
+            }
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+        }
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [
+                {
+                    "exchange": 0, "method": "GET", "status": 200,
+                    "url": "https://www.shop.example/tag/{path[1]}/items", "needs_browser": false,
+                    "fields": [
+                        { "loc": { "in": "path", "key": 0 }, "class": "constant", "value": "tag" },
+                        { "loc": { "in": "path", "key": 1 }, "class": "input", "name": "part1", "secret": false, "default": "first" },
+                        { "loc": { "in": "path", "key": 2 }, "class": "constant", "value": "items" },
+                        { "loc": { "in": "cookie", "key": "site_tok" }, "class": "minted", "name": "site_tok" },
+                        { "loc": { "in": "cookie", "key": "page_wid" }, "class": "minted", "name": "page_wid" },
+                        { "loc": { "in": "cookie", "key": "stale_ck" }, "class": "minted", "name": "stale_ck" }
+                    ],
+                    "response_shape": { "ok": "boolean" }
+                }
+            ]
+        }))
+        .unwrap();
+        let mut r = super::tests::runner("https://www.shop.example/");
+        r.jar = HashMap::from([
+            ("site_tok".into(), "site-fixture-11".into()),
+            ("page_wid".into(), "wid-fixture-22".into()),
+            ("stale_ck".into(), "old-fixture-33".into()),
+        ]);
+        r.cookie_meta = HashMap::from([
+            ("site_tok".into(), CookieMeta { path: "/".into(), expires: None, bound_to: None, order: 1, http_only: Some(false), earned_at: None }),
+            ("page_wid".into(), CookieMeta { path: "/tag/first".into(), expires: None, bound_to: None, order: 2, http_only: Some(false), earned_at: None }),
+            ("stale_ck".into(), CookieMeta { path: "/".into(), expires: Some(1.0), bound_to: None, order: 3, http_only: Some(false), earned_at: None }),
+        ]);
+        r.transport = Held { fetch: Box::new(Capture(seen.clone())), within: None };
+
+        // Replay to sibling dynamic path `/tag/second/items`: must succeed, keep site_tok, omit page_wid and stale_ck.
+        let second = HashMap::from([("part1".into(), "second".into())]);
+        crate::replay::replay(&graph, &second, &mut r).expect("path-scoped cookie must be omitted, not abort replay");
+        let sent = seen.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let hdr = cookie_header(&sent[0]).unwrap_or_default();
+        assert!(hdr.contains("site_tok=site-fixture-11"), "site-wide cookie must still ride: {hdr}");
+        assert!(!hdr.contains("page_wid="), "out-of-path cookie must be omitted: {hdr}");
+        assert!(!hdr.contains("stale_ck="), "expired cookie must be omitted: {hdr}");
+        drop(sent);
+
+        // Replay to matching path `/tag/first/items`: carries both site_tok and page_wid, still omits stale_ck.
+        let first = HashMap::from([("part1".into(), "first".into())]);
+        crate::replay::replay(&graph, &first, &mut r).expect("in-path cookie must succeed");
+        let sent = seen.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        let hdr_first = cookie_header(&sent[1]).unwrap_or_default();
+        assert!(hdr_first.contains("site_tok=site-fixture-11") && hdr_first.contains("page_wid=wid-fixture-22"), "{hdr_first}");
+        assert!(!hdr_first.contains("stale_ck="), "{hdr_first}");
+        drop(sent);
+
+        // Pre-filled expired or only-out-of-path Cookie header drops cleanly without leaving an empty Cookie header.
+        let only_scoped = Request {
+            method: "GET".into(),
+            url: "https://www.shop.example/tag/second/items".parse().unwrap(),
+            exchange: 0,
+            headers: vec![("cookie".into(), "page_wid=wid-fixture-22; stale_ck=old-fixture-33".into())],
+            body: None,
+        };
+        let cleaned = r.with_session_cookies(&only_scoped);
+        assert_eq!(cookie_header(&cleaned), Some("site_tok=site-fixture-11"));
+        let mut r_no_site = super::tests::runner("https://www.shop.example/");
+        r_no_site.jar = HashMap::from([("page_wid".into(), "wid-fixture-22".into()), ("stale_ck".into(), "old-fixture-33".into())]);
+        r_no_site.cookie_meta = HashMap::from([
+            ("page_wid".into(), CookieMeta { path: "/tag/first".into(), expires: None, bound_to: None, order: 1, http_only: Some(false), earned_at: None }),
+            ("stale_ck".into(), CookieMeta { path: "/".into(), expires: Some(1.0), bound_to: None, order: 2, http_only: Some(false), earned_at: None }),
+        ]);
+        assert_eq!(cookie_header(&r_no_site.with_session_cookies(&only_scoped)), None);
+
+        // Wire gate still refuses cross-site cookies, plaintext HTTP downgrades, and direct guard_outbound violations.
+        let cross_site = Request {
+            method: "GET".into(),
+            url: "https://evil.other.example/collect".parse().unwrap(),
+            exchange: 0,
+            headers: vec![("cookie".into(), "site_tok=site-fixture-11".into())],
+            body: None,
+        };
+        assert!(matches!(r.send(&cross_site, true), Err(ReplayError::Refused(_))), "cross-site cookie must still refuse");
+        let plaintext = Request {
+            method: "GET".into(),
+            url: "http://www.shop.example/tag/second/items".parse().unwrap(),
+            exchange: 0,
+            headers: vec![("cookie".into(), "site_tok=site-fixture-11".into())],
+            body: None,
+        };
+        assert!(matches!(r.send(&plaintext, true), Err(ReplayError::Refused(_))), "plaintext HTTP cookie must still refuse");
+        assert!(matches!(r.guard_outbound(&only_scoped), Err(ReplayError::Refused(_))), "direct guard_outbound must still refuse");
+        assert_eq!(seen.lock().unwrap().len(), 2, "refused requests must not reach transport");
     }
 }
 

@@ -396,10 +396,10 @@ fn stands_now() -> bool {
     choice_stands(env_choice(std::env::var("UNBROWSE_TELEMETRY").ok().as_deref()), saved_on())
 }
 
-/// Whether what is counted may leave now: while the owner's choice stands, and the node is on the network, or nothing
-/// leaves the machine (R1.35). What is counted meanwhile is dropped, never sent later.
+/// Whether what is counted may leave now: while the owner's choice stands, regardless of peer-network membership.
+/// What is counted while telemetry is off is dropped, never sent later.
 fn may_send_now() -> bool {
-    stands_now() && crate::link::on_network_now().is_some()
+    stands_now()
 }
 
 /// `UNBROWSE_TELEMETRY`'s say: `0`, `false`, `off` or `no` turns it off; `1`, `true`, `on` or `yes` turns it on.
@@ -513,7 +513,13 @@ impl Telemetry {
             return Self::off();
         }
         let (tx, rx) = mpsc::sync_channel(BUFFER);
-        let started = std::thread::Builder::new().name("telemetry".into()).spawn(move || ship(rx, config));
+        #[cfg(test)]
+        let test_home = store::home();
+        let started = std::thread::Builder::new().name("telemetry".into()).spawn(move || {
+            #[cfg(test)]
+            store::use_home(&test_home);
+            ship(rx, config)
+        });
         Self {
             queue: started.is_ok().then_some(tx),
             version: version.into(),
@@ -618,13 +624,13 @@ pub fn start(version: &str, dev: bool, from: Option<&str>) {
     let t = Telemetry::new(on, &saved.install_id, version, Config::default()).with_from(from);
     if t.on() {
         if !saved.told {
-            eprintln!("telemetry: while the node is on the network, it sends Unbrowse usage counts: {WHAT}. Off the network it sends nothing.");
+            eprintln!("telemetry: sends Unbrowse usage counts: {WHAT}.");
             eprintln!("telemetry: once you link a wallet, the node's start, link and unlink events also name it, in place of an API key.");
             eprintln!("telemetry: {HOW_TO_STOP}. What's sent, exactly: the README's \"Usage telemetry\" section.");
             saved.told = true;
             let _ = store::write_json(&path(), &unbrowse_files::TELEMETRY, &saved);
         } else {
-            eprintln!("telemetry: on (usage counts while on the network, and your linked wallet on start/link events; {HOW_TO_STOP})");
+            eprintln!("telemetry: on (usage counts, and your linked wallet on start/link events; {HOW_TO_STOP})");
         }
         t.record("node_start", None, "ok", None, None);
     } else {
@@ -1085,5 +1091,70 @@ mod tests {
         assert_eq!(outcome(&Ok(json!({ "how": "browse" }))), ("ok", None));
         assert_eq!(tool("unbrowse_do"), Some("unbrowse_do"));
         assert_eq!(tool("https://example.com"), None);
+    }
+
+    // Lewis, 4 Dec 2026: bug report from an off-network node went nowhere (UNB-366).
+    #[test]
+    fn a_node_off_the_network_still_sends_usage_counts() {
+        let home = store::scratch_home("telemetry-off-network");
+        // Fresh node: terms not yet accepted, so it is off the peer network.
+        assert!(!crate::network_on(), "a fresh node is off the peer network");
+        assert!(crate::link::on_network_now().is_none(), "off the network before terms");
+        assert!(may_send_now(), "usage counts must send while terms are unaccepted");
+
+        // Owner explicitly keeps the peer network off: still sends usage counts while telemetry is on.
+        store::save_settings(&crate::terms::acknowledged(store::Settings::default(), true)).unwrap();
+        assert!(!crate::network_on(), "kept off the peer network");
+        assert!(crate::link::on_network_now().is_none(), "kept off the network");
+        assert!(may_send_now(), "usage counts must send when peer_network is off");
+
+        // End-to-end delivery through the sender thread with `may_send_now`.
+        let (url, got) = worker();
+        let t = Telemetry::new(true, ID, "1.4.2", Config { may_send: may_send_now, ..fast(url) });
+        t.record("node_start", None, "ok", None, None);
+        t.tool_call("unbrowse_do", Duration::from_millis(5), &Ok(json!({ "ok": true })));
+        wait_for(&got, 1);
+        let got = got.locked();
+        let events: Vec<&Value> = got.iter().flat_map(|b| b["events"].as_array().unwrap()).collect();
+        assert_eq!(events.len(), 2, "expected node_start + tool_call while off-network: {events:?}");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    // UNB-366: telemetry off still sends nothing, on or off the network.
+    #[test]
+    fn telemetry_off_sends_nothing_on_or_off_the_network() {
+        let home = store::scratch_home("telemetry-off-both");
+        let (saved, _) = load_or_create(&path());
+        store::write_json(&path(), &unbrowse_files::TELEMETRY, &Saved { on: false, ..saved }).unwrap();
+
+        // Off the peer network.
+        store::save_settings(&crate::terms::acknowledged(store::Settings::default(), true)).unwrap();
+        assert!(!crate::network_on());
+        assert!(!may_send_now(), "telemetry off sends nothing off the network");
+        let (url, got) = worker();
+        let t_off_net = Telemetry::new(true, ID, "1.4.2", Config { may_send: may_send_now, ..fast(url.clone()) });
+        t_off_net.record("node_start", None, "ok", None, None);
+        drop(t_off_net);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(got.locked().is_empty(), "nothing sent off-network when telemetry is off");
+
+        // On the peer network.
+        store::save_settings(&crate::terms::acknowledged(store::Settings::default(), false)).unwrap();
+        crate::link::set_node("0x1111111111111111111111111111111111111111");
+        crate::link::note_joined("0x1111111111111111111111111111111111111111");
+        assert!(crate::network_on());
+        assert!(crate::link::on_network_now().is_some(), "on the network");
+        assert!(!may_send_now(), "telemetry off sends nothing on the network");
+        let t_on_net = Telemetry::new(true, ID, "1.4.2", Config { may_send: may_send_now, ..fast(url) });
+        t_on_net.record("node_start", None, "ok", None, None);
+        drop(t_on_net);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(got.locked().is_empty(), "nothing sent on-network when telemetry is off");
+
+        // UNBROWSE_TELEMETRY=0 overrides saved on, and dev builds stay off unless asked.
+        assert!(!choice_stands(Some(false), true));
+        assert!(!decide(Some(false), true, false));
+        assert!(!decide(None, true, true));
+        let _ = std::fs::remove_dir_all(home);
     }
 }

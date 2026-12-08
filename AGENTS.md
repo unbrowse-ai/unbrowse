@@ -273,6 +273,9 @@ finds the rest through a Kademlia table keyed by site (`crates/net`, spec §53):
 - **An owner command is one entry, too.** Add or change one in `OWNER_COMMANDS` (`unbrowse-node/app/src/commands.rs`),
   never as an arm of its own: `owner()` runs it from there and the manifest carries it. Its entry says what it takes
   and what it answers (named types in `apischema.rs`). Then rewrite `agent-api.json` the same way.
+- **No secret, session, home folder or account name in a tracked file** (UNB-383): this tree goes public. CI runs
+  `python3 -I .github/scripts/secret_scan.py` (prints `SECRET_SCAN_OK`); a made-up test value goes in
+  `.github/secret-scan-allowlist` with its reason, a real one in the environment or the vault (CONTRIBUTING.md).
 - **Generated files are never edited by hand.** `unbrowse-sdk/codegen/generate.py` writes the SDKs' typed layers
   (`typescript/src/generated.ts`, `python/src/unbrowse/_generated.py`) from `agent-api.json`: run it after rewriting the manifest (CI runs `--check`). On staging, the SDK polish workflow drafts the
   hand-written follow-ups (friendlier methods, READMEs, the skill) as a pull request.

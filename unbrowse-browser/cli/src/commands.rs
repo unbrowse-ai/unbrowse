@@ -1696,6 +1696,9 @@ fn parse_command_inner(
                     Ok(json!({ "id": id, "action": "cookies_set", "cookies": [cookie] }))
                 }
                 "clear" => Ok(json!({ "id": id, "action": "cookies_clear" })),
+                // `--all`: every cookie the browser holds, not only those the page in front of it would send (a
+                // session set on a path below the page is one the page doesn't send).
+                "get" if rest.contains(&"--all") => Ok(json!({ "id": id, "action": "cookies_get", "all": true })),
                 "get" => Ok(json!({ "id": id, "action": "cookies_get" })),
                 _ => Err(ParseError::UnknownSubcommand {
                     subcommand: op.to_string(),
@@ -5489,6 +5492,15 @@ mod tests {
         let cmd = parse_command(&args("snapshot -d 3"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "snapshot");
         assert_eq!(cmd["maxDepth"], 3);
+    }
+
+    #[test]
+    fn test_cookies_get_all_asks_for_every_cookie() {
+        let cmd = parse_command(&args("cookies get --all"), &default_flags()).unwrap();
+        assert_eq!(cmd["action"], "cookies_get");
+        assert_eq!(cmd["all"], true);
+        let cmd = parse_command(&args("cookies get"), &default_flags()).unwrap();
+        assert!(cmd.get("all").is_none(), "the page's cookies only, as before");
     }
 
     #[test]

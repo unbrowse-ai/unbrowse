@@ -317,9 +317,9 @@ fn the_owners_queue_holds_fifty_and_lets_the_oldest_go() {
     assert_eq!(waiting().len(), QUEUE_MAX);
 }
 
-/// The owner's go-ahead on a node that isn't on the network sends nothing: the report comes back as it would have gone.
+/// The owner's go-ahead on a node where reports never started sends nothing: the report comes back as it would have gone.
 #[test]
-fn a_report_the_owner_sends_from_a_node_off_the_network_goes_nowhere() {
+fn a_report_the_owner_sends_when_reports_are_off_goes_nowhere() {
     let _home = store::scratch_home("report-send-off");
     let r = report_of("failed", "it broke", "");
     hold_for_owner(&r, &Counts::new(), store::now());
@@ -331,7 +331,7 @@ fn a_report_the_owner_sends_from_a_node_off_the_network_goes_nowhere() {
 }
 
 #[test]
-fn a_node_off_the_network_shows_an_agent_its_report_and_sends_nothing() {
+fn a_node_with_reports_off_shows_an_agent_its_report_and_sends_nothing() {
     let home = store::scratch_home("report-from-agent");
     let h = home.clone();
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
@@ -354,7 +354,7 @@ fn a_node_off_the_network_shows_an_agent_its_report_and_sends_nothing() {
     observe("a1", "unbrowse_do", &json!({}), &Err((StatusCode::BAD_GATEWAY, "x".into())));
     let said = rt.block_on(from_agent(&node, "a1", &json!({ "kind": "failed", "summary": "it broke on workshop-box", "tool": "do", "url": "https://x.example.com/a?q=1" }))).unwrap();
     assert_eq!(said["report"], "off", "{said}");
-    assert!(said["why"].as_str().unwrap().contains("off the network"));
+    assert!(said["why"].as_str().unwrap().contains("bug reports off"), "{said}");
     assert_eq!(said["contents"]["version"], "0.0.0", "a version the relay can't take reports as 0.0.0");
     assert_eq!(said["contents"]["summary"], "it broke on [node]");
     assert_eq!(said["contents"]["tool"], "unbrowse_do");

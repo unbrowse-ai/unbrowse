@@ -1110,6 +1110,49 @@ mod tests {
         assert_eq!(walk_page(&dir, "w").map(|(status, _, body)| (status, body)), Some((200, "<html>results</html>".to_string())));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A challenge is pressed once, in the browser that will hold the pass. The check a person meets lives in the one
+    /// widget-sized frame the page cannot see into, so that frame is pressed at its leading edge even when the page
+    /// also drew a box. With no such frame, the page's own single unticked box is pressed. A frame the size of the
+    /// page is the document, and two widgets or two boxes are not one check, so none of those is pressed.
+    #[test]
+    fn a_challenge_is_pressed_at_its_own_box_or_its_one_widget() {
+        let both = serde_json::json!({
+            "boxes": [{ "x": 10.0, "y": 20.0, "w": 16.0, "h": 16.0 }],
+            "frames": [{ "x": 100.0, "y": 200.0, "w": 300.0, "h": 65.0 }],
+        });
+        let (x, y, kind) = where_to_press(&shown_of(&both)).unwrap();
+        assert!((100.0..400.0).contains(&x) && (x - 100.0) <= 36.0, "the widget, not the box beside it: {x}");
+        assert_eq!((y, kind), (232.5, "widget"));
+        let widget = serde_json::json!({ "boxes": [], "frames": [{ "x": 40.0, "y": 80.0, "w": 300.0, "h": 65.0 }] });
+        let (x, y, kind) = where_to_press(&shown_of(&widget)).unwrap();
+        assert!((40.0..340.0).contains(&x) && (x - 40.0) <= 36.0, "the leading edge of the widget, inside it: {x}");
+        assert_eq!((y, kind), (112.5, "widget"));
+        let own = serde_json::json!({ "boxes": [{ "x": 10.0, "y": 20.0, "w": 16.0, "h": 16.0 }], "frames": [] });
+        assert_eq!(where_to_press(&shown_of(&own)), Some((18.0, 28.0, "box")));
+        let page = serde_json::json!({
+            "boxes": [{ "x": 10.0, "y": 20.0, "w": 16.0, "h": 16.0 }],
+            "frames": [{ "x": 0.0, "y": 0.0, "w": 1280.0, "h": 800.0 }],
+        });
+        assert_eq!(where_to_press(&shown_of(&page)), Some((18.0, 28.0, "box")), "a frame the size of the page is the document");
+        let two = serde_json::json!({
+            "boxes": [],
+            "frames": [
+                { "x": 0.0, "y": 0.0, "w": 300.0, "h": 65.0 },
+                { "x": 0.0, "y": 100.0, "w": 300.0, "h": 65.0 },
+            ],
+        });
+        assert_eq!(where_to_press(&shown_of(&two)), None);
+        let two_boxes = serde_json::json!({
+            "boxes": [
+                { "x": 10.0, "y": 20.0, "w": 16.0, "h": 16.0 },
+                { "x": 10.0, "y": 40.0, "w": 16.0, "h": 16.0 },
+            ],
+            "frames": [],
+        });
+        assert_eq!(where_to_press(&shown_of(&two_boxes)), None);
+        assert_eq!(where_to_press(&shown_of(&serde_json::json!({ "boxes": [], "frames": [] }))), None);
+    }
 }
 
 /// The mint's settings: where to walk and where the walk's log lands.
@@ -1409,6 +1452,114 @@ const PAGE_STATE: &str = r#"(() => {
   if (location.href === 'about:blank' || document.readyState === 'loading' || !document.body) return 'loading';
   return 'ready';
 })()"#;
+
+/// What a challenge page is showing that a person could press: an unticked box in the page, and each frame from
+/// another site big enough to hold a control. The box is the page's own; the frame is read the same way the door is
+/// (`PAGE_STATE`): another site, visible, and large enough to meet.
+const PRESS_SEEN: &str = r#"(() => {
+  const vis = (el, minW, minH) => {
+    const box = el.getBoundingClientRect();
+    const style = getComputedStyle(el);
+    return box.width >= minW && box.height >= minH
+      && style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) > 0;
+  };
+  const hasAppForms = !!document.querySelector('input[type=email], input[type=password], input[type=search], textarea');
+  const challengeBox = (el) => {
+    if (hasAppForms) return false;
+    if (el.closest('#challenge-stage, #challenge-running, [id*="captcha" i], [class*="captcha" i]')) return true;
+    const label = [
+      el.getAttribute('aria-label') || '',
+      el.closest('label')?.innerText || '',
+      (el.id && document.querySelector(`label[for="${CSS.escape(el.id)}"]`)?.innerText) || '',
+      el.parentElement?.innerText || '',
+    ].join(' ').toLowerCase();
+    return /verify|human|robot|captcha|not a bot|security check|confirm you are/.test(label);
+  };
+  const boxes = [...document.querySelectorAll('input[type=checkbox], [role=checkbox]')]
+    .filter(el => vis(el, 8, 8) && el.getAttribute('aria-checked') !== 'true' && !el.checked && challengeBox(el))
+    .map(el => { const b = el.getBoundingClientRect(); return { x: b.x, y: b.y, w: b.width, h: b.height }; });
+  const frames = [...document.querySelectorAll('iframe')].filter(f => {
+    try {
+      const u = new URL(f.src || '', location.href);
+      return (u.protocol === 'http:' || u.protocol === 'https:') && u.origin !== location.origin && vis(f, 100, 40);
+    } catch { return false; }
+  }).map(f => { const b = f.getBoundingClientRect(); return { x: b.x, y: b.y, w: b.width, h: b.height }; });
+  return JSON.stringify({ boxes, frames });
+})()"#;
+
+/// A control the page is showing: a box the page drew, or a frame from another site.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Shown {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    /// A box the page itself drew. A frame from another site is not one.
+    is_box: bool,
+}
+
+fn shown_of(v: &serde_json::Value) -> Vec<Shown> {
+    let mut out = Vec::new();
+    for (key, is_box) in [("boxes", true), ("frames", false)] {
+        for el in v.get(key).and_then(|a| a.as_array()).into_iter().flatten() {
+            let (Some(x), Some(y), Some(w), Some(h)) = (
+                el.get("x").and_then(|n| n.as_f64()),
+                el.get("y").and_then(|n| n.as_f64()),
+                el.get("w").and_then(|n| n.as_f64()),
+                el.get("h").and_then(|n| n.as_f64()),
+            ) else {
+                continue;
+            };
+            if w > 0.0 && h > 0.0 {
+                out.push(Shown { x, y, w, h, is_box });
+            }
+        }
+    }
+    out
+}
+
+/// Where to press once, on a page that is asking. The leading edge of the one frame small enough to be a widget: the
+/// check is drawn inside that frame, where this page cannot see it, and a box the page itself drew is a different
+/// control. With no such frame, the page's own single unticked box. A frame the size of the page is the document.
+/// Two widgets, or two boxes and no widget, are not one check.
+fn where_to_press(shown: &[Shown]) -> Option<(f64, f64, &'static str)> {
+    let widgets: Vec<Shown> = shown.iter().copied().filter(|s| !s.is_box && s.w <= 480.0 && s.h <= 160.0).collect();
+    if let [frame] = widgets.as_slice() {
+        let x = (frame.x + (frame.w * 0.15).clamp(8.0, 36.0)).min(frame.x + frame.w - 1.0);
+        return Some((x, frame.y + frame.h / 2.0, "widget"));
+    }
+    if !widgets.is_empty() {
+        return None;
+    }
+    let boxes: Vec<Shown> = shown.iter().copied().filter(|s| s.is_box).collect();
+    let [b] = boxes.as_slice() else { return None };
+    Some((b.x + b.w / 2.0, b.y + b.h / 2.0, "box"))
+}
+
+/// The point to press on this page, from what it is showing. None when it shows no single control.
+async fn press_point(client: &crate::cdp::client::CdpClient, session: &str) -> Option<(f64, f64, &'static str)> {
+    let said = client
+        .send_command("Runtime.evaluate", Some(serde_json::json!({ "expression": own(PRESS_SEEN), "returnByValue": true })), Some(session))
+        .await
+        .ok()?;
+    let text = said.pointer("/result/value").and_then(|v| v.as_str())?;
+    let seen: serde_json::Value = serde_json::from_str(text).ok()?;
+    where_to_press(&shown_of(&seen))
+}
+
+/// One press at `at`, in this page. A check that wanted a click takes it here, in the browser that will hold the pass.
+async fn press_at(client: &crate::cdp::client::CdpClient, session: &str, at: (f64, f64)) {
+    let (x, y) = at;
+    for (kind, buttons) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 0)] {
+        let _ = client
+            .send_command(
+                "Input.dispatchMouseEvent",
+                Some(serde_json::json!({ "type": kind, "x": x, "y": y, "button": "left", "buttons": buttons, "clickCount": 1 })),
+                Some(session),
+            )
+            .await;
+    }
+}
 
 async fn page_state(client: &crate::cdp::client::CdpClient, session: &str) -> String {
     page_state_asked(client, session, 4).await
@@ -2578,6 +2729,10 @@ async fn walk_tab(
     let settled_at = tokio::time::Instant::now() + settle_of(opts);
     let door_deadline = tokio::time::Instant::now() + opts.waits.door;
     let mut pass_deadline = settled_at;
+    // One press, in this browser. A check that clears on its own has nothing to press and is left to finish. What
+    // the press earns is this browser's cookie, which a later call spends until the cookie's own line says it is done.
+    let mut pressed = false;
+    let mut looked = tokio::time::Instant::now() - std::time::Duration::from_secs(1);
     loop {
         if asked_to_stop(opts) {
             return Err(STOPPED.to_string());
@@ -2588,7 +2743,19 @@ async fn walk_tab(
         match page_state_once(&client, &session_id).await.as_str() {
             "ready" => break,
             "refused" => break,
-            "challenge" => pass_deadline = pass_deadline.max(door_deadline),
+            "challenge" => {
+                pass_deadline = pass_deadline.max(door_deadline);
+                if !pressed && looked.elapsed() >= std::time::Duration::from_secs(1) {
+                    looked = tokio::time::Instant::now();
+                    if let Some((x, y, kind)) = press_point(&client, &session_id).await {
+                        press_at(&client, &session_id, (x, y)).await;
+                        pressed = true;
+                        if let Some(log) = log.as_mut() {
+                            log.write(serde_json::json!({ "type": "check", "t": now_secs(), "press": kind }));
+                        }
+                    }
+                }
+            }
             _ => {}
         }
         match cast.as_mut() {
