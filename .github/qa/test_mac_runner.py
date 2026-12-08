@@ -15,7 +15,7 @@ WORKFLOWS = ["qa.yml", "pr-agent-checks.yml", "gate-bank.yml", "bank.yml"]
 # A job reaches the Mac through the workflow's `place` job (UNB-166): `place_jobs.py qa=mac ...` names it, and its
 # runs-on reads `needs.place.outputs.qa`. `slice=mac-only` is a job that runs on the Mac and nowhere else (the gate
 # bank's slice; Lewis, 28 Nov 2026).
-PLACED_ON = re.compile(r"place_jobs\.py((?: [\w]+=(?:mac-only|mac|linux-only|linux)(?![\w-]))+)")
+PLACED_ON = re.compile(r"place_jobs\.py((?: [\w]+=(?:mac-only|mac|linux)(?![\w-]))+)")
 NODE_CALL = re.compile(r"(^|[\s;&|(])(npm|npx|node)\s")
 
 

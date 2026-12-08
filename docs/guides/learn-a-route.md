@@ -43,8 +43,8 @@ front; its network fee comes out of the node's balance ([MONEY.md §2](../MONEY.
 
 | `share_routes` | What is listed |
 |---|---|
-| `used` (default) | a route the node's agents keep using: passed on 3 different days or 5 times, the most used first |
-| `all` | every route once it has run successfully |
+| `used` (default) | a route the node's agents keep using: passed on 3 different days or 5 times, the most used first, at most 5 a day |
+| `all` | every route once it has run successfully, at most 20 a day |
 | `off` | nothing; what is listed stays listed until you delist it |
 
 Nothing is listed before you sign in, and a route learned before your sign-in never is. A route learned from your own

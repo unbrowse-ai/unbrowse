@@ -328,27 +328,6 @@ fn unbrowse_answers_its_own_words_and_hands_the_nodes_commands_to_the_node() {
     assert_eq!(own_named(plain, &words(&[])), None);
 }
 
-/// Invoked as `unbrowse.exe` on Windows (any casing, full backslash path), `unb` recognises itself as `unbrowse`, and
-/// `install --remove-commands` accepts `--dry-run` while rejecting conflicting flags.
-#[test]
-fn windows_unbrowse_exe_is_recognised_as_unbrowse_and_remove_commands_works() {
-    for p in [
-        "unbrowse.exe",
-        "UNBROWSE.EXE",
-        r"C:\Users\Lewis\AppData\Local\Programs\Unbrowse\unbrowse.exe",
-        r"C:\Users\Lewis\AppData\Local\Programs\Unbrowse\Unbrowse.Exe",
-    ] {
-        assert!(named(p), "should recognise {p}");
-        assert_eq!(own_named(p, &words(&[])), Some(ExitCode::SUCCESS), "{p}");
-        assert_eq!(own_named(p, &words(&["--help"])), Some(ExitCode::SUCCESS), "{p}");
-    }
-    for p in ["unb.exe", r"C:\Programs\Unbrowse\unb.exe", "my-unbrowse.exe", "unbrowse.sh"] {
-        assert!(!named(p), "should not recognise {p}");
-    }
-    assert_eq!(own_named("/x/unb", &words(&["install", "--remove-commands", "--dry-run"])), Some(ExitCode::SUCCESS));
-    assert_eq!(own_named("/x/unb", &words(&["install", "--remove-commands", "--commands"])), Some(ExitCode::from(2)));
-}
-
 /// The install's own words, from the command line: `where` names the folder the program runs from, `install --dry-run`
 /// writes nothing and says what it would do, a word it doesn't know is the usage, and `skill <dir>` puts the skill
 /// there, whole.

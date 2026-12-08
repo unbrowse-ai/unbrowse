@@ -187,7 +187,7 @@ until curl -sf -m 2 -o /dev/null "http://127.0.0.1:$port/v1/health"; do
   [ "$n" -lt 60 ] || die "the node didn't answer on $port within a minute: $(tail -5 "$dir/node.log")"
   sleep 1
 done
-[ -f "$home/keystore.age" ] || [ -f "$home/root.key" ] || die "the scratch node's key isn't in its home: it may have gone to the Keychain; stopped"
+[ -f "$home/root.key" ] || die "the scratch node's key isn't in its home: it may have gone to the Keychain; stopped"
 agent=$(in_scratch "$node" agent new install-check 2> /dev/null | sed -n 's/.* agent token \([0-9][0-9]*\).*/\1/p' | head -n 1)
 token=
 [ -n "$agent" ] && token=$(in_scratch "$node" agent token "$agent" < /dev/null 2> /dev/null | grep -o 'unb_[A-Za-z0-9_.-]*' | head -n 1)

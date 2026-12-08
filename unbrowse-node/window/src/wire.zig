@@ -189,7 +189,6 @@ pub const CallResult = struct {
     outcome_from: []const u8 = "",
     next: ?Next = null,
     ask: []const u8 = "",
-    session_refs: []const []const u8 = &.{},
     network: ?Network = null,
 };
 
@@ -346,14 +345,11 @@ pub const Fields = struct {
     whole: bool = false,
     add: []const u8 = "",
     copies: []const []const u8 = &.{},
-    goal_left_out: []const []const u8 = &.{},
 };
 
 pub const FirstBuy = struct {
     entry: []const u8 = "",
     coin: []const u8 = "",
-    site: ?[]const u8 = null,
-    what: ?[]const u8 = null,
     bps: f64 = 0,
     unb: f64 = 0,
     coins: f64 = 0,
@@ -446,9 +442,6 @@ pub const Holding = struct {
     pub const State = enum { trading, @"not launched" };
     coin: []const u8 = "",
     entry: []const u8 = "",
-    site: ?[]const u8 = null,
-    what: ?[]const u8 = null,
-    route_id: ?[]const u8 = null,
     state: []const u8 = "",
     held: f64 = 0,
     lots: []const CoinLot = &.{},
@@ -910,7 +903,6 @@ pub const RouteInput = struct {
     kind: []const u8 = "",
     optional: bool = false,
     supply: bool = false,
-    description: []const u8 = "",
     options: []const Options = &.{},
 };
 
@@ -968,7 +960,6 @@ pub const Settings = struct {
     bounty_auto: bool = false,
     keep_card_codes: bool = false,
     accept_bearer: bool = false,
-    listing_budget_usdc_per_day: ?f64 = null,
 };
 
 pub const Setup = struct {
@@ -1004,10 +995,8 @@ pub const ShareStanding = std.json.Value;
 
 pub const ShareStatus = struct {
     mode: ShareMode = "",
-    per_day: ?f64 = null,
+    per_day: f64 = 0,
     listed_today: f64 = 0,
-    listing_budget_usdc_per_day: ?f64 = null,
-    listing_spent_today_usdc: f64 = 0,
     blocked: ?ShareBlocked = null,
     routes: []const ShareRoute = &.{},
 };
@@ -1281,7 +1270,6 @@ pub const Command = enum {
     wallet_restore,
     wallet_send,
     withdraw,
-    yolo,
 };
 
 /// What an owner command answers with: the type the node writes for it.
@@ -1416,7 +1404,6 @@ pub fn Returns(comptime c: Command) type {
         .wallet_restore => Restored,
         .wallet_send => []const u8,
         .withdraw => []const u8,
-        .yolo => std.json.Value,
     };
 }
 
@@ -1490,7 +1477,7 @@ pub fn Input(comptime c: Command) type {
         .import_session => struct { host: ?[]const u8 = null },
         .keep_card_codes => struct { on: ?bool = null },
         .link_message => struct { owner: ?[]const u8 = null },
-        .link_start => struct { mode: ?[]const u8 = null },
+        .link_start => struct {},
         .link_status => struct {},
         .link_wallet => struct { owner: ?[]const u8 = null, nonce: ?[]const u8 = null, signature: ?[]const u8 = null },
         .list_route => struct { id: ?[]const u8 = null },
@@ -1552,6 +1539,5 @@ pub fn Input(comptime c: Command) type {
         .wallet_restore => struct { words: ?[]const u8 = null },
         .wallet_send => struct { to: ?[]const u8 = null, amount: ?f64 = null },
         .withdraw => struct {},
-        .yolo => struct { on: ?bool = null },
     };
 }

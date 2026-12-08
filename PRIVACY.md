@@ -9,10 +9,9 @@ node, its window, CLI and SDK (the "Software"). The unbrowse.ai website and host
 ## The short version
 
 The node runs on your machine. What it sends us is usage telemetry (which tools ran, whether they worked, how long
-they took), on by default in a release whether the peer network is on or off, and off with one command. The node joins
-the network with its own wallet; no sign-in is needed. Keeping the peer network off keeps your routes local (no routes
-are shared, listed, or fetched from other nodes); usage telemetry and bug reports still follow only their own on/off
-switches. If you link an optional wallet, the node's signed events to
+they took), on by default in a release while the node is on the network, and off with one command. The node joins the
+network with its own wallet; no sign-in is needed. A node you keep off the network is local and sends us nothing:
+telemetry counted then is dropped, and bug reports wait. If you link an optional wallet, the node's signed events to
 unbrowse.ai name that wallet, `install_id`, and (for unbrowse.ai sign-ins) your browser's visitor id so Unbrowse can
 see the path from first visit to first good call and fix drop-offs. Telemetry never carries what you browse, call or
 keep. Bug reports are the one exception, and they are public: when an agent reports a problem with Unbrowse, or the

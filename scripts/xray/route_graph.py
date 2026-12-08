@@ -313,7 +313,7 @@ def read_route(r, key, stored_gives=()):
     st = r.get('stats') or {}
     return {'calls': st.get('calls') or 0, 'pass_days': st.get('pass_days') or 0, 'times': [],
             'key': key, 'id': r.get('id'), 'site': site, 'host': (r.get('site') or '').lower(), 'jar': jar, 'what': r.get('what'), 'by': 'body' if b else 'graph', 'state': state_of(r), 'write': bool(r.get('write')),
-            'gives': dedup(gives), 'takes': dedup(takes), 'steps': steps, 'door': ({'kind': door.get('kind'), 'credential': door.get('credential'), 'earn': door.get('earn'), 'press': door.get('press')} if door else None)}
+            'gives': dedup(gives), 'takes': dedup(takes), 'steps': steps, 'door': ({'kind': door.get('kind'), 'credential': door.get('credential'), 'earn': door.get('earn')} if door else None)}
 
 
 def dedup(xs):
@@ -335,11 +335,10 @@ def build(routes, setups=()):
     for n in routes:
         for g in n['gives']: givers.setdefault(g['thing'], []).append((n['key'], g))
         if n.get('door'):
-            d = doors.setdefault(n['site'], {'key': 'door:' + n['site'], 'site': n['site'], 'kind': 'door', 'met_by': [], 'credential': set(), 'earn': set(), 'press': set()})
+            d = doors.setdefault(n['site'], {'key': 'door:' + n['site'], 'site': n['site'], 'kind': 'door', 'met_by': [], 'credential': set(), 'earn': set()})
             d['met_by'].append(n['key'])
             if n['door'].get('credential'): d['credential'].add(n['door']['credential'])
             if n['door'].get('earn'): d['earn'].add(json.dumps(n['door']['earn'], sort_keys=True) if not isinstance(n['door']['earn'], str) else n['door']['earn'])
-            if isinstance(n['door'].get('press'), str): d['press'].add(n['door']['press'])
     # What a site needs done in its browser (`setups/<site>.json`, `unbrowse_learn::setup`): a sign-in gives the
     # session; a choice gives the cookies it earned, by name. Each is a node of its own, as a door is.
     for su in setups:
@@ -354,9 +353,7 @@ def build(routes, setups=()):
             for c in d['credential']: givers.setdefault(T('cookie', d['site'], c), []).append((d['key'], {'thing': T('cookie', d['site'], c), 'step': None, 'why': 'a choice kept for the site earns it, made again in its browser when the jar has lost it'}))
             continue
         givers.setdefault(T('door', site), []).append((d['key'], {'thing': T('door', site), 'step': None, 'why': 'the browser passed the wall'}))
-        pressed = [x for x in ('the one widget' if 'widget' in d.get('press', ()) else None, "the page's own box" if 'box' in d.get('press', ()) else None) if x]
-        why = ('the browser pressed %s, and the wall issues the cookie to that browser' % ' and '.join(pressed)) if pressed else 'the wall issues it to a browser it lets through'
-        for c in d['credential']: givers.setdefault(T('cookie', site, c), []).append((d['key'], {'thing': T('cookie', site, c), 'step': None, 'why': why}))
+        for c in d['credential']: givers.setdefault(T('cookie', site, c), []).append((d['key'], {'thing': T('cookie', site, c), 'step': None, 'why': 'the wall issues it to a browser it lets through'}))
     edges = {}   # (from, to, kind) -> edge
     outside = {}  # route key -> [take with no giver in the home]
     for n in routes:
@@ -377,9 +374,7 @@ def build(routes, setups=()):
                 add_edge(edges, gk, n['key'], k, name or kind, g, t)
                 e = edges[(gk, n['key'], k)]
                 if 'same_jar' not in e and gk in nodes: e['same_jar'] = nodes[gk]['jar'] == n['jar']
-    for d in doors.values():
-        d['credential'], d['earn'] = sorted(d['credential']), sorted(d['earn'])
-        d['press'] = sorted(d.get('press') or [])
+    for d in doors.values(): d['credential'], d['earn'] = sorted(d['credential']), sorted(d['earn'])
     E = sorted(edges.values(), key=lambda e: (e['kind'], e['from'], e['to']))
     same_step = groups_of(routes, lambda n: [((s['method'], s['site'], s['shape'], tuple(s['places'])), s) for s in n['steps']])
     same_script = groups_of(routes, lambda n: [(t['thing'][2], t) for t in n['takes'] if t['thing'][0] == 'script'])

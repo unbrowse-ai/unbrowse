@@ -80,10 +80,6 @@ enum Slot {
     /// with this login made, the account they name and the page's own words with them. Bound to its login, opened only
     /// by the node's own call path, never listed, shown or shared.
     SignIn,
-    /// Bytes a site issued this visitor, sealed under the site and the handle.
-    Session,
-    /// The handle whose write already went out. A mark, not the bytes.
-    Sent,
 }
 
 impl Slot {
@@ -93,8 +89,6 @@ impl Slot {
             Slot::Code => "code",
             Slot::Card => "card",
             Slot::SignIn => "sign-in",
-            Slot::Session => "session",
-            Slot::Sent => "sent",
         }
     }
 }
@@ -123,11 +117,6 @@ impl Keep {
         Ok(Keep { sealer: Sealer::from_root(&root, "vault"), file })
     }
 
-    /// Path to this vault's sealed file, for scoping per-vault in-memory session-reference caches.
-    pub(crate) fn file_path(&self) -> &Path {
-        &self.file
-    }
-
     /// Whether secrets are sealed in a file: always, since `vault.unlock-once`; what the shell says of where a secret
     /// went.
     pub fn is_sealed(&self) -> bool {
@@ -141,50 +130,6 @@ impl Keep {
         let mut all: BTreeMap<String, String> = store::read_json(&self.file, &unbrowse_files::VAULT_SEALED);
         all.insert(name, base64::engine::general_purpose::STANDARD.encode(sealed));
         store::write_json(&self.file, &unbrowse_files::VAULT_SEALED, &all)
-    }
-
-    /// Whether `Slot::Sent` already holds `canonical_scope` or any pre-upgrade raw-URL claim matching `matches_legacy`
-    /// for `(site, session_account)`.
-    fn has_sent_claim(
-        &self,
-        site: &str,
-        session_account: &str,
-        canonical_scope: &str,
-        matches_legacy: impl Fn(&str) -> bool,
-    ) -> bool {
-        let all: BTreeMap<String, String> = store::read_json(&self.file, &unbrowse_files::VAULT_SEALED);
-        let name = sealed_name(Slot::Sent, site, &format!("{session_account}|{canonical_scope}"));
-        if all.contains_key(&name) {
-            return true;
-        }
-        let prefix = sealed_name(Slot::Sent, site, &format!("{session_account}|"));
-        all.keys().any(|k| k.strip_prefix(&prefix).is_some_and(&matches_legacy))
-    }
-
-    /// Atomically checks whether `canonical_scope` or any pre-upgrade raw-URL alias matching `matches_legacy` is
-    /// unclaimed for `(site, session_account)` under the vault file lock, and marks `canonical_scope` if free.
-    /// Returns `Ok(true)` to the one caller that claimed it and `Ok(false)` to any later or concurrent caller.
-    fn claim_sent_once(
-        &self,
-        site: &str,
-        session_account: &str,
-        canonical_scope: &str,
-        matches_legacy: impl Fn(&str) -> bool,
-    ) -> Result<bool, String> {
-        let name = sealed_name(Slot::Sent, site, &format!("{session_account}|{canonical_scope}"));
-        let sealed = self.sealer.seal(sealed_about(&name).as_bytes(), b"sent").map_err(|e| e.to_string())?;
-        let _held = store::hold_file(&self.file)?;
-        let mut all: BTreeMap<String, String> = store::read_json(&self.file, &unbrowse_files::VAULT_SEALED);
-        if all.contains_key(&name) {
-            return Ok(false);
-        }
-        let prefix = sealed_name(Slot::Sent, site, &format!("{session_account}|"));
-        if all.keys().any(|k| k.strip_prefix(&prefix).is_some_and(&matches_legacy)) {
-            return Ok(false);
-        }
-        all.insert(name, base64::engine::general_purpose::STANDARD.encode(sealed));
-        store::write_json(&self.file, &unbrowse_files::VAULT_SEALED, &all)?;
-        Ok(true)
     }
 
     /// The secret as the vault holds it: wiped from memory when dropped (as every secret `get`, `secret_for` and
@@ -788,8 +733,7 @@ pub fn card_value(keep: &Keep, r: &CardRef, codes: bool) -> Result<zeroize::Zero
 }
 
 /// A login as agents name it: `vault:<site>:<account>`, `vault:new:<site>:<account>` for one the node makes, or
-/// `vault:code:<site>:<account>` for its one-time code. A value the site issued this visitor is
-/// `vault:session:<site>:<handle>`.
+/// `vault:code:<site>:<account>` for its one-time code.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ref {
     pub site: String,
@@ -797,21 +741,15 @@ pub struct Ref {
     pub new: bool,
     /// The login's one-time code, not its password.
     pub code: bool,
-    /// Bytes the site issued this visitor, not a login.
-    pub session: bool,
 }
 
 impl Ref {
     pub fn parse(s: &str) -> Option<Ref> {
         let rest = s.trim().strip_prefix("vault:")?;
-        let (new, code, session, rest) = if let Some(r) = rest.strip_prefix("session:") {
-            (false, false, true, r)
-        } else {
-            match (rest.strip_prefix("new:"), rest.strip_prefix("code:")) {
-                (Some(r), _) => (true, false, false, r),
-                (_, Some(r)) => (false, true, false, r),
-                _ => (false, false, false, rest),
-            }
+        let (new, code, rest) = match (rest.strip_prefix("new:"), rest.strip_prefix("code:")) {
+            (Some(r), _) => (true, false, r),
+            (_, Some(r)) => (false, true, r),
+            _ => (false, false, rest),
         };
         let (host, after) = rest.split_once(':')?;
         // A numeric segment right after the host is the site's port, not the account
@@ -822,14 +760,11 @@ impl Ref {
         };
         let site = clean_site(&site).ok()?;
         let account = account.trim();
-        (!account.is_empty()).then(|| Ref { site, account: account.to_string(), new, code, session })
+        (!account.is_empty()).then(|| Ref { site, account: account.to_string(), new, code })
     }
 
     /// The reference as the walk record and a route keep it.
     pub fn name(&self) -> String {
-        if self.session {
-            return format!("vault:session:{}:{}", self.site, self.account);
-        }
         if self.code {
             return format!("vault:code:{}:{}", self.site, self.account);
         }
@@ -864,12 +799,7 @@ impl Ref {
 /// domain. Written by hand from what each publishes, never guessed from a shared name: a domain that only looks like
 /// one of these (`amazon.xyz`) is another site, and so is every site not listed.
 const OFFICIAL_SITES: &[&[&str]] = &[
-    &[
-        "amazon.com", "amazon.co.uk", "amazon.de", "amazon.fr", "amazon.it", "amazon.es",
-        "amazon.ca", "amazon.co.jp", "amazon.com.au", "amazon.in", "amazon.sg", "amazon.com.sg",
-        "amazon.nl", "amazon.pl", "amazon.se", "amazon.com.be", "amazon.com.br", "amazon.com.mx",
-        "amazon.com.tr", "amazon.ae", "amazon.sa", "amazon.eg", "amazon.co.za", "amazon.ie",
-    ],
+    &["amazon.com", "amazon.co.uk", "amazon.de", "amazon.fr", "amazon.it", "amazon.es", "amazon.ca", "amazon.co.jp", "amazon.com.au", "amazon.in", "amazon.sg"],
     &["google.com", "youtube.com"],
     &["microsoft.com", "live.com", "office.com", "microsoftonline.com"],
     &["apple.com", "icloud.com"],
@@ -884,16 +814,13 @@ fn official_twins(a: &str, b: &str) -> bool {
 /// and that the owner is asked to add, in their window, when the vault doesn't hold it. Never a new login or a code.
 pub fn ask_ref(s: &str) -> Option<Ref> {
     let rest = s.trim().strip_prefix("vault:ask:")?;
-    Ref::parse(&format!("vault:{rest}")).filter(|r| !r.new && !r.code && !r.session)
+    Ref::parse(&format!("vault:{rest}")).filter(|r| !r.new && !r.code)
 }
 
 /// The secret `r` names, for the node to type or send itself: the login's password, or its one-time code as of now.
 /// A `vault:new:` login that isn't in the vault yet gets its derived password here, and is kept by [`keep_new`] once
 /// that password went in.
 pub fn secret_for(keep: &Keep, keys: &dyn KeyStore, r: &Ref) -> Result<Zeroizing<String>, String> {
-    if r.session {
-        return Err(format!("{} is a session the site issued, not a login password", r.name()));
-    }
     if r.code {
         let l = list().into_iter().find(|l| l.site == r.site && l.account == r.account && l.code);
         l.ok_or(format!("{} has no one-time code key in the vault: the owner adds it in the Unbrowse app (Vault)", r.name()))?;
@@ -966,9 +893,6 @@ pub fn take_from_login_keychain(keep: &Keep, site: &str, account: &str) -> Resul
 /// older build kept in the system's keystore). What the node never has, it can't show an agent, so the mask every
 /// answer crosses passes it over rather than refusing the answer (`browse::know_vault`).
 pub fn held_secret(keep: &Keep, keys: &dyn KeyStore, r: &Ref) -> Result<Option<Zeroizing<String>>, String> {
-    if r.session {
-        return Ok(None);
-    }
     match list().into_iter().find(|l| l.site == r.site && l.account == r.account) {
         Some(l) if l.kind != "derived" && !r.code => keep.find(Slot::Password, &r.site, &r.account),
         Some(_) => secret_for(keep, keys, r).map(Some),
@@ -1075,41 +999,29 @@ pub struct Filled {
     /// The inputs whose values the vault filled in: whatever graph the call ends up sending, a heal's included, sends
     /// them only to the route's own site (`RouteClient::with_held_inputs`).
     pub held: Vec<String>,
-    /// Narrower host and path scopes for jar-backed session cookie inputs (`RouteClient::with_held_scopes`), enforced
-    /// on every graph the call sends (a heal's included) so host-only or path-scoped cookies never widen to sibling
-    /// hosts or broader paths.
-    pub held_scopes: Vec<unbrowse_learn::client::HeldScope>,
-    /// Write session handles claimed in `Slot::Sent` for this call (`(site, handle)`): released via
-    /// [`unclaim_sent`] if the call fails or is refused before any write can commit (e.g. a checkout hold).
-    pub claimed_sent: Vec<(String, String)>,
 }
 
 impl Filled {
     /// Values a caller sent with nothing filled from the vault.
     #[cfg(test)]
     pub fn plain(values: std::collections::HashMap<String, String>) -> Self {
-        Filled { values, ..Default::default() }
+        Filled { values, secrets: Vec::new(), held: Vec::new() }
     }
 }
 
-/// Releases `Slot::Sent` claims taken by [`fill_inputs`] when the write call failed or was refused before any write
-/// could commit (for example under an active checkout hold), so the same session handle remains usable on retry.
-pub fn unclaim_sent(keep: &Keep, claimed: &[(String, String)]) {
-    for (site, account) in claimed {
-        keep.delete(Slot::Sent, site, account);
-    }
-}
-
-/// Every place a call of `route` sends input `name`, as an address: each request that takes it directly or
-/// transitively through a request-side derived edge, or the socket whose frame carries it.
+/// Every place a call of `route` sends input `name`, as an address: each request whose fields take it, or the socket
+/// whose frame carries it.
 fn destinations(route: &store::Route, name: &str) -> Vec<String> {
     if let Some(s) = &route.socket {
         let carries = s.frame.iter().any(|p| matches!(p, store::Piece::Input { name: n } if n == name));
         return if carries { vec![s.url.clone()] } else { Vec::new() };
     }
-    unbrowse_learn::graph::steps_carrying_input(&route.graph, name)
-        .into_iter()
-        .map(|(_, s)| s.url.clone())
+    route
+        .graph
+        .steps
+        .iter()
+        .filter(|s| s.fields.iter().any(|f| matches!(&f.class, unbrowse_learn::Class::Input { name: n, .. } if n == name)))
+        .map(|s| s.url.clone())
         .collect()
 }
 
@@ -1185,11 +1097,6 @@ fn may_carry_card(site: &str, address: &str) -> bool {
 /// A card goes in the same way, to the route's own site only, and only when `cards_approved`: the owner approved
 /// this very call ([`cards_in`] says which cards it names). A call nobody approved never reads a card. Its security
 /// code goes in only while the owner keeps card security codes (`codes`).
-///
-/// A `vault:session:<site>:<handle>` reference is the same fill for a value the site issued this visitor.
-/// The bytes go only to that site, over an encrypted connection, into a route this node learned. A live one is
-/// reused. A missing one is an error that names the reference. Tracing a later step does not send an earlier
-/// write, and the write the agent called runs once per handle (`route.flow`).
 pub fn fill_inputs(
     keep: &Keep,
     keys: &dyn KeyStore,
@@ -1198,17 +1105,9 @@ pub fn fill_inputs(
     cards_approved: bool,
     codes: bool,
 ) -> Result<Filled, String> {
-    let mut path_inputs: std::collections::HashMap<String, String> = route
-        .inputs
-        .iter()
-        .filter_map(|i| i.default.as_ref().filter(|v| !is_ref(v)).map(|v| (i.name.clone(), v.clone())))
-        .collect();
-    for (k, v) in given {
-        if !is_ref(v) {
-            path_inputs.insert(k.clone(), v.clone());
-        }
-    }
-    let mut acc = FillAcc { out: given.clone(), path_inputs, ..Default::default() };
+    let mut out = given.clone();
+    let mut secrets = Vec::new();
+    let mut held = Vec::new();
     for (name, value) in given {
         if is_ref(value) && !route.inputs.iter().any(|i| &i.name == name) {
             return Err(format!("the route has no input {name} to fill a vault login or card into"));
@@ -1222,16 +1121,12 @@ pub fn fill_inputs(
                 return Err(format!("{} pays with a card, and a card goes in only on a call the owner approves: make the call through the node (unbrowse_do or unbrowse_call), which asks them", c.name()));
             }
             let v = card_value(keep, &c, codes)?;
-            acc.secrets.push((v.to_string(), c.name()));
-            acc.out.insert(i.name.clone(), v.to_string());
-            acc.held.push(i.name.clone());
+            secrets.push((v.to_string(), c.name()));
+            out.insert(i.name.clone(), v.to_string());
+            held.push(i.name.clone());
             continue;
         }
         let Some(r) = Ref::parse(value) else { continue };
-        if r.session {
-            fill_session(keep, route, &i.name, i.secret, &r, &mut acc)?;
-            continue;
-        }
         // Whether an input is a secret, and where it goes, is a route's own word. A route this node learned says what
         // the owner's walk saw (a password typed into the site's own password field); one another node listed says
         // what its contributor wrote, and could put a password in any field of the site, one it shows to others
@@ -1255,473 +1150,11 @@ pub fn fill_inputs(
         }
         // Plain from here: the call sends it.
         let secret = secret_for(keep, keys, &r)?;
-        acc.secrets.push((secret.to_string(), r.name()));
-        acc.out.insert(i.name.clone(), secret.to_string());
-        acc.held.push(i.name.clone());
+        secrets.push((secret.to_string(), r.name()));
+        out.insert(i.name.clone(), secret.to_string());
+        held.push(i.name.clone());
     }
-    // Validate required inputs before claiming any write session handle so a call rejected for a missing required
-    // input never burns its session handle before dispatch.
-    let mut claimed_sent: Vec<(String, String)> = Vec::new();
-    if !acc.pending_sent.is_empty() {
-        for i in &route.inputs {
-            if !i.optional && i.default.is_none() && !acc.out.contains_key(&i.name) {
-                return Err(format!("no value given for input `{}`", i.name));
-            }
-        }
-        for (site, session_account, scope) in acc.pending_sent {
-            let claimed = match keep.claim_sent_once(&site, &session_account, &scope, |stored| {
-                matches_legacy_write_scope(route, stored)
-            }) {
-                Ok(c) => c,
-                Err(e) => {
-                    unclaim_sent(keep, &claimed_sent);
-                    return Err(e);
-                }
-            };
-            if let Err(e) = unbrowse_learn::graph::write_runs(!claimed) {
-                unclaim_sent(keep, &claimed_sent);
-                return Err(e.to_string());
-            }
-            claimed_sent.push((site, format!("{session_account}|{scope}")));
-        }
-    }
-    Ok(Filled { values: acc.out, secrets: acc.secrets, held: acc.held, held_scopes: acc.held_scopes, claimed_sent })
-}
-
-/// Envelope sealed inside `Slot::Session` for jar-backed session cookies so `fill_session` verifies the cookie is
-/// still present, unrotated, and unexpired in the live site jar before filling its bytes.
-#[derive(Serialize, Deserialize)]
-struct SessionCookieRecord {
-    unbrowse_session_cookie: u8,
-    jar: String,
-    name: String,
-    bytes: String,
-}
-
-/// Canonical registrable domain for a `vault:session:<site>:<handle>` reference (`credential.reference`): strips a
-/// leading cookie-domain dot, normalizes via `identity::site_of`, and validates with `clean_site`.
-pub(crate) fn canonical_session_site(site: &str) -> Result<String, String> {
-    let cleaned = clean_site(site.trim().trim_start_matches('.'))?;
-    let reg = unbrowse_learn::identity::site_of(&cleaned);
-    clean_site(if reg.contains('.') { &reg } else { &cleaned })
-}
-
-/// Envelope sealed inside `Slot::Session` for non-cookie held session values masked in agent replies
-/// (`credential.reference`), verified live through `session_held::holds_value_for_site` before filling.
-#[derive(Serialize, Deserialize)]
-struct SessionHeldRecord {
-    unbrowse_session_held: u8,
-    site: String,
-    bytes: String,
-}
-
-/// Seals `payload` into `Slot::Session` under `site`, reusing the existing handle when identical payload bytes are
-/// already sealed for `site`, or minting a fresh random `h-<16hex>` handle never derived from the bytes
-/// (`credential.reference`, `route.flow`).
-fn seal_session_payload(keep: &Keep, site: &str, payload: &str) -> Result<String, String> {
-    let prefix = format!("{}|{site}|", Slot::Session.label());
-    let _held = store::hold_file(&keep.file)?;
-    let mut all: BTreeMap<String, String> = store::read_json(&keep.file, &unbrowse_files::VAULT_SEALED);
-    for key in all.keys() {
-        if let Some(handle) = key.strip_prefix(&prefix) {
-            if let Ok(Some(existing)) = keep.find_in(Slot::Session, site, handle, &all) {
-                if existing.as_str() == payload {
-                    return Ok(format!("vault:session:{site}:{handle}"));
-                }
-            }
-        }
-    }
-    let mut raw = [0u8; 8];
-    getrandom::fill(&mut raw).map_err(|e| e.to_string())?;
-    let handle = format!("h-{}", hex::encode(raw));
-    let name = sealed_name(Slot::Session, site, &handle);
-    let sealed = keep.sealer.seal(sealed_about(&name).as_bytes(), payload.as_bytes()).map_err(|e| e.to_string())?;
-    all.insert(name, base64::engine::general_purpose::STANDARD.encode(sealed));
-    store::write_json(&keep.file, &unbrowse_files::VAULT_SEALED, &all)?;
-    Ok(format!("vault:session:{site}:{handle}"))
-}
-
-/// Seals a site-issued session cookie into `Slot::Session` bound to `(jar_host, cookie_name)` and returns its
-/// `vault:session:<site>:<handle>` reference using the registrable domain (`credential.reference`, `route.flow`).
-/// Reuses the existing handle if the vault already holds identical bytes for the same cookie on `site`.
-pub fn remember_session(keep: &Keep, site: &str, jar_host: &str, cookie_name: &str, bytes: &str) -> Result<String, String> {
-    let site = canonical_session_site(site)?;
-    if bytes.is_empty() || jar_host.is_empty() || cookie_name.is_empty() {
-        return Err("a session value cannot be empty".into());
-    }
-    let payload = serde_json::to_string(&SessionCookieRecord {
-        unbrowse_session_cookie: 1,
-        jar: jar_host.to_string(),
-        name: cookie_name.to_string(),
-        bytes: bytes.to_string(),
-    })
-    .map_err(|e| e.to_string())?;
-    seal_session_payload(keep, &site, &payload)
-}
-
-/// Seals a non-cookie held session value (trace token, page storage token, running-browser cookie, or fixed route
-/// credential) into `Slot::Session` under its registrable domain (`credential.reference`, `decide.session-references`).
-/// Reuses the existing handle when identical bytes are already sealed for `site`; resolution checks that the node
-/// still holds the value for `site` so the reference dies with its value.
-pub(crate) fn remember_held_session(keep: &Keep, site: &str, bytes: &str) -> Result<String, String> {
-    let site = canonical_session_site(site)?;
-    if bytes.is_empty() {
-        return Err("a session value cannot be empty".into());
-    }
-    let payload = serde_json::to_string(&SessionHeldRecord {
-        unbrowse_session_held: 1,
-        site: site.clone(),
-        bytes: bytes.to_string(),
-    })
-    .map_err(|e| e.to_string())?;
-    seal_session_payload(keep, &site, &payload)
-}
-
-struct LiveSession {
-    bytes: Zeroizing<String>,
-    scope: Option<unbrowse_learn::client::HeldScope>,
-}
-
-/// Resolves a sealed `Slot::Session` payload to live credential bytes plus its cookie host/path scope when jar-backed.
-/// Jar-backed handles must still match the live jar value and remain unexpired under `CookieMeta`; expired, rotated,
-/// or removed cookies resolve to `None`.
-fn live_session(stored: Option<Zeroizing<String>>, input: &str) -> Option<LiveSession> {
-    let raw = stored.filter(|b| !b.is_empty())?;
-    if let Ok(rec) = serde_json::from_str::<SessionCookieRecord>(raw.as_str()) {
-        if rec.unbrowse_session_cookie == 1 {
-            let jar: BTreeMap<String, String> = store::read_json(&store::jar_path(&rec.jar), &unbrowse_files::JAR);
-            if jar.get(&rec.name).map(String::as_str) != Some(rec.bytes.as_str()) {
-                return None;
-            }
-            let meta: std::collections::HashMap<String, unbrowse_learn::client::CookieMeta> =
-                store::read_json(&unbrowse_learn::client::meta_path(&store::jars_dir(), &rec.jar), &unbrowse_files::JAR);
-            if !unbrowse_learn::client::cookie_is_alive(&meta, &rec.name) {
-                return None;
-            }
-            if rec.bytes.is_empty() {
-                return None;
-            }
-            let scopes: BTreeMap<String, String> = store::read_json(&store::jar_scope_path(&rec.jar), &unbrowse_files::JAR);
-            let path = meta.get(&rec.name).map(|m| m.path.clone()).unwrap_or_else(|| "/".into());
-            let scope = unbrowse_learn::client::HeldScope {
-                input: input.to_string(),
-                jar_host: rec.jar,
-                domain: scopes.get(&rec.name).cloned(),
-                path,
-            };
-            return Some(LiveSession { bytes: Zeroizing::new(rec.bytes), scope: Some(scope) });
-        }
-    }
-    if let Ok(rec) = serde_json::from_str::<SessionHeldRecord>(raw.as_str()) {
-        if rec.unbrowse_session_held == 1 {
-            if rec.bytes.is_empty() || !crate::session_held::holds_value_for_site(&rec.site, &rec.bytes) {
-                return None;
-            }
-            return Some(LiveSession { bytes: Zeroizing::new(rec.bytes), scope: None });
-        }
-    }
-    Some(LiveSession { bytes: raw, scope: None })
-}
-
-#[derive(Default)]
-struct FillAcc {
-    out: std::collections::HashMap<String, String>,
-    /// Resolved non-vault caller inputs (defaults overlaid with `given`), used to expand templated path segments
-    /// before checking cookie path scope so `{path[1]}` resolves to the path the request will actually send.
-    path_inputs: std::collections::HashMap<String, String>,
-    secrets: Vec<(String, String)>,
-    held: Vec<String>,
-    held_scopes: Vec<unbrowse_learn::client::HeldScope>,
-    pending_sent: Vec<(String, String, String)>,
-}
-
-/// Fills one `vault:session:` input. A live reference is the bytes the vault holds for that site and handle.
-/// A named reference the vault does not hold is an error that names it, never a spawned login. An earlier write
-/// is not sent by tracing a later step. Each separately callable write step runs at most once per handle.
-fn fill_session(
-    keep: &Keep,
-    route: &store::Route,
-    input: &str,
-    secret: bool,
-    r: &Ref,
-    acc: &mut FillAcc,
-) -> Result<(), String> {
-    let reference = r.name();
-    if crate::share::egress(route) != unbrowse_learn::egress::Egress::Own {
-        return Err(format!("{reference} is a session from the vault, and this route came from another node: a session goes only into a route this node learned itself"));
-    }
-    if !secret {
-        return Err(format!("{input} isn't a secret input: a session goes only where the site checks it"));
-    }
-    if !r.fits(&route.site) {
-        return Err(format!("{reference} is a session for {}, and this route calls {}: a session stays on its own site", r.site, route.site));
-    }
-    let dests = destinations(route, input);
-    if let Some(to) = dests.iter().find(|to| !may_carry(r, to)) {
-        return Err(format!("{reference} is a session for {}, and this route sends {input} to {to}: a session goes only to its own site, encrypted", r.site));
-    }
-    let stored = live_session(keep.find(Slot::Session, &r.site, &r.account)?, input);
-    if let Some(scope) = stored.as_ref().and_then(|s| s.scope.as_ref()) {
-        if let Some(s) = &route.socket {
-            let carries = s.frame.iter().any(|p| matches!(p, store::Piece::Input { name } if name == input));
-            if carries && !scope.allows(&s.url) {
-                let allowed = format!("{}{}", scope.domain.as_deref().unwrap_or(&scope.jar_host), scope.path);
-                return Err(format!(
-                    "{reference} is scoped to {allowed}, and this route sends {input} to {}: a session cookie goes only within its own host and path scope, encrypted",
-                    s.url
-                ));
-            }
-        } else {
-            for (_, step) in unbrowse_learn::graph::steps_carrying_input(&route.graph, input) {
-                if !scope.allows_step(step, &acc.path_inputs) {
-                    let allowed = format!("{}{}", scope.domain.as_deref().unwrap_or(&scope.jar_host), scope.path);
-                    let shown = unbrowse_learn::client::render_step_path_url(step, &acc.path_inputs).unwrap_or_else(|| step.url.clone());
-                    return Err(format!(
-                        "{reference} is scoped to {allowed}, and this route sends {input} to {shown}: a session cookie goes only within its own host and path scope, encrypted"
-                    ));
-                }
-            }
-        }
-    }
-    let live = stored.as_ref().map(|_| reference.as_str());
-    let (producer_writes, step_was_called, issuer, earlier_write, write_scope) = session_write(route);
-    match unbrowse_learn::graph::resolve_token(live, producer_writes, step_was_called, &issuer)? {
-        unbrowse_learn::graph::TokenResolve::Reuse(_) => {
-            if let Some(earlier_name) = earlier_write {
-                return Err(format!(
-                    "this route still contains earlier write `{earlier_name}` before the target step carrying {reference}: call a route for the follow-up step alone so `{earlier_name}` is not sent again"
-                ));
-            }
-            let resolved = stored.ok_or_else(|| format!("{reference} isn't in the vault"))?;
-            if let Some(scope) = write_scope {
-                let already = keep.has_sent_claim(&r.site, &r.account, &scope, |stored| {
-                    matches_legacy_write_scope(route, stored)
-                });
-                unbrowse_learn::graph::write_runs(already).map_err(|e| e.to_string())?;
-                if !acc.pending_sent.iter().any(|(s, a, sc)| s == &r.site && a == &r.account && sc == &scope) {
-                    acc.pending_sent.push((r.site.clone(), r.account.clone(), scope));
-                }
-            }
-            if let Some(scope) = resolved.scope {
-                acc.held_scopes.push(scope);
-            }
-            acc.secrets.push((resolved.bytes.to_string(), reference));
-            acc.out.insert(input.to_string(), resolved.bytes.to_string());
-            acc.held.push(input.to_string());
-            Ok(())
-        }
-        unbrowse_learn::graph::TokenResolve::Spawn => Err(format!("{reference} isn't in the vault")),
-    }
-}
-
-/// Whether the route's target is a write the caller selected, or whether any earlier step (`idx < last_idx`) writes.
-/// A step writes when `ledger::writes(step)` holds or when the target was judged as a write (`route.judged.writes`,
-/// matching `Ledger::of_route`). Any earlier write before the target — whether or not it also carries the session
-/// handle — is returned as `earlier_write` so calling a follow-up step (read or write) never dispatches an earlier
-/// write. When only the target step writes, returns its `write_step_key` for per-write `Slot::Sent` claim tracking.
-fn session_write(route: &store::Route) -> (bool, bool, String, Option<String>, Option<String>) {
-    if let Some(sock) = &route.socket {
-        let writes = route.write || route.judged.writes;
-        let issuer = write_name(&sock.url);
-        let scope = writes.then(|| socket_write_key(sock));
-        return (writes, writes, issuer, None, scope);
-    }
-    let last_idx = route.graph.steps.len().saturating_sub(1);
-    let is_write = |idx: usize, s: &unbrowse_learn::Step| {
-        unbrowse_learn::ledger::writes(s) || (route.judged.writes && idx == last_idx)
-    };
-    let earlier = route
-        .graph
-        .steps
-        .iter()
-        .enumerate()
-        .find(|(idx, s)| *idx < last_idx && is_write(*idx, s))
-        .map(|(_, s)| s);
-    let target_write = route.graph.steps.last().filter(|s| is_write(last_idx, s));
-    let issuer = earlier
-        .or(target_write)
-        .map(|s| write_name(&s.url))
-        .unwrap_or_else(|| "write".into());
-    let earlier_write = earlier.map(|s| write_name(&s.url));
-    let write_scope = target_write.filter(|_| earlier.is_none()).map(write_step_key);
-    let producer_writes = earlier.is_some() || target_write.is_some();
-    let step_was_called = target_write.is_some() && earlier.is_none();
-    (producer_writes, step_was_called, issuer, earlier_write, write_scope)
-}
-
-fn find_top_level(s: &str, needle: u8) -> Option<usize> {
-    let mut depth = 0usize;
-    for (i, b) in s.bytes().enumerate() {
-        match b {
-            b'{' => depth += 1,
-            b'}' => depth = depth.saturating_sub(1),
-            c if c == needle && depth == 0 => return Some(i),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn split_top_level(s: &str, sep: u8) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    for (i, b) in s.bytes().enumerate() {
-        match b {
-            b'{' => depth += 1,
-            b'}' => depth = depth.saturating_sub(1),
-            c if c == sep && depth == 0 => {
-                if i > start {
-                    out.push(&s[start..i]);
-                }
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    if start < s.len() {
-        out.push(&s[start..]);
-    }
-    out
-}
-
-fn decoded_query_key(pair: &str) -> String {
-    let raw_key = match find_top_level(pair, b'=') {
-        Some(eq) => &pair[..eq],
-        None => pair,
-    };
-    let decoded = url::form_urlencoded::parse(raw_key.as_bytes())
-        .next()
-        .map(|(k, _)| k.into_owned())
-        .unwrap_or_default();
-    // Group bracketed array/map parameters (`items[]=a`, `items[0]=b`) under their base stem so stable sort
-    // preserves wire order for servers (such as PHP/qs) where push/indexed ordering changes the resulting array.
-    decoded.split('[').next().unwrap_or(&decoded).to_ascii_lowercase()
-}
-
-/// Canonicalize a URL template for write-claim keys: strip any top-level `#fragment` (ignoring `#`, `?`, `&`, and
-/// `=` inside `{placeholder}` template tokens) and stably sort non-empty query pairs by decoded, ASCII-lowercased
-/// parameter name only so distinct keys (`?plan=flex&currency=SGD` vs `?currency=SGD&plan=flex`) map to the same
-/// `Slot::Sent` claim without encoding raw `{placeholder}` tokens or conflating repeated parameter order — even
-/// across differing encodings or casing (`?room=alpha&%72oom=beta` stays distinct from `?%72oom=beta&room=alpha`).
-fn canonical_url_key(raw: &str) -> String {
-    let without_frag = match find_top_level(raw, b'#') {
-        Some(pos) => &raw[..pos],
-        None => raw,
-    };
-    let Some(qpos) = find_top_level(without_frag, b'?') else {
-        return without_frag.to_string();
-    };
-    let base = &without_frag[..qpos];
-    let query = &without_frag[qpos + 1..];
-    let mut pairs = split_top_level(query, b'&');
-    if pairs.is_empty() {
-        return base.to_string();
-    }
-    pairs.sort_by_key(|p| decoded_query_key(p));
-    format!("{base}?{}", pairs.join("&"))
-}
-
-/// Whether `stored_scope` is a pre-upgrade raw-URL `Slot::Sent` claim for the same target write step as `route`
-/// (same canonical URL and exact legacy digest when recomputed with the stored raw URL).
-fn matches_legacy_write_scope(route: &store::Route, stored_scope: &str) -> bool {
-    if let Some(sock) = &route.socket {
-        let Some(rest) = stored_scope.strip_prefix("WS ") else { return false };
-        let Some((raw_url, _)) = rest.rsplit_once('#') else { return false };
-        return canonical_url_key(raw_url) == canonical_url_key(&sock.url)
-            && socket_write_key_for_url(sock, raw_url) == stored_scope;
-    }
-    let Some(step) = route.graph.steps.last() else { return false };
-    let Some((method, rest)) = stored_scope.split_once(' ') else { return false };
-    if method != step.method {
-        return false;
-    }
-    let Some((raw_url, _)) = rest.rsplit_once('#') else { return false };
-    canonical_url_key(raw_url) == canonical_url_key(&step.url)
-        && write_step_key_for_url(step, raw_url) == stored_scope
-}
-
-/// Stable identifier for one write step: method, canonicalized URL template (fragment stripped, distinct query keys
-/// stably sorted), body shape (excluding ephemeral multipart boundaries), and fixed payload/address field values
-/// (such as a GraphQL `operationName` or mutation query). Headers and cookies are excluded so relearning the same
-/// operation with a different fixed browser header (such as `accept-language`), distinct query key order, or
-/// multipart boundary still maps to the same send claim.
-fn write_step_key(s: &unbrowse_learn::Step) -> String {
-    let canon = canonical_url_key(&s.url);
-    write_step_key_for_url(s, &canon)
-}
-
-fn write_step_key_for_url(s: &unbrowse_learn::Step, url: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(s.method.as_bytes());
-    h.update(b"\0");
-    h.update(url.as_bytes());
-    h.update(b"\0");
-    match &s.body {
-        Some(unbrowse_learn::graph::Body::Multipart { parts, .. }) => {
-            h.update(b"multipart\0");
-            if let Ok(parts_json) = serde_json::to_string(parts) {
-                h.update(parts_json.as_bytes());
-            }
-        }
-        other => {
-            if let Ok(body_json) = serde_json::to_string(other) {
-                h.update(body_json.as_bytes());
-            }
-        }
-    }
-    h.update(b"\0");
-    let mut fixed: Vec<(String, &str)> = s
-        .fields
-        .iter()
-        .filter(|f| !matches!(f.loc, unbrowse_learn::Loc::Header(_) | unbrowse_learn::Loc::Cookie(_)))
-        .filter_map(|f| match &f.class {
-            unbrowse_learn::Class::Constant { value, .. } | unbrowse_learn::Class::Unconfirmed { value } => {
-                Some((f.loc.to_string(), value.as_str()))
-            }
-            _ => None,
-        })
-        .collect();
-    fixed.sort();
-    for (loc, val) in fixed {
-        h.update(loc.as_bytes());
-        h.update(b"=");
-        h.update(val.as_bytes());
-        h.update(b"\0");
-    }
-    let digest = hex::encode(h.finalize());
-    format!("{} {}#{}", s.method, url, &digest[..12])
-}
-
-/// Stable identifier for one WebSocket write route: canonicalized socket URL (distinct query keys stably sorted,
-/// repeated keys keeping order), opening frames, and frame template (excluding open headers so relearning still
-/// collides on the same `Slot::Sent` claim).
-fn socket_write_key(sock: &store::SocketRoute) -> String {
-    let canon = canonical_url_key(&sock.url);
-    socket_write_key_for_url(sock, &canon)
-}
-
-fn socket_write_key_for_url(sock: &store::SocketRoute, url: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(b"WS\0");
-    h.update(url.as_bytes());
-    h.update(b"\0");
-    if let Ok(opening_json) = serde_json::to_string(&sock.opening) {
-        h.update(opening_json.as_bytes());
-    }
-    h.update(b"\0");
-    if let Ok(frame_json) = serde_json::to_string(&sock.frame) {
-        h.update(frame_json.as_bytes());
-    }
-    let digest = hex::encode(h.finalize());
-    format!("WS {}#{}", url, &digest[..12])
-}
-
-fn write_name(url: &str) -> String {
-    let path = url.split(['?', '#']).next().unwrap_or(url);
-    path.trim_end_matches('/').rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("write").to_string()
+    Ok(Filled { values: out, secrets, held })
 }
 
 /// Why an import left a login out when the system's keystore wouldn't take its password. Over SSH a Mac's login
@@ -2195,7 +1628,7 @@ mod tests {
         assert_ne!(shown("first"), shown("second"));
         rotate("shop.example", "first").unwrap();
         assert_ne!(shown("first"), shown("second"));
-        let new = Ref { site: "shop.example".into(), account: "third".into(), new: true, code: false, session: false };
+        let new = Ref { site: "shop.example".into(), account: "third".into(), new: true, code: false };
         let typed = secret_for(&keep, &keys, &new).unwrap();
         keep_new(&keep, &new, "You").unwrap();
         assert_eq!(shown("third"), typed, "a new login keeps the password that went into the site");
@@ -2212,7 +1645,7 @@ mod tests {
         add(&keep, "shop.example", "me", "stored", Some("kept"), "You").unwrap();
         let held: Zeroizing<String> = keep.get(Slot::Password, "shop.example", "me").unwrap();
         let shown: Zeroizing<String> = reveal(&keep, &keys, "shop.example", "me").unwrap();
-        let sent: Zeroizing<String> = secret_for(&keep, &keys, &Ref { site: "shop.example".into(), account: "me".into(), new: false, code: false, session: false }).unwrap();
+        let sent: Zeroizing<String> = secret_for(&keep, &keys, &Ref { site: "shop.example".into(), account: "me".into(), new: false, code: false }).unwrap();
         assert!([held, shown, sent].iter().all(|s| s.as_str() == "kept"));
     }
 
@@ -2466,7 +1899,7 @@ mod tests {
         store::write_json(&path(), &unbrowse_files::VAULT, &vec![login("old"), login("new")]).unwrap();
         let keep = Keep::sealed_beside_keystore(&keys, &store::home()).unwrap();
         keep.put(Slot::Password, "shop.example", "new", "battery staple").unwrap();
-        let r = |account: &str| Ref { site: "shop.example".into(), account: account.into(), new: false, code: false, session: false };
+        let r = |account: &str| Ref { site: "shop.example".into(), account: account.into(), new: false, code: false };
         assert!(held_secret(&keep, &keys, &r("old")).unwrap().is_none(), "nothing held, nothing to hide");
         assert_eq!(held_secret(&keep, &keys, &r("new")).unwrap().unwrap().as_str(), "battery staple");
         assert!(secret_for(&keep, &keys, &r("old")).unwrap_err().contains("import the login again"));
@@ -2544,7 +1977,7 @@ mod tests {
 
     #[test]
     fn a_reference_names_a_site_and_an_account() {
-        assert_eq!(Ref::parse("vault:GitHub.com:me@x.com"), Some(Ref { site: "github.com".into(), account: "me@x.com".into(), new: false, code: false, session: false }));
+        assert_eq!(Ref::parse("vault:GitHub.com:me@x.com"), Some(Ref { site: "github.com".into(), account: "me@x.com".into(), new: false, code: false }));
         let code = Ref::parse("vault:code:github.com:me").unwrap();
         assert!(code.code && !code.new);
         assert_eq!(code.name(), "vault:code:github.com:me");
@@ -2559,18 +1992,6 @@ mod tests {
         assert_eq!((p.site.as_str(), p.account.as_str(), p.port()), ("example.org:2083", "admin", Some(2083)));
         assert_eq!(p.name(), "vault:example.org:2083:admin");
         assert_eq!(Ref::parse("vault:github.com:me").unwrap().port(), None);
-    }
-
-    /// `vault:session:<site>:<handle>` names the site that issued the value and the handle kept beside it.
-    /// The word session is the reference kind, not the site (`credential.reference`).
-    #[test]
-    fn a_session_reference_names_its_site_and_its_handle() {
-        let r = Ref::parse("vault:session:shop.example:hnd-7").expect("a session reference parses");
-        assert_eq!(r.site, "shop.example");
-        assert_eq!(r.account, "hnd-7");
-        assert_eq!(r.name(), "vault:session:shop.example:hnd-7");
-        let login = Ref::parse("vault:shop.example:me").unwrap();
-        assert_eq!(login.name(), "vault:shop.example:me");
     }
 
     /// `vault:ask:` names the same login as `vault:`, for the owner to add when the vault lacks it: it fills as the
@@ -2683,636 +2104,6 @@ mod tests {
         // Never in the clear.
         let plain = route_sending_pw(&["http://example.com/api"], None);
         assert!(fill_inputs(&Keep::sealed(&keys, &store::home()).unwrap(), &keys, &plain, &given("vault:example.com:me"), false, false).is_err());
-    }
-
-    /// A route whose steps are `steps`. The site is the last step's host (`Route::from_graph`).
-    fn route_of(steps: Vec<serde_json::Value>) -> store::Route {
-        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({ "steps": steps, "provisional": false })).unwrap();
-        store::Route::from_graph("r".into(), "the call".into(), "https://shop.example/".into(), graph).unwrap()
-    }
-
-    fn sid_field() -> serde_json::Value {
-        serde_json::json!({ "loc": { "in": "header", "key": "x-session" }, "class": "input", "name": "sid", "secret": true })
-    }
-
-    fn call_step(n: usize, method: &str, url: &str, sets_cookie: bool, fields: Vec<serde_json::Value>) -> serde_json::Value {
-        serde_json::json!({
-            "exchange": n, "method": method, "status": 200, "url": url,
-            "needs_browser": false, "sets_cookie": sets_cookie, "fields": fields
-        })
-    }
-
-    /// `vault:session:<site>:<handle>` goes through `fill_inputs` (`route.flow`). A live one fills its own site with
-    /// the bytes the vault holds. A missing one errors by naming that reference. Tracing a later step does not send
-    /// the write. The write the agent called runs once per handle.
-    #[test]
-    fn a_session_reference_fills_its_own_site_through_fill_inputs() {
-        store::scratch_home("vault-session");
-        let keys = unbrowse_core::MemoryStore::default();
-        unbrowse_core::load_or_create(&keys).unwrap();
-        let keep = Keep::sealed(&keys, &store::home()).unwrap();
-        keep.put(Slot::Session, "shop.example", "hnd-7", "issued-88421").unwrap();
-        let reference = "vault:session:shop.example:hnd-7";
-        let given_sid = |v: &str| std::collections::HashMap::from([("sid".to_string(), v.to_string())]);
-        let search = |url: &str| route_of(vec![call_step(0, "GET", url, false, vec![sid_field()])]);
-
-        let own = search("https://shop.example/api/search");
-        let filled = fill_inputs(&keep, &keys, &own, &given_sid(reference), false, false).unwrap();
-        assert_eq!(filled.values["sid"], "issued-88421", "a live session reference fills its own site");
-        assert_ne!(filled.values["sid"], reference);
-        assert_eq!(filled.secrets, [("issued-88421".to_string(), reference.to_string())]);
-        assert_eq!(filled.held, ["sid"]);
-
-        let off = search("https://other.example/api/search");
-        assert!(fill_inputs(&keep, &keys, &off, &given_sid(reference), false, false).is_err(), "a session stays on its own site");
-        let plain = search("http://shop.example/api/search");
-        assert!(fill_inputs(&keep, &keys, &plain, &given_sid(reference), false, false).is_err(), "a session goes only over an encrypted connection");
-        let mut stranger = search("https://shop.example/api/search");
-        stranger.fetched = Some(store::Fetched { entry_id: "0x1".into(), route_id: "r".into(), agent_id: "7".into(), content_id: "sha256:ab".into(), listed_as: "the call".into(), fetched_at: 1 });
-        assert!(fill_inputs(&keep, &keys, &stranger, &given_sid(reference), false, false).is_err(), "a stranger's route does not receive the session");
-
-        let missing = fill_inputs(&keep, &keys, &own, &given_sid("vault:session:shop.example:gone-9"), false, false);
-        let why = missing.expect_err("a missing session reference is an error");
-        assert!(why.contains("vault:session:shop.example:gone-9"), "{why}");
-        assert!(!why.contains("If the account already exists"), "{why}");
-
-        let later = route_of(vec![
-            call_step(0, "POST", "https://shop.example/hold", true, vec![]),
-            call_step(1, "GET", "https://shop.example/api/search", false, vec![sid_field()]),
-        ]);
-        let traced = fill_inputs(&keep, &keys, &later, &given_sid("vault:session:shop.example:gone-9"), false, false);
-        let why = traced.expect_err("tracing a later step does not send the write");
-        assert!(why.contains("hold"), "{why}");
-        let live_traced = fill_inputs(&keep, &keys, &later, &given_sid(reference), false, false);
-        let why_live = live_traced.expect_err("a live session ref must not run a graph that still contains an earlier write");
-        assert!(why_live.contains("hold"), "{why_live}");
-
-        // Even when the earlier booking write ALSO carries the same session input, a route ending in a status read
-        // must refuse a live session reference so calling the read never sends the earlier booking write.
-        let read_after_write_with_sid = route_of(vec![
-            call_step(0, "POST", "https://shop.example/book", false, vec![sid_field()]),
-            call_step(1, "GET", "https://shop.example/status", false, vec![sid_field()]),
-        ]);
-        let why_book = fill_inputs(&keep, &keys, &read_after_write_with_sid, &given_sid(reference), false, false)
-            .expect_err("a read route must never execute an earlier write carrying the same live session handle");
-        assert!(why_book.contains("book"), "{why_book}");
-
-        // A follow-up write carrying a live session handle must also refuse when the graph still contains an earlier
-        // write that does not carry the session handle (so calling `/finalize` never dispatches unclaimed `/reserve`).
-        let write_after_unclaimed_write = route_of(vec![
-            call_step(0, "POST", "https://shop.example/reserve", false, vec![]),
-            call_step(1, "POST", "https://shop.example/finalize", false, vec![sid_field()]),
-        ]);
-        let why_res = fill_inputs(&keep, &keys, &write_after_unclaimed_write, &given_sid(reference), false, false)
-            .expect_err("follow-up write must not dispatch an earlier unclaimed write");
-        assert!(why_res.contains("reserve"), "{why_res}");
-
-        let hold = route_of(vec![call_step(0, "POST", "https://shop.example/hold", true, vec![sid_field()])]);
-        let once = fill_inputs(&keep, &keys, &hold, &given_sid(reference), false, false).expect("the write the agent called runs once");
-        assert_eq!(once.values["sid"], "issued-88421", "the write sends the vault's bytes");
-        let again = fill_inputs(&keep, &keys, &hold, &given_sid(reference), false, false);
-        let why = again.expect_err("a write is not sent twice on the same handle");
-        assert!(why.contains("a write is not sent twice on the same handle"), "{why}");
-
-        // Storing an issued session cookie binds the handle to the live jar cookie; expiry, rotation, or removal
-        // makes the handle fail rather than sending stale bytes.
-        let jar_path = store::jar_path("shop.example");
-        let meta_path = unbrowse_learn::client::meta_path(&store::jars_dir(), "shop.example");
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
-        store::write_json(&jar_path, &unbrowse_files::JAR, &BTreeMap::from([("sid".to_string(), "live-session-9911".to_string())])).unwrap();
-        store::write_json(
-            &meta_path,
-            &unbrowse_files::JAR,
-            &std::collections::HashMap::from([(
-                "sid".to_string(),
-                unbrowse_learn::client::CookieMeta { path: "/".into(), expires: Some(now + 600.0), order: 1, http_only: Some(true), bound_to: None, earned_at: None },
-            )]),
-        )
-        .unwrap();
-        let stored_ref = remember_session(&keep, "shop.example", "shop.example", "sid", "live-session-9911").expect("remember_session stores bytes");
-        assert!(stored_ref.starts_with("vault:session:shop.example:h-"), "{stored_ref}");
-        assert_eq!(remember_session(&keep, "shop.example", "shop.example", "sid", "live-session-9911").unwrap(), stored_ref, "identical cookie keeps the same handle");
-        let reused = fill_inputs(&keep, &keys, &own, &given_sid(&stored_ref), false, false).expect("live jar-backed reference fills");
-        assert_eq!(reused.values["sid"], "live-session-9911");
-
-        // Concurrent write calls with the same unused session handle: strictly one claims it and sends.
-        let conc_ref = remember_session(&keep, "shop.example", "shop.example", "sid", "live-session-9911").unwrap();
-        let home_dir = store::home();
-        let barrier = std::sync::Barrier::new(4);
-        let winners: usize = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..4)
-                .map(|_| {
-                    s.spawn(|| {
-                        store::use_home(&home_dir);
-                        let inp = std::collections::HashMap::from([("sid".to_string(), conc_ref.clone())]);
-                        barrier.wait();
-                        fill_inputs(&keep, &keys, &hold, &inp, false, false).is_ok()
-                    })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).filter(|&ok| ok).count()
-        });
-        assert_eq!(winners, 1, "concurrent write calls with one session handle must allow strictly one send");
-
-        // Expiring the cookie in CookieMeta makes the handle fail immediately instead of sending stale bytes.
-        store::write_json(
-            &meta_path,
-            &unbrowse_files::JAR,
-            &std::collections::HashMap::from([(
-                "sid".to_string(),
-                unbrowse_learn::client::CookieMeta { path: "/".into(), expires: Some(now - 60.0), order: 1, http_only: Some(true), bound_to: None, earned_at: None },
-            )]),
-        )
-        .unwrap();
-        assert!(fill_inputs(&keep, &keys, &own, &given_sid(&stored_ref), false, false).is_err(), "expired session cookie must not fill");
-
-        // Restoring expiry but rotating the cookie value in the jar also invalidates the old handle.
-        store::write_json(
-            &meta_path,
-            &unbrowse_files::JAR,
-            &std::collections::HashMap::from([(
-                "sid".to_string(),
-                unbrowse_learn::client::CookieMeta { path: "/".into(), expires: Some(now + 600.0), order: 1, http_only: Some(true), bound_to: None, earned_at: None },
-            )]),
-        )
-        .unwrap();
-        store::write_json(&jar_path, &unbrowse_files::JAR, &BTreeMap::from([("sid".to_string(), "rotated-session-2233".to_string())])).unwrap();
-        assert!(fill_inputs(&keep, &keys, &own, &given_sid(&stored_ref), false, false).is_err(), "rotated session cookie must not fill old bytes");
-
-        // Removing the cookie from the jar also invalidates the handle.
-        store::write_json(&jar_path, &unbrowse_files::JAR, &BTreeMap::<String, String>::new()).unwrap();
-        assert!(fill_inputs(&keep, &keys, &own, &given_sid(&stored_ref), false, false).is_err(), "removed session cookie must not fill");
-
-        // Missing another required input on a write route must fail WITHOUT burning the session handle.
-        keep.put(Slot::Session, "shop.example", "h-req", "req-session-7788").unwrap();
-        let mut hold_with_amount = route_of(vec![call_step(0, "POST", "https://shop.example/hold", true, vec![sid_field()])]);
-        hold_with_amount.inputs.push(store::RouteInput { name: "amount".into(), secret: false, default: None, file: false, optional: false, options: Vec::new() });
-        let missing_req = fill_inputs(&keep, &keys, &hold_with_amount, &given_sid("vault:session:shop.example:h-req"), false, false);
-        assert!(missing_req.is_err(), "missing required input must fail before claiming handle");
-        let with_amount = std::collections::HashMap::from([
-            ("sid".to_string(), "vault:session:shop.example:h-req".to_string()),
-            ("amount".to_string(), "25".to_string()),
-        ]);
-        assert!(fill_inputs(&keep, &keys, &hold_with_amount, &with_amount, false, false).is_ok(), "retrying with the missing required input must still succeed");
-        assert!(fill_inputs(&keep, &keys, &hold_with_amount, &with_amount, false, false).is_err(), "second send after claim must still be refused");
-
-        // Request-derived edge forwarding a vault session input to an HTTP step must be refused by destinations().
-        let forward_http = route_of(vec![
-            call_step(0, "POST", "https://shop.example/step1", false, vec![sid_field()]),
-            call_step(
-                1,
-                "POST",
-                "http://shop.example/step2",
-                false,
-                vec![serde_json::json!({
-                    "loc": { "in": "header", "key": "x-sid" },
-                    "class": "derived",
-                    "origin": {
-                        "exchange": 0,
-                        "url": "https://shop.example/step1",
-                        "at": { "from": "request_header", "name": "x-sid" }
-                    }
-                })],
-            ),
-        ]);
-        keep.put(Slot::Session, "shop.example", "h-http", "secret-session-4455").unwrap();
-        assert!(
-            fill_inputs(&keep, &keys, &forward_http, &given_sid("vault:session:shop.example:h-http"), false, false).is_err(),
-            "request-derived edge forwarding a vault session over HTTP must be rejected"
-        );
-
-        // Host-only cookie issued by auth.shop.example (/admin) must NOT reach sibling host app.shop.example or a
-        // wider path (/public), while it fills auth.shop.example/admin/run and carries its HeldScope.
-        store::write_json(&store::jar_path("auth.shop.example"), &unbrowse_files::JAR, &BTreeMap::from([("sid".to_string(), "host-only-auth-8811".to_string())])).unwrap();
-        store::write_json(
-            &unbrowse_learn::client::meta_path(&store::jars_dir(), "auth.shop.example"),
-            &unbrowse_files::JAR,
-            &std::collections::HashMap::from([(
-                "sid".to_string(),
-                unbrowse_learn::client::CookieMeta { path: "/admin".into(), expires: None, bound_to: None, order: 1, http_only: Some(true), earned_at: None },
-            )]),
-        )
-        .unwrap();
-        let host_only_ref = remember_session(&keep, "shop.example", "auth.shop.example", "sid", "host-only-auth-8811").unwrap();
-        let sibling_route = route_of(vec![call_step(0, "GET", "https://app.shop.example/admin/run", false, vec![sid_field()])]);
-        assert!(
-            fill_inputs(&keep, &keys, &sibling_route, &given_sid(&host_only_ref), false, false).is_err(),
-            "host-only cookie from auth.shop.example must not fill route on sibling host app.shop.example"
-        );
-        let wide_path_route = route_of(vec![call_step(0, "GET", "https://auth.shop.example/public/run", false, vec![sid_field()])]);
-        assert!(
-            fill_inputs(&keep, &keys, &wide_path_route, &given_sid(&host_only_ref), false, false).is_err(),
-            "cookie scoped to /admin must not fill route on /public"
-        );
-        let matching_route = route_of(vec![call_step(0, "GET", "https://auth.shop.example/admin/run", false, vec![sid_field()])]);
-        let matched = fill_inputs(&keep, &keys, &matching_route, &given_sid(&host_only_ref), false, false).expect("host-only cookie fills its own host and path");
-        assert_eq!(matched.values.get("sid").map(String::as_str), Some("host-only-auth-8811"));
-        assert_eq!(matched.held_scopes.len(), 1);
-        assert_eq!(matched.held_scopes[0].jar_host, "auth.shop.example");
-        assert_eq!(matched.held_scopes[0].domain, None);
-        assert_eq!(matched.held_scopes[0].path, "/admin");
-
-        // Domain-scoped cookie (.shop.example, /admin) reaches sibling host on matching path but still honors path.
-        store::write_json(&store::jar_scope_path("auth.shop.example"), &unbrowse_files::JAR, &BTreeMap::from([("sid".to_string(), ".shop.example".to_string())])).unwrap();
-        let domain_ok = fill_inputs(&keep, &keys, &sibling_route, &given_sid(&host_only_ref), false, false).expect("domain-scoped cookie reaches sibling host on matching path");
-        assert_eq!(domain_ok.held_scopes[0].domain.as_deref(), Some(".shop.example"));
-        let sibling_wide = route_of(vec![call_step(0, "GET", "https://app.shop.example/public/run", false, vec![sid_field()])]);
-        assert!(
-            fill_inputs(&keep, &keys, &sibling_wide, &given_sid(&host_only_ref), false, false).is_err(),
-            "domain-scoped cookie still honors path scope"
-        );
-
-        // Unclaiming a write handle after a pre-dispatch refusal (e.g. active checkout hold) lets the retry succeed,
-        // while a second send after actual dispatch is still refused.
-        keep.put(Slot::Session, "shop.example", "h-hold", "hold-session-5566").unwrap();
-        let claimed = fill_inputs(&keep, &keys, &hold, &given_sid("vault:session:shop.example:h-hold"), false, false).expect("initial fill claims handle");
-        assert_eq!(claimed.claimed_sent.len(), 1);
-        assert_eq!(claimed.claimed_sent[0].0, "shop.example");
-        assert!(claimed.claimed_sent[0].1.starts_with("h-hold|POST https://shop.example/hold#"), "{:?}", claimed.claimed_sent);
-        assert!(fill_inputs(&keep, &keys, &hold, &given_sid("vault:session:shop.example:h-hold"), false, false).is_err(), "claimed handle is held while in flight");
-        unclaim_sent(&keep, &claimed.claimed_sent);
-        assert!(fill_inputs(&keep, &keys, &hold, &given_sid("vault:session:shop.example:h-hold"), false, false).is_ok(), "after pre-dispatch refusal unclaims it, retry succeeds");
-        assert!(fill_inputs(&keep, &keys, &hold, &given_sid("vault:session:shop.example:h-hold"), false, false).is_err(), "duplicate send after dispatch is still refused");
-
-        // Two separately callable write steps (passengers + confirm) sharing one live session handle: the first
-        // write's claim must NOT block the second write's first attempt, while each write still blocks its own repeat.
-        keep.put(Slot::Session, "shop.example", "h-multi", "multi-step-session-4455").unwrap();
-        let passengers = route_of(vec![call_step(0, "POST", "https://shop.example/passengers", false, vec![sid_field()])]);
-        let confirm = route_of(vec![call_step(0, "POST", "https://shop.example/confirm", false, vec![sid_field()])]);
-        assert!(fill_inputs(&keep, &keys, &passengers, &given_sid("vault:session:shop.example:h-multi"), false, false).is_ok(), "first write step runs");
-        assert!(fill_inputs(&keep, &keys, &confirm, &given_sid("vault:session:shop.example:h-multi"), false, false).is_ok(), "second distinct write step runs with same live handle");
-        assert!(fill_inputs(&keep, &keys, &confirm, &given_sid("vault:session:shop.example:h-multi"), false, false).is_err(), "repeating second write step is refused");
-        assert!(fill_inputs(&keep, &keys, &passengers, &given_sid("vault:session:shop.example:h-multi"), false, false).is_err(), "repeating first write step is still refused");
-
-        // A composed route containing an earlier write (`reserve` + `finalize`) must be refused even with an unused
-        // live session handle (the caller selected finalize, not a new reservation) and also after `reserve` has been
-        // claimed, leaving `finalize` unclaimed so the standalone `finalize_only` route still runs.
-        keep.put(Slot::Session, "shop.example", "h-comp", "composed-session-3344").unwrap();
-        let hold_only = route_of(vec![call_step(0, "POST", "https://shop.example/reserve", false, vec![sid_field()])]);
-        let composed = route_of(vec![
-            call_step(0, "POST", "https://shop.example/reserve", false, vec![sid_field()]),
-            call_step(1, "POST", "https://shop.example/finalize", false, vec![sid_field()]),
-        ]);
-        let finalize_only = route_of(vec![call_step(0, "POST", "https://shop.example/finalize", false, vec![sid_field()])]);
-        let why_unused_comp = fill_inputs(&keep, &keys, &composed, &given_sid("vault:session:shop.example:h-comp"), false, false)
-            .expect_err("composed multi-write route must refuse even on an unused session handle so calling finalize never executes reserve");
-        assert!(why_unused_comp.contains("reserve"), "{why_unused_comp}");
-        assert!(fill_inputs(&keep, &keys, &hold_only, &given_sid("vault:session:shop.example:h-comp"), false, false).is_ok(), "standalone reserve succeeds after refused composed call");
-        assert!(fill_inputs(&keep, &keys, &composed, &given_sid("vault:session:shop.example:h-comp"), false, false).is_err(), "composed route must not re-send already-claimed reserve");
-        assert!(fill_inputs(&keep, &keys, &finalize_only, &given_sid("vault:session:shop.example:h-comp"), false, false).is_ok(), "refused composed call must not burn finalize");
-
-        // Two distinct GraphQL mutations on the same `POST /graphql` URL sharing one live session handle must get
-        // independent claims from their distinct body templates/constants, while repeating either is still refused.
-        keep.put(Slot::Session, "shop.example", "h-gql", "gql-session-6677").unwrap();
-        let gql_step = |op: &str| {
-            serde_json::json!({
-                "exchange": 0, "method": "POST", "status": 200, "url": "https://shop.example/graphql",
-                "needs_browser": false, "sets_cookie": false,
-                "body": { "kind": "json", "template": { "operationName": op }, "types": {} },
-                "fields": [
-                    sid_field(),
-                    { "loc": { "in": "json", "key": "/operationName" }, "class": "constant", "value": op }
-                ]
-            })
-        };
-        let gql_pass = route_of(vec![gql_step("AddPassenger")]);
-        let gql_confirm = route_of(vec![gql_step("ConfirmBooking")]);
-        assert!(fill_inputs(&keep, &keys, &gql_pass, &given_sid("vault:session:shop.example:h-gql"), false, false).is_ok(), "first GraphQL mutation runs");
-        assert!(fill_inputs(&keep, &keys, &gql_confirm, &given_sid("vault:session:shop.example:h-gql"), false, false).is_ok(), "distinct GraphQL mutation on same URL runs");
-        assert!(fill_inputs(&keep, &keys, &gql_confirm, &given_sid("vault:session:shop.example:h-gql"), false, false).is_err(), "repeat of second GraphQL mutation is refused");
-        assert!(fill_inputs(&keep, &keys, &gql_pass, &given_sid("vault:session:shop.example:h-gql"), false, false).is_err(), "repeat of first GraphQL mutation is still refused");
-
-        // Relearning the same write with a different fixed browser header (e.g. `accept-language`) must still map to
-        // the same send claim so the live session handle cannot submit the booking twice.
-        keep.put(Slot::Session, "shop.example", "h-relearn", "relearn-session-2244").unwrap();
-        let book_us = route_of(vec![call_step(
-            0,
-            "POST",
-            "https://shop.example/book",
-            false,
-            vec![
-                sid_field(),
-                serde_json::json!({ "loc": { "in": "header", "key": "accept-language" }, "class": "constant", "value": "en-US" }),
-            ],
-        )]);
-        let book_gb = route_of(vec![call_step(
-            0,
-            "POST",
-            "https://shop.example/book",
-            false,
-            vec![
-                sid_field(),
-                serde_json::json!({ "loc": { "in": "header", "key": "accept-language" }, "class": "constant", "value": "en-GB" }),
-            ],
-        )]);
-        assert!(fill_inputs(&keep, &keys, &book_us, &given_sid("vault:session:shop.example:h-relearn"), false, false).is_ok(), "initial booking runs");
-        assert!(fill_inputs(&keep, &keys, &book_gb, &given_sid("vault:session:shop.example:h-relearn"), false, false).is_err(), "relearned booking with changed browser header must collide on same send claim");
-
-        // Relearning a multipart write with a different random browser boundary must still collide on the same claim.
-        keep.put(Slot::Session, "shop.example", "h-mp", "mp-session-8844").unwrap();
-        let mp_route = |boundary: &str| {
-            route_of(vec![serde_json::json!({
-                "exchange": 0,
-                "method": "POST",
-                "status": 200,
-                "url": "https://shop.example/upload-booking",
-                "needs_browser": false,
-                "sets_cookie": false,
-                "body": {
-                    "kind": "multipart",
-                    "boundary": boundary,
-                    "parts": [{ "name": "action", "headers": [], "kind": "text", "value": "confirm" }]
-                },
-                "fields": [sid_field()]
-            })])
-        };
-        assert!(fill_inputs(&keep, &keys, &mp_route("----WebKitFormBoundaryAAA111"), &given_sid("vault:session:shop.example:h-mp"), false, false).is_ok(), "first multipart write runs");
-        assert!(fill_inputs(&keep, &keys, &mp_route("----WebKitFormBoundaryBBB222"), &given_sid("vault:session:shop.example:h-mp"), false, false).is_err(), "relearned multipart write with new boundary must collide on same send claim");
-
-        // Relearning the same write with query parameters in reverse order must collide on the same send claim.
-        keep.put(Slot::Session, "shop.example", "h-qord", "qord-session-7733").unwrap();
-        let book_ab = route_of(vec![call_step(
-            0,
-            "POST",
-            "https://shop.example/book?currency=SGD&plan=flex",
-            false,
-            vec![
-                sid_field(),
-                serde_json::json!({ "loc": { "in": "query", "key": "currency" }, "class": "constant", "value": "SGD" }),
-                serde_json::json!({ "loc": { "in": "query", "key": "plan" }, "class": "constant", "value": "flex" }),
-            ],
-        )]);
-        let book_ba = route_of(vec![call_step(
-            0,
-            "POST",
-            "https://shop.example/book?plan=flex&currency=SGD",
-            false,
-            vec![
-                sid_field(),
-                serde_json::json!({ "loc": { "in": "query", "key": "plan" }, "class": "constant", "value": "flex" }),
-                serde_json::json!({ "loc": { "in": "query", "key": "currency" }, "class": "constant", "value": "SGD" }),
-            ],
-        )]);
-        assert!(fill_inputs(&keep, &keys, &book_ab, &given_sid("vault:session:shop.example:h-qord"), false, false).is_ok(), "initial query-param booking runs");
-        assert!(fill_inputs(&keep, &keys, &book_ba, &given_sid("vault:session:shop.example:h-qord"), false, false).is_err(), "relearned booking with reversed query param order must collide on same send claim");
-
-        // A `#` inside a `{placeholder}` template token (such as `?item%23id={item#id}&add={add}`) must not be
-        // treated as a URL fragment delimiter that truncates distinct writes to the same claim key.
-        keep.put(Slot::Session, "shop.example", "h-hash-tpl", "hash-tpl-session-7734").unwrap();
-        let hash_add = route_of(vec![call_step(
-            0,
-            "POST",
-            "https://shop.example/cart?item%23id={item#id}&add={add}",
-            false,
-            vec![sid_field()],
-        )]);
-        let hash_remove = route_of(vec![call_step(
-            0,
-            "POST",
-            "https://shop.example/cart?item%23id={item#id}&remove={remove}",
-            false,
-            vec![sid_field()],
-        )]);
-        assert!(fill_inputs(&keep, &keys, &hash_add, &given_sid("vault:session:shop.example:h-hash-tpl"), false, false).is_ok(), "first placeholder-hash write runs");
-        assert!(fill_inputs(&keep, &keys, &hash_remove, &given_sid("vault:session:shop.example:h-hash-tpl"), false, false).is_ok(), "distinct write after placeholder containing `#` must not collide");
-
-        // Bracketed array query parameters (`items[]=a&items[0]=b` vs `items[0]=b&items[]=a`) share a base stem
-        // whose wire order changes server-side array indexing (e.g. PHP/qs), so they must remain distinct claims.
-        keep.put(Slot::Session, "shop.example", "h-bracket", "bracket-session-7735").unwrap();
-        let php_ab = route_of(vec![call_step(
-            0,
-            "POST",
-            "https://shop.example/items?items%5B%5D=a&items%5B0%5D=b",
-            false,
-            vec![sid_field()],
-        )]);
-        let php_ba = route_of(vec![call_step(
-            0,
-            "POST",
-            "https://shop.example/items?items%5B0%5D=b&items%5B%5D=a",
-            false,
-            vec![sid_field()],
-        )]);
-        assert!(fill_inputs(&keep, &keys, &php_ab, &given_sid("vault:session:shop.example:h-bracket"), false, false).is_ok(), "first bracketed-array write runs");
-        assert!(fill_inputs(&keep, &keys, &php_ba, &given_sid("vault:session:shop.example:h-bracket"), false, false).is_ok(), "reversed bracketed-array query order must remain distinct");
-
-        // Pre-upgrade raw-URL `Slot::Sent` claim (stored before canonical query sorting) must still block both the
-        // exact same route AND a relearned route with reordered distinct query parameters, without blocking a write
-        // to a different parameter value.
-        {
-            use sha2::{Digest, Sha256};
-            keep.put(Slot::Session, "shop.example", "h-upg", "upg-session-9911").unwrap();
-            let raw_url = "https://shop.example/book?plan=flex&currency=SGD";
-            let mut h = Sha256::new();
-            h.update(b"POST\0");
-            h.update(raw_url.as_bytes());
-            h.update(b"\0null\0query currency=SGD\0query plan=flex\0");
-            let legacy_digest = hex::encode(h.finalize());
-            let legacy_account = format!("h-upg|POST {raw_url}#{}", &legacy_digest[..12]);
-            keep.put(Slot::Sent, "shop.example", &legacy_account, "sent").unwrap();
-            assert!(
-                fill_inputs(&keep, &keys, &book_ba, &given_sid("vault:session:shop.example:h-upg"), false, false).is_err(),
-                "pre-upgrade raw-URL claim must still block retrying the exact same route after upgrade"
-            );
-            assert!(
-                fill_inputs(&keep, &keys, &book_ab, &given_sid("vault:session:shop.example:h-upg"), false, false).is_err(),
-                "pre-upgrade raw-URL claim must also block retrying the relearned reordered-query route"
-            );
-            let book_pro = route_of(vec![call_step(
-                0,
-                "POST",
-                "https://shop.example/book?plan=pro&currency=SGD",
-                false,
-                vec![
-                    sid_field(),
-                    serde_json::json!({ "loc": { "in": "query", "key": "plan" }, "class": "constant", "value": "pro" }),
-                    serde_json::json!({ "loc": { "in": "query", "key": "currency" }, "class": "constant", "value": "SGD" }),
-                ],
-            )]);
-            assert!(
-                fill_inputs(&keep, &keys, &book_pro, &given_sid("vault:session:shop.example:h-upg"), false, false).is_ok(),
-                "different write parameters must not falsely collide with pre-upgrade claim"
-            );
-        }
-
-        // A learned WebSocket write route (`write: true`, empty HTTP graph) must also claim `Slot::Sent` on its first
-        // call with a live session handle and refuse a repeat with that same handle (even if open headers changed).
-        keep.put(Slot::Session, "shop.example", "h-ws", "ws-session-3355").unwrap();
-        let mut ws_write = route_of(vec![call_step(0, "GET", "https://shop.example/ws", false, vec![sid_field()])]);
-        ws_write.graph.steps.clear();
-        ws_write.write = true;
-        ws_write.socket = Some(store::SocketRoute {
-            url: "wss://shop.example/ws".into(),
-            headers: vec![("accept-language".into(), "en-US".into())],
-            opening: vec![],
-            server_first: false,
-            frame: vec![
-                store::Piece::Text { text: r#"{"op":"send","sid":""#.into() },
-                store::Piece::Input { name: "sid".into() },
-                store::Piece::Text { text: r#""}"#.into() },
-            ],
-        });
-        let ws_first = fill_inputs(&keep, &keys, &ws_write, &given_sid("vault:session:shop.example:h-ws"), false, false).expect("first WebSocket write succeeds");
-        assert_eq!(ws_first.claimed_sent.len(), 1);
-        assert!(ws_first.claimed_sent[0].1.starts_with("h-ws|WS wss://shop.example/ws#"), "{:?}", ws_first.claimed_sent);
-        ws_write.socket.as_mut().unwrap().headers = vec![("accept-language".into(), "en-GB".into())];
-        assert!(fill_inputs(&keep, &keys, &ws_write, &given_sid("vault:session:shop.example:h-ws"), false, false).is_err(), "WebSocket write must not send twice on the same live session handle");
-
-        // Repeated query parameter names preserve their relative order (`?room=alpha&room=beta` != `?room=beta&room=alpha`),
-        // while distinct keys (`?v=2&room=alpha` == `?room=alpha&v=2`) still collide on the same claim.
-        keep.put(Slot::Session, "shop.example", "h-ws-rep", "ws-rep-session-4422").unwrap();
-        let mut ws_ab = ws_write.clone();
-        ws_ab.socket.as_mut().unwrap().url = "wss://shop.example/ws?room=alpha&room=beta".into();
-        let mut ws_ba = ws_write.clone();
-        ws_ba.socket.as_mut().unwrap().url = "wss://shop.example/ws?room=beta&room=alpha".into();
-        assert!(fill_inputs(&keep, &keys, &ws_ab, &given_sid("vault:session:shop.example:h-ws-rep"), false, false).is_ok(), "first repeated-key WS write succeeds");
-        assert!(fill_inputs(&keep, &keys, &ws_ba, &given_sid("vault:session:shop.example:h-ws-rep"), false, false).is_ok(), "reversed repeated query key order must stay distinct");
-        // Percent-encoded spellings of the same key (`room` vs `%72oom`) must also preserve their relative order.
-        keep.put(Slot::Session, "shop.example", "h-ws-pct", "ws-pct-session-4425").unwrap();
-        let mut ws_pct_ab = ws_write.clone();
-        ws_pct_ab.socket.as_mut().unwrap().url = "wss://shop.example/ws?room=alpha&%72oom=beta".into();
-        let mut ws_pct_ba = ws_write.clone();
-        ws_pct_ba.socket.as_mut().unwrap().url = "wss://shop.example/ws?%72oom=beta&room=alpha".into();
-        assert!(fill_inputs(&keep, &keys, &ws_pct_ab, &given_sid("vault:session:shop.example:h-ws-pct"), false, false).is_ok(), "first encoded repeated-key WS write succeeds");
-        assert!(fill_inputs(&keep, &keys, &ws_pct_ba, &given_sid("vault:session:shop.example:h-ws-pct"), false, false).is_ok(), "reversed percent-encoded repeated query key order must stay distinct");
-        keep.put(Slot::Session, "shop.example", "h-ws-dist", "ws-dist-session-4423").unwrap();
-        let mut ws_vr = ws_write.clone();
-        ws_vr.socket.as_mut().unwrap().url = "wss://shop.example/ws?v=2&room=alpha".into();
-        let mut ws_rv = ws_write.clone();
-        ws_rv.socket.as_mut().unwrap().url = "wss://shop.example/ws?room=alpha&v=2".into();
-        assert!(fill_inputs(&keep, &keys, &ws_vr, &given_sid("vault:session:shop.example:h-ws-dist"), false, false).is_ok(), "distinct-key WS write succeeds once");
-        assert!(fill_inputs(&keep, &keys, &ws_rv, &given_sid("vault:session:shop.example:h-ws-dist"), false, false).is_err(), "reordered distinct WS query keys must collide");
-        keep.put(Slot::Session, "shop.example", "h-ws-upg", "ws-upg-session-4424").unwrap();
-        let legacy_ws_scope = socket_write_key_for_url(ws_vr.socket.as_ref().unwrap(), "wss://shop.example/ws?v=2&room=alpha");
-        keep.put(Slot::Sent, "shop.example", &format!("h-ws-upg|{legacy_ws_scope}"), "sent").unwrap();
-        assert!(fill_inputs(&keep, &keys, &ws_vr, &given_sid("vault:session:shop.example:h-ws-upg"), false, false).is_err(), "pre-upgrade WS raw-URL claim must block exact retry");
-        assert!(fill_inputs(&keep, &keys, &ws_rv, &given_sid("vault:session:shop.example:h-ws-upg"), false, false).is_err(), "pre-upgrade WS raw-URL claim must block reordered-key retry");
-
-        // A GET judged as a write (`route.judged.writes = true`) must also claim the handle and block repeats.
-        keep.put(Slot::Session, "shop.example", "h-judged", "judged-get-session-7711").unwrap();
-        let mut judged_get = route_of(vec![call_step(0, "GET", "https://shop.example/commit", false, vec![sid_field()])]);
-        judged_get.judged.writes = true;
-        let first_get = fill_inputs(&keep, &keys, &judged_get, &given_sid("vault:session:shop.example:h-judged"), false, false).expect("judged write GET runs once");
-        assert_eq!(first_get.claimed_sent.len(), 1);
-        assert!(first_get.claimed_sent[0].1.starts_with("h-judged|GET https://shop.example/commit#"), "{:?}", first_get.claimed_sent);
-        assert!(fill_inputs(&keep, &keys, &judged_get, &given_sid("vault:session:shop.example:h-judged"), false, false).is_err(), "judged write GET must not run twice with same handle");
-
-        // Cookie scoped to `/accounts/acme` fills a templated path `/accounts/{path[1]}/orders` when caller gives `acme`,
-        // and refuses `other` or `..`.
-        store::write_json(&store::jar_path("auth.shop.example"), &unbrowse_files::JAR, &BTreeMap::from([("acme_sid".to_string(), "acme-session-9900".to_string())])).unwrap();
-        store::write_json(
-            &unbrowse_learn::client::meta_path(&store::jars_dir(), "auth.shop.example"),
-            &unbrowse_files::JAR,
-            &std::collections::HashMap::from([(
-                "acme_sid".to_string(),
-                unbrowse_learn::client::CookieMeta { path: "/accounts/acme".into(), expires: None, bound_to: None, order: 1, http_only: Some(true), earned_at: None },
-            )]),
-        )
-        .unwrap();
-        let acme_ref = remember_session(&keep, "shop.example", "auth.shop.example", "acme_sid", "acme-session-9900").unwrap();
-        let templated_route = route_of(vec![call_step(
-            0,
-            "GET",
-            "https://auth.shop.example/accounts/{path[1]}/orders",
-            false,
-            vec![
-                serde_json::json!({ "loc": { "in": "path", "key": 1 }, "class": "input", "name": "path[1]", "secret": false }),
-                sid_field(),
-            ],
-        )]);
-        let acme_ok = std::collections::HashMap::from([("sid".to_string(), acme_ref.clone()), ("path[1]".to_string(), "acme".to_string())]);
-        assert!(fill_inputs(&keep, &keys, &templated_route, &acme_ok, false, false).is_ok(), "templated path resolving inside cookie scope must succeed");
-        let other_err = std::collections::HashMap::from([("sid".to_string(), acme_ref.clone()), ("path[1]".to_string(), "other".to_string())]);
-        assert!(fill_inputs(&keep, &keys, &templated_route, &other_err, false, false).is_err(), "templated path resolving outside cookie scope must fail");
-        let trav_err = std::collections::HashMap::from([("sid".to_string(), acme_ref.clone()), ("path[1]".to_string(), "..".to_string())]);
-        assert!(fill_inputs(&keep, &keys, &templated_route, &trav_err, false, false).is_err(), "traversal segment in templated path must fail");
-
-        // A downstream `/public/results` step deriving ONLY an unrelated public header (`x-locale`) from an
-        // `/accounts/acme/init` step carrying the scoped session cookie must NOT trigger a false path-scope refusal,
-        // whereas forwarding `cookie` (or `x-session`) to `/public/results` MUST still be refused.
-        let locale_only_route = route_of(vec![
-            call_step(
-                0,
-                "GET",
-                "https://auth.shop.example/accounts/acme/init",
-                false,
-                vec![
-                    serde_json::json!({ "loc": { "in": "cookie", "key": "acme_sid" }, "class": "input", "name": "sid", "secret": true }),
-                    serde_json::json!({ "loc": { "in": "header", "key": "x-locale" }, "class": "constant", "value": "en-SG" }),
-                ],
-            ),
-            call_step(
-                1,
-                "GET",
-                "https://auth.shop.example/public/results",
-                false,
-                vec![serde_json::json!({
-                    "loc": { "in": "header", "key": "x-locale" },
-                    "class": "derived",
-                    "origin": { "exchange": 0, "url": "https://auth.shop.example/accounts/acme/init", "at": { "from": "request_header", "name": "x-locale" } }
-                })],
-            ),
-        ]);
-        assert!(
-            fill_inputs(&keep, &keys, &locale_only_route, &given_sid(&acme_ref), false, false).is_ok(),
-            "unrelated public request_header derived from scoped step must not fail cookie path scope"
-        );
-        let cookie_fwd_route = route_of(vec![
-            call_step(
-                0,
-                "GET",
-                "https://auth.shop.example/accounts/acme/init",
-                false,
-                vec![serde_json::json!({ "loc": { "in": "cookie", "key": "acme_sid" }, "class": "input", "name": "sid", "secret": true })],
-            ),
-            call_step(
-                1,
-                "GET",
-                "https://auth.shop.example/public/results",
-                false,
-                vec![serde_json::json!({
-                    "loc": { "in": "header", "key": "x-leaked" },
-                    "class": "derived",
-                    "origin": { "exchange": 0, "url": "https://auth.shop.example/accounts/acme/init", "at": { "from": "request_header", "name": "cookie" } }
-                })],
-            ),
-        ]);
-        assert!(
-            fill_inputs(&keep, &keys, &cookie_fwd_route, &given_sid(&acme_ref), false, false).is_err(),
-            "forwarding cookie header out of scope must still be refused"
-        );
-        let generated_fwd_route = route_of(vec![
-            call_step(
-                0,
-                "GET",
-                "https://auth.shop.example/accounts/acme/init",
-                false,
-                vec![
-                    serde_json::json!({ "loc": { "in": "cookie", "key": "acme_sid" }, "class": "input", "name": "sid", "secret": true }),
-                    serde_json::json!({
-                        "loc": { "in": "header", "key": "authorization" },
-                        "class": "generated",
-                        "program": "return 'Bearer ' + cookies.acme_sid;",
-                        "evidence": { "header": "authorization", "sightings": 2, "proposed_by": "test", "evidence_hash": "abc" }
-                    }),
-                ],
-            ),
-            call_step(
-                1,
-                "GET",
-                "https://auth.shop.example/public/results",
-                false,
-                vec![serde_json::json!({
-                    "loc": { "in": "header", "key": "authorization" },
-                    "class": "derived",
-                    "origin": { "exchange": 0, "url": "https://auth.shop.example/accounts/acme/init", "at": { "from": "request_header", "name": "authorization" } }
-                })],
-            ),
-        ]);
-        assert!(
-            fill_inputs(&keep, &keys, &generated_fwd_route, &given_sid(&acme_ref), false, false).is_err(),
-            "forwarding a generated credential header out of cookie path scope must be refused"
-        );
     }
 
     /// A route another node listed decides which of its inputs is a secret and where it goes: a password it marks
@@ -3566,15 +2357,10 @@ mod tests {
     #[test]
     fn a_login_saved_for_one_official_domain_fills_on_the_sites_other_official_domains() {
         let com = Ref::parse("vault:amazon.com:me").unwrap();
-        for twin in ["amazon.co.uk", "www.amazon.de", "smile.amazon.co.jp", "amazon.com.au", "amazon.sg", "www.amazon.com.sg"] {
+        for twin in ["amazon.co.uk", "www.amazon.de", "smile.amazon.co.jp", "amazon.com.au"] {
             assert!(com.fits(twin), "{twin} is an official Amazon domain");
         }
         assert!(com.fits_page("https://www.amazon.co.uk/ap/signin") && !com.fits_page("http://www.amazon.co.uk/ap/signin"), "https only, as on its own site");
-        let com_sg = Ref::parse("vault:amazon.com.sg:me").unwrap();
-        assert!(com_sg.fits_page("https://www.amazon.sg/ap/signin"), "amazon.com.sg login fills on amazon.sg");
-        let sg = Ref::parse("vault:amazon.sg:me").unwrap();
-        assert!(sg.fits_page("https://www.amazon.com.sg/ap/signin"), "amazon.sg login fills on amazon.com.sg");
-        assert!(!com_sg.fits("amazon.com.sg.evil.example"));
         let uk = Ref::parse("vault:amazon.co.uk:me").unwrap();
         assert!(uk.fits("amazon.com") && uk.fits("amazon.de"), "the other way round too");
         for fake in ["amazon.co.uk.evil.example", "amazon.xyz", "amazon-co-uk.com", "amazoon.com", "notamazon.de", "amazon.evil.example", "co.uk"] {

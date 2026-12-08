@@ -15,18 +15,15 @@ The Unbrowse app runs the node. Install it and start it first (`npm install -g u
 (spec §86), and linking a wallet of yours is optional, only for cashing out
 ([ONBOARDING.md](../../docs/ONBOARDING.md#2-linking-a-wallet-optional)).
 
-The tools need the official Unbrowse Python SDK (`unbrowse-py` on PyPI, imported as `unbrowse`; the bare `unbrowse`
-name on PyPI belongs to an unrelated project):
+The tools need the `unbrowse` Python SDK in the Python Hermes runs. It isn't on PyPI (the name there is another
+project's), so install the `unbrowse-<version>-py3-none-any.whl` a
+[release](https://github.com/unbrowse-ai/unbrowse/releases) carries, at the version of the app you run (or
+the newest release). A release's wheel is what that release built and signed; the
+repository's head is whatever was pushed last, so never install from it:
 
 ```bash
-pip install unbrowse-py
-```
-
-Or install a signed wheel directly from a [release](https://github.com/unbrowse-ai/unbrowse/releases):
-
-```bash
-VERSION=13.22.0   # the release, without its v
-pip install "https://github.com/unbrowse-ai/unbrowse/releases/download/v$VERSION/unbrowse_py-$VERSION-py3-none-any.whl"
+VERSION=13.18.1   # the release, without its v
+pip install "https://github.com/unbrowse-ai/unbrowse/releases/download/v$VERSION/unbrowse-$VERSION-py3-none-any.whl"
 ```
 
 Then install the plugin from this folder:

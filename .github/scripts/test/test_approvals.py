@@ -234,12 +234,6 @@ class People(unittest.TestCase):
         self.assertTrue(approvals.admits("bot:claude", who("claude", "bot"), FACTS))
         self.assertFalse(approvals.admits("nobody", who("ana"), FACTS))
 
-    def test_decode_pages_parses_concatenated_gh_paginate_arrays(self):
-        self.assertEqual(approvals._decode_pages('[{"a":1}][{"a":2}]\n[{"a":3}]'), [{"a": 1}, {"a": 2}, {"a": 3}])
-        self.assertEqual(approvals._decode_pages(""), [])
-        for method in ("api", "pages", "post"):
-            self.assertTrue(callable(getattr(approvals.Gh, method, None)), f"Gh missing {method}")
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -25,7 +25,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bridge } from "./mcp.js";
 import { OLD_SKILL_FILES } from "./old-skills.js";
@@ -33,8 +33,8 @@ import { OLD_SKILL_FILES } from "./old-skills.js";
 const here = dirname(fileURLToPath(import.meta.url));
 const PROGRAMS = ["unbrowse-node", "unb", "agent-browser"];
 const NODE_COMMANDS = new Set([
-  "agent", "browser", "chain", "bounty", "coin", "domain", "earnings", "login", "max-fetch", "money", "nodes", "onboard", "passkey", "reports", "session", "network", "restart", "share", "sign-in", "sign-up", "telemetry", "terms", "update",
-  "vault", "wallet", "agent-user", "checkout", "confirm", "passphrase", "remote", "yolo",
+  "agent", "browser", "chain", "bounty", "coin", "domain", "earnings", "max-fetch", "money", "nodes", "onboard", "passkey", "reports", "session", "network", "restart", "share", "sign-in", "telemetry", "terms", "update",
+  "vault", "wallet", "agent-user", "checkout", "confirm", "passphrase", "remote",
 ]);
 
 /** A program's file name here: Windows' end in .exe. */
@@ -42,29 +42,9 @@ function exe(program: string, platform = process.platform): string {
   return platform === "win32" ? `${program}.exe` : program;
 }
 
-/** Platforms that ship a prebuilt `@unbrowse/<platform>-<arch>` package. */
-export const SUPPORTED_PLATFORMS = ["darwin-arm64", "linux-x64", "linux-arm64", "win32-x64"] as const;
-
 /** The platform package's name for this machine. */
-export function platformPackage(platform: string = process.platform, arch: string = process.arch): string {
+export function platformPackage(platform = process.platform, arch = process.arch): string {
   return `@unbrowse/${platform}-${arch}`;
-}
-
-/** Platform packages currently present in `node_modules/@unbrowse` beside this package (excluding updates/browser add-ons). */
-export function installedPlatformPackages(pkgRoot = join(here, "..")): string[] {
-  const found = new Set<string>();
-  for (const scopeDir of [join(pkgRoot, "node_modules", "@unbrowse"), join(pkgRoot, "..", "@unbrowse")]) {
-    try {
-      for (const e of readdirSync(scopeDir, { withFileTypes: true })) {
-        if ((e.isDirectory() || e.isSymbolicLink()) && e.name !== "updates" && !e.name.startsWith("browser-")) {
-          found.add(`@unbrowse/${e.name}`);
-        }
-      }
-    } catch {
-      // No @unbrowse scope directory at this level.
-    }
-  }
-  return [...found].sort();
 }
 
 /** The platform package's folder, when it is installed for this machine. */
@@ -253,42 +233,13 @@ export function binDir(): string | undefined {
     .find((d) => existsSync(join(d, exe("unbrowse-node"))));
 }
 
-export type MissingPlatformOptions = {
-  platform?: string;
-  arch?: string;
-  installedPackages?: string[];
-  packageDir?: string;
-  spawnError?: string;
-  passedOverNote?: string;
-};
-
-/** One plain actionable line when a platform binary is missing, mismatched, unsupported, or fails to run. */
-export function missingPlatformMessage(what: string, opts: MissingPlatformOptions = {}): string {
-  const platform = opts.platform ?? process.platform;
-  const arch = opts.arch ?? process.arch;
-  const target = `${platform}-${arch}`;
-  const expected = platformPackage(platform, arch);
-  const installed = opts.installedPackages ?? installedPlatformPackages();
-  const note = (opts.passedOverNote ?? "").replace(/\s+/g, " ").trim();
-  const suffix = note ? ` ${note}` : "";
-
-  if (opts.packageDir && opts.spawnError) {
-    const linuxHint = platform === "linux" ? " Linux binaries require glibc 2.35+;" : "";
-    return `${what} failed to run from ${opts.packageDir} (${opts.spawnError}).${linuxHint} Reinstall with \`npm install -g unbrowse\` or set UNBROWSE_BIN.${suffix}`;
-  }
-  if (!(SUPPORTED_PLATFORMS as readonly string[]).includes(target)) {
-    return `${what} has no prebuilt package for ${target} (supported: ${SUPPORTED_PLATFORMS.join(", ")}). Build from source or set UNBROWSE_BIN.${suffix}`;
-  }
-  const other = installed.filter((p) => p !== expected);
-  if (other.length > 0) {
-    return `${what} needs ${expected}, but found ${other.join(", ")} for another platform. Reinstall with \`npm install -g unbrowse\` on this machine, or set UNBROWSE_BIN.${suffix}`;
-  }
-  return `${what} needs ${expected}, which isn't installed. Reinstall with \`npm install -g unbrowse --include=optional\`, or set UNBROWSE_BIN.${suffix}`;
-}
-
 /** What to say when the programs aren't here. */
-function missing(what: string, spawnError?: string, packageDir?: string): string {
-  return missingPlatformMessage(what, { spawnError, packageDir, passedOverNote: passedOver() });
+function missing(what: string): string {
+  return (
+    `${what} comes in ${platformPackage()}, which isn't installed for this machine. ` +
+    "Reinstall unbrowse on a supported machine (macOS, Linux or Windows on x64 or arm64 as released), or set UNBROWSE_BIN." +
+    passedOver()
+  );
 }
 
 /** The skill the package carries, else the one in the repository this runs from. */
@@ -409,38 +360,6 @@ function installSkill(to = join(homedir(), ".claude", "skills", "unbrowse")): { 
   return { to, kept };
 }
 
-/** Marker recording the skill content digest already synced into `~/.claude/skills/unbrowse`. */
-const SKILL_SYNCED = ".unbrowse-skill-synced";
-
-/** Stable SHA-256 digest of a skill folder's file hashes. */
-function skillDigest(dir: string): string {
-  const entries = Object.entries(hashes(dir)).sort(([a], [b]) => a.localeCompare(b));
-  return createHash("sha256").update(JSON.stringify(entries)).digest("hex");
-}
-
-/**
- * Lazily installs the package's agent skill into `<home>/.claude/skills/unbrowse` on first CLI run when Claude Code
- * is present (`<home>/.claude` exists). Runs at most once per skill content digest so npm 11+ / `--ignore-scripts`
- * installs work without a `postinstall` script while preserving any edits the owner makes afterward. Never throws.
- */
-export function ensureSkillInstalled(home = homedir()): void {
-  const claudeDir = join(home, ".claude");
-  if (!existsSync(claudeDir)) return;
-  const from = skillDir();
-  if (!from) return;
-  const to = join(claudeDir, "skills", "unbrowse");
-  const marker = join(claudeDir, SKILL_SYNCED);
-  try {
-    const digest = skillDigest(from);
-    if (existsSync(marker) && readFileSync(marker, "utf8").trim() === digest) return;
-    const done = installSkill(to);
-    writeFileSync(marker, `${digest}\n`);
-    if (done.kept) console.error(`unbrowse: ${saySkill(done)}`);
-  } catch (e) {
-    console.error(`unbrowse: the skill wasn't put in ~/.claude/skills/unbrowse (${(e as Error).message}); \`unbrowse skill\` does it.`);
-  }
-}
-
 /** What to say about an install of the skill. */
 function saySkill({ to, kept }: { to: string; kept?: string }): string {
   return (kept ? `kept what was at ${to} as ${kept}, as it was; ` : "") + `the unbrowse skill is in ${to}`;
@@ -479,36 +398,13 @@ function makeRunnable(dir: string, programs: string[]) {
   }
 }
 
-/** Looks up `program` on PATH, skipping any entry that resolves back to this CLI wrapper itself. */
-function resolveOnPathSkippingSelf(program: string): string | undefined {
-  const selfReal = realpathSync(fileURLToPath(import.meta.url));
-  const name = exe(program);
-  for (const entry of (process.env.PATH ?? "").split(delimiter)) {
-    if (!entry) continue;
-    const candidate = join(entry, name);
-    if (!existsSync(candidate)) continue;
-    try {
-      if (realpathSync(candidate) === selfReal) continue;
-    } catch {
-      continue;
-    }
-    return candidate;
-  }
-  return undefined;
-}
-
 function run(program: string, args: string[]): number {
   const dir = binDir();
-  const path = dir ? join(dir, exe(program)) : resolveOnPathSkippingSelf(program);
-  if (!path) {
-    console.error(`unbrowse: can't run ${program} (not found on PATH). ${missing(program)}`);
-    return 127;
-  }
+  const path = dir ? join(dir, exe(program)) : program;
   if (dir) makeRunnable(dir, PROGRAMS);
   const r = spawnSync(path, args, { stdio: "inherit" });
   if (r.error) {
-    const code = (r.error as NodeJS.ErrnoException).code ?? r.error.message;
-    console.error(`unbrowse: can't run ${program} (${r.error.message}). ${missing(program, code, dir)}`);
+    console.error(`unbrowse: can't run ${program} (${r.error.message}). ${missing(program)}`);
     return 127;
   }
   return r.status ?? 1;
@@ -521,38 +417,28 @@ function main(args: string[]): number {
     case "--help":
     case "-h":
       console.log(
-        "usage: unbrowse app | unbrowse start [--from <tag>] | unbrowse onboard | unbrowse update [channel stable|canary|auto] | unbrowse restart\n" +
+        "usage: unbrowse app | unbrowse start [--from <tag>] | unbrowse update [channel stable|canary|auto] | unbrowse restart\n" +
           "       unbrowse do <goal> [--url <page>] | unbrowse browse <command…> | unbrowse search [words]\n" +
           "       unbrowse call <id> [name=value …] | unbrowse logins | unbrowse whoami | unbrowse connect\n" +
           "       unbrowse mcp [--agent <n|first>] (the node's MCP server over stdio, for an agent's MCP config)\n" +
           "       unbrowse agent new | unbrowse vault … | unbrowse session … | unbrowse passkey … | unbrowse wallet … | unbrowse skill [dir] | unbrowse where\n" +
-          "       unbrowse share used|all|off|status | unbrowse share route <id> on|off | unbrowse sign-up | unbrowse login | unbrowse sign-in [--wallet <address>]\n" +
+          "       unbrowse share used|all|off|status | unbrowse share route <id> on|off | unbrowse sign-in [--wallet <address>]\n" +
           "       unbrowse browser [status] | unbrowse browser install [--from <path>] | unbrowse browser remove [--chromium] | unbrowse browser fetch on|off\n" +
           "The node runs without a browser: search, call and whoami need none. Learning a page or browsing one needs it, and the\n" +
           "node fetches it then (unless `unbrowse browser fetch off`), or `unbrowse browser install` gets it now.",
       );
       return 0;
-    case "--version":
-    case "-V": {
-      const { version } = JSON.parse(readFileSync(join(here, "..", "package.json"), "utf8")) as { version: string };
-      console.log(`unbrowse ${version}`);
-      return 0;
-    }
     case "where":
       console.log(binDir() ?? "on PATH");
       return 0;
     case "app":
       return openApp();
     case "skill":
-      try {
-        console.log(saySkill(installSkill(args[1] ? resolve(args[1]) : undefined)));
-        return 0;
-      } catch (e) {
-        console.error(`unbrowse: couldn't install the skill (${(e as Error).message})`);
-        return 1;
-      }
+      console.log(saySkill(installSkill(args[1] ? resolve(args[1]) : undefined)));
+      return 0;
     case "postinstall":
-      // Kept for backwards compatibility when invoked directly; npm installs no longer depend on a postinstall script.
+      // A global install puts the skill where Claude Code reads skills, when Claude Code is here: an older Unbrowse's
+      // copy there is replaced, anything else moved aside (`installSkill`). It never fails the install.
       if (process.env.npm_config_global === "true" && existsSync(join(homedir(), ".claude"))) {
         try {
           const done = installSkill();
@@ -569,31 +455,12 @@ function main(args: string[]): number {
   }
 }
 
-/** Whether `argv1` points to this CLI module, following symlinks on both sides and normalizing case on Windows. */
-export function isMainModule(
-  argv1: string | undefined,
-  metaUrl: string,
-  platform = process.platform,
-  real: (p: string) => string = realpathSync,
-): boolean {
-  if (!argv1) return false;
-  try {
-    const a = real(argv1);
-    const b = real(fileURLToPath(metaUrl, { windows: platform === "win32" }));
-    return platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
-  } catch {
-    return false;
-  }
-}
-
 // Run as the command (npm links it, so the path is followed), not when imported.
-if (isMainModule(process.argv[1], import.meta.url)) {
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
   // Every run, whatever the command: an unchecked app is never on quietly.
   const unchecked = uncheckedWarning();
   if (unchecked) console.error(unchecked);
-  // Lazily install the skill on first run when Claude Code is present (replaces npm postinstall, which npm 11+ skips).
-  if (args[0] !== "skill" && args[0] !== "postinstall") ensureSkillInstalled();
   if (args[0] === "mcp" && (args.some((a) => a === "--agent" || a.startsWith("--agent=")) || !process.env.UNBROWSE_AGENT_TOKEN)) {
     // An agent named, not its token: `unb mcp --agent` reads the owner's grant for it as it starts. With neither, this
     // is an entry an older Unbrowse wrote (`npx -y unbrowse mcp`, `… mcp --account x`): unb ignores its flags and

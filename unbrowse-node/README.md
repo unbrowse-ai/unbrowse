@@ -35,9 +35,8 @@ This README is the node's entry point. The rest is in [`docs/`](../docs/README.m
 ## Build and run
 
 macOS, Linux and Windows. The root key lives in the system's keystore: the Keychain, Windows' Credential Manager, or
-the Secret Service on Linux (on a Linux machine with no working keyring/desktop session, the node automatically creates
-its own built-in `age`-encrypted keystore at `~/.unbrowse/keystore.age`, readable by its user alone; set
-`UNBROWSE_KEYSTORE_PASSPHRASE` to protect it with an `age` scrypt passphrase and keep no unlock file on disk). You need Rust and [Foundry](https://getfoundry.sh) (`~/.foundry/bin/anvil`: the node runs a local chain for
+the Secret Service on Linux (on a Linux machine with no desktop session, `~/.unbrowse/root.key`, readable by its user
+alone). You need Rust and [Foundry](https://getfoundry.sh) (`~/.foundry/bin/anvil`: the node runs a local chain for
 payments), and CMake for BoringSSL; on Windows also NASM and a Python from python.org (the Store's
 `python3` is only a stub), each on `PATH`. A Windows machine with no desktop session (a service, SSH, a hub) may not reach
 Credential Manager: run the node in a folder of its own with its key in a file there
@@ -301,11 +300,9 @@ The node runs a local Anvil devnet in `~/.unbrowse/devnet` in source builds (tes
 ```bash
 unbrowse-node wallet                     # the node's address, optional linked wallet, network, and balance
 unbrowse-node wallet address --copy      # copy the address alone
-unbrowse-node onboard                    # interactive CLI setup: start node, passphrase, terms, optional sign up / login
+unbrowse-node onboard                    # interactive CLI setup: start node, passphrase, terms, optional wallet link
 unbrowse-node onboard status             # check onboarding status
-unbrowse-node sign-up                    # optional: create an Unbrowse account and link this node
-unbrowse-node login                      # optional: log in to an Unbrowse account (email/Google or --wallet <address>)
-unbrowse-node sign-in                    # alias for login / sign-up
+unbrowse-node sign-in                    # optional: link a payout wallet (email/Google or --wallet <address>)
 unbrowse-node share                      # inspect or change automatic route sharing
 unbrowse-node network [on|off|light|full]
 ```
@@ -314,7 +311,7 @@ Full details: [Payments, Staking & UNB](../docs/concepts/payments-and-unb.md), [
 
 ## Usage telemetry
 
-On by default in a release build (whether the peer network is on or off), off in a dev build (`UNBROWSE_TELEMETRY=1` turns it on there). At each start the
+On by default in a release build, off in a dev build (`UNBROWSE_TELEMETRY=1` turns it on there). At each start the
 node says on stderr whether it is on and how to turn it off. `unbrowse-node telemetry [on | off]` shows or sets the
 choice, kept in `~/.unbrowse/telemetry.json` with the random install id; `UNBROWSE_TELEMETRY=0` overrides the file;
 `UNBROWSE_TELEMETRY_URL` sends elsewhere. An event is which tool ran, how it ended, how long it took, the version, the

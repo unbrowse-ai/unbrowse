@@ -8,4 +8,3 @@ self-hosted-runner:
     - boat-xlarge
     - lewis-mbp
     - steam-machine
-    - steam-machine-heavy

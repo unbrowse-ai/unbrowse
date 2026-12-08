@@ -1295,7 +1295,7 @@ pub fn waiting_text(fp: &str) -> Option<String> {
 /// report goes, within the day's limits.
 pub async fn send_waiting(fp: &str) -> Result<Value, String> {
     let off = Config::off();
-    let cfg = filed_under(GLOBAL.get().map(|g| &g.cfg), &off);
+    let cfg = filed_under(GLOBAL.get().map(|g| &g.cfg), &off, crate::link::on_network_now().is_some());
     send_waiting_under(cfg, fp, store::now()).await
 }
 
@@ -1696,10 +1696,11 @@ fn last_of(agent: &str) -> Option<Last> {
 // ---- the primitive ----
 
 /// `unbrowse_report`: an agent's report, scrubbed, enriched and filed.
-/// What an agent's report is filed under: the owner's own choice, regardless of peer-network membership, or a choice
-/// that sends nothing when reports never started.
-fn filed_under<'a>(global: Option<&'a Config>, off: &'a Config) -> &'a Config {
-    global.unwrap_or(off)
+/// What an agent's report is filed under: the owner's own choice while the node is on the network, and otherwise a choice
+/// that sends nothing. A report is a public issue, and off the network nothing leaves the machine (R1.35), so the agent
+/// is shown it as it would go, as it is with reports off.
+fn filed_under<'a>(global: Option<&'a Config>, off: &'a Config, on_network: bool) -> &'a Config {
+    global.filter(|_| on_network).unwrap_or(off)
 }
 
 /// An agent's report that would go, kept for the owner to read, scrubbed, and send or not; what the agent hears is that
@@ -1737,7 +1738,8 @@ pub async fn from_agent(node: &Arc<Node>, agent: &str, args: &Value) -> Result<V
         return Err((StatusCode::BAD_REQUEST, format!("kind is one of {}", KINDS.join(", "))));
     }
     let off = Config::off();
-    let cfg = filed_under(GLOBAL.get().map(|g| &g.cfg), &off);
+    let on_network = crate::link::on_network_now().is_some();
+    let cfg = filed_under(GLOBAL.get().map(|g| &g.cfg), &off, on_network);
     let known = Known::here(&node.info.name);
     let now = store::now();
     // A node with reports off has no install id to hand: the report is shown as it would go, and nothing goes.
@@ -1749,7 +1751,11 @@ pub async fn from_agent(node: &Arc<Node>, agent: &str, args: &Value) -> Result<V
     if let Some(waits) = for_the_owner(cfg, &report, &counts, now) {
         return Ok(waits);
     }
-    Ok(file(cfg, report, counts, "agent", now).await)
+    let mut out = file(cfg, report, counts, "agent", now).await;
+    if !on_network && out["report"] == "off" {
+        out["why"] = json!("this node is off the network, so nothing leaves it: nothing was sent");
+    }
+    Ok(out)
 }
 
 // ---- starting ----
@@ -1790,11 +1796,13 @@ pub fn start(version: &str, dev: bool, node_name: &str) {
     let wake = Arc::new(tokio::sync::Notify::new());
     let _ = WAKE.set(wake.clone());
     tokio::spawn(async move {
-        // Once the node is up, then on every report the node queues itself, and every quarter hour,
-        // regardless of peer-network membership.
+        // Once the node is up, then on every report the node queues itself, and every quarter hour. Nothing is sent
+        // while the node is local: a node off the network sends nothing (R1.35), and what it queued waits.
         tokio::time::sleep(Duration::from_secs(30)).await;
         loop {
-            flush(&cfg, store::now()).await;
+            if crate::link::on_network_now().is_some() {
+                flush(&cfg, store::now()).await;
+            }
             let _ = tokio::time::timeout(Duration::from_secs(900), wake.notified()).await;
         }
     });
@@ -1831,35 +1839,13 @@ mod tests {
         assert!(k.verify(&changed, &sig).is_err(), "a changed body fails");
     }
 
-    // Lewis, 4 Dec 2026: bug report from an off-network node went nowhere (UNB-366).
+    /// An agent's report is a public issue, so a node off the network files none, whatever its owner chose for reports.
     #[test]
-    fn a_bug_report_from_a_node_off_the_network_is_filed() {
-        let home = store::scratch_home("report-off-network-filed");
-        store::save_settings(&crate::terms::acknowledged(store::Settings::default(), true)).unwrap();
-        assert!(!crate::network_on(), "node is off the peer network");
-        assert!(crate::link::on_network_now().is_none(), "off the network");
-        store::write_json(&saved_path(), &unbrowse_files::REPORTS, &Saved { on: true }).unwrap();
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let (url, got) = relay(201, json!({ "issue": "https://github.com/unbrowse-ai/unbrowse/issues/42", "number": 42, "new": true, "reports": 1 }));
-        let (on, off) = (cfg(&url), Config::off());
-        assert!(std::ptr::eq(filed_under(None, &off), &off), "reports never started");
-        let active = filed_under(Some(&on), &off);
-        assert!(active.on, "reports config must stay active while off the peer network");
-        let (report, counts) = wrong_data();
-        let now = store::now();
-        let reply = for_the_owner(active, &report, &counts, now).expect("off-network agent report must wait for owner, not be dropped");
-        assert_eq!(reply["report"], "waiting_for_owner", "{reply}");
-        let fp = reply["fingerprint"].as_str().unwrap().to_string();
-        let sent = rt.block_on(send_waiting_under(active, &fp, now)).unwrap();
-        assert_eq!(sent["report"], "sent", "{sent}");
-        assert_eq!(got.locked().len(), 1, "relay must receive the filed report from an off-network node");
-
-        // Queued reports flush while off the peer network too.
-        let queued_report = build(&Asked { kind: "slow".into(), summary: "queued off-network".into(), ..Asked::default() }, &cx(&Known::none(), None)).0;
-        enqueue(&queued_report, now);
-        assert_eq!(rt.block_on(flush(active, now)), 1, "queued report must flush off-network");
-        assert_eq!(got.locked().len(), 2);
-        let _ = std::fs::remove_dir_all(home);
+    fn a_node_off_the_network_files_no_agents_report() {
+        let (on, off) = (Config { on: true, ..Config::off() }, Config::off());
+        assert!(std::ptr::eq(filed_under(Some(&on), &off, true), &on), "on the network, the owner's choice");
+        assert!(std::ptr::eq(filed_under(Some(&on), &off, false), &off), "off it, nothing goes");
+        assert!(std::ptr::eq(filed_under(None, &off, true), &off), "reports never started");
     }
     /// B8 (UNB-158): reports are filed on unbrowse-ai/unbrowse, the public repository core becomes at the cutover, and
     /// every place that names it says the same: the node, the relay that files them, and what agents are told.

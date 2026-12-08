@@ -732,9 +732,9 @@
    "source": "criteria",
    "phase": "warm",
    "after": "criteria:ticketmaster.com",
-   "url": "https://www.ticketmaster.com/search?q=taylor+swift",
-   "task": "On ticketmaster.com, search Ticketmaster events for \"taylor swift\" and list the first 5 results (name, date, venue and link of each).",
-   "check": "count>=5:result of the site's own search for taylor swift, in the site's order (a tribute or another act the search returns counts as a result), each with its name, its date, its venue and a link to it"
+   "url": "https://www.ticketmaster.com/search?q=ed+sheeran",
+   "task": "On ticketmaster.com, search Ticketmaster events for \"ed sheeran\" and list the first 5 results (name, date, venue and link of each).",
+   "check": "count>=5:result of the site's own search for ed sheeran, in the site's order (a tribute or another act the search returns counts as a result), each with its name, its date, its venue and a link to it"
   },
   {
    "id": "phases:booking.com",

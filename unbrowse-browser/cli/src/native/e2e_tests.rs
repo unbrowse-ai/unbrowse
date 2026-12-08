@@ -13685,47 +13685,7 @@ async fn e2e_recording_cursor_uses_page_coordinates_for_oopif() {
         )
         .await,
     );
-    // Guarantee a live screencast frame captured strictly AFTER `hover` reaches the recorder:
-    // drain any in-flight pre-hover frame for 200ms while nudging fire-and-forget repaints,
-    // snapshot `after_settle`, then wait for a fresh post-settle frame before holding 200ms
-    // so FFmpeg's `-sseof -0.1` always inspects a post-hover cursor frame.
-    let main_session = state
-        .browser
-        .as_ref()
-        .unwrap()
-        .active_session_id()
-        .ok()
-        .map(str::to_string);
-    let hover_done = std::time::Instant::now();
-    let mut after_settle: Option<u64> = None;
-    let mut tick = 0usize;
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            if after_settle.is_none() && hover_done.elapsed() >= std::time::Duration::from_millis(200) {
-                after_settle = Some(captured.load(Ordering::Relaxed));
-            }
-            if after_settle.is_some_and(|n| captured.load(Ordering::Relaxed) > n) {
-                break;
-            }
-            let color = if tick % 2 == 0 { "#fcfcfc" } else { "#ffffff" };
-            tick += 1;
-            let _ = state
-                .browser
-                .as_ref()
-                .unwrap()
-                .client
-                .send_command_no_wait(
-                    "Runtime.evaluate",
-                    Some(json!({"expression": format!("document.body.style.background = '{color}'")})),
-                    main_session.as_deref(),
-                )
-                .await;
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("post-hover screencast frame with OOPIF cursor should reach the recorder");
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let stopped = execute_command(&json!({"action":"recording_stop"}), &mut state).await;
     assert_success(&execute_command(&json!({"action": "close"}), &mut state).await);
     server.abort();

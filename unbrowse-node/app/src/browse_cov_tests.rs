@@ -637,7 +637,7 @@ mod more {
             _ => ok(serde_json::json!({})),
         });
         assert_eq!(cookies_answer(site), "{\"cookies\":[]}");
-        assert_eq!(calls(&dir), vec!["|--json cookies get --all".to_string()], "every cookie the browser holds, a path below the page's included");
+        assert_eq!(calls(&dir), vec!["|--json cookies get".to_string()]);
         assert_eq!(cdp_of(&format!("www.{site}")).as_deref(), Some("ws://127.0.0.1:9/devtools/browser/x"), "by the site, whatever host names it");
         assert_eq!(profile_in_use(site), None, "no profile noted yet");
         runs_in(&sockets(), site, Path::new("/p/doorasks"));

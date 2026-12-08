@@ -210,12 +210,12 @@ mod tests {
 
     fn reads(mut s: Step, from: usize) -> Step {
         let origin = Origin { exchange: from, url: "https://shop.example.com/".into(), at: At::Json { pointer: "/id".into() }, wrap: None };
-        s.fields.push(Field { description: None, loc: Loc::Query("id".into()), class: Class::Derived { origin } });
+        s.fields.push(Field { loc: Loc::Query("id".into()), class: Class::Derived { origin } });
         s
     }
 
     fn sends_session(mut s: Step, name: &str) -> Step {
-        s.fields.push(Field { description: None, loc: Loc::Header("cookie".into()), class: Class::Minted { name: name.into() } });
+        s.fields.push(Field { loc: Loc::Header("cookie".into()), class: Class::Minted { name: name.into() } });
         s
     }
 
@@ -226,7 +226,7 @@ mod tests {
     }
 
     fn door(step: usize) -> ReplayError {
-        let door = crate::graph::Door { kind: crate::graph::DoorKind::Unknown, statuses: vec![403], credential: Some("pass".into()), ttl: None, earn: crate::graph::Earn::Recompute, at: None, press: None };
+        let door = crate::graph::Door { kind: crate::graph::DoorKind::Unknown, statuses: vec![403], credential: Some("pass".into()), ttl: None, earn: crate::graph::Earn::Recompute, at: None };
         ReplayError::Door { step, url: "https://shop.example.com/api/cart".into(), status: 403, door, wall: None }
     }
 

@@ -234,17 +234,15 @@ fn heard(door: &RemoteDoor, ask: unbrowse_net::McpAsk) -> (u16, Value) {
 /// a call.
 #[test]
 fn the_gateway_signs_an_app_in_through_the_door_only_on_the_owners_yes() {
-    let _one = super::sign_in_tests_one_at_a_time();
     let _home = store::scratch_home("remote-door-authorize");
     turn_on("https://unbrowse.ai").unwrap();
     let door = RemoteDoor { node: node(), arrival: "unbrowse.ai".into(), public: false };
     assert_eq!(heard(&door, door_ask("/remote/role", "{}")), (200, json!({ "role": "own" })));
     let ask = door_ask("/remote/authorize", r#"{"client":"Claude","redirect_host":"claude.ai"}"#);
-    // Not expecting one and no dialog to show (a test has no screen): a refusal saying why, whatever the owner would say.
+    // Not expecting one: a refusal, whatever the owner would say.
     crate::owner_dialog::answer_in_test(Some(true));
     let (status, said) = heard(&door, ask.clone());
-    assert_eq!(status, 403);
-    assert!(said["why"].as_str().is_some_and(|w| w.starts_with(NOT_EXPECTING_SIGN_IN) && w.contains("no screen")), "{said}");
+    assert_eq!((status, said["why"].as_str()), (403, Some(NOT_EXPECTING_SIGN_IN)));
     expect_sign_in().unwrap();
     crate::owner_dialog::answer_in_test(Some(false));
     assert_eq!(heard(&door, ask.clone()).0, 403, "a no is no key");

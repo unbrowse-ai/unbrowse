@@ -48,13 +48,9 @@ from datetime import datetime, timezone
 FALLBACK = {"mac": "boat", "linux": "boat"}
 # A job that runs on Lewis's Mac and nowhere else, never a hosted fallback: the gate bank's slice (Lewis, 28 Nov 2026).
 MAC_ONLY = "mac-only"
-# A job that runs on Lewis's residential Linux pool (OWN_LINUX, vars.LINUX_POOL) and never a hosted datacenter fallback:
-# the gate bank's slice on Linux (keeps residential IP for Carousell/Ticketmaster without running on Lewis's Mac).
-LINUX_ONLY = "linux-only"
-# The repository whose gate the slice is. Anywhere else (the public mirror) an own-runner-only job with no runner is skipped.
+# The repository whose gate the slice is. Anywhere else (the public mirror) a mac-only job with no own Mac is skipped.
 GATED_IN = "unbrowse-ai/unbrowse-core"
 SKIPPED = f"gate slice skipped: this repo has no own Mac; the same tree was gated in {GATED_IN}"
-SKIPPED_LINUX = f"gate slice skipped: this repo has no own residential Linux pool; the same tree was gated in {GATED_IN}"
 DEFAULT_SLOTS = {"mac": 1, "linux": 4}
 MAX_RUNS_READ = 40
 # Workflows that only ever run on hosted runners: skipping their `/jobs` queries cuts API calls per placement.
@@ -165,26 +161,9 @@ def pool_state(pool, get, repo, this_run, now, runner_token_get=None, slots=None
     return free, f"{slots} slots, {running} running, {waiting} waiting (no runner token: online not known)"
 
 
-def _fallback_spec(spec):
-    """Optional override for the Linux fallback (a JSON string like '\"boat\"' or a JSON label list)."""
-    if not spec or not spec.strip():
-        return None
-    value = json.loads(spec)
-    if isinstance(value, str) and value.strip():
-        return value
-    if isinstance(value, list) and value and all(isinstance(v, str) and v.strip() for v in value):
-        return value
-    raise ValueError(f"not a runs-on fallback value: {spec!r}")
-
-
-def place(requests, pools, states, fork, repo=GATED_IN, fallbacks=None):
+def place(requests, pools, states, fork, repo=GATED_IN):
     """[(job, kind)] -> {job: runs-on}, {job: why}. Free slots go to the jobs in the order asked. A mac-only job with no
     own Mac is None (skipped) outside GATED_IN, and refused in it."""
-    fb = dict(FALLBACK)
-    if not fork and fallbacks:
-        for k, v in fallbacks.items():
-            if k in fb and v is not None:
-                fb[k] = v
     free = {kind: state[0] for kind, state in states.items()}
     placed, why = {}, {}
     for job, kind in requests:
@@ -206,36 +185,18 @@ def place(requests, pools, states, fork, repo=GATED_IN, fallbacks=None):
             else:
                 placed[job], why[job] = own, f"only Lewis's Mac, never a hosted one (Lewis, 28 Nov 2026); it waits for it: {state}"
             continue
-        if kind == LINUX_ONLY:
-            own = pools.get(LINUX_ONLY)
-            if fork:
-                raise ValueError(f"{job} runs only on Lewis's residential Linux pool, and a fork's pull request never runs there")
-            if not own or "self-hosted" not in {label.lower() for label in own}:
-                if repo != GATED_IN:
-                    placed[job], why[job] = None, f"{SKIPPED_LINUX} (this is {repo})"
-                    continue
-                raise ValueError(f"{job} runs only on Lewis's residential Linux pool (OWN_LINUX, the self-hosted labels of vars.LINUX_POOL), "
-                                 f"and none is set here: {own!r}")
-            linux = pools.get("linux")
-            state = states.get("linux", (0, "not read"))[1]
-            if linux and {label.lower() for label in linux} == {label.lower() for label in own} and free.get("linux", 0) > 0:
-                free["linux"] -= 1
-                placed[job], why[job] = own, f"only residential Linux pool, never a hosted datacenter IP; free: {state}"
-            else:
-                placed[job], why[job] = own, f"only residential Linux pool, never a hosted datacenter IP; it waits for it: {state}"
-            continue
-        if kind not in fb:
+        if kind not in FALLBACK:
             raise ValueError(f"{job}: unknown pool {kind!r}")
         pool = pools.get(kind)
         if fork:
             placed[job], why[job] = FALLBACK[kind], "a fork's pull request never runs on a local runner"
         elif pool is None:
-            placed[job], why[job] = fb[kind], f"no {kind} pool is set"
+            placed[job], why[job] = FALLBACK[kind], f"no {kind} pool is set"
         elif free.get(kind, 0) > 0:
             free[kind] -= 1
             placed[job], why[job] = pool, f"a free {kind} runner: {states[kind][1]}"
         else:
-            placed[job], why[job] = fb[kind], f"no free {kind} runner: {states[kind][1]}"
+            placed[job], why[job] = FALLBACK[kind], f"no free {kind} runner: {states[kind][1]}"
     return placed, why
 
 
@@ -256,21 +217,16 @@ def main(argv, env):
     for arg in argv:
         job, _, kind = arg.partition("=")
         if not job or not kind:
-            raise SystemExit(f"usage: place_jobs.py <job>=<mac|mac-only|linux|linux-only> ...  (got {arg!r})")
+            raise SystemExit(f"usage: place_jobs.py <job>=<mac|mac-only|linux> ...  (got {arg!r})")
         requests.append((job, kind))
     fork = env.get("FORK", "false") == "true"
     pools, states = {}, {}
-    # Read apart from the pools below: nothing that fails to read there may move an own-runner-only job to a hosted fallback.
+    # Read apart from the pools below: nothing that fails to read there may move a mac-only job off the Mac.
     try:
         own_mac = _labels(env.get("OWN_MAC", ""))
     except ValueError as error:
         own_mac = None
         print(f"::warning::OWN_MAC is not a runs-on label list ({error})")
-    try:
-        own_linux = _labels(env.get("OWN_LINUX", ""))
-    except ValueError as error:
-        own_linux = None
-        print(f"::warning::OWN_LINUX is not a runs-on label list ({error})")
     try:
         pools = {"mac": _labels(env.get("MAC_POOL", "")),
                  "linux": _labels(env.get("LINUX_POOL", '["self-hosted", "linux", "x64"]'))}
@@ -278,7 +234,7 @@ def main(argv, env):
         get = _http(env["GH_TOKEN"])
         runner_get = _http(env["RUNNER_READ_TOKEN"]) if env.get("RUNNER_READ_TOKEN") else None
         now = datetime.now(timezone.utc)
-        kinds = sorted({"mac" if k == MAC_ONLY else ("linux" if k == LINUX_ONLY else k) for _, k in requests})
+        kinds = sorted({"mac" if k == MAC_ONLY else k for _, k in requests})
         needed = [k for k in kinds if pools.get(k) is not None and not fork]
         active_jobs, runners_list = None, None
         if needed:
@@ -301,14 +257,8 @@ def main(argv, env):
         print(f"::warning::Could not read the local runners ({type(error).__name__}: {error}); every job goes to its hosted fallback")
         pools, states = {}, {}
     try:
-        fb_linux = _fallback_spec(env.get("FALLBACK_LINUX", ""))
-    except ValueError as error:
-        fb_linux = None
-        print(f"::warning::FALLBACK_LINUX is invalid ({error}); using default hosted fallback")
-    fallbacks = {"linux": fb_linux, "mac": fb_linux} if fb_linux is not None else None
-    try:
-        placed, why = place(requests, dict(pools, **{MAC_ONLY: own_mac, LINUX_ONLY: own_linux}), states, fork,
-                            env.get("GITHUB_REPOSITORY") or GATED_IN, fallbacks=fallbacks)
+        placed, why = place(requests, dict(pools, **{MAC_ONLY: own_mac}), states, fork,
+                            env.get("GITHUB_REPOSITORY") or GATED_IN)
     except ValueError as error:
         print(f"::error::{error}")
         raise SystemExit(1) from error

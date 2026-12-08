@@ -15,7 +15,7 @@ const settings = @import("settings.zig");
 
 pub fn view(a: *App, c: *ui.Context) void {
     {
-        const h = look.header(c, "Agents", "Add Unbrowse to the agents you use: one click for the ones on this Mac, a few steps for ChatGPT, Claude and Gemini on the web.");
+        const h = look.header(c, "Agents", "Add Unbrowse to the agents you use: one click for the ones on this Mac, a few steps for ChatGPT and Claude on the web.");
         h.end();
     }
     setup(a, c);

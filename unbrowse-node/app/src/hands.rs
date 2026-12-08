@@ -282,40 +282,20 @@ pub const WINDOW_WAIT: Duration = Duration::from_secs(20);
 /// native window or the web one). With none watching (`watchers`), the window is opened (`open`) and given `wait` to
 /// connect. When none can be opened or none connects, the ask is refused at once, saying so, instead of waiting for an
 /// answer nobody can give.
-#[cfg(test)]
 pub async fn reach_owner(watchers: impl Fn() -> usize, open: impl FnOnce() -> Result<(), String>, wait: Duration) -> Result<(), String> {
-    reach_owner_with(watchers, || open().map(|()| None), wait).await
-}
-
-/// Like [`reach_owner`], also stopping early if the launched window process exits before connecting.
-pub async fn reach_owner_with(
-    watchers: impl Fn() -> usize,
-    open: impl FnOnce() -> Result<Option<oneshot::Receiver<String>>, String>,
-    wait: Duration,
-) -> Result<(), String> {
     if watchers() > 0 {
         return Ok(());
     }
     let why = match open() {
-        Ok(mut exited) => {
+        Ok(()) => {
             let until = Instant::now() + wait;
-            let mut early: Option<String> = None;
             while Instant::now() < until {
                 if watchers() > 0 {
                     return Ok(());
                 }
-                if let Some(rx) = exited.as_mut() {
-                    if let Ok(reason) = rx.try_recv() {
-                        if watchers() > 0 {
-                            return Ok(());
-                        }
-                        early = Some(reason);
-                        break;
-                    }
-                }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            early.unwrap_or_else(|| format!("the window was opened but didn't connect within {} s", wait.as_secs()))
+            format!("the window was opened but didn't connect within {} s", wait.as_secs())
         }
         Err(e) => format!("it couldn't be opened here ({e})"),
     };
@@ -335,30 +315,27 @@ pub fn owner_reach(watchers: usize, windows_off: bool) -> &'static str {
     }
 }
 
-/// Resolves `name` beside `beside_dir` or on `path_env`, failing before spawning any wrapper (such as `systemd-run`).
-fn resolve_window_binary(
-    beside_dir: Option<&std::path::Path>,
-    path_env: Option<&std::ffi::OsStr>,
-    name: &str,
-) -> Result<std::path::PathBuf, String> {
-    if let Some(p) = beside_dir.map(|d| d.join(name)).filter(|p| p.is_file()) {
-        return Ok(p);
+/// Opens the owner's window, `unbrowse-window`: the one beside this program, else the one on the PATH. The window is
+/// the owner's, not the node's: it runs in its own process group (and, under a service manager, its own scope), so
+/// stopping or restarting the node leaves it open, and it isn't told it runs under the node's service.
+pub fn open_window() -> Result<(), String> {
+    if cfg!(test) {
+        return Err("a test opens no window".into());
     }
-    if let Some(path) = path_env {
-        if let Some(p) = std::env::split_paths(path).map(|d| d.join(name)).find(|p| p.is_file()) {
-            return Ok(p);
-        }
+    if crate::browsers::headless_only() {
+        return Err("the owner keeps windows off this node".into());
     }
-    Err(format!("{name}: not found"))
-}
-
-fn build_window_command(program: &std::path::Path, scoped: bool) -> std::process::Command {
+    let name = if cfg!(windows) { "unbrowse-window.exe" } else { "unbrowse-window" };
+    let beside = std::env::current_exe().ok().map(|e| e.with_file_name(name)).filter(|p| p.exists());
+    let program = beside.unwrap_or_else(|| std::path::PathBuf::from(name));
+    // Under systemd the node's service stops every process in its group, so the window gets a scope of its own.
+    let scoped = std::env::var_os("INVOCATION_ID").is_some() && which("systemd-run");
     let mut c = if scoped {
         let mut c = std::process::Command::new("systemd-run");
-        c.args(["--user", "--scope", "--quiet", "--collect", "--"]).arg(program);
+        c.args(["--user", "--scope", "--quiet", "--collect", "--"]).arg(&program);
         c
     } else {
-        std::process::Command::new(program)
+        std::process::Command::new(&program)
     };
     c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     c.env_remove("INVOCATION_ID").env_remove("JOURNAL_STREAM");
@@ -367,55 +344,12 @@ fn build_window_command(program: &std::path::Path, scoped: bool) -> std::process
         use std::os::unix::process::CommandExt;
         c.process_group(0);
     }
-    c
-}
-
-fn spawn_window_program(program: &std::path::Path, scoped: bool) -> Result<oneshot::Receiver<String>, String> {
-    let mut c = build_window_command(program, scoped);
     let mut child = c.spawn().map_err(|e| format!("{}: {e}", program.display()))?;
-    let (tx, rx) = oneshot::channel();
-    // Reaped when it exits, so a window closed never lingers as a zombie of the node's, and early exit wakes reach_owner.
+    // Reaped when it exits, so a window closed never lingers as a zombie of the node's.
     std::thread::spawn(move || {
-        let reason = match child.wait() {
-            Ok(status) => format!("the window exited before connecting ({status})"),
-            Err(e) => format!("the window couldn't be waited on ({e})"),
-        };
-        let _ = tx.send(reason);
+        let _ = child.wait();
     });
-    Ok(rx)
-}
-
-fn open_window_from(
-    beside_dir: Option<&std::path::Path>,
-    path_env: Option<&std::ffi::OsStr>,
-    headless: bool,
-    scoped: bool,
-    name: &str,
-) -> Result<Option<oneshot::Receiver<String>>, String> {
-    if headless {
-        return Err("the owner keeps windows off this node".into());
-    }
-    let program = resolve_window_binary(beside_dir, path_env, name)?;
-    spawn_window_program(&program, scoped).map(Some)
-}
-
-/// Opens the owner's window, `unbrowse-window`: the one beside this program, else the one on the PATH. The window is
-/// the owner's, not the node's: it runs in its own process group (and, under a service manager, its own scope), so
-/// stopping or restarting the node leaves it open, and it isn't told it runs under the node's service.
-#[cfg(test)]
-pub fn open_window() -> Result<(), String> {
-    open_window_watching().map(|_| ())
-}
-
-/// Opens the owner's window and returns an early-exit signal so [`reach_owner_with`] refuses at once if it dies.
-pub fn open_window_watching() -> Result<Option<oneshot::Receiver<String>>, String> {
-    if cfg!(test) {
-        return Err("a test opens no window".into());
-    }
-    let name = if cfg!(windows) { "unbrowse-window.exe" } else { "unbrowse-window" };
-    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf));
-    let scoped = std::env::var_os("INVOCATION_ID").is_some() && which("systemd-run");
-    open_window_from(exe_dir.as_deref(), std::env::var_os("PATH").as_deref(), crate::browsers::headless_only(), scoped, name)
+    Ok(())
 }
 
 /// Whether `program` is on the PATH.
@@ -1630,71 +1564,6 @@ mod tests {
         let refused = reach_owner(|| 0, || Ok(()), Duration::from_millis(300)).await.unwrap_err();
         assert!(refused.contains("didn't connect"), "{refused}");
         assert!(open_window().is_err(), "a test opens no window");
-    }
-
-    #[test]
-    fn open_window_missing_binary_refuses_immediately() {
-        let dir = std::env::temp_dir().join(format!("unbrowse-hands-resolve-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let beside = dir.join("beside");
-        let path_dir = dir.join("pathbin");
-        std::fs::create_dir_all(&beside).unwrap();
-        std::fs::create_dir_all(&path_dir).unwrap();
-
-        let err = resolve_window_binary(Some(&beside), Some(path_dir.as_os_str()), "unbrowse-window").unwrap_err();
-        assert!(err.contains("unbrowse-window") && err.contains("not found"), "{err}");
-        let headless_err = open_window_from(Some(&beside), Some(path_dir.as_os_str()), true, false, "unbrowse-window").unwrap_err();
-        assert!(headless_err.contains("keeps windows off"), "{headless_err}");
-        let missing_err = open_window_from(Some(&beside), Some(path_dir.as_os_str()), false, true, "unbrowse-window").unwrap_err();
-        assert!(missing_err.contains("not found"), "{missing_err}");
-
-        let on_path = path_dir.join("unbrowse-window");
-        std::fs::write(&on_path, b"bin").unwrap();
-        assert_eq!(resolve_window_binary(Some(&beside), Some(path_dir.as_os_str()), "unbrowse-window").unwrap(), on_path);
-
-        let next_to = beside.join("unbrowse-window");
-        std::fs::write(&next_to, b"bin").unwrap();
-        assert_eq!(resolve_window_binary(Some(&beside), Some(path_dir.as_os_str()), "unbrowse-window").unwrap(), next_to);
-
-        let scoped_cmd = build_window_command(&next_to, true);
-        assert_eq!(scoped_cmd.get_program(), "systemd-run");
-        let direct_cmd = build_window_command(&next_to, false);
-        assert_eq!(direct_cmd.get_program(), next_to.as_os_str());
-        assert!(spawn_window_program(&dir.join("nonexistent-bin"), false).is_err());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn reach_owner_stops_immediately_when_opened_window_exits_early() {
-        let started = Instant::now();
-        let refused = reach_owner_with(
-            || 0,
-            || {
-                let (tx, rx) = oneshot::channel();
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(30)).await;
-                    let _ = tx.send("the window exited before connecting (exit status: 1)".into());
-                });
-                Ok(Some(rx))
-            },
-            Duration::from_secs(10),
-        )
-        .await
-        .unwrap_err();
-        assert!(started.elapsed() < Duration::from_secs(1), "early exit must abort immediately, not wait 10s");
-        assert!(refused.contains("exited before connecting") && refused.contains("Nothing was asked"), "{refused}");
-
-        // Exercise real process spawn & exit detection using a fast-exiting binary (never launches a GUI).
-        #[cfg(unix)]
-        {
-            let rx = spawn_window_program(std::path::Path::new("/usr/bin/false"), false).unwrap();
-            let started = Instant::now();
-            let err = reach_owner_with(|| 0, || Ok(Some(rx)), Duration::from_secs(10)).await.unwrap_err();
-            assert!(started.elapsed() < Duration::from_secs(2), "real process early exit aborts wait");
-            assert!(err.contains("exited before connecting"), "{err}");
-            assert!(spawn_window_program(std::path::Path::new("/nonexistent/unbrowse-window-missing"), false).is_err());
-        }
     }
 
     #[tokio::test]

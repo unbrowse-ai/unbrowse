@@ -451,68 +451,6 @@ fn solve_devtools_sending(frame_check: Value, handed: Value, events: Vec<Value>)
     (format!("ws://127.0.0.1:{port}/devtools/browser/fake"), heard)
 }
 
-/// A DevTools line for a page that shows nothing until its own script draws it: `FIND_JS` finds no check before the
-/// page is loaded again with the hook in place, `window.__ub_check` holds what the widget was told after it, and the
-/// check `rendered` describes is found then. Keeps every command it was sent.
-fn solve_devtools_after_a_reload(rendered: Value, handed: Value) -> (String, Heard) {
-    let heard: Heard = Arc::default();
-    let kept = heard.clone();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let (kept, rendered, handed) = (kept.clone(), rendered.clone(), handed.clone());
-            std::thread::spawn(move || {
-                let Ok(mut socket) = tokio_tungstenite::tungstenite::accept(stream) else { return };
-                let mut reloaded = false;
-                let mut hook_polls = 0u32;
-                let send = |socket: &mut tokio_tungstenite::tungstenite::WebSocket<std::net::TcpStream>, v: Value| {
-                    let _ = socket.send(tokio_tungstenite::tungstenite::Message::text(v.to_string()));
-                };
-                while let Ok(msg) = socket.read() {
-                    let Ok(cmd) = serde_json::from_str::<Value>(msg.to_text().unwrap_or_default()) else { continue };
-                    let method = cmd["method"].as_str().unwrap_or_default().to_string();
-                    kept.locked().push((method.clone(), cmd["params"].clone()));
-                    if method == "Runtime.enable" {
-                        let context = json!({ "id": 1, "auxData": { "frameId": "top", "isDefault": true } });
-                        send(&mut socket, json!({ "method": "Runtime.executionContextCreated", "params": { "context": context }, "sessionId": "S1" }));
-                    }
-                    if method == "Page.reload" {
-                        reloaded = true;
-                    }
-                    let result = match method.as_str() {
-                        "Target.attachToTarget" => json!({ "sessionId": "S1" }),
-                        "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "top" } } }),
-                        "Network.getAllCookies" => json!({ "cookies": [] }),
-                        "Runtime.evaluate" => {
-                            let expression = cmd["params"]["expression"].as_str().unwrap_or_default().to_string();
-                            if expression == "!!window.__ub_check" {
-                                if reloaded {
-                                    hook_polls += 1;
-                                }
-                                json!({ "result": { "type": "boolean", "value": reloaded && hook_polls >= 2 } })
-                            } else if expression == crate::solver::find_js() {
-                                let value = if reloaded { rendered.clone() } else { json!({ "url": "https://guard.example/verify?x=1", "key": null, "fields": [] }) };
-                                json!({ "result": { "type": "string", "value": value.to_string() } })
-                            } else if expression.starts_with(crate::solver::HAND_JS) {
-                                json!({ "result": { "type": "string", "value": handed.to_string() } })
-                            } else if expression == LANDED_JS {
-                                json!({ "result": { "type": "string", "value": json!({ "url": "https://guard.example/results", "ready": true }).to_string() } })
-                            } else {
-                                let doc = json!({ "url": "https://guard.example/verify?x=1", "title": "Just a moment", "text": "Please verify you are human to continue.", "html": "", "body": "", "cut": false, "answered": false, "shown": true });
-                                json!({ "result": { "type": "string", "value": doc.to_string() } })
-                            }
-                        }
-                        _ => json!({}),
-                    };
-                    send(&mut socket, json!({ "id": cmd["id"], "result": result }));
-                }
-            });
-        }
-    });
-    (format!("ws://127.0.0.1:{port}/devtools/browser/fake"), heard)
-}
-
 /// A solver that answers one task with `token`, keeping the createTask body it was sent.
 fn token_solver(token: &'static str) -> (String, Arc<Mutex<Option<Value>>>) {
     use std::io::{Read, Write};
@@ -554,28 +492,6 @@ fn a_solve_finds_the_check_in_its_frame_and_hands_the_token_over_where_the_widge
     assert!(hand["expression"].as_str().unwrap().ends_with("(\"0cAFtoken\")"), "with the solver's token");
     let waits = heard.locked().iter().filter(|(m, p)| m == "Runtime.evaluate" && p["expression"] == LANDED_JS).count();
     assert_eq!(waits, 2, "the solve waits for the page to leave the check: asked until it has moved on and loaded, and no more");
-}
-
-/// A page that draws its widget from its own script is read by loading it again with the hook in place: what the page
-/// told the widget (its key, `cData`, `chlPageData`, the action) is the check, the task carries those values, and the
-/// token goes to the widget's own callback rather than into a field the page never had.
-#[test]
-fn a_check_drawn_by_the_pages_own_script_is_read_after_a_reload_with_the_hook_in_place() {
-    let rendered = json!({ "url": "https://guard.example/verify?x=1", "key": "0x4AAAKEY", "action": "managed", "data": "80001aa1", "pagedata": "3gAFo2l", "fields": [], "turnstile": true });
-    let (ws, heard) = solve_devtools_after_a_reload(rendered, json!({ "filled": 0, "called": 1, "submitted": false }));
-    let (url, asked) = token_solver("0cAFtoken");
-    let line = page_on(&ws).solve_with(Some(crate::solver::at(&url, "k"))).unwrap();
-    assert!(line.contains("own callback"), "the widget's callback is the hand-over: {line}");
-    // The page was loaded again with the hook in place, which is the only way its render call is read.
-    let sent = heard.locked();
-    assert!(sent.iter().any(|(m, p)| m == "Page.addScriptToEvaluateOnNewDocument" && p["source"] == crate::solver::hook_js()), "the hook went in before the page's own scripts");
-    assert!(sent.iter().any(|(m, _)| m == "Page.reload"), "the page was loaded again with it");
-    let task = asked.locked().clone().expect("a createTask was sent")["task"].clone();
-    assert_eq!(
-        (task["type"].as_str(), task["websiteKey"].as_str(), task["action"].as_str(), task["data"].as_str(), task["pagedata"].as_str()),
-        (Some("TurnstileTaskProxyless"), Some("0x4AAAKEY"), Some("managed"), Some("80001aa1"), Some("3gAFo2l")),
-        "a challenge page's own values reach the solver: {task}"
-    );
 }
 
 /// With no check on the page, or no solver, a solve says which and hands nothing over; a token that reached no field

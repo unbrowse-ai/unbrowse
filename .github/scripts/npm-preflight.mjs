@@ -32,46 +32,23 @@ export const packagesOf = (machines) => ["unbrowse", ...machines.flatMap((m) => 
 /** The update metadata's versions are its own count, not a release's. */
 const METADATA = "@unbrowse/updates";
 
-/** Compare two semver strings (`X.Y.Z` or `X.Y.Z-pre.N`): negative if `a < b`, 0 if equal, positive if `a > b`. */
-export function compareSemver(a, b) {
-  const parse = (v) => {
-    const [core, pre] = String(v).split("-", 2);
-    return [core.split(".").map(Number), pre];
-  };
-  const [[ac, ap], [bc, bp]] = [parse(a), parse(b)];
-  for (let i = 0; i < 3; i++) if ((ac[i] ?? 0) !== (bc[i] ?? 0)) return (ac[i] ?? 0) - (bc[i] ?? 0);
-  if (ap === bp) return 0;
-  if (ap === undefined) return 1;
-  if (bp === undefined) return -1;
-  return ap.localeCompare(bp, undefined, { numeric: true });
-}
-
-/** True when `wanted` is a `-staging.` build whose semver is not strictly above npm's `latest` dist-tag. */
-export function isStagingBehindLatest(wanted, latest) {
-  return Boolean(wanted && latest && wanted.includes("-staging.") && compareSemver(wanted, latest) <= 0);
-}
-
 /**
- * What the registry says of each package: which it doesn't have, which it couldn't say, the release versions any of
- * them holds, and `unbrowse`'s current `dist-tags.latest`. `ask` answers `{ status, versions, latest }`.
+ * What the registry says of each package: which it doesn't have, which it couldn't say, and the release versions any of
+ * them holds. `ask` answers `{ status, versions }`.
  */
 export async function survey(names, ask) {
   const missing = [];
   const unknown = [];
   const held = new Set();
-  let latest;
   await Promise.all(
     names.map(async (name) => {
-      const { status, versions = [], latest: pkgLatest } = await ask(name).catch(() => ({ status: 0 }));
+      const { status, versions = [] } = await ask(name).catch(() => ({ status: 0 }));
       if (status === 404) missing.push(name);
       else if (status < 200 || status >= 300) unknown.push(name);
-      else {
-        if (name !== METADATA) versions.forEach((v) => held.add(v));
-        if (name === "unbrowse" && typeof pkgLatest === "string" && pkgLatest) latest = pkgLatest;
-      }
+      else if (name !== METADATA) versions.forEach((v) => held.add(v));
     }),
   );
-  return { missing: names.filter((n) => missing.includes(n)), unknown: names.filter((n) => unknown.includes(n)), held: [...held], ...(latest ? { latest } : {}) };
+  return { missing: names.filter((n) => missing.includes(n)), unknown: names.filter((n) => unknown.includes(n)), held: [...held] };
 }
 
 /** The lines to print, and whether a release can go on. A registry that didn't answer stops nothing: the publish asks again. */
@@ -91,9 +68,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const names = packagesOf(machinesIn(readFileSync(join(scripts, "pack-platforms.sh"), "utf8")));
   const found = await survey(names, async (name) => {
     const r = await fetch(`${registry}/${name.replace("/", "%2f")}`, { headers: { accept: "application/vnd.npm.install-v1+json" }, signal: AbortSignal.timeout(20_000) });
-    if (!r.ok) return { status: r.status, versions: [] };
-    const body = await r.json();
-    return { status: r.status, versions: Object.keys(body.versions ?? {}), latest: body["dist-tags"]?.latest };
+    return { status: r.status, versions: r.ok ? Object.keys((await r.json()).versions ?? {}) : [] };
   });
   const { lines, ok } = verdict(found, process.env.GITHUB_REPOSITORY || "the repository");
   lines.forEach((l) => console.log(l));
@@ -101,12 +76,6 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   console.log(`npm has all ${names.length - found.unknown.length} packages it was asked about`);
   const wanted = process.argv[2];
   if (wanted) {
-    if (isStagingBehindLatest(wanted, found.latest)) {
-      console.log(
-        `::error::staging version ${wanted} is not above npm latest (${found.latest}): refuse to publish a stale staging tag`,
-      );
-      process.exit(1);
-    }
     if (found.held.includes(wanted)) {
       console.log(
         `::error::npm holds ${wanted} already, and npm never takes a version twice. Rerun the failed jobs of the run that published it (npm-publish.sh finishes what it started), or for a tag, tag the next patch on main`,

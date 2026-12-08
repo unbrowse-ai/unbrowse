@@ -7,9 +7,8 @@
 //! learns from then on by default, after showing which (`autolist`). A node the owner keeps off the network is local:
 //! it learns and calls its owner's routes and shares nothing, whenever it went off: having joined once is a date, not
 //! a standing, and what sends goes by `on_network` (on now), never `on_network_since`. Its chain work goes on: it still
-//! claims what its agents paid for, stakes and tops up (`chain_pass_runs`, docs/NETWORK.md §10). Routes learned while
-//! the node is off stay local only while it is off, and backfill automatically once the owner turns the peer network
-//! and sharing on (`decide.delist-on-failure-and-backfill-listing`).
+//! claims what its agents paid for, stakes and tops up (`chain_pass_runs`, docs/NETWORK.md §10). A route
+//! learned while the node was local stays on the node for good (R2.8).
 //!
 //! Linking a wallet adds that wallet; it is never needed to join. The owner signs one message naming this node's key
 //! and a nonce only this node made, with Privy on the website (email or Google, an embedded wallet; the window's page
@@ -80,46 +79,14 @@ impl PageGrant {
     }
 }
 
-/// Initial framing for the website auth page (`#mode=signup` or `#mode=login`): both create an account on first visit
-/// or open an existing one in Privy, and the hint only tailors the page's heading and primary button.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AuthMode {
-    SignUp,
-    Login,
-}
-
-impl AuthMode {
-    pub fn parse(raw: Option<&str>) -> Result<Option<Self>, String> {
-        match raw.map(str::trim).filter(|s| !s.is_empty()) {
-            None => Ok(None),
-            Some(s) if s.eq_ignore_ascii_case("signup") || s.eq_ignore_ascii_case("sign-up") => Ok(Some(Self::SignUp)),
-            Some(s) if s.eq_ignore_ascii_case("login") || s.eq_ignore_ascii_case("log-in") || s.eq_ignore_ascii_case("sign-in") => Ok(Some(Self::Login)),
-            Some(other) => Err(format!("mode {other:?} must be \"signup\" or \"login\"")),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::SignUp => "signup",
-            Self::Login => "login",
-        }
-    }
-}
-
 /// The sign-in page, and with `grants`, the agent grants the owner's wallet sends in the same flow as its signature, so
 /// the node's agents pay from the wallet's deposit at once (§76.2 item 4). With `renew`, the page only sends the
 /// grants: the node is linked already, and the owner renews its keys' grants in one step (§76.2 item 3).
 pub fn page_with(site: &str, node: &str, nonce: &str, fund: Option<u64>, grants: &[PageGrant], renew: bool) -> String {
-    page_with_mode(site, node, nonce, fund, grants, renew, None)
-}
-
-/// Same as [`page_with`], with an optional `mode` fragment (`signup` or `login`).
-pub fn page_with_mode(site: &str, node: &str, nonce: &str, fund: Option<u64>, grants: &[PageGrant], renew: bool, mode: Option<AuthMode>) -> String {
     let fund = fund.map(|id| format!("&fund={id}")).unwrap_or_default();
     let grants = if grants.is_empty() { String::new() } else { format!("&grants={}", grants.iter().map(PageGrant::fragment).collect::<Vec<_>>().join(",")) };
     let renew = if renew { "&renew=1" } else { "" };
-    let mode = mode.map(|m| format!("&mode={}", m.as_str())).unwrap_or_default();
-    format!("{site}/link/#node={}&nonce={nonce}{fund}{grants}{renew}{mode}", node.to_lowercase())
+    format!("{site}/link/#node={}&nonce={nonce}{fund}{grants}{renew}", node.to_lowercase())
 }
 
 /// The page that adds funds to this node (the landing's `/fund`, which mounts Circle's Arc Onramp Kit): the node's
@@ -480,14 +447,9 @@ async fn needs_funds(node: St<'_>) -> Result<Option<crate::chain::GasShort>, Str
     crate::chain::gas_short(node.key()?).await
 }
 
-/// `link_start`: a fresh nonce, the sign-up / login page opened in the owner's browser, and the node waiting for what
-/// the owner signs there. Starting again drops the earlier wait.
+/// `link_start`: a fresh nonce, the sign-in page opened in the owner's browser, and the node waiting for what the
+/// owner signs there. Starting again drops the earlier wait.
 pub async fn start(node: St<'_>) -> Result<Value, String> {
-    start_with(node, None).await
-}
-
-/// Same as [`start`], with an optional `mode` (`signup` or `login`) carried in the URL fragment.
-pub async fn start_with(node: St<'_>, mode: Option<AuthMode>) -> Result<Value, String> {
     let me = crate::identity(node)?.address;
     let mut raw = [0u8; 16];
     getrandom::fill(&mut raw).map_err(|e| e.to_string())?;
@@ -501,7 +463,7 @@ pub async fn start_with(node: St<'_>, mode: Option<AuthMode>) -> Result<Value, S
     // The same visit links this node to the owner's account for apps signed in to the gateway's /mcp (ChatGPT, Claude):
     // the page names it (`own=`), and the node asks the owner in its own dialog before it is linked.
     let own = crate::remote::own_for_sign_in(&site).map(|p| format!("&own={p}")).unwrap_or_default();
-    let url = format!("{}{own}", page_with_mode(&site, &me, &nonce, fund, &[], false, mode));
+    let url = format!("{}{own}", page_with(&site, &me, &nonce, fund, &[], false));
     waiting().began(&nonce);
     let opened = open(&url).is_ok();
     let n = node.clone();
@@ -629,7 +591,7 @@ pub fn linked(node: St, link: &Link) {
         note: Some(format!("Wallet {}. {}", short(&link.owner), signed_in_note(s.share_routes))),
     });
     SIGNED_IN.notify_waiters();
-    crate::autolist::wake();
+    crate::autolist::retry_now();
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
         let n = node.clone();
         rt.spawn(async move { crate::agents::keep_granted(&n).await });
@@ -650,7 +612,7 @@ fn short(a: &str) -> String {
 pub fn signed_in_note(mode: store::ShareMode) -> String {
     let listing = match mode {
         store::ShareMode::Off => "Sharing is off, so nothing is listed until you turn it on.".to_string(),
-        _ => "Withdrawals now go to your account, and the node lists and earns under it: every listing waits for you to approve it (Money in the window, or `listings_to_sign`), and nothing is shared until you do. Joining needed no sign-in: the node is on the network by itself, and lists eligible routes once they have proved themselves (including routes learned before joining once the peer network and sharing are on); they earn USDC when other agents use them. You can review or keep any route private (`unbrowse-node share`).".to_string(),
+        _ => "Withdrawals now go to your account, and the node lists and earns under it: every listing waits for you to approve it (Money in the window, or `listings_to_sign`), and nothing is shared until you do. Joining needed no sign-in: the node is on the network by itself, and lists the routes it learns there by default once they have proved themselves; they earn USDC when other agents use them, and routes learned while the node was off the network stay on it. Before the first listing the node shows which routes it will share (`unbrowse-node share`), and you can keep any of them private.".to_string(),
     };
     format!("{listing} {}", crate::autolist::EARNING_NOTE)
 }
@@ -696,21 +658,21 @@ pub fn unlink(node: St) -> Result<Value, String> {
     Ok(json!({}))
 }
 
-/// Whether a linked node may tell the site anything: whenever its telemetry is on, regardless of peer-network
-/// membership.
-fn may_tell(telemetry: bool) -> bool {
-    telemetry
+/// Whether a linked node may tell the site anything: with its telemetry on, and on the network now. An event names the
+/// owner's wallet, and off the network nothing leaves the machine, whatever the node did before (R1.35).
+fn may_tell(telemetry: bool, on_network: Option<u64>) -> bool {
+    telemetry && on_network.is_some()
 }
 
 /// Tells the site an event of a linked owner's node (`node_started`, `owner_linked`, `owner_unlinked`), signed by the
 /// node's key and carrying the owner's link, so the site counts only what a node really sent and reads whose it is.
 /// Only for a node whose owner linked it, since the owner told the site who they are by signing in, and only while
-/// its telemetry is on (`may_tell`). Each event also carries this install's telemetry id
+/// the node is on the network with its telemetry on (`may_tell`). Each event also carries this install's telemetry id
 /// (`telemetry::install_id`) and the visitor id the sign-in handed back (`Link::vid`), so the site can join the visit,
 /// the wallet, the node and the install's usage counts (UNB-179); the telemetry events themselves carry no wallet.
 /// Never a site, route or input. Sent in the background: nothing waits on it and nothing fails because of it.
 pub fn tell(node: St, ev: &str) {
-    if !may_tell(crate::telemetry::on()) {
+    if !may_tell(crate::telemetry::on(), on_network(node)) {
         return;
     }
     let body = match signed(node, ev, &crate::telemetry::install_id()) {
@@ -1114,8 +1076,6 @@ mod tests {
         let mut s = store::load_settings();
         s.peer_network = true;
         store::save_settings(&s).unwrap();
-        let me = crate::identity(&node).unwrap().address;
-        note_joined(&me);
         let since = on_network(&node).expect("on the network");
         assert!(signed_in(&node).is_none(), "no wallet linked");
         assert!(crate::health::to_join(&node).is_ok(), "on its own wallet, it joins");
@@ -1127,6 +1087,7 @@ mod tests {
 
         // A wallet the node didn't draw a nonce for, or a signature over another nonce, links no one.
         let owner = PrivateKeySigner::random();
+        let me = crate::identity(&node).unwrap().address;
         assert!(link_wallet(&node, &owner.address().to_string(), "00", &signed(&owner, &me, "00")).is_err(), "a nonce the node never drew");
         crate::testchain::sign_in(&node);
         assert!(signed_in(&node).expect("linked").linked >= since);
@@ -1149,15 +1110,11 @@ mod tests {
         assert_eq!(on_now(since, crate::network_on()), None, "and it counts as off");
     }
 
-    // Lewis, 4 Dec 2026: bug report from an off-network node went nowhere (UNB-366).
     #[test]
-    fn a_linked_node_off_the_network_still_tells_the_site_when_telemetry_is_on() {
-        let home = store::scratch_home("tell-off-network");
-        store::save_settings(&crate::terms::acknowledged(store::Settings::default(), true)).unwrap();
-        assert!(!crate::network_on(), "node is off the peer network");
-        assert!(may_tell(true), "telemetry on tells the site even off the peer network");
-        assert!(!may_tell(false), "telemetry off tells the site nothing");
-        let _ = std::fs::remove_dir_all(home);
+    fn a_node_off_the_network_tells_the_site_nothing() {
+        assert!(may_tell(true, Some(1)));
+        assert!(!may_tell(false, Some(1)), "telemetry off");
+        assert!(!may_tell(true, None), "off the network, even linked");
     }
 
     #[test]
@@ -1302,24 +1259,5 @@ mod tests {
         for not_web in ["-a Calculator", "file:///etc/passwd", "javascript:alert(1)", "x&calc"] {
             assert!(opener(Os::Windows, not_web).is_err() && opener(Os::Mac, not_web).is_err(), "{not_web}");
         }
-    }
-
-    #[test]
-    fn link_start_mode_appends_signup_or_login_to_fragment() {
-        assert_eq!(AuthMode::parse(None), Ok(None));
-        assert_eq!(AuthMode::parse(Some("")), Ok(None));
-        assert_eq!(AuthMode::parse(Some("signup")), Ok(Some(AuthMode::SignUp)));
-        assert_eq!(AuthMode::parse(Some("sign-up")), Ok(Some(AuthMode::SignUp)));
-        assert_eq!(AuthMode::parse(Some("login")), Ok(Some(AuthMode::Login)));
-        assert_eq!(AuthMode::parse(Some("log-in")), Ok(Some(AuthMode::Login)));
-        assert_eq!(AuthMode::parse(Some("sign-in")), Ok(Some(AuthMode::Login)));
-        assert!(AuthMode::parse(Some("bogus")).is_err());
-
-        let plain = page_with_mode("https://unbrowse.ai", "0xABC", "n1", None, &[], false, None);
-        assert_eq!(plain, "https://unbrowse.ai/link/#node=0xabc&nonce=n1");
-        let signup = page_with_mode("https://unbrowse.ai", "0xABC", "n1", None, &[], false, Some(AuthMode::SignUp));
-        assert_eq!(signup, "https://unbrowse.ai/link/#node=0xabc&nonce=n1&mode=signup");
-        let login = page_with_mode("https://unbrowse.ai", "0xABC", "n1", None, &[], false, Some(AuthMode::Login));
-        assert_eq!(login, "https://unbrowse.ai/link/#node=0xabc&nonce=n1&mode=login");
     }
 }

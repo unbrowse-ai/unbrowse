@@ -259,29 +259,3 @@ fn page_routes_matches_fitting_path_input_route_without_field_words() {
         "distinct read sub-goals (arrival vs departure) must not match"
     );
 }
-
-/// 5 Dec 2026 benchmark rerun (T11, UNB-386) + Fix C `holds_goal` page coverage: a single-thing SSR article holds its
-/// date once on the page, and an embedded-state list with names, prices, and IDs holds a stays+links goal when links
-/// are constructed client-side.
-#[test]
-fn holds_goal_accepts_ssr_article_and_embedded_stays_without_client_links() {
-    let article = json!({
-        "title": "Tech sell-off report",
-        "text": "Tech sell-off report\nBy Jo Writer\nFri 4 Dec 2026\nFull story paragraph here.",
-        "links": []
-    });
-    assert!(holds_goal(&article, "article headline, author, date and body text"), "one-thing article holds its single date");
-    assert!(!holds_goal(&article, "list news stories with dates"), "list goal requires multiple dates");
-
-    let stays = json!({
-        "searchResults": (1..=5).map(|i| json!({
-            "title": format!("Osaka Loft {i}"),
-            "propertyId": format!("9000{i}"),
-            "price": format!("${} SGD", 100 + i * 10)
-        })).collect::<Vec<_>>()
-    });
-    assert!(
-        holds_goal(&stays, "search stays in Osaka with listing names, prices and links"),
-        "embedded stays with names, prices, and IDs should satisfy holds_goal when links are client-built"
-    );
-}

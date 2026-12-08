@@ -155,9 +155,8 @@ takes the owner's yes too (below).
   relay belongs to whoever serves the site, and a linked wallet is optional and confirmed through this same yes. A
   passphrase in the owner's head needs nothing paired.
 - **What it doesn't stop.**
-  - A same-user program that reads the root key where its store lets this user read it (a machine-sealed
-    `keystore.age` / legacy `root.key`, a Linux Secret Service collection, Windows Credential Manager; setting
-    `UNBROWSE_KEYSTORE_PASSPHRASE` keeps no unlock material on disk). Such a program has the node's wallet already, so on
+  - A same-user program that reads the root key where its store lets this user read it (a file-kept `root.key`, a
+    Linux Secret Service collection, Windows Credential Manager). Such a program has the node's wallet already, so on
     a default install on Linux and Windows the owner's yes guards against mistakes and simple programs, not against a
     hostile program running as the owner. On macOS the Keychain keeps the key from other programs, and the yes holds.
   - A same-user program that starts `unbrowse-node passphrase` or `confirm` inside a pseudo-terminal of its own, and
@@ -173,7 +172,7 @@ takes the owner's yes too (below).
     the owner's token. The node's limits there are files of this user's.
   - The card checkout hold (`checkout-holds.json`) is sealed with a key derived from the root key, so a same-user
     program can't forge, edit or empty it where it can't read that key (the macOS Keychain). Where it can (a file-kept
-    `keystore.age` / legacy `root.key`, and the stores above on Linux and Windows), it can forge a sealed record and so release a hold. And
+    `root.key`, and the stores above on Linux and Windows), it can forge a sealed record and so release a hold. And
     while the node is stopped, any same-user program can delete the record, or put back an older sealed copy, and the
     node starting again reads that: the node remembers the last record only while it runs.
   - Running agents as another OS user (`unbrowse-node agent-user`, [guides/agents-os-user.md](docs/guides/agents-os-user.md))

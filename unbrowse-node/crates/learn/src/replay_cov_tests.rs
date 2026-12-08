@@ -94,7 +94,7 @@ fn a_multipart_body_is_written_on_its_boundary_with_each_parts_headers() {
 #[test]
 fn a_form_leaves_out_an_optional_input_nobody_gave() {
     let mut step = a_step("POST", Some(Body::Form { fields: vec![("q".into(), Some("walked".into())), ("opt".into(), None), ("tag".into(), None)] }));
-    step.fields.push(crate::graph::Field { description: None, loc: Loc::Form("opt".into()), class: Class::Input { name: "opt".into(), secret: false, default: None, optional: true } });
+    step.fields.push(crate::graph::Field { loc: Loc::Form("opt".into()), class: Class::Input { name: "opt".into(), secret: false, default: None, optional: true } });
     let values = vec![(Loc::Form("q".into()), "lamps & more".to_string())];
     assert_eq!(request_body(1, &step, &values).unwrap().unwrap(), "q=lamps+%26+more&tag=");
     assert_eq!(request_body(1, &step, &[]).unwrap().unwrap(), "q=walked&tag=", "no value given: the walk's constant stands");
@@ -148,7 +148,7 @@ fn a_route_reading_its_first_page(feeds: bool) -> Graph {
     list.url = "https://shop.example/api/list".into();
     if feeds {
         let origin = crate::provenance::Origin { exchange: 0, url: "https://shop.example/".into(), at: crate::provenance::At::Json { pointer: "/token".into() }, wrap: None };
-        list.fields.push(crate::graph::Field { description: None, loc: Loc::Query("t".into()), class: Class::Derived { origin } });
+        list.fields.push(crate::graph::Field { loc: Loc::Query("t".into()), class: Class::Derived { origin } });
     }
     let mut first = a_step("GET", None);
     first.exchange = 0;
@@ -190,7 +190,7 @@ impl Answer for Holding {
 
 fn with_fields(fields: Vec<(Loc, Class)>) -> Step {
     let mut step = a_step("GET", None);
-    step.fields = fields.into_iter().map(|(loc, class)| crate::graph::Field { description: None, loc, class }).collect();
+    step.fields = fields.into_iter().map(|(loc, class)| crate::graph::Field { loc, class }).collect();
     step
 }
 

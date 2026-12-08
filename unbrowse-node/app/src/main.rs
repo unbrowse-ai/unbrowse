@@ -63,7 +63,6 @@ mod keychain_logins;
 mod inflight;
 mod leak;
 mod learn;
-mod listing_budget;
 mod listing;
 mod link;
 mod login;
@@ -120,7 +119,7 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
-use unbrowse_core::{load_or_create, AgeKeyStore, AgeUnlock, FileStore, KeyStore, KeychainStore};
+use unbrowse_core::{load_or_create, FileStore, KeyStore, KeychainStore};
 use crate::sync::{Locked, Shared};
 
 /// Dev builds keep their key under a separate Keychain item, so testing never touches a
@@ -197,43 +196,14 @@ fn open_identity(store: &dyn KeyStore) -> Result<IdentityView, String> {
 ///
 /// A file is chosen before a keychain item is made: a home of the node's own (a scratch `UNBROWSE_HOME`, a test's)
 /// has no default keychain to make one in, and making one to find that out would refuse a node that never needed it.
-fn keystore_passphrase_env() -> Option<String> {
-    std::env::var("UNBROWSE_KEYSTORE_PASSPHRASE").ok().filter(|p| !p.is_empty())
-}
-
-fn age_unlock_for(home: &Path, passphrase: Option<String>) -> AgeUnlock {
-    match passphrase.filter(|p| !p.is_empty()) {
-        Some(p) => AgeUnlock::passphrase(p),
-        None => AgeUnlock::machine_sealed(home.join(unbrowse_core::SEAL_FILE)),
-    }
-}
-
-/// Builds the local fallback keystore for `home`: dev builds keep `devnet/root.key` as a plain file for local devnet
-/// tooling; release builds keep an `age`-encrypted `keystore.age` (migrating any legacy `root.key` automatically).
-fn build_local_store(
-    dev: bool,
-    home: &Path,
-    migrate: Option<Box<dyn KeyStore + Send + Sync>>,
-    passphrase: Option<String>,
-) -> Box<dyn KeyStore + Send + Sync> {
-    if dev {
-        return Box::new(FileStore::with_migration(home.join("devnet").join("root.key"), migrate));
-    }
-    let path = home.join(unbrowse_core::KEYSTORE_FILE);
-    let legacy = home.join("root.key");
-    Box::new(unbrowse_core::Remembered::new(AgeKeyStore::new(path, age_unlock_for(home, passphrase), Some(legacy), migrate)))
-}
-
 fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
-    let loc = root_location();
-    if loc.in_file {
-        let home = store::home();
-        // The old item is taken over only from the owner's own folder when the OS keystore wasn't already found
-        // missing or broken: reading it is a convenience, so a keychain that can't be opened here is passed over
-        // rather than refusing the local keystore.
-        let migrate: Option<Box<dyn KeyStore + Send + Sync>> = if should_migrate_from_keychain(takes_keychain_key(&home, &account_home()), loc.keychain_unreliable) {
+    if root_in_file() {
+        let file = if DEV { store::home().join("devnet").join("root.key") } else { store::home().join("root.key") };
+        // The old item is taken over only from the owner's own folder: reading it is a convenience, so a keychain
+        // that can't be opened here is passed over rather than refusing the file the key is already in.
+        let migrate = if takes_keychain_key(&store::home(), &account_home()) {
             match KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
-                Ok(keychain) => Some(Box::new(keychain)),
+                Ok(keychain) => Some(keychain),
                 Err(e) => {
                     eprintln!("unbrowse-node: reading the system's keystore: {e}");
                     None
@@ -242,25 +212,7 @@ fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
         } else {
             None
         };
-        if DEV {
-            return Ok(build_local_store(true, &home, migrate, None));
-        }
-        // Release fallback: unlock the age-encrypted keystore once per process (`vault.unlock-once`).
-        static HELD_AGE: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, Arc<unbrowse_core::Remembered<AgeKeyStore>>>> =
-            std::sync::Mutex::new(std::collections::BTreeMap::new());
-        let path = home.join(unbrowse_core::KEYSTORE_FILE);
-        let mut held = HELD_AGE.locked();
-        if let Some(store) = held.get(&path) {
-            return Ok(Box::new(store.clone()));
-        }
-        let store = Arc::new(unbrowse_core::Remembered::new(AgeKeyStore::new(
-            path.clone(),
-            age_unlock_for(&home, keystore_passphrase_env()),
-            Some(home.join("root.key")),
-            migrate,
-        )));
-        held.insert(path, store.clone());
-        return Ok(Box::new(store));
+        return Ok(Box::new(FileStore::new(file, migrate)));
     }
     // A node can't always reach the keystore: say what else it can do.
     let hint = keystore_hint(takes_keychain_key(&store::home(), &account_home()));
@@ -329,50 +281,29 @@ fn takes_keychain_key(home: &std::path::Path, user_home: &std::path::Path) -> bo
     home == user_home.join(".unbrowse")
 }
 
-#[derive(Clone, Copy)]
-struct RootLocation {
-    in_file: bool,
-    keychain_unreliable: bool,
-}
-
-fn should_migrate_from_keychain(the_owners: bool, keychain_unreliable: bool) -> bool {
-    the_owners && !keychain_unreliable
-}
-
 /// Whether the node keeps its root key in a file rather than the system's keystore: a dev build, a node in a folder of
 /// its own (a scratch `UNBROWSE_HOME`) that already holds the key's file or whose owner asked for one
 /// (`UNBROWSE_ROOT_KEY_FILE=1`), or a Linux machine with the key's file already there or no Secret Service to keep it.
-fn root_location() -> RootLocation {
+fn root_in_file() -> bool {
     // Decided once a run: on Linux the answer reads the keystore, and the vault asks on every sign-in. A file is used
     // when one is already there, or when the keystore can't round-trip a secret (it corrupts the key, or is absent) --
     // otherwise the node would write a root key it can never read back, with no way to notice or recover.
-    static LOC: std::sync::OnceLock<RootLocation> = std::sync::OnceLock::new();
-    *LOC.get_or_init(|| {
+    static IN_FILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IN_FILE.get_or_init(|| {
         // A folder that isn't the owner's own (`~/.unbrowse`) has a keystore account of its own (`keychain_account`),
         // and may keep its key in itself instead: a machine with no default keychain in that folder refuses the
         // keystore outright. A plain file is a weaker place for a real key, so a release build does that only when
         // asked, or when the file is already there.
         let the_owners = takes_keychain_key(&store::home(), &account_home());
-        let asked = std::env::var("UNBROWSE_ROOT_KEY_FILE").is_ok_and(|v| v.trim() == "1") || keystore_passphrase_env().is_some();
-        let age_file = store::home().join(unbrowse_core::KEYSTORE_FILE);
-        let legacy_file = store::home().join("root.key");
-        let has_file = age_file.exists() || legacy_file.exists();
-        let shown_file = if age_file.exists() { &age_file } else { &legacy_file };
-        let mut keychain_unreliable = false;
-        let in_file = root_goes_in_a_file(DEV, the_owners, asked, has_file, cfg!(target_os = "linux"), || {
-            let unreliable = cfg!(target_os = "linux") && !KeychainStore::reliable(KEYCHAIN_SERVICE);
-            keychain_unreliable = unreliable;
-            unreliable
-        });
-        if let Some(warning) = ignored_key_file(DEV, the_owners, has_file, in_file, shown_file) {
+        let asked = std::env::var("UNBROWSE_ROOT_KEY_FILE").is_ok_and(|v| v.trim() == "1");
+        let file = store::home().join("root.key");
+        let has_file = file.exists();
+        let in_file = root_goes_in_a_file(DEV, the_owners, asked, has_file, cfg!(target_os = "linux"), || cfg!(target_os = "linux") && !KeychainStore::reliable(KEYCHAIN_SERVICE));
+        if let Some(warning) = ignored_key_file(DEV, the_owners, has_file, in_file, &file) {
             eprintln!("unbrowse-node: {warning}");
         }
-        RootLocation { in_file, keychain_unreliable }
+        in_file
     })
-}
-
-fn root_in_file() -> bool {
-    root_location().in_file
 }
 
 /// The rule `root_in_file` decides by. A dev build's key is always a file. A release build's is in the system's
@@ -629,40 +560,16 @@ fn save_settings(mut settings: store::Settings) -> Result<store::Settings, Strin
     if !(settings.gas_budget_usdc_per_day.is_finite() && settings.gas_budget_usdc_per_day >= 0.0) {
         return Err("the network fees the node spends a day is a sum of USDC, zero or more".into());
     }
-    store::check_listing_budget(settings.listing_budget_usdc_per_day)?;
-    let turning_on_sharing = (kept.share_routes == store::ShareMode::Off && settings.share_routes != store::ShareMode::Off)
-        || (kept.share_routes == store::ShareMode::Used && settings.share_routes == store::ShareMode::All);
-    let turning_on_network = !kept.peer_network && settings.peer_network && terms::standing(&settings) == terms::Standing::Joins;
-    if (turning_on_sharing || turning_on_network) && settings.share_routes != store::ShareMode::Off {
-        settings.share_previewed = true;
-    }
-    let wake_backfill = turning_on_sharing
-        || turning_on_network
-        || (!kept.share_previewed && settings.share_previewed && settings.share_routes != store::ShareMode::Off)
-        || settings.coin_dev_buy_bps > kept.coin_dev_buy_bps
-        || settings.listing_budget_usdc_per_day != kept.listing_budget_usdc_per_day
-        || settings.list_per_day != kept.list_per_day
-        || settings.excluded.len() < kept.excluded.len()
-        || chain::any_pending_delists();
     store::save_settings(&settings)?;
     unbrowse_learn::egress::allow_private(settings.private_network);
-    if wake_backfill {
-        autolist::wake();
-    }
     Ok(settings)
 }
 
 /// The owner answers the first-run screen. Only here and in `unbrowse-node terms accept` is an acknowledgement made.
 fn accept_terms(keep_off: bool) -> Result<store::Settings, String> {
     let _held = store::settings_held();
-    let mut s = terms::acknowledged(store::load_settings(), keep_off);
-    if !keep_off && s.share_routes != store::ShareMode::Off {
-        s.share_previewed = true;
-    }
+    let s = terms::acknowledged(store::load_settings(), keep_off);
     store::save_settings(&s)?;
-    if !keep_off {
-        autolist::wake();
-    }
     Ok(s)
 }
 
@@ -676,27 +583,8 @@ fn routes() -> Vec<store::Route> {
 /// peers pay for it, and with the record gone nothing here could delist it, so the entry would stay on the chain for good.
 fn delete_route(id: String) -> Result<(), String> {
     listing::try_delete(&id, || {
-        if let Some(r) = store::load_route(&id) {
-            if r.listing.as_ref().is_some_and(|l| l.live) {
-                return Err("this route is live on the network: delist it first (Manage in My routes, the `delist_route` command, or `unbrowse-node share delist` for every route), then delete it".into());
-            }
-            let mut check_entries = Vec::new();
-            if let Some(entry) = r.listing.as_ref().and_then(|l| l.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok()) {
-                check_entries.push(entry);
-            }
-            for e in listing::entries_for_route_any_deployment(&id) {
-                if !check_entries.contains(&e) {
-                    check_entries.push(e);
-                }
-            }
-            for entry in check_entries {
-                if chain::has_pending_show(entry) {
-                    return Err("this route has a pending listing transaction on chain: wait for it to settle and delist it first, then delete it".into());
-                }
-                if chain::has_pending_delist(entry) {
-                    return Err("this route still needs to be delisted on chain: delist it first (`delist_route` or wait for background reconciliation), then delete it".into());
-                }
-            }
+        if store::load_route(&id).is_some_and(|r| r.listing.is_some_and(|l| l.live)) {
+            return Err("this route is live on the network: delist it first (Manage in My routes, the `delist_route` command, or `unbrowse-node share delist` for every route), then delete it".into());
         }
         store::delete_route(&id)
     })
@@ -710,53 +598,28 @@ async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -
     share::bound(&route)?;
     share::may_run_kept(node, &route)?;
     crate::browse::know_vault(&unbrowse_learn::identity::site_of(&route.site), node.key()?)?;
-    let keep = std::sync::Arc::new(vault_keep(node.key().map(|k| k as &dyn KeyStore))?);
-    let inputs = vault::fill_inputs(&keep, node.key()?, &route, &inputs, false, store::load_settings().keep_card_codes)?;
-    let claimed_sent = inputs.claimed_sent.clone();
+    let inputs = vault::fill_inputs(&vault_keep(node.key().map(|k| k as &dyn KeyStore))?, node.key()?, &route, &inputs, false, store::load_settings().keep_card_codes)?;
     let started = run::CallEvent::start(&route, "You", None);
     node.events.emit("call", &started);
     let frames = api::heal_frames(node, &id);
     let kept = route.clone();
     let opener = node.clone();
-    let keep_task = keep.clone();
-    let claimed_task = claimed_sent.clone();
-    let joined = tokio::task::spawn_blocking(move || {
-        let res = run::call_watched(route, &inputs, "You", Some(frames), &[unbrowse_learn::fields::ALL.to_string()], Some(opener));
-        if !matches!(&res, Ok(r) if r.ok || r.possible_commit) {
-            vault::unclaim_sent(&keep_task, &claimed_task);
-        }
-        res
-    })
-    .await;
-    let r = match joined {
-        Ok(res) => res,
-        Err(e) => {
-            if e.is_cancelled() {
-                vault::unclaim_sent(&keep, &claimed_sent);
-            }
-            Err(e.to_string())
-        }
-    };
+    let r = tokio::task::spawn_blocking(move || run::call_watched(route, &inputs, "You", Some(frames), &[unbrowse_learn::fields::ALL.to_string()], Some(opener))).await.map_err(|e| e.to_string());
+    let r = r.and_then(|r| r);
     node.events.emit("call", match &r {
         Ok(res) => started.end(res, None),
         Err(_) => started.failed(),
     });
     // Another contributor's route the rule refused was never sent: its body is set aside and the kept copy let go, as
     // for an agent's call (`api::call`), so the owner isn't handed it again either (R2.28).
-    // Own live listed routes that fail a real call (`!ok && !possible_commit`) auto-delist in the background
-    // (`decide.delist-on-failure-and-backfill-listing`).
-    if let Ok(res) = &r {
-        if let Some(f) = &kept.fetched {
-            match &res.refused {
-                Some(why) if share::refused_for_what_it_says(&kept) => {
-                    node.share.set_aside(&f.content_id, why);
-                    share::drop_cached(node, &kept).await;
-                }
-                Some(why) => node.share.rest(&f.content_id, why),
-                None => {}
+    if let (Ok(res), Some(f)) = (&r, &kept.fetched) {
+        match &res.refused {
+            Some(why) if share::refused_for_what_it_says(&kept) => {
+                node.share.set_aside(&f.content_id, why);
+                share::drop_cached(node, &kept).await;
             }
-        } else {
-            autolist::spawn_delist_failed(node, &kept, res);
+            Some(why) => node.share.rest(&f.content_id, why),
+            None => {}
         }
     }
     node.events.emit("activity", ());
@@ -870,10 +733,8 @@ async fn vault_import(node: St<'_>, text: String) -> Result<vault::Imported, Str
     let rt = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let mut apps = applinks::AppSites::new();
-        // The owner confirms which site each app's logins go to, in the node's own question (auto-approved in --yolo).
-        vault::import_confirming_apps(&keep, &text, "You", &mut |a| apps.site(a), &mut |q| {
-            rt.block_on(owner_dialog::ask_or_yolo(n.key().ok(), "vault", "", "Auto-approved CSV app-link mapping", q))
-        })
+        // The owner confirms which site each app's logins go to, in the node's own question.
+        vault::import_confirming_apps(&keep, &text, "You", &mut |a| apps.site(a), &mut |q| rt.block_on(owner_dialog::ask(n.key().ok(), q)))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -938,22 +799,11 @@ fn wallet_restore(node: St, words: String) -> Result<RestoreView, String> {
     Ok(done)
 }
 
-fn aside_local(dev: bool, home: &Path, previous: &unbrowse_core::Address, passphrase: Option<String>) -> Box<dyn KeyStore> {
-    if dev {
-        return Box::new(FileStore::new(home.join("devnet").join(format!("root.key.replaced.{previous}")), None));
-    }
-    Box::new(AgeKeyStore::new(
-        home.join(format!("keystore.replaced.{previous}.age")),
-        age_unlock_for(home, passphrase),
-        None,
-        None,
-    ))
-}
-
-/// Where a restore keeps the key it replaces: beside the root key, in the Keychain or in a local keystore only its owner reads.
+/// Where a restore keeps the key it replaces: beside the root key, in the Keychain or in a file only its owner reads.
 fn aside(previous: &unbrowse_core::Address) -> Result<Box<dyn KeyStore>, unbrowse_core::RecoveryError> {
     if root_in_file() {
-        return Ok(aside_local(DEV, &store::home(), previous, keystore_passphrase_env()));
+        let dir = if DEV { store::home().join("devnet") } else { store::home() };
+        return Ok(Box::new(FileStore::new(dir.join(format!("root.key.replaced.{previous}")), None)));
     }
     Ok(Box::new(KeychainStore::new(KEYCHAIN_SERVICE, &replaced_account(&root_account(), &previous.to_string()))?))
 }
@@ -1163,15 +1013,6 @@ fn shell_owner_yes(keys: &dyn KeyStore, key_in_file: bool, question: &str) -> Re
     owner_dialog::ask_blocking(keys, question)
 }
 
-/// Routine shell approval variant: skips the dialog when the owner previously sealed persistent `owner.yolo`
-/// under the node's root key (a shell command cannot pass `--yolo` to skip it).
-fn shell_owner_yes_or_yolo(keys: &dyn KeyStore, key_in_file: bool, kind: &str, site: &str, what: &str, question: &str) -> Result<(), String> {
-    if key_in_file {
-        return Ok(());
-    }
-    owner_dialog::ask_blocking_or_yolo(keys, kind, site, what, question)
-}
-
 /// The owner command a shell's write is, with its arguments, for every shell write other than a setting that changes
 /// what the owner's window would ask about (`commands::asks_the_owner`). `None` for anything else. A setting is asked
 /// about where it is written, whatever command writes it (`store::ask_before_shell_writes`), so it needs no row here.
@@ -1204,12 +1045,7 @@ fn shell_settings_question(to: &store::Settings) -> Option<String> {
 fn shell_settings_yes(to: &store::Settings) -> Result<(), String> {
     let Some(question) = shell_settings_question(to) else { return Ok(()) };
     let keys = root_store()?;
-    let args = serde_json::json!({ "settings": serde_json::to_value(to).unwrap_or(serde_json::Value::Null) });
-    if commands::yolo_allows_command("save_settings", &args) {
-        shell_owner_yes_or_yolo(keys.as_ref(), root_in_file(), "key", "", "Auto-approved settings write", &question)
-    } else {
-        shell_owner_yes(keys.as_ref(), root_in_file(), &question)
-    }
+    shell_owner_yes(keys.as_ref(), root_in_file(), &question)
 }
 
 /// The owner's yes for a shell's write (`shell_write`), asked as the window's command asks it (`shell_owner_yes`):
@@ -1218,12 +1054,7 @@ fn shell_write_allowed(argv: &[&str]) -> Result<(), String> {
     let Some((cmd, a)) = shell_write(argv) else { return Ok(()) };
     let Some(question) = commands::asks_the_owner(cmd, &a) else { return Ok(()) };
     let keys = root_store()?;
-    if commands::yolo_allows_command(cmd, &a) {
-        let site = a.get("site").or_else(|| a.get("host")).and_then(serde_json::Value::as_str).unwrap_or("");
-        shell_owner_yes_or_yolo(keys.as_ref(), root_in_file(), "vault", site, &format!("Auto-approved shell command {cmd}"), &question)
-    } else {
-        shell_owner_yes(keys.as_ref(), root_in_file(), &question)
-    }
+    shell_owner_yes(keys.as_ref(), root_in_file(), &question)
 }
 
 /// A shell replaces the node's key only while no node runs here: a running node holds the key it read from the system's
@@ -1491,17 +1322,11 @@ async fn done(node: &Node, r: Result<String, String>) -> Result<String, String> 
 }
 
 async fn faucet(node: St<'_>, amount: f64) -> Result<String, String> {
-    let tx = done(node, chain::faucet(&node.chain, node.key()?, amount).await).await?;
-    FUNDED.notify_waiters();
-    autolist::wake();
-    Ok(tx)
+    done(node, chain::faucet(&node.chain, node.key()?, amount).await).await
 }
 
 async fn deposit(node: St<'_>, amount: f64) -> Result<String, String> {
-    let tx = done(node, chain::deposit(&node.chain, node.key()?, amount).await).await?;
-    FUNDED.notify_waiters();
-    autolist::wake();
-    Ok(tx)
+    done(node, chain::deposit(&node.chain, node.key()?, amount).await).await
 }
 
 async fn request_withdraw(node: St<'_>, amount: f64) -> Result<String, String> {
@@ -1570,457 +1395,24 @@ async fn advance_day(node: St<'_>) -> Result<(), String> {
 
 /// The fee a node starts at when its owner hasn't set one: the client's suggested detail fee (`fees.suggested_detail`).
 /// The protocol sets no price (R3.30); auto pricing moves it from here.
-const STARTING_FEE: f64 = chain::DEFAULT_FEE_USDC;
-
-/// Prefix of the error returned when `list_route` refuses a route before publishing because its last real call failed.
-pub(crate) const LIST_REFUSED_FAILING_PREFIX: &str = "this route failed on its last call";
-
-/// Prefix of the error returned when `list_route` discovers a route failed mid-publish (after `publish`/`republish`
-/// may already have credited it on chain): kept counted against the daily cap while still refusing to mark live.
-pub(crate) const LIST_REFUSED_MID_PUBLISH_PREFIX: &str = "this route failed while being listed";
-
-/// Prefix of the error returned when automatic listing (`list_route_auto`) refuses a route because the owner kept it
-/// off the network (`share == Some(false)` or a concurrent manual delist landed before publish).
-pub(crate) const LIST_REFUSED_OPTED_OUT_PREFIX: &str = "this route is kept off the network";
-
-/// Prefix of the error returned when automatic listing (`list_route_auto`) discovers an owner opt-out/delist mid-publish.
-pub(crate) const LIST_REFUSED_MID_PUBLISH_OPTED_OUT_PREFIX: &str = "this route was kept off the network while being listed";
-
-/// Prefix of the error returned when `list_route` discovers the route's graph was repaired/replaced into a different
-/// recipe body while publishing or awaiting `relistEntry`, so the obsolete entry is withdrawn and the repaired recipe
-/// can be published instead.
-pub(crate) const LIST_REFUSED_RECIPE_CHANGED_PREFIX: &str = "this route changed while being listed";
-
-fn refused_failing_route(route: &store::Route) -> String {
-    let why = route.stats.last_error.as_deref().unwrap_or("unknown error");
-    format!("{LIST_REFUSED_FAILING_PREFIX} ({why}); it will list once a call passes")
-}
-
-fn refused_mid_publish_failing_route(route: &store::Route) -> String {
-    let why = route.stats.last_error.as_deref().unwrap_or("unknown error");
-    format!("{LIST_REFUSED_MID_PUBLISH_PREFIX} ({why}); it will list once a call passes")
-}
-
-/// Whether automatic listing or recovery must refuse `route` under the current persisted settings: off the network or
-/// terms due, per-route opt-out (`share == Some(false)`), global `ShareMode::Off` without explicit `share == Some(true)`,
-/// an excluded host, or a prior manual delist (`!live && !auto_delisted_failure && share != Some(true)`).
-pub(crate) fn auto_list_opted_out(route: &store::Route) -> bool {
-    let settings = store::load_settings();
-    terms::standing(&settings) != terms::Standing::Joins
-        || route.share == Some(false)
-        || (settings.share_routes == store::ShareMode::Off && route.share != Some(true))
-        || store::excluded_host(route, &settings.excluded).is_some()
-        || (route.listing.as_ref().is_some_and(|l| !l.live) && !route.auto_delisted_failure && route.share != Some(true))
-}
-
-/// Updates local listing state after `chain::relist_entry` returns an error: an unsettled write (timeout after
-/// broadcast, or any error after `PendingShow` was persisted before broadcast) may still mine on chain, so we mark
-/// `live: true` when still eligible (preserving `auto_delisted_failure`) to stop `delete_route` from orphaning a live
-/// chain entry while `mend_listings` waits for settlement; if the route failed or (when `automatic`) sharing was turned
-/// off meanwhile, keep `live: false` and persist a `pending_delist` guard so it never serves, `delete_route` still
-/// refuses even after `PendingShow` clears, and `mend_listings` (`Mend::Delist`) withdraws any late relist once settled.
-/// Pre-broadcast errors restore `prev_listing`.
-fn record_relist_error(id: &str, prev_listing: Option<store::Listing>, entry_hex: &str, err: &str, automatic: bool) {
-    let entry = entry_hex.parse::<alloy::primitives::FixedBytes<32>>().ok();
-    let pending = entry.is_some_and(chain::has_pending_show);
-    if rpc::unsettled(err) || pending {
-        let mut keep_delisted = false;
-        let _ = store::update_route(id, |r| {
-            let recipe_changed = entry.is_some_and(|e| compiled_entry_id(r) != Some(e));
-            keep_delisted = r.stats.consecutive_failures > 0 || (automatic && auto_list_opted_out(r)) || recipe_changed;
-            r.listing = Some(store::Listing {
-                entry_id: entry_hex.to_string(),
-                tx: String::new(),
-                listed_at: store::now(),
-                live: !keep_delisted,
-            });
-        });
-        if let Some(e) = entry {
-            let restore_unlisted = prev_listing.is_none();
-            if keep_delisted {
-                if restore_unlisted {
-                    let _ = chain::note_pending_delist_unlisted(e);
-                } else {
-                    let _ = chain::note_pending_delist(e);
-                }
-            } else if automatic {
-                let _ = chain::note_pending_auto_relist(e, restore_unlisted);
-            } else {
-                let _ = chain::note_pending_manual_relist(e, restore_unlisted);
-            }
-        }
-    } else {
-        if let Some(e) = entry {
-            let _ = chain::clear_pending_delist(e);
-        }
-        let _ = store::update_route(id, |r| r.listing = prev_listing);
-    }
-}
-
-/// Whether any other locally live route on this node (excluding `exclude_route_id`) still serves `entry` — either as
-/// its active listing marker or as an earlier historical book entry that is NOT queued for pending withdrawal
-/// (`share::held` likewise stops serving historical entries carrying `has_pending_delist`). Used by every on-chain
-/// withdrawal path so delisting, aborting, or mending one route can never take another live route's current or healthy
-/// historical listing off the network, while a recovering route's new live marker can never cancel withdrawal of its
-/// own superseded pending-delist entry (`decide.delist-on-failure-and-backfill-listing`).
-pub(crate) fn entry_live_elsewhere(chain: &chain::Chain, exclude_route_id: &str, entry: alloy::primitives::FixedBytes<32>) -> bool {
-    let book = listing::load_book(chain);
-    let pending_delist = chain::has_pending_delist(entry);
-    store::load_routes()
-        .into_iter()
-        .filter(|r| r.id != exclude_route_id && r.listing.as_ref().is_some_and(|l| l.live))
-        .any(|r| {
-            r.listing
-                .as_ref()
-                .and_then(|l| l.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok())
-                == Some(entry)
-                || (!pending_delist
-                    && book.listings.iter().any(|k| k.listing.route_id == r.id && k.listing.entry() == entry))
-        })
-}
-
-/// The on-chain content entry hash that `route`'s current persisted graph compiles to, or `None` if no longer shareable.
-/// Shared by `list_route_with`, `record_relist_error`, `can_restore_in_flight`, and `late_relist_ineligible` so a
-/// concurrent call that repairs a route's graph never restores an obsolete entry (`decide.delist-on-failure-and-backfill-listing`).
-pub(crate) fn compiled_entry_id(route: &store::Route) -> Option<alloy::primitives::FixedBytes<32>> {
-    let compiled = if leak::may_list_leaks() {
-        recipe::compile_with(route, false).ok()?
-    } else {
-        recipe::of_route(route).ok()?
-    };
-    let val = serde_json::to_value(&compiled).ok()?;
-    Some(chain::content_entry_id(&recipe::content_id(&recipe::canonical_json(&val))))
-}
-
-/// Whether a route carrying an unresolved `relistEntry` or aborted-publish guard (`has_pending_delist`) is no longer
-/// eligible to stay live when that transaction settles (`decide.delist-on-failure-and-backfill-listing`): a route that
-/// failed, hit a robots refusal, changed to a different recipe body, or (for an automatic publish/relist marked via
-/// `note_pending_auto_relist`) opted out or lost global sharing/network/host eligibility while in flight must be
-/// withdrawn instead of accepted. Explicit manual relists (`list_route`, `note_pending_manual_relist`) are allowed
-/// even when `route.share == Some(false)` (R2.14a), so late confirmation honours them just like a timely receipt.
-pub(crate) fn late_relist_ineligible(route: &store::Route, entry: alloy::primitives::FixedBytes<32>) -> bool {
-    route.stats.consecutive_failures > 0
-        || optout::known_refusal(route).is_some()
-        || compiled_entry_id(route) != Some(entry)
-        || (chain::is_pending_auto_relist(entry) && auto_list_opted_out(route))
-}
-
-/// Persists a chain-delist guard for every earlier book entry of `route_id` (excluding `entry` and any entry still
-/// served by another locally live route) so flipping a replaced route non-live never strands a prior entry live on
-/// chain (`decide.delist-on-failure-and-backfill-listing`).
-pub(crate) fn note_prior_entries_pending_delist(chain: &chain::Chain, route_id: &str, entry: alloy::primitives::FixedBytes<32>) {
-    for pe in listing::entries_for_route(chain, route_id) {
-        if pe != entry && !entry_live_elsewhere(chain, route_id, pe) {
-            let _ = chain::note_pending_delist(pe);
-        }
-    }
-}
-
-/// Restores a route whose aborted first-time publish (`prev_listing == None`) was withdrawn on chain back to
-/// `listing = None` (unless opted out or marked for failure recovery) so re-enabling global sharing backfills it
-/// instead of treating it as manually delisted (`Waiting::OptedOut`).
-fn restore_unlisted_if_eligible(id: &str) {
-    let mut wake_repaired = false;
-    let _ = store::update_route(id, |r| {
-        if r.share != Some(false) && !r.auto_delisted_failure && r.listing.as_ref().is_some_and(|l| !l.live) {
-            r.listing = None;
-            wake_repaired = r.stats.consecutive_failures == 0 && !auto_list_opted_out(r);
-        }
-    });
-    if wake_repaired {
-        autolist::wake();
-    }
-}
-
-pub(crate) struct AbortedList<'a> {
-    pub(crate) route: &'a store::Route,
-    pub(crate) entry: alloy::primitives::FixedBytes<32>,
-    pub(crate) relist_tx: &'a str,
-    pub(crate) prev_listing: Option<store::Listing>,
-    pub(crate) chain_may_be_live: bool,
-    pub(crate) failed_now: bool,
-    pub(crate) automatic: bool,
-}
-
-/// Withdraws an entry (and any prior/historical book entries of this route not served by another live route) when
-/// `list_route_with` aborts after `publish_held` or `relistEntry` because a call failed, sharing paused, or the recipe
-/// changed mid-flight (`decide.delist-on-failure-and-backfill-listing`). Called while `_book` is held.
-/// Returns `(notify_listings, announce_entry_delist, wake_reconcile)`.
-#[cfg(test)]
-pub(crate) async fn withdraw_aborted_list(node: St<'_>, a: AbortedList<'_>) -> (bool, bool, bool) {
-    let (notify, announced, wake) = Box::pin(withdraw_aborted_entries(node, a)).await;
-    (notify, !announced.is_empty(), wake)
-}
-
-async fn withdraw_aborted_entries(node: St<'_>, a: AbortedList<'_>) -> (bool, Vec<alloy::primitives::FixedBytes<32>>, bool) {
-    let id = &a.route.id;
-    let entry_hex = format!("{:#x}", a.entry);
-    let mut prior_entries: Vec<alloy::primitives::FixedBytes<32>> = Vec::new();
-    if let Some(pe) = a.prev_listing.as_ref().and_then(|l| l.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok()) {
-        if pe != a.entry && !entry_live_elsewhere(&node.chain, id, pe) {
-            prior_entries.push(pe);
-        }
-    }
-    for pe in listing::entries_for_route(&node.chain, id) {
-        if pe != a.entry && !prior_entries.contains(&pe) && !entry_live_elsewhere(&node.chain, id, pe) {
-            prior_entries.push(pe);
-        }
-    }
-    if !a.chain_may_be_live && prior_entries.is_empty() {
-        return (false, Vec::new(), false);
-    }
-    let primary_shared = entry_live_elsewhere(&node.chain, id, a.entry);
-    // Persist chain-delist guards for BOTH the aborted replacement entry and any prior non-shared entries BEFORE
-    // flipping `route.json` non-live or sending corrective `delistEntry`, marking `auto_relist` on automatic aborts so
-    // even a crash before clearing `l.live` still triggers `late_relist_ineligible` and withdraws every superseded
-    // entry on restart (`decide.delist-on-failure-and-backfill-listing`).
-    for &pe in &prior_entries {
-        let _ = chain::note_pending_delist(pe);
-    }
-    let restore_unlisted = a.prev_listing.is_none() || (!a.failed_now && a.prev_listing.as_ref().is_some_and(|l| l.live));
-    if a.chain_may_be_live && !primary_shared {
-        if a.automatic {
-            let _ = chain::note_pending_auto_relist(a.entry, restore_unlisted);
-        } else if restore_unlisted {
-            let _ = chain::note_pending_delist_unlisted(a.entry);
-        } else {
-            let _ = chain::note_pending_delist(a.entry);
-        }
-    } else if primary_shared {
-        let _ = chain::clear_pending_delist(a.entry);
-    }
-    let _ = store::update_route(id, |r| {
-        if a.failed_now && r.share != Some(false) && a.prev_listing.is_some() {
-            r.auto_delisted_failure = true;
-        }
-        if let Some(l) = r.listing.as_mut() {
-            l.live = false;
-        }
-    });
-    let mut delisted_tx: Option<String> = None;
-    let mut confirmed_off_chain = !a.chain_may_be_live || primary_shared;
-    let mut keep_pending_delist = a.chain_may_be_live && !primary_shared;
-    let mut announced = Vec::new();
-    let mut wake_prior = false;
-    let keys_and_addrs = if let Ok(keys) = node.key() {
-        if let (Ok(me), Ok(wallet)) = (chain::owner_address(keys), listing::lister_wallet(&node.chain, keys).await) {
-            Some((keys, me, wallet))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    if a.chain_may_be_live && !primary_shared {
-        if chain::settle_pending_show(&node.chain, a.entry).await.is_ok() {
-            if let Some((keys, me, wallet)) = keys_and_addrs {
-                if let Ok(found) = chain::entry_by_hash(&node.chain, a.entry).await {
-                    match found.map(|(by, e)| (by, e.live)) {
-                        Some((by, true)) if by == me => {
-                            let sent = Box::pin(chain::delist_entry_notifying(&node.chain, keys, a.entry, &a.route.what, || {
-                                if a.failed_now && a.prev_listing.is_some() {
-                                    let _ = store::update_route(id, |r| {
-                                        if r.share != Some(false) {
-                                            r.auto_delisted_failure = true;
-                                        }
-                                    })?;
-                                }
-                                Ok(())
-                            }))
-                            .await;
-                            if let Ok(tx) = sent {
-                                delisted_tx = Some(tx);
-                                confirmed_off_chain = true;
-                                keep_pending_delist = false;
-                            }
-                        }
-                        None | Some((_, false)) => {
-                            confirmed_off_chain = true;
-                            keep_pending_delist = false;
-                        }
-                        Some((by, true)) if by != wallet => {
-                            keep_pending_delist = false;
-                        }
-                        Some((_, true)) => {}
-                    }
-                }
-            }
-        }
-        announced.push(a.entry);
-    }
-    // Also withdraw any prior/historical entries of this route so aborting a replacement (`E1 -> E2`) never strands
-    // `E1` live on chain after `publish_held` already moved `r.listing.entry_id` to `E2`.
-    for pe in prior_entries {
-        let mut pe_keep = true;
-        if chain::settle_pending_show(&node.chain, pe).await.is_ok() {
-            if let Some((keys, me, wallet)) = keys_and_addrs {
-                if let Ok(found) = chain::entry_by_hash(&node.chain, pe).await {
-                    match found.map(|(by, e)| (by, e.live)) {
-                        Some((by, true)) if by == me => {
-                            let sent = Box::pin(chain::delist_entry_notifying(&node.chain, keys, pe, &a.route.what, || {
-                                if a.failed_now {
-                                    let _ = store::update_route(id, |r| {
-                                        if r.share != Some(false) {
-                                            r.auto_delisted_failure = true;
-                                        }
-                                    })?;
-                                }
-                                Ok(())
-                            }))
-                            .await;
-                            if let Ok(tx) = sent {
-                                if delisted_tx.is_none() {
-                                    delisted_tx = Some(tx);
-                                }
-                                pe_keep = false;
-                                announced.push(pe);
-                            }
-                        }
-                        None | Some((_, false)) => {
-                            pe_keep = false;
-                        }
-                        Some((by, true)) if by != wallet => {
-                            pe_keep = false;
-                        }
-                        Some((_, true)) => {}
-                    }
-                }
-            }
-        }
-        if pe_keep {
-            wake_prior = true;
-        } else {
-            let _ = chain::clear_pending_delist(pe);
-        }
-    }
-    let _ = store::update_route(id, |r| {
-        if confirmed_off_chain && !wake_prior && restore_unlisted && r.share != Some(false) {
-            // An aborted first-time publish (or non-failure replacement abort of a previously live route) confirmed
-            // withdrawn on chain returns to unlisted (`None`) so re-enabling global sharing or publishing a repaired
-            // recipe backfills it cleanly instead of treating it as manually delisted (`Waiting::OptedOut`).
-            r.listing = None;
-            r.auto_delisted_failure = false;
-        } else {
-            if a.failed_now && r.share != Some(false) {
-                r.auto_delisted_failure = true;
-            }
-            let tx = delisted_tx.clone().unwrap_or_else(|| {
-                if !a.relist_tx.is_empty() {
-                    a.relist_tx.to_string()
-                } else {
-                    r.listing.as_ref().map(|l| l.tx.clone()).unwrap_or_default()
-                }
-            });
-            r.listing = Some(store::Listing {
-                entry_id: entry_hex.clone(),
-                tx,
-                listed_at: r.listing.as_ref().map(|l| l.listed_at).unwrap_or_else(store::now),
-                live: false,
-            });
-        }
-    });
-    if !keep_pending_delist && !primary_shared {
-        let _ = chain::clear_pending_delist(a.entry);
-    }
-    (true, announced, keep_pending_delist || wake_prior)
-}
-
-/// Runs `withdraw_aborted_entries`, releases `_book`, and broadcasts wake/peer/activity notifications. Boxed at call
-/// sites so `list_route_with`'s debug async frame stays small.
-async fn abort_and_notify_list(
-    node: St<'_>,
-    book: tokio::sync::MutexGuard<'static, ()>,
-    a: AbortedList<'_>,
-    wake_after: bool,
-) {
-    let id = a.route.id.clone();
-    let site = a.route.site.clone();
-    let (notify, announced, wake) = Box::pin(withdraw_aborted_entries(node, a)).await;
-    drop(book);
-    if wake || wake_after {
-        autolist::wake();
-    }
-    if notify {
-        peers::listings_changed().await;
-        share::stop_serving_own(node, &id).await;
-        for entry in announced {
-            share::announce_delist(node, &site, entry).await;
-        }
-        node.events.emit("activity", ());
-    }
-}
-
-/// Withdraws a route's superseded previous entry when it still carries a `pending_delist` guard before `publish_held`
-/// replaces `r.listing.entry_id` (`decide.delist-on-failure-and-backfill-listing`). Boxed at the call site to keep
-/// `list_route_with`'s debug async frame small.
-async fn clear_superseded_pending_delist(
-    node: St<'_>,
-    id: &str,
-    route: &store::Route,
-    prev_entry: alloy::primitives::FixedBytes<32>,
-) -> Result<(), String> {
-    let delisted_prev = {
-        let _book = listing::lock_book().await;
-        chain::settle_pending_show(&node.chain, prev_entry).await?;
-        if entry_live_elsewhere(&node.chain, id, prev_entry) {
-            // Another locally live route still references `prev_entry` (possibly as a tentative
-            // unsettled relist awaiting `mend_listings` opt-out verification). Leave its
-            // pending-delist / auto-relist guard intact for `mend_listings` to reconcile.
-            false
-        } else {
-            let me = chain::owner_address(node.key()?)?;
-            let wallet = listing::lister_wallet(&node.chain, node.key()?).await?;
-            match chain::entry_by_hash(&node.chain, prev_entry).await?.map(|(by, e)| (by, e.live)) {
-                Some((by, true)) if by == me => {
-                    let _ = Box::pin(chain::delist_entry(&node.chain, node.key()?, prev_entry, &route.what)).await?;
-                    let _ = chain::clear_pending_delist(prev_entry);
-                    true
-                }
-                Some((by, true)) if by == wallet => return Err(wallet_sends(node, by, prev_entry, false)?),
-                _ => {
-                    let _ = chain::clear_pending_delist(prev_entry);
-                    false
-                }
-            }
-        }
-    };
-    if delisted_prev {
-        share::announce_delist(node, &route.site, prev_entry).await;
-    }
-    Ok(())
-}
+const STARTING_FEE: f64 = 0.01;
 
 /// Lists the route at the node's fee. The price belongs to the node: one that has none yet starts at the suggested fee.
 async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
-    list_route_with(node, id, false).await
-}
-
-/// Automatic listing entry point used by `autolist::tick`: honours any concurrent manual delist or `share = Some(false)`
-/// opt-out so a queued backfill or recovery pass can never undo an owner's delist.
-pub(crate) async fn list_route_auto(node: St<'_>, id: String) -> Result<store::Route, String> {
-    list_route_with(node, id, true).await
-}
-
-async fn list_route_with(node: St<'_>, id: String, automatic: bool) -> Result<store::Route, String> {
     let _publishing = listing::begin_publish(&id);
-    let delist_before = delist_seq(&id);
     let route = store::load_route(&id).ok_or("no such route")?;
-    if automatic && auto_list_opted_out(&route) {
-        return Err(LIST_REFUSED_OPTED_OUT_PREFIX.into());
-    }
-    // Listing needs the node on the network; once on it, routes learned earlier backfill and may be listed too
-    // (`decide.delist-on-failure-and-backfill-listing`).
-    let Some(_since) = link::on_network(node) else {
+    // Listing needs the node on the network, and a route learned before it joined stays on this node for good (R1.35, R2.8).
+    let Some(since) = link::on_network(node) else {
         return Err(match terms::standing(&store::load_settings()) {
             terms::Standing::TermsDue => terms::due(),
             _ => "this node is off the network, so routes stay on it (`unbrowse-node network on` joins on its own wallet)".into(),
         });
     };
+    if route.local_since(Some(since)) {
+        return Err("this route was learned while the node was off the network, so it stays on this node".into());
+    }
     if route.fetched.is_some() {
         return Err("this route's body is another contributor's listing: it runs here, and only they list it".into());
-    }
-    if route.stats.consecutive_failures > 0 {
-        return Err(refused_failing_route(&route));
     }
     // A site that opted out for Unbrowse in its robots rules (R4.32) has none of its routes listed.
     if let Some(why) = optout::refuses_async(&route).await {
@@ -2045,254 +1437,67 @@ async fn list_route_with(node: St<'_>, id: String, automatic: bool) -> Result<st
     // at its first claim, which credits its body's entry (`Listings.showAndClaim`, R2.18).
     // A route delisted before takes a new version even of the same body, or a node that heard its withdrawal never
     // reads it as back (R2.16).
-    // Drop stale `live: true` markers from prior deployments (matching `autolist::listed_here`) so pausing backfill
-    // after a chain redeployment rolls back to `listing = None` instead of leaving a non-live marker that permanently
-    // reads as manual `Waiting::OptedOut` (`decide.delist-on-failure-and-backfill-listing`).
-    let book_before = listing::load_book(&node.chain);
-    let prev_listing = autolist::listing_here(&route, &book_before);
-    if delist_seq(&id) != delist_before {
-        if let Some(current) = store::load_route(&id)
-            .filter(|r| (r.share == Some(false) || r.auto_delisted_failure) && r.listing.as_ref().is_none_or(|l| !l.live))
-        {
-            return if automatic { Err(LIST_REFUSED_OPTED_OUT_PREFIX.into()) } else { Ok(current) };
-        }
-    }
-    // If the route's previous marker OR any earlier historical book entry still has a pending chain-delist guard and
-    // the repaired recipe compiles to a DIFFERENT entry ID, withdraw every obsolete entry BEFORE `publish_held`
-    // replaces `r.listing.entry_id` so none can stay live on chain (`decide.delist-on-failure-and-backfill-listing`).
-    let next_entry = serde_json::to_value(&body)
-        .ok()
-        .map(|val| chain::content_entry_id(&recipe::content_id(&recipe::canonical_json(&val))));
-    let mut superseded_pending: Vec<alloy::primitives::FixedBytes<32>> = Vec::new();
-    if let Some(pe) = prev_listing
-        .as_ref()
-        .and_then(|l| l.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok())
-        .filter(|pe| next_entry != Some(*pe) && chain::has_pending_delist(*pe))
-    {
-        superseded_pending.push(pe);
-    }
-    for pe in listing::entries_for_route(&node.chain, &id) {
-        if next_entry != Some(pe) && chain::has_pending_delist(pe) && !superseded_pending.contains(&pe) {
-            superseded_pending.push(pe);
-        }
-    }
-    for pe in superseded_pending {
-        Box::pin(clear_superseded_pending_delist(node, &id, &route, pe)).await?;
-    }
-    if automatic && store::load_route(&id).is_some_and(|r| auto_list_opted_out(&r)) {
-        return Err(LIST_REFUSED_OPTED_OUT_PREFIX.into());
-    }
-    // Bump the listing version (R2.16) both for delisted markers and for routes returned to `listing = None` after an
-    // aborted first-time publish whose prior leaf is already in the book.
-    let again = prev_listing.as_ref().is_some_and(|l| !l.live)
-        || (prev_listing.is_none() && book_before.latest(&id).is_some());
-    // Keep `BOOK` held continuously from the opt-out/failure check inside `publish_held` through on-chain relist and
-    // local marker finalization so `share_route(false)` or `delist_route` can never interleave mid-publish.
-    let (listed, _book) = Box::pin(listing::publish_held(
-        &node.chain,
-        node.key()?,
-        listing::PublishArgs { name: &node.info.name, route_id: &id, description: &route.what, recipe: &body, fee: STARTING_FEE, again, automatic },
-    ))
-    .await?;
+    let prev_listing = route.listing.clone();
+    let delist_before = delist_seq(&id);
+    let again = route.listing.as_ref().is_some_and(|l| !l.live);
+    let listed = match again {
+        true => listing::republish(&node.chain, node.key()?, &node.info.name, &id, &route.what, &body, STARTING_FEE).await?,
+        false => listing::publish(&node.chain, node.key()?, &node.info.name, &id, &route.what, &body, STARTING_FEE).await?,
+    };
     let content = listing::load_book(&node.chain).latest(&id).map(|k| k.listing.content_id.clone()).ok_or("the listing wasn't kept")?;
     // A body credited on the chain to this wallet and delisted before is put back in the live set (R2.16). One the chain
     // takes only from the owner's wallet, or one another contributor holds, isn't listed by saying so here: nothing
     // would spread it (`peers::ServedListings`).
     let entry = chain::content_entry_id(&content);
     let entry_hex = format!("{entry:#x}");
-    // If the owner or failure auto-delist withdrew THIS route while `optout`/`publish_held` was finishing,
-    // honour the later delist — AND still verify/withdraw on chain because `publish_held` ran `post_pending` ->
-    // `show_unshown` with `active = Some(leaf)`, which can credit `entry` via `Listings.show` even when
-    // `relisting_same_entry` left `current.listing.live == false` (`decide.delist-on-failure-and-backfill-listing`).
+    // Serialize entry-step read, relist write, and local listing marker update against concurrent `delist_route` (`BOOK`).
+    let _book = listing::lock_book().await;
+    // If the owner delisted THIS route while `publish`/`republish` was finishing its launch/stake step, honour the later
+    // delist instead of flipping the local marker live again and sending `relistEntry`.
     if delist_seq(&id) != delist_before {
-        if let Some(current) = store::load_route(&id)
-            .filter(|r| (r.share == Some(false) || r.auto_delisted_failure) && r.listing.as_ref().is_none_or(|l| !l.live))
-        {
-            let failed_now = current.stats.consecutive_failures > 0;
-            Box::pin(abort_and_notify_list(
-                node,
-                _book,
-                AbortedList { route: &current, entry, relist_tx: "", prev_listing, chain_may_be_live: true, failed_now, automatic },
-                false,
-            ))
-            .await;
-            let current = store::load_route(&id).unwrap_or(current);
-            return if automatic { Err(LIST_REFUSED_MID_PUBLISH_OPTED_OUT_PREFIX.into()) } else { Ok(current) };
+        if let Some(current) = store::load_route(&id).filter(|r| r.share == Some(false) && r.listing.as_ref().is_some_and(|l| !l.live)) {
+            return Ok(current);
         }
     }
-    // Re-check failure streak, automatic sharing settings, and compiled recipe hash after async policy/publish work: a
-    // route that failed, lost sharing eligibility, or had its graph repaired to a different recipe mid-publish must
-    // never stay live on an obsolete entry or send `relistEntry` (`decide.delist-on-failure-and-backfill-listing`),
-    // and keeps its daily cap slot since `publish` may already have credited the entry on chain (including via
-    // `show_unshown`'s `active` leaf even when `relisting_same_entry` kept `current.listing.live == false`).
-    if let Some(current) = store::load_route(&id) {
-        let failed_now = current.stats.consecutive_failures > 0;
-        let opted_out = automatic && auto_list_opted_out(&current);
-        let recipe_changed = compiled_entry_id(&current) != Some(entry);
-        if failed_now || opted_out || recipe_changed {
-            Box::pin(abort_and_notify_list(
-                node,
-                _book,
-                AbortedList { route: &current, entry, relist_tx: "", prev_listing, chain_may_be_live: true, failed_now, automatic },
-                recipe_changed && !failed_now && !opted_out,
-            ))
-            .await;
-            return Err(if failed_now {
-                refused_mid_publish_failing_route(&current)
-            } else if opted_out {
-                LIST_REFUSED_MID_PUBLISH_OPTED_OUT_PREFIX.into()
-            } else {
-                format!("{LIST_REFUSED_RECIPE_CHANGED_PREFIX}; the updated recipe will list on the next pass")
-            });
-        }
+    if let Some(prev_entry) = prev_listing.as_ref().and_then(|l| l.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok()).filter(|p| *p != entry) {
+        chain::settle_pending_show(&node.chain, prev_entry).await?;
     }
-    let settle_and_read: Result<(alloy::primitives::Address, alloy::primitives::Address, Option<(alloy::primitives::Address, bool)>), String> = Box::pin(async {
-        if let Some(prev_entry) = prev_listing.as_ref().and_then(|l| l.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok()).filter(|p| *p != entry) {
-            chain::settle_pending_show(&node.chain, prev_entry).await?;
+    let mut route = store::update_route(&id, |r| {
+        if r.listing.as_ref().is_none_or(|l| !l.live || !l.entry_id.eq_ignore_ascii_case(&entry_hex)) {
+            r.listing = Some(store::Listing { entry_id: entry_hex, tx: String::new(), listed_at: store::now(), live: true });
         }
-        chain::settle_pending_show(&node.chain, entry).await?;
-        let me = chain::owner_address(node.key()?)?;
-        let wallet = listing::lister_wallet(&node.chain, node.key()?).await?;
-        let on_chain = chain::entry_by_hash(&node.chain, entry).await?.map(|(by, e)| (by, e.live));
-        Ok((me, wallet, on_chain))
-    })
-    .await;
-    let (me, wallet, on_chain) = match settle_and_read {
-        Ok(v) => v,
-        Err(err) => {
-            // `publish_held` already persisted the pending-delist / auto-relist guard before `post_pending`, so even
-            // an unsettled `Listings.show` or RPC failure here stays guarded for `mend_listings`. If the route already
-            // lost eligibility during those awaits (sharing paused, failure, opt-out, or recipe change), immediately flip
-            // `live = false` (stopping local serving) and wake `mend_listings` (`decide.delist-on-failure-and-backfill-listing`).
-            let became_ineligible = store::load_route(&id).is_some_and(|r| {
-                late_relist_ineligible(&r, entry) || (automatic && auto_list_opted_out(&r))
-            });
-            if became_ineligible {
-                note_prior_entries_pending_delist(&node.chain, &id, entry);
-                if entry_live_elsewhere(&node.chain, &id, entry) {
-                    let _ = store::update_route(&id, |r| {
-                        let restore_unlisted = prev_listing.is_none()
-                            || (r.stats.consecutive_failures == 0 && prev_listing.as_ref().is_some_and(|l| l.live));
-                        if restore_unlisted && r.share != Some(false) {
-                            r.listing = None;
-                            r.auto_delisted_failure = false;
-                        } else {
-                            if r.stats.consecutive_failures > 0 && r.share != Some(false) {
-                                r.auto_delisted_failure = true;
-                            }
-                            if let Some(l) = r.listing.as_mut() {
-                                l.live = false;
-                            }
-                        }
-                    });
-                } else {
-                    let _ = store::update_route(&id, |r| {
-                        if r.stats.consecutive_failures > 0 && r.share != Some(false) && prev_listing.is_some() {
-                            r.auto_delisted_failure = true;
-                        }
-                        if let Some(l) = r.listing.as_mut() {
-                            l.live = false;
-                        }
-                    });
-                }
-                drop(_book);
-                autolist::wake();
-                Box::pin(peers::listings_changed()).await;
-                Box::pin(share::stop_serving_own(node, &id)).await;
-                node.events.emit("activity", ());
-            }
-            return Err(err);
-        }
-    };
-    // Complete any on-chain `relistEntry` check and budgeted write BEFORE updating the local listing marker or clearing
-    // `auto_delisted_failure`, so a budget/gas/RPC failure or wallet-only/ownership error restores `prev_listing`
-    // (undoing any optimistic `live: true` marker written by `publish_held` for a previously unlisted or superseded body)
-    // and leaves prior delist state intact.
+    })?
+    .ok_or("the route was deleted while it was listed; delist the entry")?;
+    let me = chain::owner_address(node.key()?)?;
+    let wallet = listing::lister_wallet(&node.chain, node.key()?).await?;
+    let on_chain = chain::entry_by_hash(&node.chain, entry).await?.map(|(by, e)| (by, e.live));
     let tx = match listing::entry_step(on_chain, true, me, wallet) {
         listing::EntryStep::Nothing => String::new(),
-        listing::EntryStep::Node => match Box::pin(listing_budget::within_listing_gas_budget(chain::relist_entry(&node.chain, node.key()?, entry, &route.what))).await {
-            Ok(tx) => tx,
-            Err(err) => {
-                record_relist_error(&id, prev_listing, &entry_hex, &err, automatic);
-                return Err(err);
-            }
-        },
+        listing::EntryStep::Node => chain::relist_entry(&node.chain, node.key()?, entry, &route.what).await?,
         listing::EntryStep::Wallet(by) => {
-            let _ = chain::clear_pending_delist(entry);
             let _ = store::update_route(&id, |r| r.listing = prev_listing);
             return Err(wallet_sends(node, by, entry, true)?);
         }
         listing::EntryStep::Theirs => {
-            let _ = chain::clear_pending_delist(entry);
             let _ = store::update_route(&id, |r| r.listing = prev_listing);
             return Err("this body's entry on the chain is another contributor's, so it stays theirs to list".into());
         }
     };
-    enum AbortReason {
-        Failed(Option<String>),
-        OptedOut,
-        RecipeChanged,
-    }
-    let mut aborted: Option<AbortReason> = None;
-    let updated = store::update_route(&id, |r| {
-        if r.stats.consecutive_failures > 0 {
-            aborted = Some(AbortReason::Failed(r.stats.last_error.clone()));
-            return;
-        }
-        if automatic && auto_list_opted_out(r) {
-            aborted = Some(AbortReason::OptedOut);
-            return;
-        }
-        if compiled_entry_id(r) != Some(entry) {
-            aborted = Some(AbortReason::RecipeChanged);
-            return;
-        }
-        r.auto_delisted_failure = false;
-        if r.listing.as_ref().is_none_or(|l| !l.live || !l.entry_id.eq_ignore_ascii_case(&entry_hex)) {
-            r.listing = Some(store::Listing { entry_id: entry_hex.clone(), tx: tx.clone(), listed_at: store::now(), live: true });
-        } else if !tx.is_empty() {
+    let relisted = !tx.is_empty();
+    if relisted {
+        route = store::update_route(&id, |r| {
             if let Some(l) = r.listing.as_mut() {
                 l.live = true;
-                l.tx = tx.clone();
+                l.tx = tx;
             }
-        }
-    })?;
-    if let Some(reason) = aborted {
-        let failed_now = matches!(reason, AbortReason::Failed(_));
-        let recipe_changed = matches!(reason, AbortReason::RecipeChanged);
-        let current = updated.unwrap_or(route);
-        let chain_may_be_live = !tx.is_empty()
-            || on_chain == Some((me, true))
-            || current.listing.as_ref().is_some_and(|l| l.live);
-        Box::pin(abort_and_notify_list(
-            node,
-            _book,
-            AbortedList { route: &current, entry, relist_tx: &tx, prev_listing, chain_may_be_live, failed_now, automatic },
-            recipe_changed,
-        ))
-        .await;
-        return Err(match reason {
-            AbortReason::Failed(last_err) => {
-                let why = last_err.as_deref().unwrap_or("unknown error");
-                format!("{LIST_REFUSED_MID_PUBLISH_PREFIX} ({why}); it will list once a call passes")
-            }
-            AbortReason::OptedOut => LIST_REFUSED_MID_PUBLISH_OPTED_OUT_PREFIX.into(),
-            AbortReason::RecipeChanged => format!("{LIST_REFUSED_RECIPE_CHANGED_PREFIX}; the updated recipe will list on the next pass"),
-        });
+        })?
+        .ok_or("the route was deleted while it was listed; delist the entry")?;
     }
-    let route = updated.ok_or("the route was deleted while it was listed; delist the entry")?;
-    chain::clear_pending_delist(entry);
-    autolist::clear_failure_withdrawal_told(&id);
     drop(_book);
-    // Listing = launching + staking (`decide.list-launch-and-use-to-own`, `coin.dev-buy`): now that both `post_pending`
-    // and any `relistEntry` have finalized with `r.listing.live = true`, launch and stake its route coin.
-    if let Ok(keys) = node.key() {
-        if let Err(e) = chain::coins::launch_listed(&node.chain, keys).await {
-            eprintln!("coins: {e}");
+    if relisted && store::load_settings().coin_dev_buy_bps > 0 {
+        if let Ok(keys) = node.key() {
+            let _ = chain::coins::launch_listed(&node.chain, keys).await;
         }
-    }
-    if listing::pending_for_funds() || chain::coins::waiting_for_funds() {
-        autolist::WAKE.notify_one();
     }
     match listed {
         Some(p) => {
@@ -2305,8 +1510,7 @@ async fn list_route_with(node: St<'_>, id: String, automatic: bool) -> Result<st
         None if listing::load_book(&node.chain).latest(&id).is_some_and(|k| !k.signed()) => {
             eprintln!("listing: {id} waits for your wallet to sign it before it spreads")
         }
-        None if reserve::endpoint().is_some() => eprintln!("listing: {id} waits for the reserve's next root before it spreads"),
-        None => eprintln!("listing: {id} is signed and waits for a root (reserve poster, gas, or tomorrow's listing budget) before it spreads"),
+        None => eprintln!("listing: {id} waits for the reserve's next root before it spreads"),
     }
     node.events.emit("activity", ());
     Ok(route)
@@ -2363,7 +1567,7 @@ async fn reprice(node: &Node) -> Result<(), String> {
     }
     let (lines, block) = chain::paid_since(&node.chain, node.key()?, p.block).await?;
     let listed = store::load_routes().iter().any(|r| r.listing.as_ref().is_some_and(|l| l.live));
-    let fee = chain::effective_fee(chain::fee_of(&node.chain, node.key()?).await?);
+    let fee = chain::fee_of(&node.chain, node.key()?).await?;
     let market = peers::market_fee(node).await;
     let before = p.lines;
     let send = p.look(epoch, block, lines, fee, market, listed);
@@ -2406,126 +1610,21 @@ fn bump_delist_seq(route_id: &str) {
 /// it again (`autolist::share_route`). An entry only the owner's wallet can delist answers an error saying what it sends:
 /// the node has done its part, and the network still shows the entry.
 async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> {
-    delist_route_for(node, id, true).await
-}
-
-/// Updates a route's local listing and sharing flags after delisting (`opt_out` = manual/refused vs auto-delist on failure).
-fn apply_delist_mark(r: &mut store::Route, opt_out: bool, tx: String) {
-    if opt_out {
-        r.share = Some(false);
-        r.auto_delisted_failure = false;
-    } else {
-        r.auto_delisted_failure = r.share != Some(false);
-    }
-    if let Some(l) = r.listing.as_mut() {
-        l.live = false;
-        l.tx = tx;
-    }
-}
-
-/// Whether a route whose failure auto-delist just finished may be restored immediately via inline `relistEntry`
-/// because a passing call cleared `consecutive_failures` while `delistEntry` was confirming on chain
-/// (`decide.delist-on-failure-and-backfill-listing`). Only returns `true` when the route's current compiled recipe
-/// still hashes to the exact same `current` entry that was just delisted; if a healing call repaired the graph into
-/// a new recipe body, inline recovery is skipped so `autolist::wake()` publishes the repaired recipe instead of
-/// reactivating the broken old body.
-fn can_restore_in_flight(node: St<'_>, route: &store::Route, current: Option<alloy::primitives::FixedBytes<32>>) -> bool {
-    let settings = store::load_settings();
-    if !(link::on_network(node).is_some()
-        && route.fetched.is_none()
-        && route.share != Some(false)
-        && (settings.share_routes != store::ShareMode::Off || route.share == Some(true))
-        && store::excluded_host(route, &settings.excluded).is_none()
-        && optout::known_refusal(route).is_none())
-    {
-        return false;
-    }
-    current.is_some() && compiled_entry_id(route) == current
-}
-
-/// Relists `current` on chain when a passing call cleared `consecutive_failures` while `delistEntry` was confirming.
-/// Boxed at the call site so `delist_route_for`'s debug async frame stays small.
-async fn restore_in_flight_entry(
-    node: St<'_>,
-    current: Option<alloy::primitives::FixedBytes<32>>,
-    me: alloy::primitives::Address,
-    wallet: alloy::primitives::Address,
-    what: &str,
-) -> Result<String, String> {
-    match current {
-        Some(e) => {
-            chain::settle_pending_show(&node.chain, e).await?;
-            match chain::entry_by_hash(&node.chain, e).await {
-                Ok(found) => match listing::entry_step(found.map(|(by, v)| (by, v.live)), true, me, wallet) {
-                    listing::EntryStep::Nothing => Ok(String::new()),
-                    listing::EntryStep::Node => {
-                        listing_budget::within_listing_gas_budget(chain::relist_entry(&node.chain, node.key()?, e, what)).await
-                    }
-                    listing::EntryStep::Wallet(_) | listing::EntryStep::Theirs => Err(String::new()),
-                },
-                Err(err) => Err(err),
-            }
-        }
-        None => Ok(String::new()),
-    }
-}
-
-/// Reconciles local route state when an inline `relistEntry` timed out or failed after `PendingShow` was persisted.
-/// Marks `live: true` (returning `Some(route)`) ONLY if the route is still eligible to restore (sharing still enabled
-/// globally/per-route, still passing, recipe unchanged); otherwise keeps `live: false` (returning `None`) so the route
-/// stops serving immediately, `delete_route` still refuses while `has_pending_show` is true, and `mend_listings`
-/// (`Mend::Delist`) withdraws the late relist on chain once `settle_pending_show` resolves
-/// (`decide.delist-on-failure-and-backfill-listing`).
-pub(crate) fn apply_unsettled_inline_relist(
-    node: St<'_>,
-    id: &str,
-    current: Option<alloy::primitives::FixedBytes<32>>,
-) -> Option<store::Route> {
-    let mut abort_restore = false;
-    let updated = store::update_route(id, |r| {
-        if r.share == Some(false)
-            || r.stats.consecutive_failures > 0
-            || !can_restore_in_flight(node, r, current)
-        {
-            abort_restore = true;
-            return;
-        }
-        if let Some(e) = current {
-            // Persist the automatic-relist guard BEFORE marking `l.live = true` on disk so a
-            // crash between the two writes can never make an automatic recovery look like an
-            // explicit manual relist to `late_relist_ineligible`.
-            let _ = chain::note_pending_auto_relist(e, false);
-        }
-        if let Some(l) = r.listing.as_mut() {
-            l.live = true;
-        }
-    });
-    if abort_restore {
-        if let Some(e) = current {
-            let _ = chain::note_pending_delist(e);
-        }
-        None
-    } else {
-        updated.ok().flatten()
-    }
-}
-
-/// Shared on-chain + peer delist path. When `opt_out` is `true` (manual delist or refused-body withdrawal), sets
-/// `r.share = Some(false)` so the node never re-lists it by itself. When `opt_out` is `false` (automatic delist after
-/// a real call failure, `decide.delist-on-failure-and-backfill-listing`), preserves `r.share` and records
-/// `auto_delisted_failure = true` so the route becomes eligible again once repaired and passing.
-pub(crate) async fn delist_route_for(node: St<'_>, id: String, opt_out: bool) -> Result<store::Route, String> {
     let _book = listing::lock_book().await;
-    let route = store::load_route(&id).ok_or("no such route")?;
-    // For automatic failure withdrawals (`!opt_out`), re-verify under `_book` that the route is still live and still
-    // failing so a concurrent passing call that cleared `consecutive_failures` is never overwritten by a stale delist.
-    if !opt_out && (!route.listing.as_ref().is_some_and(|l| l.live) || route.stats.consecutive_failures == 0) {
-        return Ok(route);
-    }
     bump_delist_seq(&id);
+    let route = store::load_route(&id).ok_or("no such route")?;
     // A body a claim or `Listings.show` has credited to this wallet is delisted on the chain. Check the current marker
     // and every earlier entry listed under this route ID so a superseded body can never remain live or pending on chain,
-    // while skipping any entry (current or historical) still served by another live local route (`entry_live_elsewhere`).
+    // while skipping any entry (current or historical) still served by another live local route.
+    let mut live_elsewhere = std::collections::BTreeSet::new();
+    for r in store::load_routes().into_iter().filter(|r| r.id != id && r.listing.as_ref().is_some_and(|l| l.live)) {
+        if let Some(e) = r.listing.as_ref().and_then(|l| l.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok()) {
+            live_elsewhere.insert(e);
+        }
+        for e in listing::entries_for_route(&node.chain, &r.id) {
+            live_elsewhere.insert(e);
+        }
+    }
     // Delist older historical entries BEFORE the current marker so a partial failure leaves the current marker live
     // on chain (preventing `mend_listings` from marking the route delisted while an older entry is still live).
     let mut entries: Vec<alloy::primitives::FixedBytes<32>> = Vec::new();
@@ -2538,66 +1637,17 @@ pub(crate) async fn delist_route_for(node: St<'_>, id: String, opt_out: bool) ->
     if let Some(e) = current {
         entries.push(e);
     }
-    entries.retain(|e| !entry_live_elsewhere(&node.chain, &id, *e));
+    entries.retain(|e| !live_elsewhere.contains(e));
     let me = chain::owner_address(node.key()?)?;
     let wallet = listing::lister_wallet(&node.chain, node.key()?).await?;
-    let had_auto_delisted_before = route.auto_delisted_failure;
     let mut left_to = None;
     let mut tx = String::new();
-    let mut delisted_entries: Vec<alloy::primitives::FixedBytes<32>> = Vec::new();
-    let mut recovered_before_send = false;
     for &e in &entries {
-        if !opt_out && store::load_route(&id).is_some_and(|r| !r.listing.as_ref().is_some_and(|l| l.live) || r.stats.consecutive_failures == 0) {
-            recovered_before_send = true;
-            break;
-        }
         chain::settle_pending_show(&node.chain, e).await?;
         let on_chain = chain::entry_by_hash(&node.chain, e).await?.map(|(by, v)| (by, v.live));
         match listing::entry_step(on_chain, false, me, wallet) {
             listing::EntryStep::Node => {
-                // Re-verify immediately before broadcast (`on_signed`) that an automatic failure withdrawal has not
-                // already recovered while awaiting RPC/gas estimation: returning Err from `on_signed` releases `Spend`
-                // and aborts before `send_raw_transaction` (zero gas spent, listing stays live). Otherwise persist
-                // `auto_delisted_failure = true` right before broadcast so any post-sign error — even a lost RPC HTTP
-                // response (`not_sent`, `!rpc::unsettled`) or timeout (`unsettled`) where the signed bytes may still
-                // mine — keeps recovery intent intact (`decide.delist-on-failure-and-backfill-listing`).
-                let mut skipped_here = false;
-                let sent = match chain::delist_entry_notifying(&node.chain, node.key()?, e, &route.what, || {
-                    if !opt_out {
-                        let _ = store::update_route(&id, |r| {
-                            if !r.listing.as_ref().is_some_and(|l| l.live) || r.stats.consecutive_failures == 0 {
-                                skipped_here = true;
-                                return;
-                            }
-                            if r.share != Some(false) {
-                                r.auto_delisted_failure = true;
-                            }
-                        })?;
-                        if skipped_here {
-                            return Err("route recovered before withdrawal broadcast".into());
-                        }
-                    }
-                    Ok(())
-                })
-                .await
-                {
-                    Ok(tx) => tx,
-                    Err(_) if skipped_here => {
-                        recovered_before_send = true;
-                        break;
-                    }
-                    Err(err) => {
-                        if !opt_out && !had_auto_delisted_before && err == "delisting the entry was reverted" {
-                            let _ = store::update_route(&id, |r| {
-                                if r.listing.as_ref().is_some_and(|l| l.live) {
-                                    r.auto_delisted_failure = false;
-                                }
-                            });
-                        }
-                        return Err(err);
-                    }
-                };
-                delisted_entries.push(e);
+                let sent = chain::delist_entry(&node.chain, node.key()?, e, &route.what).await?;
                 if tx.is_empty() {
                     tx = sent;
                 }
@@ -2606,133 +1656,15 @@ pub(crate) async fn delist_route_for(node: St<'_>, id: String, opt_out: bool) ->
             _ => {}
         }
     }
-    if recovered_before_send {
-        for &e in &delisted_entries {
-            chain::clear_pending_delist(e);
+    let route = store::update_route(&id, |r| {
+        r.share = Some(false);
+        if let Some(l) = r.listing.as_mut() {
+            l.live = false;
+            l.tx = tx;
         }
-        let current_still_live = current.is_some_and(|c| !delisted_entries.contains(&c) && !chain::has_pending_delist(c));
-        if !had_auto_delisted_before && !delisted_entries.is_empty() && current_still_live {
-            let _ = store::update_route(&id, |r| {
-                if r.listing.as_ref().is_some_and(|l| l.live) && r.stats.consecutive_failures == 0 {
-                    r.auto_delisted_failure = false;
-                }
-            });
-        }
-        let route = store::load_route(&id).unwrap_or(route);
-        drop(_book);
-        for e in delisted_entries {
-            share::announce_delist(node, &route.site, e).await;
-        }
-        return Ok(route);
-    }
-    for &e in &entries {
-        if left_to.is_none_or(|(_, le)| le != e) {
-            chain::clear_pending_delist(e);
-        }
-    }
-    if !opt_out
-        && entries.is_empty()
-        && store::load_route(&id).is_some_and(|r| !r.listing.as_ref().is_some_and(|l| l.live) || r.stats.consecutive_failures == 0)
-    {
-        return Ok(store::load_route(&id).unwrap_or(route));
-    }
-    let route = store::update_route(&id, |r| apply_delist_mark(r, opt_out, tx))?
-        .ok_or("the entry is delisted; the route was deleted meanwhile")?;
-    let recovered_in_flight = !opt_out && route.auto_delisted_failure && route.stats.consecutive_failures == 0;
-    if recovered_in_flight && can_restore_in_flight(node, &route, current) {
-        // Hold `listing::begin_publish(&id)` across the inline relist and re-verify the route still exists on disk,
-        // has not been opted out (`share == Some(false)`), and still compiles to `current` so a concurrent
-        // `delete_route`, `share_route(false)`, or graph repair cannot orphan or revive the wrong entry
-        // (`decide.delist-on-failure-and-backfill-listing`).
-        let _publishing = listing::begin_publish(&id);
-        let still_restorable = store::load_route(&id).is_some_and(|r| {
-            r.auto_delisted_failure && r.stats.consecutive_failures == 0 && can_restore_in_flight(node, &r, current)
-        });
-        if still_restorable {
-            match Box::pin(restore_in_flight_entry(node, current, me, wallet, &route.what)).await {
-                Ok(rtx) => {
-                    let mut abort_restore = false;
-                    let updated = store::update_route(&id, |r| {
-                        if r.share == Some(false)
-                            || r.stats.consecutive_failures > 0
-                            || !can_restore_in_flight(node, r, current)
-                        {
-                            abort_restore = true;
-                            return;
-                        }
-                        r.auto_delisted_failure = false;
-                        if let Some(l) = r.listing.as_mut() {
-                            l.live = true;
-                            if !rtx.is_empty() {
-                                l.tx = rtx.clone();
-                            }
-                        }
-                    });
-                    if !abort_restore {
-                        if let Ok(Some(restored)) = updated {
-                            if let Some(e) = current {
-                                chain::clear_pending_delist(e);
-                            }
-                            autolist::clear_failure_withdrawal_told(&id);
-                            drop(_publishing);
-                            drop(_book);
-                            node.events.emit("activity", ());
-                            return Ok(restored);
-                        }
-                    } else if !rtx.is_empty() {
-                        if let Some(e) = current {
-                            if entry_live_elsewhere(&node.chain, &id, e) {
-                                let _ = chain::clear_pending_delist(e);
-                            } else {
-                                // `relist_entry` already kept `needs_delist` persisted before returning; keep it until
-                                // corrective `delistEntry` confirms so even a crash or transient RPC/gas failure keeps
-                                // `live = false` (never serving), blocks `delete_route`, and wakes `mend_listings`
-                                // without waiting for `MEND_EVERY` (`decide.delist-on-failure-and-backfill-listing`).
-                                let _ = chain::note_pending_delist(e);
-                                match Box::pin(chain::delist_entry(&node.chain, node.key()?, e, &route.what)).await {
-                                    Ok(dtx) => {
-                                        let _ = store::update_route(&id, |r| {
-                                            if let Some(l) = r.listing.as_mut() {
-                                                l.live = false;
-                                                l.tx = dtx;
-                                            }
-                                        });
-                                        let _ = chain::clear_pending_delist(e);
-                                    }
-                                    Err(_) => {
-                                        let _ = store::update_route(&id, |r| {
-                                            if let Some(l) = r.listing.as_mut() {
-                                                l.live = false;
-                                                l.tx = rtx.clone();
-                                            }
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(err) if rpc::unsettled(&err) || current.is_some_and(chain::has_pending_show) => {
-                    if let Some(unsettled) = apply_unsettled_inline_relist(node, &id, current) {
-                        drop(_publishing);
-                        drop(_book);
-                        node.events.emit("activity", ());
-                        return Ok(unsettled);
-                    }
-                }
-                Err(_) => {}
-            }
-        }
-    }
-    let wake_after = store::load_route(&id).is_some_and(|r| {
-        (!opt_out && r.auto_delisted_failure && r.stats.consecutive_failures == 0 && r.share != Some(false))
-            || (r.listing.as_ref().is_some_and(|l| l.live) && r.stats.consecutive_failures > 0)
-    }) || current.is_some_and(chain::has_pending_delist);
-    let route = store::load_route(&id).unwrap_or(route);
+    })?
+    .ok_or("the entry is delisted; the route was deleted meanwhile")?;
     drop(_book);
-    if wake_after {
-        autolist::wake();
-    }
     peers::listings_changed().await;
     share::stop_serving_own(node, &route.id).await;
     // The nodes that keep a copy or serve the site hear of it in seconds, and read the chain again.
@@ -2755,29 +1687,17 @@ static MENDED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::
 /// Brings each route's listing mark and its entry on the chain back together (`listing::mend`), from the background
 /// pass: nothing else looks once a write has gone by.
 async fn mend_listings(node: St<'_>) {
-    let due = {
+    {
         let mut last = MENDED.locked();
         if last.is_some_and(|t| t.elapsed() < MEND_EVERY) {
-            false
-        } else {
-            *last = Some(std::time::Instant::now());
-            true
+            return;
         }
-    };
-    let routes = store::load_routes();
-    let any_live_auto_delisted = routes.iter().any(|r| r.auto_delisted_failure && r.listing.as_ref().is_some_and(|l| l.live));
-    if !due && !chain::any_pending_delists() && !any_live_auto_delisted {
-        return;
+        *last = Some(std::time::Instant::now());
     }
     let Ok(keys) = node.key() else { return };
     let (Ok(me), Ok(wallet)) = (chain::owner_address(keys), listing::lister_wallet(&node.chain, keys).await) else { return };
-    let mut checked_entries = std::collections::BTreeSet::new();
-    for r in routes {
-        let Some(entry_hint) = r.listing.as_ref().and_then(|l| l.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok()) else {
-            continue;
-        };
-        let live_auto_delisted = r.auto_delisted_failure && r.listing.as_ref().is_some_and(|l| l.live);
-        if !due && !chain::has_pending_delist(entry_hint) && !live_auto_delisted {
+    for r in store::load_routes() {
+        if r.listing.is_none() {
             continue;
         }
         // Serialize each route's on-chain read and local marker update against `list_route`/`delist_route` (`BOOK`)
@@ -2786,125 +1706,21 @@ async fn mend_listings(node: St<'_>) {
         let Some(r) = store::load_route(&r.id) else { continue };
         let Some(l) = &r.listing else { continue };
         let Ok(entry) = l.entry_id.parse::<alloy::primitives::FixedBytes<32>>() else { continue };
-        checked_entries.insert(entry);
-        // If an unsettled `relistEntry` or `Listings.show` was tentatively marked `live: true` (`has_pending_delist`)
-        // and the route lost eligibility before the tx settled (global sharing turned off, host excluded, opt-out, or
-        // a new failure), immediately flip `live = false` locally (stopping serving while `PendingShow`/`needs_delist`
-        // keep `delete_route` blocked and any prior replaced entries stay queued for withdrawal) so once settled
-        // `Mend::Delist` withdraws it on chain instead of accepting it (`decide.delist-on-failure-and-backfill-listing`).
-        if l.live && chain::has_pending_delist(entry) && late_relist_ineligible(&r, entry) {
-            note_prior_entries_pending_delist(&node.chain, &r.id, entry);
-            let _ = store::update_route(&r.id, |r| {
-                if r.stats.consecutive_failures > 0 && r.share != Some(false) {
-                    r.auto_delisted_failure = true;
-                }
-                if let Some(l) = r.listing.as_mut() {
-                    l.live = false;
-                }
-            });
-            Box::pin(peers::listings_changed()).await;
-            Box::pin(share::stop_serving_own(node, &r.id)).await;
-            node.events.emit("activity", ());
-        }
-        // Never mark an entry delisted while a broadcast `Listings.show` or `relistEntry` for it is still unsettled on
-        // chain: settle first so `mend_listings` cannot clear `live: true` and let `delete_route` orphan a tx that
-        // mines afterward (`decide.delist-on-failure-and-backfill-listing`).
-        if chain::settle_pending_show(&node.chain, entry).await.is_err() {
-            continue;
-        }
         // A chain that didn't answer: the next look reads it again.
         let Ok(on_chain) = chain::entry_by_hash(&node.chain, entry).await else { continue };
-        let chain_view = on_chain.map(|(by, e)| (by, e.live));
-        // Re-read route + settings AFTER awaiting settlement and chain state, serialized with `save_settings` via
-        // `settings_held()`, so turning global sharing off (or a new failure/opt-out) during those awaits cannot slip
-        // past and let `Mend::Nothing` clear `pending_delist` on a newly settled late relist
-        // (`decide.delist-on-failure-and-backfill-listing`).
-        let mut became_ineligible = false;
-        let mut accepted_late = false;
-        let (r, local_live, mend_step) = {
-            let Ok(_settings) = store::settings_held() else { continue };
-            let Some(r_now) = store::load_route(&r.id) else { continue };
-            let mut live_now = r_now.listing.as_ref().is_some_and(|l| l.live);
-            let pending_now = chain::has_pending_delist(entry);
-            if live_now && pending_now && late_relist_ineligible(&r_now, entry) {
-                note_prior_entries_pending_delist(&node.chain, &r_now.id, entry);
-                let _ = store::update_route(&r_now.id, |r| {
-                    if r.stats.consecutive_failures > 0 && r.share != Some(false) {
-                        r.auto_delisted_failure = true;
-                    }
-                    if let Some(l) = r.listing.as_mut() {
-                        l.live = false;
-                    }
-                });
-                live_now = false;
-                became_ineligible = true;
-            }
-            let step = listing::mend(live_now, chain_view, me, wallet);
-            if matches!(step, listing::Mend::Nothing) && live_now && pending_now {
-                let _ = chain::clear_pending_delist(entry);
-                if r_now.auto_delisted_failure {
-                    let _ = store::update_route(&r_now.id, |r| r.auto_delisted_failure = false);
-                    accepted_late = true;
-                }
-            }
-            (r_now, live_now, step)
-        };
-        if became_ineligible {
-            Box::pin(peers::listings_changed()).await;
-            Box::pin(share::stop_serving_own(node, &r.id)).await;
-            node.events.emit("activity", ());
-        }
-        if accepted_late {
-            autolist::clear_failure_withdrawal_told(&r.id);
-        }
-        match mend_step {
-            listing::Mend::Nothing => {
-                if !local_live
-                    && chain_view.is_none_or(|(by, live)| !live || (by != me && by != wallet))
-                    && chain::clear_pending_delist(entry)
-                {
-                    restore_unlisted_if_eligible(&r.id);
-                }
-            }
-            listing::Mend::Delist => {
-                note_prior_entries_pending_delist(&node.chain, &r.id, entry);
-                if entry_live_elsewhere(&node.chain, &r.id, entry) {
-                    if chain::clear_pending_delist(entry) {
-                        restore_unlisted_if_eligible(&r.id);
-                    }
-                } else {
-                    match Box::pin(chain::delist_entry(&node.chain, keys, entry, &r.what)).await {
-                        Ok(tx) => {
-                            let restore_unlisted = chain::clear_pending_delist(entry);
-                            let mut wake_repaired = false;
-                            let _ = store::update_route(&r.id, |r| {
-                                if restore_unlisted && r.share != Some(false) && !r.auto_delisted_failure {
-                                    r.listing = None;
-                                    wake_repaired = r.stats.consecutive_failures == 0 && !auto_list_opted_out(r);
-                                } else {
-                                    if let Some(l) = r.listing.as_mut() {
-                                        l.tx = tx;
-                                    }
-                                    if r.auto_delisted_failure && r.stats.consecutive_failures == 0 && !auto_list_opted_out(r) {
-                                        wake_repaired = true;
-                                    }
-                                }
-                            });
-                            Box::pin(share::announce_delist(node, &r.site, entry)).await;
-                            if wake_repaired {
-                                autolist::wake();
-                            }
+        match listing::mend(l.live, on_chain.map(|(by, e)| (by, e.live)), me, wallet) {
+            listing::Mend::Nothing => {}
+            listing::Mend::Delist => match chain::delist_entry(&node.chain, keys, entry, &r.what).await {
+                Ok(tx) => {
+                    let _ = store::update_route(&r.id, |r| {
+                        if let Some(l) = r.listing.as_mut() {
+                            l.tx = tx;
                         }
-                        Err(e) => eprintln!("listings: delisting {} again: {e}", r.id),
-                    }
+                    });
                 }
-            }
+                Err(e) => eprintln!("listings: delisting {} again: {e}", r.id),
+            },
             step @ (listing::Mend::MarkDelisted | listing::Mend::Moved(_)) => {
-                let restore_unlisted = chain::clear_pending_delist(entry);
-                let moved = matches!(step, listing::Mend::Moved(_));
-                if !moved {
-                    note_prior_entries_pending_delist(&node.chain, &r.id, entry);
-                }
                 if let listing::Mend::Moved(by) = step {
                     store::log_activity(&store::Activity {
                         at: store::now(),
@@ -2919,80 +1735,15 @@ async fn mend_listings(node: St<'_>) {
                         note: Some(format!("Its entry is credited to {by:#x}, under an earlier listing of the same body")),
                     });
                 }
-                let mut wake_recovered = false;
                 let _ = store::update_route(&r.id, |r| {
-                    if !moved && restore_unlisted && r.share != Some(false) && !r.auto_delisted_failure {
-                        r.listing = None;
-                        wake_recovered = r.stats.consecutive_failures == 0 && !auto_list_opted_out(r);
-                    } else {
-                        if let Some(l) = r.listing.as_mut() {
-                            l.live = false;
-                        }
-                        if moved {
-                            r.auto_delisted_failure = false;
-                        } else if r.auto_delisted_failure && r.stats.consecutive_failures == 0 {
-                            wake_recovered = true;
-                        }
+                    if let Some(l) = r.listing.as_mut() {
+                        l.live = false;
                     }
                 });
                 peers::listings_changed().await;
                 share::stop_serving_own(node, &r.id).await;
                 node.events.emit("activity", ());
-                if wake_recovered {
-                    autolist::wake();
-                }
             }
-        }
-    }
-    // Sweep any remaining persisted pending-delist entries (e.g., an older broken entry superseded by a repaired recipe
-    // or whose route record is gone) so no pending withdrawal can ever be stranded live on chain. Skip entries already
-    // handled in the per-route loop above so a failed delist isn't retried twice in the same pass without route state.
-    for entry in chain::pending_delist_entries() {
-        if checked_entries.contains(&entry) {
-            continue;
-        }
-        let announced_site = {
-            let _book = listing::lock_book().await;
-            if !chain::has_pending_delist(entry) {
-                continue;
-            }
-            if entry_live_elsewhere(&node.chain, "", entry) {
-                let _ = chain::clear_pending_delist(entry);
-                continue;
-            }
-            if chain::settle_pending_show(&node.chain, entry).await.is_err() {
-                continue;
-            }
-            let Ok(on_chain) = chain::entry_by_hash(&node.chain, entry).await else { continue };
-            match on_chain.map(|(by, e)| (by, e.live)) {
-                Some((by, true)) if by == me => match Box::pin(chain::delist_entry(&node.chain, keys, entry, "superseded route")).await {
-                    Ok(_) => {
-                        let site = listing::load_book(&node.chain)
-                            .listings
-                            .into_iter()
-                            .find(|k| k.listing.entry() == entry)
-                            .map(|k| k.listing.site);
-                        let _ = chain::clear_pending_delist(entry);
-                        site
-                    }
-                    Err(e) => {
-                        eprintln!("listings: delisting pending entry {entry:#x}: {e}");
-                        None
-                    }
-                },
-                None | Some((_, false)) => {
-                    let _ = chain::clear_pending_delist(entry);
-                    None
-                }
-                Some((by, true)) if by != wallet => {
-                    let _ = chain::clear_pending_delist(entry);
-                    None
-                }
-                Some((_, true)) => None,
-            }
-        };
-        if let Some(site) = announced_site {
-            Box::pin(share::announce_delist(node, &site, entry)).await;
         }
     }
 }
@@ -3019,8 +1770,6 @@ async fn routes_on_chain(node: St<'_>) -> Result<Vec<RouteChain>, String> {
     let mut out = Vec::new();
     let held: std::collections::HashSet<String> = store::load_held().into_iter().map(|h| h.entry_id.to_ascii_lowercase()).collect();
     let mine = chain::coins::holdings(&node.chain, node.key()?).await.unwrap_or_default();
-    let book = listing::load_book(&node.chain);
-    let deployed = node.chain.deployed().ok();
     let routes = store::load_routes();
     let ids: Vec<alloy::primitives::FixedBytes<32>> = routes
         .iter()
@@ -3035,16 +1784,12 @@ async fn routes_on_chain(node: St<'_>) -> Result<Vec<RouteChain>, String> {
             Some(id) => chain::entry_by_hash(&node.chain, id).await?.map(|(_, e)| e),
             None => None,
         };
-        let listed_price = deployed
-            .as_ref()
-            .and_then(|d| book.latest(&r.id).and_then(|k| k.listing.terms.price.units()).map(|u| d.usdc_f(u)))
-            .unwrap_or(0.0);
         let h = id.and_then(|id| mine.coins.iter().find(|h| h.entry.parse::<alloy::primitives::FixedBytes<32>>().ok() == Some(id)));
         out.push(RouteChain {
             id: r.id,
             listed: e.is_some(),
             live: e.as_ref().is_some_and(|e| e.live),
-            fee: e.map(|e| e.fee).unwrap_or(0.0).max(listed_price),
+            fee: e.map(|e| e.fee).unwrap_or(0.0),
             held: entry.as_ref().is_some_and(|x| held.contains(&x.to_ascii_lowercase())),
             coin: h.map(|h| h.coin.clone()),
             staked: h.map_or(0.0, |h| h.lots.iter().map(|l| l.earning + l.pending).sum()),
@@ -3077,9 +1822,9 @@ async fn agents_spend(node: St<'_>) -> Result<Vec<AgentSpend>, String> {
 /// Claims every agent's passed lines for this epoch and the last (the claim window is one epoch), and the lines other
 /// nodes' agents sent for calls this node served, and those it holds as a watchtower: now, when the owner asks, or once
 /// they are worth their gas, as the claim loop does (`chain::ClaimWhen`), then the burn batch if this epoch's is due
-/// (`chain::burn_batch`); and for the owner's own payers, the coin buys a fetch parked (`coins::complete_own_buys`),
-/// route shares Settlement held (`coins::send_own_held`) and a sample of a held coin's price when one is due
-/// (`coins::poke_due`). One claim that fails doesn't hold up the others: each is tried, and the first failure is
+/// (`chain::burn_batch`); and for the owner's own payers, the coin buys a fetch parked (`coins::complete_own_buys`,
+/// sampling a coin's price only when that coin's price record holds a parked buy back) and route shares Settlement held
+/// (`coins::send_own_held`). One claim that fails doesn't hold up the others: each is tried, and the first failure is
 /// reported after.
 async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
     let epoch = chain::current_epoch(&node.chain).await?;
@@ -3108,16 +1853,13 @@ async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
     if let Err(e) = chain::burn_batch(&node.chain, node.key()?, when).await {
         failed.get_or_insert(e);
     }
-    // A fetch's buy that couldn't run in its claim is parked for (coin, payer): the owner's own are completed here, as
-    // the route shares Settlement held when the fetch's call failed are sent on, and the coins they buy are sampled for
-    // the fetch's drift bound (`chain::coins`). None of these is a claim, so none is counted; a failure is said.
+    // A fetch's buy that couldn't run in its claim is parked for (coin, payer): the owner's own are completed here, and
+    // route shares Settlement held when the fetch's call failed are sent on (`chain::coins`). None of these is a claim,
+    // so none is counted; a failure is said.
     if let Err(e) = chain::coins::send_own_held(&node.chain, node.key()?).await {
         failed.get_or_insert(e);
     }
     if let Err(e) = chain::coins::complete_own_buys(&node.chain, node.key()?).await {
-        failed.get_or_insert(e);
-    }
-    if let Err(e) = chain::coins::poke_due(&node.chain, node.key()?).await {
         failed.get_or_insert(e);
     }
     if n > 0 {
@@ -3368,8 +2110,7 @@ fn hand_out_token(keys: &dyn unbrowse_core::KeyStore, key_in_file: bool, index: 
         "Something on this computer is asking for the key of the agent \"{}\" (number {}), to act as that agent on this node and spend within its limit. Allow it only if you are setting that agent up just now (`unbrowse connect`, `unbrowse grant`, or its setup line).",
         agent.name, agent.index
     );
-    let what = format!("Auto-approved agent key grant for \"{}\" (#{})", agent.name, agent.index);
-    shell_owner_yes_or_yolo(keys, key_in_file, "key", "This node", &what, &question).map_err(Handout::Refused)?;
+    shell_owner_yes(keys, key_in_file, &question).map_err(Handout::Refused)?;
     let root = unbrowse_core::RootKey::load(keys).map_err(|e| Handout::Refused(format!("couldn't read the node's root key: {e}")))?;
     let token = agents::token_of(&root, agent);
     agents::write_grant(agent.index, &token, index.is_none() || agent.auto).map_err(|e| Handout::Refused(format!("couldn't keep the grant: {e}")))?;
@@ -3642,9 +2383,8 @@ fn agent_cap_cli(args: &[String]) -> i32 {
 }
 
 /// Whether the node joins the peer network: the current terms acknowledged, and the owner not keeping it off. What
-/// joins, announces, lists or grants goes by it; telemetry and bug reports follow their own switches, and the chain
-/// pass (`claim_loop`) runs either way by the owner's rule (`chain_pass_runs`): off the network the node still claims,
-/// stakes and tops up.
+/// joins, announces, lists, grants or reports goes by it; the chain pass (`claim_loop`) never does, by the owner's
+/// rule (`chain_pass_runs`): off the network the node still claims, stakes and tops up.
 pub fn network_on() -> bool {
     terms::standing(&store::load_settings()) == terms::Standing::Joins
 }
@@ -4264,9 +3004,6 @@ fn network_cli(args: &[String]) -> i32 {
             if terms::standing(&s) == terms::Standing::TermsDue {
                 "on, once the terms are acknowledged (`unbrowse-node terms show`, then `unbrowse-node terms accept`)"
             } else {
-                if s.share_routes != store::ShareMode::Off {
-                    s.share_previewed = true;
-                }
                 "on: the node joins the peer network"
             }
         }
@@ -4422,8 +3159,7 @@ fn max_fetch_cli(args: &[String]) -> i32 {
 ///   unbrowse-node share [status]            the mode, today's listings against the cap, and where each route stands
 ///   unbrowse-node share used|all|off        list the routes agents keep using (the default), every route, or none
 ///   unbrowse-node share route <id> on|off   share one route, or keep it off the network (what is listed stays listed)
-///   unbrowse-node share per-day <n|none>    the most routes the node lists by itself in a day (none = unlimited)
-///   unbrowse-node share budget [<usdc>|none]  opt-in daily USDC budget for route listings (dev-buy + gas; none = unlimited)
+///   unbrowse-node share per-day <n>         the most routes the node lists by itself in a day
 ///   unbrowse-node share delist              delist every route this node lists, and keep each off until shared again
 ///
 /// The running node reads the mode on every pass, so a change holds at once. Turning sharing off delists nothing.
@@ -4436,30 +3172,18 @@ fn share_cli(args: &[String]) -> i32 {
             let _held = store::settings_held();
             let mut s = store::load_settings();
             s.share_routes = mode;
-            // Choosing a mode is the notice's point made: it needn't be shown again, and enabling sharing approves preview.
+            // Choosing a mode is the notice's point made: it needn't be shown again.
             s.share_notice_seen = true;
-            if mode != store::ShareMode::Off {
-                s.share_previewed = true;
-            }
-            store::save_settings(&s).map(|_| {
-                let cap_note = s.list_per_day().map(|n| format!(", at most {n} a day")).unwrap_or_default();
-                match mode {
-                    store::ShareMode::Used => println!(
-                        "used: the node lists a route once your agents keep using it (passed on {} days or {} times), the most used first{cap_note}",
-                        autolist::DAYS_EARNED, autolist::RUNS_EARNED
-                    ),
-                    store::ShareMode::All => println!("all: the node lists every route it learns once it has run successfully{cap_note}"),
-                    store::ShareMode::Off => println!("off: the node lists nothing by itself; what is listed stays listed (`unbrowse-node share delist` delists it all)"),
-                }
+            store::save_settings(&s).map(|_| match mode {
+                store::ShareMode::Used => println!(
+                    "used: the node lists a route once your agents keep using it (passed on {} days or {} times), the most used first, at most {} a day",
+                    autolist::DAYS_EARNED, autolist::RUNS_EARNED, s.list_per_day()
+                ),
+                store::ShareMode::All => println!("all: the node lists every route it learns once it has run successfully, at most {} a day", s.list_per_day()),
+                store::ShareMode::Off => println!("off: the node lists nothing by itself; what is listed stays listed (`unbrowse-node share delist` delists it all)"),
             })
         }
         ["route", id, on @ ("on" | "off")] => share_route_cli(id, *on == "on"),
-        ["per-day", "none" | "unlimited"] => {
-            let _held = store::settings_held();
-            let mut s = store::load_settings();
-            s.list_per_day = None;
-            store::save_settings(&s).map(|_| println!("from now the node has no daily listing limit"))
-        }
         ["per-day", n] => match n.trim().parse::<u32>() {
             Ok(n) => {
                 let _held = store::settings_held();
@@ -4469,43 +3193,12 @@ fn share_cli(args: &[String]) -> i32 {
             }
             Err(_) => Err("the most routes listed a day is a whole number, zero or more".into()),
         },
-        ["budget"] => {
-            let s = store::load_settings();
-            let spent = listing_budget::spent_today_usdc();
-            match s.listing_budget() {
-                None => println!("unlimited (no daily listing budget set; ${} spent today). Run `unbrowse-node share budget <dollars>` to opt in.", money::usdc(spent)),
-                Some(0.0) => println!("$0/day: routes list for free without dev-buy or upfront spend (${} spent today)", money::usdc(spent)),
-                Some(b) => println!("${}/day (${} spent today; once spent, routes still list for free without upfront spend)", money::usdc(b), money::usdc(spent)),
-            }
-            Ok(())
-        }
-        ["budget", "none" | "unlimited"] => {
-            let _held = store::settings_held();
-            let mut s = store::load_settings();
-            s.listing_budget_usdc_per_day = None;
-            store::save_settings(&s).map(|_| println!("from now the node has no daily USDC route-listing budget (unlimited)"))
-        }
-        ["budget", usdc] => match usdc.trim().trim_start_matches('$').parse::<f64>().ok().and_then(|v| store::check_listing_budget(Some(v)).ok()).flatten() {
-            Some(b) => {
-                let _held = store::settings_held();
-                let mut s = store::load_settings();
-                s.listing_budget_usdc_per_day = Some(b);
-                store::save_settings(&s).map(|_| {
-                    if b == 0.0 {
-                        println!("$0/day: from now routes list for free without dev-buy or upfront spend");
-                    } else {
-                        println!("${}/day: from now route listings spend at most this much USDC per day (dev-buy + gas), and still list for free once spent", money::usdc(b));
-                    }
-                })
-            }
-            None => Err("the daily route-listing budget is a sum of dollars, zero or more (e.g. 5 or 0), or `none`".into()),
-        },
         ["delist"] => owner_call("delist_all", serde_json::json!({})).map(|v| {
             let n = v.as_array().map(Vec::len).unwrap_or(0);
             println!("delisted {n} route{}; each stays off the network until you share it again", if n == 1 { "" } else { "s" });
         }),
         _ => {
-            eprintln!("usage: unbrowse-node share [status | used | all | off | route <id> on|off | per-day <n|none> | budget [<dollars>|none] | delist]");
+            eprintln!("usage: unbrowse-node share [status | used | all | off | route <id> on|off | per-day <n> | delist]");
             return 2;
         }
     };
@@ -4528,21 +3221,7 @@ fn share_show() -> Result<(), String> {
         "all" => "every route the node learns, once it has run successfully".into(),
         _ => "nothing by itself".into(),
     };
-    if let Some(cap) = v["per_day"].as_u64() {
-        println!("{mode}: the node lists {how}; {} of {cap} listings today", v["listed_today"]);
-    } else {
-        println!("{mode}: the node lists {how}; {} listed today (no daily limit)", v["listed_today"]);
-    }
-    let spent_today = v["listing_spent_today_usdc"].as_f64().unwrap_or(0.0);
-    if let Some(budget) = v["listing_budget_usdc_per_day"].as_f64() {
-        if budget == 0.0 {
-            println!("listing budget: $0/day (lists for free without dev-buy or upfront spend; ${} spent today)", money::usdc(spent_today));
-        } else {
-            println!("listing budget: ${}/day (${} spent today; once spent, routes still list for free)", money::usdc(budget), money::usdc(spent_today));
-        }
-    } else {
-        println!("listing budget: unlimited (${} spent today; opt in with `unbrowse-node share budget <dollars>`)", money::usdc(spent_today));
-    }
+    println!("{mode}: the node lists {how}; {} of {} listings today", v["listed_today"], v["per_day"]);
     if let Some(b) = v["blocked"].as_object() {
         println!("waiting: {}", b.get("message").or(b.get("error")).and_then(|m| m.as_str()).unwrap_or_else(|| b.get("kind").and_then(|k| k.as_str()).unwrap_or("")));
     }
@@ -4572,12 +3251,7 @@ fn share_route_cli(id: &str, on: bool) -> Result<(), String> {
     let route = store::load_route(id).ok_or_else(|| format!("no route {id}"))?;
     let live = route.listing.as_ref().is_some_and(|l| l.live);
     if owner_call("share_route", serde_json::json!({ "id": id, "on": on })).is_err() {
-        store::update_route(id, |r| {
-            r.share = Some(on);
-            if !on {
-                r.auto_delisted_failure = false;
-            }
-        })?;
+        store::update_route(id, |r| r.share = Some(on))?;
     }
     println!(
         "{id}: {}",
@@ -4599,40 +3273,24 @@ fn share_route_cli(id: &str, on: bool) -> Result<(), String> {
 /// - `sign-in --key-file <path>` signs with the wallet key in that file (the owner's alone), here: nothing else needed.
 ///
 /// Then it says what linking does and shows which routes the node will share, which the first listing waits for.
-fn sign_in_way(default_mode: Option<link::AuthMode>, args: &[&str]) -> Result<(login::Way, &'static str), String> {
-    let usage = || "usage: unbrowse-node sign-in|sign-up|login [--sign-up | --login | --wallet <address> [--nonce <nonce> --signature <0x…>] | --key-file <path>]".to_string();
-    let mode_way = |m: Option<link::AuthMode>| match m {
-        Some(link::AuthMode::SignUp) => (login::Way::SignUp, "sign up"),
-        Some(link::AuthMode::Login) => (login::Way::Login, "log in"),
-        None => (login::Way::Website, "sign in"),
-    };
-    match args {
-        [] => Ok(mode_way(default_mode)),
-        ["--sign-up"] => Ok(mode_way(Some(link::AuthMode::SignUp))),
-        ["--login"] => Ok(mode_way(Some(link::AuthMode::Login))),
-        ["--wallet", owner] => Ok((login::Way::Message { owner: (*owner).to_string() }, "log in")),
-        ["--wallet", owner, "--nonce", nonce, "--signature", sig] => Ok((login::Way::Signed { owner: (*owner).to_string(), nonce: (*nonce).to_string(), signature: (*sig).to_string() }, "log in")),
-        ["--key-file", path] => Ok((login::Way::Key(login::key_from_file(std::path::Path::new(path))?), "log in")),
-        _ => Err(usage()),
-    }
-}
-
 fn sign_in_cli(args: &[String]) -> i32 {
-    sign_in_cli_with(None, args)
-}
-
-fn sign_in_cli_with(default_mode: Option<link::AuthMode>, args: &[String]) -> i32 {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let done = (|| -> Result<(), String> {
-        let (way, verb) = sign_in_way(default_mode, &a)?;
+        let way = match a.as_slice() {
+            [] => login::Way::Website,
+            ["--wallet", owner] => login::Way::Message { owner: owner.to_string() },
+            ["--wallet", owner, "--nonce", nonce, "--signature", sig] => login::Way::Signed { owner: owner.to_string(), nonce: nonce.to_string(), signature: sig.to_string() },
+            ["--key-file", path] => login::Way::Key(login::key_from_file(std::path::Path::new(path))?),
+            _ => return Err("usage: unbrowse-node sign-in [--wallet <address> [--nonce <nonce> --signature <0x…>] | --key-file <path>]".into()),
+        };
         let said = &mut |step: login::Step| match step {
             login::Step::Page { url, opened } => {
-                println!("{verb} with email or Google at {url}");
+                println!("sign in with email or Google at {url}");
                 if opened {
                     println!("(opened in your browser)");
                 }
             }
-            login::Step::Waiting => println!("waiting for you to {verb}…"),
+            login::Step::Waiting => println!("waiting for you to sign in…"),
             login::Step::Asking { owner } => println!("linking {owner}: allow it in the dialog the node opens, or, on a machine with no screen, with `unbrowse-node confirm` on its terminal"),
         };
         match login::sign_in(&owner_call_within, way, &login::Waits::default(), said)? {
@@ -4994,9 +3652,7 @@ fn vault_import_cli(text: &str, path: &str) -> Result<(), String> {
     let keep = cli_vault_keep()?;
     let mut apps = applinks::AppSites::new();
     let keys = root_store()?;
-    let logins = match vault::import_confirming_apps(&keep, text, "You", &mut |a| apps.site(a), &mut |q| {
-        owner_dialog::ask_blocking_or_yolo(keys.as_ref(), "vault", "", "Auto-approved CSV app-link mapping", &q)
-    }) {
+    let logins = match vault::import_confirming_apps(&keep, text, "You", &mut |a| apps.site(a), &mut |q| owner_dialog::ask_blocking(keys.as_ref(), &q)) {
         Ok(done) => done,
         // A file of passkeys alone: the passkeys below are all it holds.
         Err(_) if passkeys > 0 => vault::Imported::default(),
@@ -5199,71 +3855,6 @@ fn owner_call(cmd: &str, body: serde_json::Value) -> Result<serde_json::Value, S
     owner_call_within(cmd, body, std::time::Duration::from_secs(60))
 }
 
-/// Accepts terms from `unbrowse-node terms accept`: reads `owner.token` ONCE so both `/owner/terms_text` and
-/// `/owner/accept_terms` bind to the exact same running daemon instance (every daemon start generates a fresh random
-/// `owner.token`, so an upgrade or restart between requests fails HTTP 401 before `accept_terms` can record a
-/// mismatched version), verifies its terms version matches this CLI's `TERMS_VERSION`, and routes through
-/// `/owner/accept_terms` so the daemon wakes backfill immediately. Falls back to saving this CLI's compiled
-/// `TERMS_VERSION` under `settings_held()` only when no node is running.
-pub(crate) fn accept_terms_cli(keep_off: bool) -> Result<store::Settings, String> {
-    let token = match std::fs::read_to_string(store::home().join("owner.token")) {
-        Ok(t) => t.trim().to_string(),
-        Err(_) => return accept_terms_offline(keep_off),
-    };
-    let port = store::api_port();
-    accept_terms_via(
-        |cmd, body| ask_at(&format!("http://127.0.0.1:{port}/owner/{cmd}"), &token, body, std::time::Duration::from_secs(60)),
-        keep_off,
-    )
-}
-
-fn accept_terms_offline(keep_off: bool) -> Result<store::Settings, String> {
-    let _held = store::settings_held();
-    let mut s = terms::acknowledged(store::load_settings(), keep_off);
-    if !keep_off && s.share_routes != store::ShareMode::Off {
-        s.share_previewed = true;
-    }
-    store::save_settings(&s)?;
-    Ok(s)
-}
-
-fn accept_terms_via(
-    mut ask: impl FnMut(&str, serde_json::Value) -> Result<serde_json::Value, Unanswered>,
-    keep_off: bool,
-) -> Result<store::Settings, String> {
-    let shown = match ask("terms_text", serde_json::json!({})) {
-        Ok(v) => v,
-        Err(Unanswered::NoNode(_)) => return accept_terms_offline(keep_off),
-        Err(Unanswered::Node(e)) => return Err(e),
-    };
-    let daemon_ver = shown
-        .get("version")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "the running node did not report its terms version".to_string())?;
-    if daemon_ver != terms::TERMS_VERSION {
-        return Err(format!(
-            "the running node carries terms {daemon_ver}, while this CLI showed terms {}; restart the node or run the matching binary to review and accept terms {daemon_ver}",
-            terms::TERMS_VERSION
-        ));
-    }
-    let body = serde_json::json!({ "keep_off": keep_off });
-    match ask("accept_terms", body) {
-        Ok(saved) => {
-            let recorded = saved.get("terms_accepted").and_then(|v| v.as_str());
-            if recorded != Some(terms::TERMS_VERSION) {
-                return Err(format!(
-                    "the running node recorded terms {}, while this CLI showed terms {}",
-                    recorded.unwrap_or("none"),
-                    terms::TERMS_VERSION
-                ));
-            }
-            serde_json::from_value(saved).map_err(|e| e.to_string())
-        }
-        Err(Unanswered::NoNode(_)) => accept_terms_offline(keep_off),
-        Err(Unanswered::Node(e)) => Err(e),
-    }
-}
-
 /// The same, waiting up to `wait` for the answer.
 fn owner_call_within(cmd: &str, body: serde_json::Value, wait: std::time::Duration) -> Result<serde_json::Value, String> {
     owner_ask(cmd, body, wait).map_err(String::from)
@@ -5379,14 +3970,7 @@ pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<
                 if a.get("entry").is_some() {
                     entry_arg(&a, "entry")?;
                 }
-                if commands::yolo_allows_command(cmd, &a) {
-                    let site = a.get("site").or_else(|| a.get("host")).and_then(serde_json::Value::as_str).unwrap_or("");
-                    owner_dialog::ask_or_yolo(node.key().ok(), "key", site, &format!("Auto-approved owner command {cmd}"), question)
-                        .await
-                        .map_err(OwnerError::Failed)?;
-                } else {
-                    owner_dialog::ask(node.key().ok(), question).await.map_err(OwnerError::Failed)?;
-                }
+                owner_dialog::ask(node.key().ok(), question).await.map_err(OwnerError::Failed)?;
             }
             c.run(node, &a).await
         }
@@ -5500,7 +4084,6 @@ async fn join_peers(n: Arc<Node>, port: u16) {
     let mut said_off = false;
     let mut said_old = false;
     let mut said_waiting: Option<String> = None;
-    let mut woke_on_join = false;
     let mut wait = BOOT_RETRY;
     loop {
         if !n.unlocked() || !network_on() {
@@ -5521,10 +4104,6 @@ async fn join_peers(n: Arc<Node>, port: u16) {
         }
         if let Ok(me) = identity(&n) {
             link::note_joined(&me.address);
-            if !woke_on_join {
-                autolist::wake();
-                woke_on_join = true;
-            }
         }
         // Not before it is ready: a node that couldn't be paid or couldn't sign announces and serves nothing.
         if let Err(why) = health::to_join(&n) {
@@ -5546,7 +4125,6 @@ async fn join_peers(n: Arc<Node>, port: u16) {
             Ok(net) => {
                 let _ = n.net.set(net);
                 *health::JOIN_ERROR.locked() = None;
-                autolist::wake();
                 return;
             }
             Err(e) => {
@@ -5684,18 +4262,8 @@ async fn claim_loop(n: &Arc<Node>) {
         share::check_kept(n).await;
         share::watch(n).await;
         share::trim(n).await;
-        // Snapshot settings and wallet balances BEFORE `autolist::tick` / `reserve::tick` / `coins::launch_listed` so a
-        // CLI settings edit (`share used`, `network on`) or external wallet transfer that lands mid-pass wakes the next
-        // pass immediately on tick 0 instead of waiting 60 seconds (`decide.delist-on-failure-and-backfill-listing`).
-        let settings_before = backfill_settings_key(&store::load_settings());
-        let funds_before_pass = match n.key() {
-            Ok(keys) => chain::wallet_token_balances(&n.chain, keys).await,
-            Err(_) => None,
-        };
-        // Reconcile pending chain withdrawals and drifted marks BEFORE planning new listings/recoveries so a pending
-        // delist on a superseded body withdraws cleanly in the same pass (`decide.delist-on-failure-and-backfill-listing`).
-        mend_listings(n).await;
         autolist::tick(n).await;
+        mend_listings(n).await;
         // Bounties: the owner's agent's judgement asked, confirmations on the owner's yes, settling, releasing by use and
         // taking back after a deadline (spec ch. 8).
         autobounty::pass(n).await;
@@ -5719,88 +4287,7 @@ async fn claim_loop(n: &Arc<Node>) {
             "a background pass completed after the chain held it up for over two minutes",
             &serde_json::json!({ "seconds": started.elapsed().as_secs() })
         );
-        let funds_before = if autolist::blocked_on_gas() || chain::coins::waiting_for_funds() || listing::pending_for_funds() {
-            let funds_after_pass = match n.key() {
-                Ok(keys) => chain::wallet_token_balances(&n.chain, keys).await,
-                Err(_) => None,
-            };
-            funding_watch_baseline(funds_before_pass, funds_after_pass)
-        } else {
-            None
-        };
-        tokio::select! {
-            _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
-            _ = autolist::WAKE.notified() => {}
-            _ = FUNDED.notified() => {}
-            _ = wait_backfill_settings_change(settings_before) => {}
-            _ = wait_external_funding(n, funds_before) => {}
-        }
-    }
-}
-
-/// Baseline `(gas, unb, usdc)` for `wait_external_funding` when a pass finishes still waiting on funds: taking the
-/// elementwise minimum of pass-start (`before`) and pass-end (`after`) balances catches BOTH a transfer that arrived
-/// mid-pass (`after > before`, waking on tick 0) AND a post-pass transfer smaller than gas/tokens spent earlier in the
-/// same pass (`after < before`) (`decide.delist-on-failure-and-backfill-listing`).
-fn funding_watch_baseline(
-    before: Option<(alloy::primitives::U256, alloy::primitives::U256, alloy::primitives::U256)>,
-    after: Option<(alloy::primitives::U256, alloy::primitives::U256, alloy::primitives::U256)>,
-) -> Option<(alloy::primitives::U256, alloy::primitives::U256, alloy::primitives::U256)> {
-    match (before, after) {
-        (Some(b), Some(a)) => Some((b.0.min(a.0), b.1.min(a.1), b.2.min(a.2))),
-        (Some(b), None) => Some(b),
-        (None, Some(a)) => Some(a),
-        (None, None) => None,
-    }
-}
-
-/// Watches the node's own wallet token/gas balances every 1s ONLY while listings or route-coin launches are explicitly
-/// waiting on funds (`blocked_on_gas`, `coins::waiting_for_funds`, `listing::pending_for_funds`), waking `claim_loop`
-/// promptly when an external transfer arrives — including a transfer that landed mid-pass (no RPC calls when idle).
-async fn wait_external_funding(n: &Node, before: Option<(alloy::primitives::U256, alloy::primitives::U256, alloy::primitives::U256)>) {
-    let Some(prev) = before else {
-        std::future::pending::<()>().await;
-        return;
-    };
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
-    loop {
-        tick.tick().await;
-        let Ok(keys) = n.key() else { return };
-        if let Some(now) = chain::wallet_token_balances(&n.chain, keys).await {
-            if now.0 > prev.0 || now.1 > prev.1 || now.2 > prev.2 {
-                autolist::retry_now();
-                FUNDED.notify_waiters();
-                return;
-            }
-        }
-    }
-}
-
-/// Subset of `settings.json` fields whose change (e.g. from a shell command holding `settings.lock`) should wake
-/// `claim_loop` and clear budget/listing backoff promptly instead of waiting for the 60-second poll.
-type BackfillSettingsKey = (bool, Option<String>, store::ShareMode, bool, Option<u32>, Option<u64>, u32, usize);
-
-fn backfill_settings_key(s: &store::Settings) -> BackfillSettingsKey {
-    (
-        s.peer_network,
-        s.terms_accepted.clone(),
-        s.share_routes,
-        s.share_previewed,
-        s.list_per_day,
-        s.listing_budget_usdc_per_day.map(f64::to_bits),
-        s.coin_dev_buy_bps,
-        s.excluded.len(),
-    )
-}
-
-async fn wait_backfill_settings_change(before: BackfillSettingsKey) {
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
-    loop {
-        tick.tick().await;
-        if backfill_settings_key(&store::load_settings()) != before {
-            autolist::retry_now();
-            return;
-        }
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
     }
 }
 
@@ -5819,7 +4306,6 @@ pub async fn top_up(n: &Node) -> bool {
         Ok(Some(_)) => {
             n.events.emit("activity", ());
             FUNDED.notify_waiters();
-            autolist::wake();
             true
         }
         Ok(None) => false,
@@ -5840,90 +4326,22 @@ pub async fn top_up(n: &Node) -> bool {
 use antithesis_instrumentation as _;
 
 /// The words `main` runs a command for, in the order it checks them.
-const NODE_COMMAND_WORDS: [&str; 34] = [
+const NODE_COMMAND_WORDS: [&str; 31] = [
     "agent new", "agent token", "agent cap", "money", "earnings", "nodes", "browser", "vault", "terms", "checkout", "network", "remote", "coin", "max-fetch", "chain", "bounty", "domain",
-    "passkey", "session", "wallet", "share", "sign-in", "sign-up", "login", "onboard", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "yolo", "--help",
+    "passkey", "session", "wallet", "share", "sign-in", "onboard", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "--help",
 ];
 
-/// Parsed daemon start flags (`unbrowse-node [--from <tag>] [--yolo]`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct StartOptions {
-    from: Option<String>,
-    yolo: bool,
-}
-
-/// Whether the words after the program's name start the node, along with optional `--from <tag>` and `--yolo`.
-/// Anything else (a command, `--yolo` combined with a command, duplicate flags, or help) returns `None`.
-fn start_words(words: &[String]) -> Option<StartOptions> {
-    let mut opts = StartOptions::default();
-    let mut i = 0;
-    while i < words.len() {
-        let w = words[i].as_str();
-        if w == "--yolo" {
-            if opts.yolo {
-                return None;
-            }
-            opts.yolo = true;
-            i += 1;
-        } else if w == "--from" {
-            if opts.from.is_some() {
-                return None;
-            }
-            match words.get(i + 1).map(String::as_str) {
-                Some("--yolo") | None => {
-                    opts.from = Some(String::new());
-                    i += 1;
-                }
-                Some(tag) => {
-                    opts.from = Some(tag.to_string());
-                    i += 2;
-                }
-            }
-        } else {
-            let tag = w.strip_prefix("--from=")?;
-            if opts.from.is_some() {
-                return None;
-            }
-            opts.from = Some(tag.to_string());
-            i += 1;
-        }
-    }
-    Some(opts)
-}
-
-/// `unbrowse-node yolo [status | on | off]`: inspect or toggle persistent sealed auto-approve (`owner.yolo`).
-/// Turning `on` asks the owner once in the node's dialog (or passphrase), even with a file-backed root key;
-/// turning `off` asks nothing and removes `owner.yolo`.
-fn yolo_cli(args: &[String]) -> i32 {
-    let run = || -> Result<(), String> {
-        let keys = root_store()?;
-        match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-            [] | ["status"] => {}
-            ["on"] => {
-                if let Some(question) = commands::asks_the_owner("yolo", &serde_json::json!({ "on": true })) {
-                    owner_dialog::ask_blocking(keys.as_ref(), &question)?;
-                }
-                owner_dialog::set_yolo_sealed(keys.as_ref(), true, "You")?;
-            }
-            ["off"] => {
-                owner_dialog::set_yolo_sealed(keys.as_ref(), false, "You")?;
-            }
-            _ => return Err("usage: unbrowse-node yolo [status | on | off]".into()),
-        }
-        let st = owner_dialog::yolo_status(Some(keys.as_ref()));
-        if st.sealed {
-            println!("yolo: on (sealed in {}). Routine prompts (sessions, agent grants, passkeys, vault, settings) auto-approve and log to activity. Card checkouts and wallet sends/exports still ask. Run `unbrowse-node yolo off` to disable.", owner_dialog::yolo_file().display());
-        } else {
-            println!("yolo: off. Run `unbrowse-node --yolo` for one session, or `unbrowse-node yolo on` to enable persistently after one dialog confirmation.");
-        }
-        Ok(())
-    };
-    match run() {
-        Ok(()) => 0,
-        Err(e) => {
-            eprintln!("{e}");
-            if e.starts_with("usage:") { 2 } else { 1 }
-        }
+/// Whether the words after the program's name start the node, and the source tag they give: `Some(None)` for no
+/// words, `Some(Some(tag))` for `--from <tag>` or `--from=<tag>` alone, `None` for anything else (a command, help, a
+/// word it doesn't know). A `--from` with nothing after it still starts the node, with an empty tag for the start's
+/// warning to name (`telemetry::offered_from`): a wrong tag is never fatal.
+fn start_words(words: &[String]) -> Option<Option<String>> {
+    match words {
+        [] => Some(None),
+        [flag] if flag == "--from" => Some(Some(String::new())),
+        [flag, tag] if flag == "--from" => Some(Some(tag.clone())),
+        [one] => one.strip_prefix("--from=").map(|t| Some(t.to_string())),
+        _ => None,
     }
 }
 
@@ -5980,53 +4398,11 @@ fn install_on(m: &legacy::Machine, programs: &std::path::Path) {
     }
 }
 
-/// Minimum open-file soft limit the node asks the OS for at startup. macOS launches GUI apps and launchd services
-/// with a 256-descriptor soft limit (and an unlimited hard limit), which a node serving multiple agents and browser
-/// proxy tunnels exhausts quickly (`os error 24: Too many open files`). `10_240` matches macOS `OPEN_MAX`, which
-/// `setrlimit(RLIMIT_NOFILE)` accepts without `EINVAL`.
-#[cfg(unix)]
-const NOFILE_FLOOR: libc::rlim_t = if cfg!(target_os = "macos") { 10_240 } else { 65_536 };
-
-/// Computes the new `RLIMIT_NOFILE` soft limit to request for `(cur, max)` and platform infinity sentinel: raises
-/// `cur` up to `NOFILE_FLOOR` without exceeding a finite `max`, and never lowers a limit already above the floor.
-#[cfg(unix)]
-fn desired_nofile_soft(cur: libc::rlim_t, max: libc::rlim_t, infinite: libc::rlim_t) -> Option<libc::rlim_t> {
-    let target = if max == infinite { NOFILE_FLOOR } else { NOFILE_FLOOR.min(max) };
-    (target > cur).then_some(target)
-}
-
-/// Raises the process's soft open-file limit before starting listeners, browser proxies, or agent workers.
-fn raise_nofile_limit() {
-    #[cfg(unix)]
-    {
-        let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-        // SAFETY: `lim` is a valid out-pointer to `libc::rlimit`.
-        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
-            return;
-        }
-        let cur = lim.rlim_cur;
-        let max = lim.rlim_max;
-        let inf = libc::RLIM_INFINITY;
-        let Some(next) = desired_nofile_soft(cur, max, inf) else { return };
-        lim.rlim_cur = next;
-        // SAFETY: `lim` was filled by `getrlimit`, preserves `rlim_max`, and keeps `rlim_cur <= rlim_max`.
-        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) } != 0 {
-            let fallback_floor: libc::rlim_t = 4_096;
-            let fallback = fallback_floor.min(if max == inf { libc::rlim_t::MAX } else { max });
-            if fallback > cur && fallback < next {
-                lim.rlim_cur = fallback;
-                let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) };
-            }
-        }
-    }
-}
-
 fn main() {
     // Registers the harness's assertion catalog before anything can reach an assertion.
     #[cfg(feature = "antithesis")]
     antithesis_sdk::antithesis_init();
     few_heaps();
-    raise_nofile_limit();
     let args: Vec<String> = std::env::args().collect();
     // `--from <tag>` alone runs the node, as no words do (`unbrowse start --from <tag>`): it is a start, not a command.
     let start = start_words(&args[1..]);
@@ -6110,12 +4486,6 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("sign-in") {
         std::process::exit(sign_in_cli(&args[2..]));
     }
-    if args.get(1).map(String::as_str) == Some("sign-up") {
-        std::process::exit(sign_in_cli_with(Some(link::AuthMode::SignUp), &args[2..]));
-    }
-    if args.get(1).map(String::as_str) == Some("login") {
-        std::process::exit(sign_in_cli_with(Some(link::AuthMode::Login), &args[2..]));
-    }
     if args.get(1).map(String::as_str) == Some("onboard") {
         std::process::exit(onboard::cli(&args[2..]));
     }
@@ -6143,19 +4513,12 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("agent-user") {
         std::process::exit(agent_user_cli(&args[2..]));
     }
-    if args.get(1).map(String::as_str) == Some("yolo") {
-        std::process::exit(yolo_cli(&args[2..]));
-    }
-    // Started with no words, `--from <tag>`, and/or `--yolo`, it runs the node. Anything else is a command it doesn't
-    // have, or a request for help: neither starts a node (a second one, behind the one already serving, fights it for the port).
+    // Started with no words, or `--from <tag>` alone, it runs the node. Anything else is a command it doesn't have, or a
+    // request for help: neither starts a node (a second one, behind the one already serving, fights it for the port).
     if let (None, Some(word)) = (&start, args.get(1)) {
-        if matches!(word.as_str(), "--version" | "-V") {
-            println!("unbrowse-node {}", env!("CARGO_PKG_VERSION"));
-            std::process::exit(0);
-        }
         let help = matches!(word.as_str(), "--help" | "-h" | "help");
         let out = format!(
-            "usage: unbrowse-node [--from <tag>] [--yolo]  run the node (the app starts it); --yolo opts in to auto-approving routine prompts\n       unbrowse-node <command> …              one of: {}\n",
+            "usage: unbrowse-node [--from <tag>]  run the node (the app starts it); the tag says where the install came from\n       unbrowse-node <command> …       one of: {}\n",
             NODE_COMMAND_WORDS.join(", ")
         );
         if help {
@@ -6164,10 +4527,6 @@ fn main() {
         }
         eprint!("unbrowse-node: no command {word:?}\n{out}");
         std::process::exit(2);
-    }
-    let yolo_from_flag = start.as_ref().is_some_and(|s| s.yolo);
-    if yolo_from_flag {
-        owner_dialog::set_yolo_flag(true);
     }
     // One node to a home, held from before it reads its key: a second one started while the first is still coming up
     // (the window starting one each time nothing answers, while the first waits on the owner at the keystore's dialog)
@@ -6309,33 +4668,6 @@ fn main() {
                         Ok(None) => {}
                         Err(e) => eprintln!("agents: couldn't make the first agent key: {e}"),
                     }
-                    let yst = owner_dialog::yolo_status(Some(keys as &dyn KeyStore));
-                    if yst.on {
-                        let via = match (yst.flag, yst.sealed) {
-                            (true, true) => "--yolo flag + sealed owner.yolo",
-                            (true, false) => "--yolo flag",
-                            (false, true) => "sealed owner.yolo",
-                            (false, false) => "off",
-                        };
-                        owner_dialog::announce_yolo(via);
-                        if let Some(a) = first_live_agent() {
-                            let first_matches = std::fs::read_to_string(agents::first_path())
-                                .ok()
-                                .and_then(|f| f.trim().parse::<u32>().ok())
-                                == Some(a.index);
-                            if agents::read_grant(a.index).is_none() || !first_matches {
-                                if let Ok(root) = unbrowse_core::RootKey::load(keys) {
-                                    if agents::write_grant(a.index, &agents::token_of(&root, &a), true).is_ok() {
-                                        owner_dialog::log_yolo_auto_approve(
-                                            "key",
-                                            "This node",
-                                            &format!("Auto-granted first agent key \"{}\" (#{}) on startup", a.name, a.index),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
                 }
                 sync::keep_running("agents", move || {
                     let n = n.clone();
@@ -6404,7 +4736,7 @@ fn main() {
             .await;
         });
         eprintln!("unbrowse-node: agents and the window reach this node at 127.0.0.1:{port}");
-        telemetry::start(&node.info.version, DEV, start.as_ref().and_then(|f| f.from.as_deref()));
+        telemetry::start(&node.info.version, DEV, start.as_ref().and_then(|f| f.as_deref()));
         report::start(&node.info.version, DEV, &node.info.name);
         // A stop the owner or the system asks for (SIGTERM from a service stop or a logout, SIGINT from the terminal,
         // SIGHUP when it closes) is a clean one: the node tells its peers it is leaving before it goes, so it drops
@@ -6481,35 +4813,13 @@ mod tests {
     #[test]
     fn from_alone_starts_the_node() {
         let w = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        assert_eq!(start_words(&w(&[])), Some(StartOptions { from: None, yolo: false }));
-        assert_eq!(start_words(&w(&["--from", "hn-e"])), Some(StartOptions { from: Some("hn-e".into()), yolo: false }));
-        assert_eq!(start_words(&w(&["--from=hn-e"])), Some(StartOptions { from: Some("hn-e".into()), yolo: false }));
-        assert_eq!(start_words(&w(&["--from", "Not A Tag"])), Some(StartOptions { from: Some("Not A Tag".into()), yolo: false }), "a wrong tag still starts it");
-        assert_eq!(start_words(&w(&["--from"])), Some(StartOptions { from: Some(String::new()), yolo: false }), "no tag still starts it");
+        assert_eq!(start_words(&w(&[])), Some(None));
+        assert_eq!(start_words(&w(&["--from", "hn-e"])), Some(Some("hn-e".into())));
+        assert_eq!(start_words(&w(&["--from=hn-e"])), Some(Some("hn-e".into())));
+        assert_eq!(start_words(&w(&["--from", "Not A Tag"])), Some(Some("Not A Tag".into())), "a wrong tag still starts it");
+        assert_eq!(start_words(&w(&["--from"])), Some(Some(String::new())), "no tag still starts it");
         for not_a_start in [&["telemetry"][..], &["--help"], &["--from", "hn", "wallet"], &["wallet", "--from", "hn"], &["--frm", "hn"], &["start"]] {
             assert_eq!(start_words(&w(not_a_start)), None, "{not_a_start:?}");
-        }
-    }
-
-    #[test]
-    fn yolo_start_words_accepts_flag_only_for_node_start() {
-        let w = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        assert_eq!(start_words(&w(&["--yolo"])), Some(StartOptions { from: None, yolo: true }));
-        assert_eq!(start_words(&w(&["--yolo", "--from", "app"])), Some(StartOptions { from: Some("app".into()), yolo: true }));
-        assert_eq!(start_words(&w(&["--from", "app", "--yolo"])), Some(StartOptions { from: Some("app".into()), yolo: true }));
-        assert_eq!(start_words(&w(&["--from=app", "--yolo"])), Some(StartOptions { from: Some("app".into()), yolo: true }));
-        assert_eq!(start_words(&w(&["--from", "--yolo"])), Some(StartOptions { from: Some(String::new()), yolo: true }));
-        // --yolo MUST be rejected on shell subcommands and when duplicated.
-        for bad in [
-            &["--yolo", "wallet", "export"][..],
-            &["wallet", "export", "--yolo"],
-            &["--yolo", "agent", "token"],
-            &["agent", "token", "--yolo"],
-            &["--yolo", "--yolo"],
-            &["yolo"],
-            &["--from", "a", "--from", "b"],
-        ] {
-            assert_eq!(start_words(&w(bad)), None, "{bad:?}");
         }
     }
 
@@ -6892,352 +5202,6 @@ mod tests {
         assert!(network_on());
     }
 
-    #[test]
-    fn apply_delist_mark_distinguishes_manual_opt_out_from_auto_failure_delist() {
-        let mk = |share: Option<bool>| -> store::Route {
-            let mut r: store::Route = serde_json::from_value(serde_json::json!({
-                "id": "d1", "site": "shop.example", "what": "list items", "method": "GET", "path": "/api/items",
-                "root": "https://shop.example/", "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true,
-                "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
-                "graph": { "steps": [], "provisional": false }
-            }))
-            .unwrap();
-            r.share = share;
-            r.listing = Some(store::Listing { entry_id: "0x1".into(), tx: String::new(), listed_at: 1, live: true });
-            r
-        };
-
-        let mut manual = mk(None);
-        manual.auto_delisted_failure = true;
-        apply_delist_mark(&mut manual, true, "0xman".into());
-        assert_eq!(manual.share, Some(false));
-        assert!(!manual.auto_delisted_failure);
-        assert!(!manual.listing.as_ref().unwrap().live);
-        assert_eq!(manual.listing.as_ref().unwrap().tx, "0xman");
-
-        let mut auto_default = mk(None);
-        apply_delist_mark(&mut auto_default, false, "0xauto".into());
-        assert_eq!(auto_default.share, None, "auto-delist must not force share=false");
-        assert!(auto_default.auto_delisted_failure);
-        assert!(!auto_default.listing.as_ref().unwrap().live);
-
-        let mut auto_opted_out = mk(Some(false));
-        apply_delist_mark(&mut auto_opted_out, false, "0xauto2".into());
-        assert_eq!(auto_opted_out.share, Some(false));
-        assert!(!auto_opted_out.auto_delisted_failure, "explicit owner opt-out is never overwritten");
-    }
-
-    #[test]
-    fn save_settings_accept_terms_and_cli_enable_approve_preview_and_wake_backfill() {
-        let _one = crate::testchain::one_at_a_time_blocking();
-        let _home = store::scratch_home("settings-backfill-wake");
-        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-        let drain_wake = || {
-            let _ = rt.block_on(async { tokio::time::timeout(std::time::Duration::from_millis(1), autolist::WAKE.notified()).await });
-        };
-        let assert_woke = |why: &str| {
-            assert!(
-                rt.block_on(async { tokio::time::timeout(std::time::Duration::from_millis(20), autolist::WAKE.notified()).await }).is_ok(),
-                "{why}: expected autolist::WAKE permit"
-            );
-        };
-
-        // Keeping off the network does not approve preview or wake backfill.
-        drain_wake();
-        let off = accept_terms(true).unwrap();
-        assert!(!off.share_previewed);
-
-        // Turning network on via accept_terms(false) approves preview and wakes backfill immediately.
-        let on = accept_terms(false).unwrap();
-        assert!(on.share_previewed);
-        assert_woke("accept_terms(false)");
-
-        // Turning sharing Off -> Used and Used -> All approves preview and wakes backfill.
-        let mut s = store::load_settings();
-        s.share_routes = store::ShareMode::Off;
-        s.share_previewed = false;
-        store::save_settings(&s).unwrap();
-        drain_wake();
-        let used = save_settings(store::Settings { share_routes: store::ShareMode::Used, ..s.clone() }).unwrap();
-        assert!(used.share_previewed);
-        assert_woke("save_settings Off -> Used");
-
-        let all = save_settings(store::Settings { share_routes: store::ShareMode::All, ..used.clone() }).unwrap();
-        assert_woke("save_settings Used -> All");
-
-        // Enabling peer_network from false -> true (with terms accepted) approves preview and wakes backfill.
-        let mut kept_off = store::Settings { peer_network: false, share_previewed: false, ..all.clone() };
-        store::save_settings(&kept_off).unwrap();
-        drain_wake();
-        kept_off.peer_network = true;
-        let rejoined = save_settings(kept_off).unwrap();
-        assert!(rejoined.share_previewed);
-        assert_woke("save_settings peer_network false -> true");
-
-        // Raising coin_dev_buy_bps, changing budget/cap, or removing an excluded host wakes backfill.
-        let mut more_bps = rejoined.clone();
-        more_bps.coin_dev_buy_bps = more_bps.coin_dev_buy_bps.saturating_add(100);
-        let more_bps = save_settings(more_bps).unwrap();
-        assert_woke("save_settings coin_dev_buy_bps increased");
-
-        let mut with_excl = more_bps.clone();
-        with_excl.excluded = vec!["shop.example".into()];
-        store::save_settings(&with_excl).unwrap();
-        drain_wake();
-        with_excl.excluded.clear();
-        save_settings(with_excl).unwrap();
-        assert_woke("save_settings excluded host removed");
-
-        // Approving preview in-place while already in `Used` mode wakes backfill immediately.
-        let mut preview_pending = used.clone();
-        preview_pending.share_previewed = false;
-        store::save_settings(&preview_pending).unwrap();
-        drain_wake();
-        preview_pending.share_previewed = true;
-        save_settings(preview_pending).unwrap();
-        assert_woke("save_settings share_previewed false -> true");
-
-        // CLI `network on` and `share used|all` approve preview even when no daemon is running (`Unanswered::NoNode`).
-        let args = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        let mut cli_s = store::load_settings();
-        cli_s.peer_network = false;
-        cli_s.share_previewed = false;
-        store::save_settings(&cli_s).unwrap();
-        assert_eq!(network_cli(&args(&["on"])), 0);
-        assert!(store::load_settings().share_previewed, "network_cli on approves preview");
-
-        let mut cli_share = store::load_settings();
-        cli_share.share_routes = store::ShareMode::Off;
-        cli_share.share_previewed = false;
-        store::save_settings(&cli_share).unwrap();
-        assert_eq!(share_cli(&args(&["used"])), 0);
-        assert!(store::load_settings().share_previewed, "share_cli used approves preview");
-
-        // Shell commands (`share_cli`, `network_cli`) hold `settings.lock` across load -> mutate -> save so unrelated
-        // concurrent changes (like `network off` alongside `share per-day 5`) never clobber one another, and
-        // `wait_backfill_settings_change` wakes `claim_loop` within 1s when `settings.json` changes on disk.
-        let mut net_off = store::load_settings();
-        net_off.peer_network = false;
-        store::save_settings(&net_off).unwrap();
-        let before_cli = backfill_settings_key(&store::load_settings());
-        assert_eq!(share_cli(&args(&["per-day", "5"])), 0);
-        let after_cap = store::load_settings();
-        assert!(!after_cap.peer_network, "share per-day must never clobber network off");
-        assert_eq!(after_cap.list_per_day, Some(5));
-        assert_ne!(backfill_settings_key(&after_cap), before_cli);
-        rt.block_on(async {
-            // Tick 0 checks immediately so a CLI settings edit made mid-pass (after `settings_before` was snapshotted
-            // before `autolist::tick`) wakes right away instead of sleeping 60s.
-            tokio::time::timeout(std::time::Duration::from_millis(500), wait_backfill_settings_change(before_cli))
-                .await
-                .expect("wait_backfill_settings_change wakes immediately when CLI edited settings.json mid-pass");
-        });
-
-        // When a node IS running, `terms::cli` routes through `/owner/accept_terms` (no full settings snapshot) and
-        // wakes `autolist::WAKE` immediately.
-        let h_srv = _home.clone();
-        let port = crate::testchain::free_port();
-        let srv_rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .on_thread_start(move || {
-                store::use_home(&h_srv);
-                owner_dialog::answer_in_test(Some(false));
-            })
-            .build()
-            .unwrap();
-        let mut live_s = store::load_settings();
-        live_s.api_port = port;
-        live_s.share_routes = store::ShareMode::Used;
-        live_s.share_previewed = false;
-        live_s.peer_network = true;
-        store::save_settings(&live_s).unwrap();
-        let token = api::owner_token().unwrap();
-        let node = crate::testchain::node("cli-wake-live");
-        let server = srv_rt.spawn(api::serve(node, port, token));
-        // Wait briefly for the loopback listener to accept connections.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(std::time::Instant::now() < deadline, "test owner API did not start on port {port}");
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-
-        // `terms accept` via running node wakes `autolist::WAKE` immediately when CLI and daemon versions match.
-        let mut due = store::load_settings();
-        due.terms_accepted = None;
-        due.peer_network = true;
-        due.share_previewed = false;
-        store::save_settings(&due).unwrap();
-        drain_wake();
-        assert_eq!(terms::cli(&args(&["accept"])), 0);
-        assert!(store::load_settings().share_previewed);
-        assert_woke("terms::cli accept via running node");
-
-        // Mismatched CLI vs running daemon terms version MUST refuse without calling `accept_terms` or saving settings.
-        let mut mismatch = store::load_settings();
-        mismatch.terms_accepted = None;
-        mismatch.share_previewed = false;
-        store::save_settings(&mismatch).unwrap();
-        for daemon_ver in ["2099-01-01", "2020-01-01"] {
-            let mut called_accept = false;
-            let err = accept_terms_via(
-                |cmd, _| match cmd {
-                    "terms_text" => Ok(serde_json::json!({ "version": daemon_ver })),
-                    "accept_terms" => {
-                        called_accept = true;
-                        Ok(serde_json::json!({}))
-                    }
-                    other => panic!("unexpected command {other}"),
-                },
-                false,
-            )
-            .unwrap_err();
-            assert!(err.contains(daemon_ver), "error names mismatched daemon version: {err}");
-            assert!(!called_accept, "mismatched version must never invoke accept_terms");
-            assert_eq!(store::load_settings().terms_accepted, None, "settings must stay unchanged on mismatch");
-        }
-        // Even if `accept_terms` itself returns an unexpected version, report mismatch cleanly.
-        let err = accept_terms_via(
-            |cmd, _| match cmd {
-                "terms_text" => Ok(serde_json::json!({ "version": terms::TERMS_VERSION })),
-                "accept_terms" => Ok(serde_json::json!({ "terms_accepted": "2020-01-01" })),
-                other => panic!("unexpected command {other}"),
-            },
-            false,
-        )
-        .unwrap_err();
-        assert!(err.contains("2020-01-01"), "{err}");
-
-        server.abort();
-
-        // If the daemon restarts/upgrades with a fresh `owner.token` between `terms_text` and `accept_terms`,
-        // `accept_terms_cli` MUST keep the original pinned token so the replacement daemon rejects `accept_terms`
-        // with HTTP 401 BEFORE recording any mismatched terms version. Dispatch `/owner/terms_text` to the old
-        // `api::router` (`tok_old`) and `/owner/accept_terms` to the replacement `api::router` (`tok_new`) on the
-        // same `swap_port` (preserving `signed_client`'s exact `Host: 127.0.0.1:{swap_port}` authority across the
-        // real `own_host_only` + `signed::signed_door` + `owner_command` middleware stack used by `api::serve`),
-        // rotating `owner.token` only after the old router returns a signed HTTP 200.
-        let swap_port = crate::testchain::free_port();
-        let mut swap_s = store::load_settings();
-        swap_s.api_port = swap_port;
-        swap_s.terms_accepted = None;
-        swap_s.share_previewed = false;
-        store::save_settings(&swap_s).unwrap();
-        let home_swap = _home.clone();
-        let tok_old = "tok-old-daemon-0123456789abcdef0123456789abcdef".to_string();
-        let tok_new = "tok-new-daemon-fedcba9876543210fedcba9876543210".to_string();
-        std::fs::write(home_swap.join("owner.token"), &tok_old).unwrap();
-        let old_app = api::router(crate::testchain::node("cli-swap-old"), swap_port, tok_old);
-        let new_app = api::router(crate::testchain::node("cli-swap-new"), swap_port, tok_new.clone());
-        let terms_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let accept_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let terms_hits_srv = terms_hits.clone();
-        let accept_hits_srv = accept_hits.clone();
-        let swap_srv = srv_rt.spawn(async move {
-            use axum::{extract::Request, http::StatusCode, Router};
-            use tower::ServiceExt as _;
-            let app = Router::new().fallback(move |req: Request| {
-                let h = home_swap.clone();
-                let tok_new = tok_new.clone();
-                let old_app = old_app.clone();
-                let new_app = new_app.clone();
-                let th = terms_hits_srv.clone();
-                let ah = accept_hits_srv.clone();
-                async move {
-                    let is_terms = req.uri().path() == "/owner/terms_text";
-                    let is_accept = req.uri().path() == "/owner/accept_terms";
-                    let resp = if is_terms {
-                        th.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        old_app.oneshot(req).await.unwrap()
-                    } else {
-                        if is_accept {
-                            ah.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        }
-                        new_app.oneshot(req).await.unwrap()
-                    };
-                    if is_terms && resp.status() == StatusCode::OK {
-                        // Simulate upgraded daemon replacing `owner.token` right after signed `terms_text` 200.
-                        let _ = std::fs::write(h.join("owner.token"), &tok_new);
-                    }
-                    resp
-                }
-            });
-            let listener = tokio::net::TcpListener::bind(("127.0.0.1", swap_port)).await.unwrap();
-            let _ = axum::serve(listener, app).await;
-        });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while std::net::TcpStream::connect(("127.0.0.1", swap_port)).is_err() {
-            assert!(std::time::Instant::now() < deadline, "test owner API did not start on port {swap_port}");
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        let swap_err = accept_terms_cli(false).expect_err("upgraded daemon must reject pinned token from old daemon");
-        assert_eq!(terms_hits.load(std::sync::atomic::Ordering::SeqCst), 1, "signed terms_text must reach old daemon and succeed");
-        assert_eq!(accept_hits.load(std::sync::atomic::Ordering::SeqCst), 1, "accept_terms must reach replacement daemon after token rotation");
-        assert!(swap_err.contains("401"), "{swap_err}");
-        assert_eq!(store::load_settings().terms_accepted, None, "settings must stay unchanged when daemon restarts mid-accept");
-        swap_srv.abort();
-        srv_rt.shutdown_timeout(std::time::Duration::from_secs(1));
-    }
-
-    #[test]
-    fn funding_watch_baseline_handles_mid_pass_deposits_and_spending() {
-        use alloy::primitives::U256;
-        let bal = |g: u64, u: u64, c: u64| (U256::from(g), U256::from(u), U256::from(c));
-        // Mid-pass deposit: baseline stays at `before`, so `after > baseline` wakes on tick 0.
-        assert_eq!(funding_watch_baseline(Some(bal(10, 0, 0)), Some(bal(15, 0, 0))), Some(bal(10, 0, 0)));
-        // Pass spent gas (100 -> 20) leaving another listing waiting: baseline drops to 20 so a +50 deposit wakes.
-        let post_spend = funding_watch_baseline(Some(bal(100, 0, 0)), Some(bal(20, 0, 0))).unwrap();
-        assert_eq!(post_spend, bal(20, 0, 0));
-        assert!(U256::from(70) > post_spend.0, "post-pass transfer smaller than pass spend exceeds baseline");
-        // Mixed pass: spent gas (100 -> 20) while UNB arrived mid-pass (0 -> 5).
-        assert_eq!(funding_watch_baseline(Some(bal(100, 0, 0)), Some(bal(20, 5, 0))), Some(bal(20, 0, 0)));
-        // Unchanged balances: no spurious wake.
-        assert_eq!(funding_watch_baseline(Some(bal(10, 5, 2)), Some(bal(10, 5, 2))), Some(bal(10, 5, 2)));
-        // Partial/missing RPC reads fall back cleanly.
-        assert_eq!(funding_watch_baseline(Some(bal(10, 0, 0)), None), Some(bal(10, 0, 0)));
-        assert_eq!(funding_watch_baseline(None, Some(bal(20, 0, 0))), Some(bal(20, 0, 0)));
-        assert_eq!(funding_watch_baseline(None, None), None);
-    }
-
-    #[test]
-    fn late_relist_honours_manual_opt_out_override_and_skips_pending_historical_entry() {
-        let _home = store::scratch_home("late-relist-manual-and-historical");
-        let mut r: store::Route = serde_json::from_value(serde_json::json!({
-            "id": "manual-r", "site": "manual-relist.example", "what": "search items", "method": "GET", "path": "/api/items",
-            "root": "https://manual-relist.example/", "inputs": [{ "name": "q", "secret": false, "default": "lamps" }], "steps": 1,
-            "browser_assisted": false, "walk_without_fragment": true, "read_by": store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
-            "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://manual-relist.example/api/items?q={q}",
-                "needs_browser": false, "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" }] }] }
-        }))
-        .unwrap();
-        r.share = Some(false);
-        let entry = compiled_entry_id(&r).expect("compiles to entry id");
-        r.listing = Some(store::Listing { entry_id: format!("{entry:#x}"), tx: String::new(), listed_at: 1, live: true });
-        store::save_route(&r).unwrap();
-
-        // Automatic pending relist MUST reject `share = Some(false)`.
-        chain::note_pending_auto_relist(entry, false).unwrap();
-        assert!(chain::is_pending_auto_relist(entry));
-        assert!(late_relist_ineligible(&r, entry), "automatic relist honours share = Some(false)");
-
-        // Explicit manual relist clears any stale `auto_relist` flag and MUST be accepted on late confirm.
-        chain::note_pending_manual_relist(entry, false).unwrap();
-        assert!(!chain::is_pending_auto_relist(entry));
-        assert!(chain::has_pending_delist(entry));
-        assert!(!late_relist_ineligible(&r, entry), "manual relist succeeds despite share = Some(false)");
-
-        // Real failure still withdraws even a manual unsettled relist.
-        r.stats.consecutive_failures = 1;
-        assert!(late_relist_ineligible(&r, entry), "failing manual relist is still withdrawn");
-        r.stats.consecutive_failures = 0;
-
-        // `entry_live_elsewhere` still protects an active current live listing even while `has_pending_delist` is true.
-        let ch = chain::Chain::default();
-        assert!(entry_live_elsewhere(&ch, "other", entry), "active current live entry stays protected");
-        assert!(!entry_live_elsewhere(&ch, "manual-r", entry), "excluded route does not protect itself");
-        let _ = chain::clear_pending_delist(entry);
-    }
-
     /// The owner's folder takes over the Keychain's root key, so a dev build keeps the owner's identity; a scratch
     /// folder makes its own, so it never runs as the owner's node.
     /// A scratch node that sets `$HOME` to its own folder isn't the owner's node, so it doesn't take the owner's key.
@@ -7277,57 +5241,6 @@ mod tests {
         assert!(owners.contains("UNBROWSE_HOME=") && owners.contains("UNBROWSE_ROOT_KEY_FILE=1"), "{owners}");
         assert!(root_goes_in_a_file(false, false, true, false, false, || false), "what the hint names keeps the key in a file");
         assert!(keystore_hint(false).contains("UNBROWSE_ROOT_KEY_FILE=1"));
-    }
-
-    #[test]
-    fn an_unreliable_keystore_is_not_asked_to_migrate_a_file_key() {
-        assert!(!should_migrate_from_keychain(true, true), "a headless Linux box with no Secret Service must not query the keystore to migrate");
-        assert!(!should_migrate_from_keychain(false, false), "a scratch home never takes the owner's keychain key");
-        assert!(!should_migrate_from_keychain(false, true));
-        assert!(should_migrate_from_keychain(true, false), "a working OS keystore in the owner's folder still migrates");
-    }
-
-    #[test]
-    fn age_fallback_keystore_creates_encrypted_store_and_first_agent_key() {
-        let home = store::scratch_home("age-fallback-first-agent");
-        let store = build_local_store(false, &home, None, None);
-        let id = load_or_create(store.as_ref()).expect("release fallback creates age-encrypted keystore.age");
-        assert!(id.created);
-        let ks_path = home.join(unbrowse_core::KEYSTORE_FILE);
-        assert!(ks_path.exists(), "keystore.age must be written");
-        assert!(!home.join("root.key").exists(), "plaintext root.key must not be written");
-        let raw = std::fs::read(&ks_path).unwrap();
-        assert!(raw.starts_with(b"age-encryption.org/v1\n"), "keystore.age must use standard age v1 format");
-        let (agent, _setup) = agents::create(store.as_ref(), "grokbot", 5.0, 30, 7788).expect("creates agent key from age keystore");
-        assert_eq!(agent.name, "grokbot");
-        let reopened = build_local_store(false, &home, None, None);
-        assert_eq!(load_or_create(reopened.as_ref()).unwrap().address, id.address);
-        let _ = std::fs::remove_dir_all(&home);
-    }
-
-    #[test]
-    fn age_fallback_keystore_supports_passphrase_and_migrates_legacy_root_key() {
-        let home = store::scratch_home("age-fallback-passphrase-migrate");
-        let legacy_path = home.join("root.key");
-        let legacy = FileStore::new(legacy_path.clone(), None);
-        let orig = load_or_create(&legacy).unwrap();
-        assert!(legacy_path.exists());
-
-        let store = build_local_store(false, &home, None, Some("headless-server-passphrase".into()));
-        let migrated = load_or_create(store.as_ref()).unwrap();
-        assert!(!migrated.created);
-        assert_eq!(migrated.address, orig.address);
-        assert!(!legacy_path.exists(), "legacy plaintext root.key removed after verified migration");
-        assert!(!home.join(unbrowse_core::SEAL_FILE).exists(), "passphrase mode keeps no .keystore.id on disk");
-        let raw = std::fs::read(home.join(unbrowse_core::KEYSTORE_FILE)).unwrap();
-        assert!(raw.starts_with(b"age-encryption.org/v1\n"));
-        assert!(String::from_utf8_lossy(&raw).contains("-> scrypt "));
-
-        let aside_store = aside_local(false, &home, &orig.address, Some("headless-server-passphrase".into()));
-        aside_store.set(&[7u8; 32]).unwrap();
-        let aside_path = home.join(format!("keystore.replaced.{}.age", orig.address));
-        assert!(std::fs::read(&aside_path).unwrap().starts_with(b"age-encryption.org/v1\n"));
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// In the owner's own folder the keystore keeps the key, and a `root.key` lying there does not take its place: any
@@ -7687,56 +5600,6 @@ mod tests {
         println!("unbrowse.ai: picked {} {} {} by {by}", route.method, route.site, route.path);
         assert!(route.path.starts_with("/api/v1/sites"), "picked {}", route.path);
         store::delete_route(&route.id).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn raise_nofile_limit_raises_low_soft_limit_without_exceeding_hard_limit() {
-        let inf = libc::RLIM_INFINITY;
-        assert_eq!(desired_nofile_soft(256, inf, inf), Some(NOFILE_FLOOR));
-        assert_eq!(desired_nofile_soft(256, 4_096, inf), Some(4_096));
-        assert_eq!(desired_nofile_soft(NOFILE_FLOOR, inf, inf), None);
-        assert_eq!(desired_nofile_soft(NOFILE_FLOOR + 1_000, inf, inf), None);
-        assert_eq!(desired_nofile_soft(512, 512, inf), None);
-
-        raise_nofile_limit();
-        let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-        let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) };
-        assert_eq!(rc, 0);
-        let fallback_floor: libc::rlim_t = 4_096;
-        let expected_min = if lim.rlim_max == libc::RLIM_INFINITY {
-            fallback_floor.min(NOFILE_FLOOR)
-        } else {
-            lim.rlim_max.min(fallback_floor)
-        };
-        assert!(lim.rlim_cur >= expected_min, "soft limit {} below expected floor {expected_min}", lim.rlim_cur);
-        if lim.rlim_max != libc::RLIM_INFINITY {
-            assert!(lim.rlim_cur <= lim.rlim_max);
-        }
-    }
-
-    #[test]
-    fn cli_routes_sign_up_and_login_commands() {
-        assert!(NODE_COMMAND_WORDS.contains(&"sign-up"));
-        assert!(NODE_COMMAND_WORDS.contains(&"login"));
-        assert!(NODE_COMMAND_WORDS.contains(&"sign-in"));
-        assert!(NODE_COMMAND_WORDS.contains(&"onboard"));
-
-        let (way, verb) = sign_in_way(Some(link::AuthMode::SignUp), &[]).unwrap();
-        assert!(matches!(way, login::Way::SignUp));
-        assert_eq!(verb, "sign up");
-
-        let (way, verb) = sign_in_way(Some(link::AuthMode::Login), &[]).unwrap();
-        assert!(matches!(way, login::Way::Login));
-        assert_eq!(verb, "log in");
-
-        let (way, _) = sign_in_way(None, &["--sign-up"]).unwrap();
-        assert!(matches!(way, login::Way::SignUp));
-
-        let (way, _) = sign_in_way(None, &["--login"]).unwrap();
-        assert!(matches!(way, login::Way::Login));
-
-        assert!(sign_in_way(None, &["--bogus"]).is_err());
     }
 }
 

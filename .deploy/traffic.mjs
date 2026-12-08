@@ -29,10 +29,6 @@ import { realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
-import { LOCAL_VALUES, localValue, readManifest, unfilled } from "./deploy.mjs";
-
-export const readManifestOr = (f, d = null) => { try { return readManifest(f); } catch { return d; } };
-const localEnv = () => Object.fromEntries(LOCAL_VALUES.map((k) => [k, localValue(k)]).filter(([, v]) => v !== undefined));
 
 export const SOAK_ENVS = ["staging", "preprod"];
 const TRAFFIC_RE = /\bsim\.mjs\s+run\b|\bhttp-smoke\.mjs\b/;
@@ -192,12 +188,10 @@ function start(root, manifestPath, env, m) {
   const given = JSON.parse(arg("workers", "[]"));
   if (!given.length) { console.log(`TRAFFIC_FAIL env=${env}: no Workers were given (--workers)`); process.exit(1); }
   const scheduler = schedulerOf(m), unit = unitName(root, env), at = new Date();
-  // Asked with what the timer's rounds will have (systemd keeps only PATH, HOME, CF_ENV_FILE, LOCAL_VALUES and soak.traffic.env), so a
+  // Asked with what the timer's rounds will have (systemd keeps only PATH, HOME, CF_ENV_FILE and soak.traffic.env), so a
   // token that is in this shell only does not hide that the rounds could not see the account.
-  const kept = [...new Set(["PATH", "HOME", "CF_ENV_FILE", ...LOCAL_VALUES, ...plan.env])];
-  const resolvedLocal = localEnv();
-  const baseEnv = { ...process.env, ...resolvedLocal };
-  const roundEnv = scheduler === "systemd" ? Object.fromEntries(kept.filter((k) => baseEnv[k] !== undefined).map((k) => [k, baseEnv[k]])) : baseEnv;
+  const kept = ["PATH", "HOME", "CF_ENV_FILE", ...plan.env];
+  const roundEnv = scheduler === "systemd" ? Object.fromEntries(kept.filter((k) => process.env[k] !== undefined).map((k) => [k, process.env[k]])) : process.env;
   const live = liveOf(root, given, cfEnv(m, roundEnv));
   const blind = m.account ? given.filter((w) => !live[w.key]?.version) : [];
   if (blind.length) {
@@ -215,7 +209,7 @@ function start(root, manifestPath, env, m) {
   writeFileSync(p.window, JSON.stringify(w, null, 2));
   const self = realpathSync(new URL(import.meta.url).pathname);
   if (scheduler === "systemd") {
-    const keep = kept.filter((k) => baseEnv[k] !== undefined).map((k) => `--setenv=${k}=${baseEnv[k]}`);
+    const keep = kept.filter((k) => process.env[k] !== undefined).map((k) => `--setenv=${k}=${process.env[k]}`);
     const r = sh("systemd-run", ["--user", `--unit=${unit}`, `--description=release train: simulated people on ${basename(root)} ${env}`, "--on-active=60",
       `--on-unit-active=${plan.everyMinutes}min`, "--timer-property=AccuracySec=30s", `--working-directory=${root}`, ...keep, "-p", "Nice=10",
       ...(plan.memoryMax ? ["-p", `MemoryMax=${plan.memoryMax}`] : []), "--", process.execPath, self, "tick", env, "--root", root, "--manifest", manifestPath]);
@@ -266,7 +260,7 @@ async function tick(root, env) {
   }
   writeFileSync(p.lock, String(process.pid));
   try {
-    const wenv = cfEnv(readManifestOr(w.manifest, {}));
+    const wenv = cfEnv(readJson(w.manifest, {}));
     const live = liveOf(root, w.workers, wenv);
     const moved = w.workers.filter((x) => x.version && live[x.key]?.version && live[x.key].version !== x.version);
     if (moved.length) {
@@ -292,7 +286,7 @@ async function tick(root, env) {
         if (c.agent && spent >= w.budgetUsd) { ran.push({ name, skipped: `the agent budget ($${w.budgetUsd}) is spent`, ok: true }); continue; }
         const t0 = Date.now();
         const r = await new Promise((done) => {
-          const child = spawn("sh", ["-c", c.cmd], { cwd: root, env: { ...process.env, ...localEnv(), ...urls, DEPLOY_ENV: env, DEPLOY_URLS: w.workers.map((x) => x.url).join(","), DEPLOY_WORKERS: w.workers.map((x) => x.name).join(","),
+          const child = spawn("sh", ["-c", c.cmd], { cwd: root, env: { ...process.env, ...urls, DEPLOY_ENV: env, DEPLOY_URLS: w.workers.map((x) => x.url).join(","), DEPLOY_WORKERS: w.workers.map((x) => x.name).join(","),
             SIM_AGENT_MODEL: process.env.SIM_AGENT_MODEL || w.model, SOAK_ROUND: String(n) }, stdio: ["ignore", "pipe", "pipe"] });
           let out = ""; child.stdout.on("data", (d) => (out += d)); child.stderr.on("data", (d) => (out += d));
           const timer = setTimeout(() => child.kill("SIGKILL"), (c.timeout_s ?? 900) * 1000);
@@ -325,7 +319,7 @@ async function tick(root, env) {
 
 /** The agent cost the sim runs wrote since `since` (sim.mjs writes each scenario's costUsd to its runs folder). */
 function simCost(root, w, since) {
-  const m = readManifestOr(w.manifest, {}), dir = resolve(root, m.sims?.runs ?? ".deploy/.sim-runs");
+  const m = readJson(w.manifest, {}), dir = resolve(root, m.sims?.runs ?? ".deploy/.sim-runs");
   if (!existsSync(dir)) return 0;
   let sum = 0;
   for (const f of readdirSync(dir).filter((f) => f.endsWith(".json") && f !== "flaky.json")) {
@@ -336,7 +330,7 @@ function simCost(root, w, since) {
 }
 
 function verdict(root, env, w, { hours, end } = {}) {
-  const m = readManifestOr(w.manifest, {}), o = m.soak ?? {}, p = paths(root, env), rounds = readRounds(p.rounds);
+  const m = readJson(w.manifest, {}), o = m.soak ?? {}, p = paths(root, env), rounds = readRounds(p.rounds);
   const live = liveOf(root, w.workers, cfEnv(m));
   const unknown = w.workers.filter((x) => !live[x.key]?.version);
   if (unknown.length) return { ok: false, unknown: true, lines: unknown.map((x) => `SOAK_UNKNOWN worker=${x.name}: wrangler could not say what runs now (${live[x.key]?.error ?? "?"})`), at: new Date().toISOString() };
@@ -357,26 +351,13 @@ function verdict(root, env, w, { hours, end } = {}) {
 async function main() {
   const cmd = argv[0], env = argv[1] ?? "staging";
   const root = resolve(arg("root", process.cwd())), manifestPath = resolve(root, arg("manifest", ".deploy/manifest.json"));
+  const m = readJson(manifestPath);
+  if (!m) { console.error(`no manifest at ${manifestPath}`); process.exit(2); }
   const p = paths(root, env);
-  const requireFilled = (path) => {
-    const missing = unfilled(path);
-    if (missing.length) {
-      console.error(`TRAFFIC_FAIL ${path}: ${missing.join(", ")} is not set (the environment, or ~/.config/unbrowse/deploy.env); nothing was done`);
-      process.exit(2);
-    }
-  };
-  if (cmd === "tick") {
-    const w = readJson(p.window);
-    if (w && !w.stopped && w.manifest) requireFilled(w.manifest);
-    process.exit(await tick(root, env));
-  }
-  const w = readJson(p.window);
-  const activeManifest = cmd === "judge" && w?.manifest ? w.manifest : manifestPath;
-  const m = readManifestOr(activeManifest);
-  if (!m) { console.error(`no manifest at ${activeManifest}`); process.exit(2); }
-  if (cmd === "start" || cmd === "judge") requireFilled(activeManifest);
   if (cmd === "start") return start(root, manifestPath, env, m);
+  if (cmd === "tick") process.exit(await tick(root, env));
   if (cmd === "stop") {
+    const w = readJson(p.window);
     if (!w) { console.log(`TRAFFIC_IDLE env=${env}: nothing to stop`); return; }
     stopTimer(w.unit, w.scheduler);
     if (!w.stopped) writeFileSync(p.window, JSON.stringify({ ...w, stopped: { at: new Date().toISOString(), why: arg("why", "stopped by hand") } }, null, 2));
@@ -384,6 +365,7 @@ async function main() {
     return;
   }
   if (cmd === "status") {
+    const w = readJson(p.window);
     if (!w) { console.log(`TRAFFIC_IDLE env=${env}: no soak window`); return; }
     const rounds = readRounds(p.rounds), v = readJson(p.verdict);
     console.log(`window ${w.startedAt} .. ${w.until}, every ${w.everyMinutes} min, ${w.scheduler}${w.unit ? ` (${w.unit})` : ""}${w.stopped ? `; stopped ${w.stopped.at}: ${w.stopped.why}` : ""}`);
@@ -393,7 +375,7 @@ async function main() {
     return;
   }
   if (cmd === "judge") {
-    const plan = trafficPlan(m, env);
+    const plan = trafficPlan(m, env), w = readJson(p.window);
     if (!plan.run.length) { console.log(`TRAFFIC_NONE env=${env}: ${plan.off}`); process.exit(4); }
     if (!w) { console.log(`FAIL no simulated people have used ${env} since its last deploy (no .deploy/.soak/${env}.json): deploy it through the train (deploy.mjs ${env}) and they start`); console.log(`SOAK_FAIL worker=* reasons=1 source=sims`); process.exit(1); }
     const v = verdict(root, env, w, { hours: arg("hours"), end: arg("end") });

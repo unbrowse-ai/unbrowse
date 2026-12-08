@@ -17,8 +17,7 @@ permissions: {}
 jobs:
   signal:
     name: Signal
-    if: ${{ !startsWith(github.head_ref, 'revert/') }}
-    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
+    runs-on: boat-small
     timeout-minutes: 2
     steps:
       - name: Pass

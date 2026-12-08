@@ -144,18 +144,6 @@ fn agent(node: &Node, headers: &HeaderMap) -> Result<Agent, Fail> {
 /// a key that works, not only that this one doesn't.
 pub(crate) const STALE_KEY: &str = "unknown, revoked or expired agent key: a key made before the node's root key changed, or revoked, no longer opens it. Get a fresh one: its person connects this agent again from the Unbrowse app (Agents, Connect), or adds it there as a new agent (Agents, Add agent).";
 
-/// The caller-slot description written from the walk (`route.param-description`) for input `name`, if any step holds it.
-pub(crate) fn input_description<'a>(graph: &'a unbrowse_learn::Graph, name: &str) -> Option<&'a str> {
-    graph
-        .steps
-        .iter()
-        .flat_map(|s| &s.fields)
-        .find_map(|f| match &f.class {
-            unbrowse_learn::Class::Input { name: n, .. } if n == name => f.description.as_deref(),
-            _ => None,
-        })
-}
-
 /// An input as a route listing says it: what a caller needs to set it, and what the page offers for it. One whose walked
 /// value the owner's own session gave (`Route::owners_own`) says no default and that the caller supplies it (`supply`).
 fn input_view(i: &store::RouteInput, r: &store::Route) -> Value {
@@ -166,11 +154,6 @@ fn input_view(i: &store::RouteInput, r: &store::Route) -> Value {
     }
     if i.optional {
         v["optional"] = json!(true);
-    }
-    if !owners {
-        if let Some(desc) = input_description(&r.graph, &i.name) {
-            v["description"] = json!(desc);
-        }
     }
     if !i.options.is_empty() {
         v["options"] = json!(i.options);
@@ -628,21 +611,14 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "GET",
         path: "/v1/routes/{id}/inspect",
         renamed: &[("id", "route_id")],
-        description: "A route's makeup before you call or rewire it: steps, each field's at (as unbrowse_judge links name it), class, source, and slot description; door, flow (session refs, minted names, edges), harness (ready, opaque leaves, wire_ops, next), scripts, and graph description. Nothing called or paid; no values, only class and source.",
+        description: "A route's makeup, before you call or change it: steps; each field's at (its place in the request, as unbrowse_judge links name it), class and source (input, constant, earlier answer, session, recipe, generated program, page code, browser); where scripts and programs come from; steps that need a browser; carried scripts; its description. Nothing called or paid; no values, only class and source.",
         schema: || json!({ "type": "object", "properties": { "route_id": { "type": "string", "description": "From unbrowse_do, unbrowse_call or unbrowse_walk." } }, "required": ["route_id"] }),
         returns: || json!({
             "type": "object",
             "properties": {
                 "route": { "type": "object" },
                 "browser": { "type": "boolean" },
-                "page_signed_steps": { "type": "integer" },
-                "carried_page": { "type": "boolean" },
-                "page_reads": { "type": "string" },
-                "plain_trial": { "type": ["boolean", "null"] },
                 "scripts": { "type": "object", "properties": { "count": { "type": "integer" }, "bytes": { "type": "integer" } }, "required": ["count", "bytes"], "additionalProperties": false },
-                "door": { "type": "object" },
-                "flow": { "type": "object" },
-                "harness": { "type": "object" },
                 "steps": list(json!({ "type": "object" })),
                 "describe": { "type": "string" }
             },
@@ -671,7 +647,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 "links": {
                     "type": "array",
                     "items": { "type": "object", "properties": { "step": { "type": "integer", "description": "From 1, as unbrowse_inspect numbers it." }, "at": { "type": "string", "description": "unbrowse_inspect's at (header:x-request-id, json:/variables/id)." }, "is": { "type": "string" } }, "required": ["step", "at", "is"] },
-                    "description": "Rewire values unbrowse_inspect shows. is: fixed, drop (header), session (header in page storage), clock (fresh timestamp), input:<name>, from:<step>:<pointer|text:a|b|header:h|req_header:h|req_json:p>, keep. Kept only if the walk and the site both answer, with word getting its own answer; else unchanged. Alone, verdict right; never on a write."
+                    "description": "Rewire values unbrowse_inspect shows. is: fixed (the walk's value), drop (an unneeded header), session (a header from page storage), input:<name> (the caller's input), from:<step>:<json pointer> (read each call from that step's answer), keep. Kept only if the walk and the site both answer, with word too, and word gets its own answer; else unchanged, the error says why. Alone, with verdict right; never on a write."
                 },
                 "word": { "type": "string", "description": "With links: another value the site surely answers there; default the one already asked." },
                 "writes": { "type": "boolean", "description": "true: calling changes the site whatever its method (even a GET): a write from then on, held to write rules, never called to read. false undoes it." },
@@ -829,7 +805,7 @@ async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args:
     if let Some(id) = args.get("ask").and_then(Value::as_str) {
         words.extend(asks::words_of(&a.name, id.trim()));
     }
-    let r = unsaid_session(node, r, &words).await;
+    let r = unsaid_session(r, &words).await;
     if let Some(t) = telemetry::tool(counted_as) {
         telemetry::tool_call(t, started.elapsed(), &r);
     }
@@ -866,20 +842,18 @@ async fn run_as_ask(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args: Va
     r
 }
 
-/// `r` with every credential the node holds said as `vault:session:<site>:<handle>` (`credential.reference`,
-/// `decide.session-references`), failing closed to `{session}` only when the vault or issuing site is unavailable,
-/// sparing the caller's own `words`: the last pass every answer to an agent crosses, over HTTP or MCP.
-async fn unsaid_session(node: &Arc<Node>, r: Result<Value, Fail>, words: &[String]) -> Result<Value, Fail> {
+/// `r` with every credential the node holds said as `{session}` ([`crate::session_held`]), but the caller's own `words`:
+/// the last pass every answer to an agent crosses, over HTTP or MCP. When what the node holds can't be read, no answer
+/// is given.
+async fn unsaid_session(r: Result<Value, Fail>, words: &[String]) -> Result<Value, Fail> {
     // A test's scratch home is the thread's own: the read runs on another thread, which is handed it, so a test never
     // reads the owner's real jars or asks the owner's running browsers.
     #[cfg(test)]
     let home = crate::store::home();
-    let node_for_keep = Arc::clone(node);
     let read = move || {
         #[cfg(test)]
         crate::store::use_home(&home);
-        let keep = node_for_keep.key().ok().and_then(|k| crate::vault_keep(Ok(k as &dyn unbrowse_core::KeyStore)).ok()).map(Arc::new);
-        (crate::session_held::read().map(|h| h.with_keep(keep)), r)
+        (crate::session_held::read(), r)
     };
     let (held, r) = match tokio::task::spawn_blocking(read).await {
         Ok((Ok(held), r)) => (held, r),
@@ -1057,7 +1031,8 @@ pub(crate) async fn mcp_for_remote(node: Arc<Node>, headers: HeaderMap, msg: Val
     mcp::mcp(State(node), headers, Json(msg)).await
 }
 
-pub(crate) fn router(node: Arc<Node>, port: u16, owner: String) -> Router {
+pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), String> {
+    let token = owner.clone();
     let door = Door { node: node.clone(), owner: Arc::new(owner) };
     let owner = Router::new()
         .route("/owner/events", get(owner_events))
@@ -1074,7 +1049,8 @@ pub(crate) fn router(node: Arc<Node>, port: u16, owner: String) -> Router {
         };
         app = app.route(p.path, if p.method == "GET" { get(h) } else { post(h) });
     }
-    app.route("/v1/remote/call/{id}", post(retired_remote_call))
+    let app = app
+        .route("/v1/remote/call/{id}", post(retired_remote_call))
         .route("/v1/remote/receipt", post(serve_remote_receipt))
         .route("/v1/remote/reserve/leaf", post(reserve_leaf))
         .route("/v1/remote/reserve/roots", get(reserve_roots))
@@ -1086,12 +1062,7 @@ pub(crate) fn router(node: Arc<Node>, port: u16, owner: String) -> Router {
         .merge(owner)
         // Every route's token comes through one door: a signed request, checked and answered signed (`signed.rs`).
         .layer(axum::middleware::from_fn_with_state(door.clone(), signed::signed_door))
-        .layer(axum::middleware::from_fn_with_state(port, own_host_only))
-}
-
-pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), String> {
-    let token = owner.clone();
-    let app = router(node, port, owner);
+        .layer(axum::middleware::from_fn_with_state(port, own_host_only));
     // A request a node before this one took is never taken again, inside its window, by this one.
     signed::restore_nonces();
     // A node an update just started may find the port still held by the one it replaced, for a moment.

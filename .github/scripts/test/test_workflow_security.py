@@ -32,7 +32,7 @@ def _triggers(doc):
     return dict(on)
 
 
-def _evaluate(expr, draft, same_repo, head_ref="feat/x"):
+def _evaluate(expr, draft, same_repo):
     """A job's `if` for one pull request, every other operand at its most permissive (true).
 
     GitHub's && binds tighter than ||, as Python's and/or do; status functions (always(), success()) are true.
@@ -40,8 +40,6 @@ def _evaluate(expr, draft, same_repo, head_ref="feat/x"):
     expr = expr.strip()
     if expr.startswith("${{") and expr.endswith("}}"):
         expr = expr[3:-2]
-    expr = expr.replace("startsWith(github.head_ref, 'revert/')", repr(head_ref.startswith("revert/")))
-    expr = expr.replace("startsWith(github.ref, 'refs/heads/revert/')", "False")
     expr = expr.replace("github.event.pull_request.draft", repr(draft))
     expr = expr.replace("github.event.pull_request.head.repo.full_name == github.repository", repr(same_repo))
     expr = re.sub(r"\b(?:always|success|failure|cancelled)\(\)", "True", expr)
@@ -65,11 +63,6 @@ SAME_REPO_GUARD = "(github.event_name != 'pull_request' || github.event.pull_req
 PLACED = re.compile(r"^\$\{\{ fromJSON\(needs\.place\.outputs(?:\.(\w+)|\[format\('(\w+)\{0\}', matrix\.(\w+)\)\])\) \}\}$")
 # Hosted machines: Boat's VMs and GitHub's (no Sengi or Blacksmith since 30 Nov 2026). Every other job (build, unit, lint, coverage) runs on one of these.
 HOSTED = re.compile(r"^(boat(-(small|large|xlarge))?(/[^\s]+)*|ubuntu-[\d.]+(-arm)?|macos-[\d.]+|windows-\d{4})$")
-# Two-way Boat <-> Steam Machine routing on private unbrowse-core (always falls back to Boat on any other repo).
-ROUTED_LINUX = re.compile(
-    r"^\$\{\{ fromJSON\(\(github\.repository == 'unbrowse-ai/unbrowse-core' && vars\.CI_LINUX_(SMALL|MEDIUM|LARGE)\) \|\| '\"(boat-small|boat|boat-large)\"'\) \}\}$"
-)
-HOSTED_OR_ROUTED = re.compile(f"(?:{HOSTED.pattern})|(?:{ROUTED_LINUX.pattern})")
 # Environments holding the keys that sign what users install, or publish it.
 SHIP_ENVIRONMENTS = {"release", "targets-cosign"}
 # Workflows whose builds users install (release.yml: the programs, the installers and the Mac app; updates.yml: the
@@ -126,8 +119,6 @@ def _opens_with(cond, guard):
 def _runs_for_a_fork(cond):
     """A job's `if` on a fork's ready pull request, every other operand at its most permissive."""
     cond = cond.replace("github.event_name != 'pull_request'", "false").replace("github.event_name == 'pull_request'", "true")
-    cond = cond.replace("startsWith(github.head_ref, 'revert/')", "false")
-    cond = cond.replace("startsWith(github.ref, 'refs/heads/revert/')", "false")
     cond = re.sub(r"\b(?:startsWith|endsWith|contains)\([^()]*\)", "true", cond)
     return _evaluate(cond, False, False)
 
@@ -139,10 +130,7 @@ def _credential_free_problems(doc, text):
     problems = []
     if re.search(r"\$\{\{\s*secrets\.", text):
         problems.append("names a secret")
-    # Only job-level `if:` expressions may skip `revert/*` via `!startsWith(github.head_ref, 'revert/')`;
-    # no step, env, checkout, or other field may read the pull request's head.
-    without_revert_if = re.sub(r"(?m)^(    if:[^\n]*)!startsWith\(github\.head_ref, 'revert/'\)", r"\1", text)
-    if re.search(r"pull_request\.head|refs/pull/|github\.head_ref", without_revert_if):
+    if re.search(r"pull_request\.head|refs/pull/|github\.head_ref", text):
         problems.append("reads the pull request's head")
     if doc.get("permissions") != {}:
         problems.append("workflow permissions are not {}")
@@ -155,8 +143,8 @@ def _credential_free_problems(doc, text):
         if not isinstance(permissions, dict) or set(permissions.items()) - {("contents", "read")}:
             problems.append(f"{name}: permissions beyond contents: read")
         for runner in _runners(job):
-            if _on_the_pool(runner) or not HOSTED_OR_ROUTED.match(str(runner)):
-                problems.append(f"{name}: runs on {runner}, not a hosted or core-routed machine")
+            if _on_the_pool(runner) or not HOSTED.match(str(runner)):
+                problems.append(f"{name}: runs on {runner}, not a hosted machine")
         if re.search(r"\bgh\s+(?:pr|api|issue)\b|pull-requests:", str(job)):
             problems.append(f"{name}: talks to GitHub")
         for step in job.get("steps", []):
@@ -175,20 +163,18 @@ def _credential_free_problems(doc, text):
 # its tasks and the slice's gate says PROMOTION_REFUSED (PR #945, run 46116646462; on lewis-mbp it passes, run
 # 46117099629). Every other agent job keeps its hosted fallback.
 OWN_MAC = ["self-hosted", "macOS", "ARM64", "lewis-mbp"]
-OWN_LINUX = ["self-hosted", "linux", "x64", "steam-machine-agent"]
 
 
 CORE = "unbrowse-ai/unbrowse-core"
-# The public mirror: it syncs a tree core already gated, cannot reach Lewis's runners and leaves MAC_RUNNER / LINUX_POOL
-# unset, so there the slice is skipped with a notice.
+# The public mirror: it syncs a tree core already gated, cannot reach lewis-mbp and leaves MAC_RUNNER unset, so there
+# the slice is skipped with a notice (sync PR #238, run 46133074358, failed placement instead: "none is set here: None").
 PUBLIC = "unbrowse-ai/unbrowse"
 
 
-def _place_step_run(doc, given, repo=CORE, mac_runner=OWN_MAC, linux_pool=OWN_LINUX):
+def _place_step_run(doc, given, repo=CORE, mac_runner=OWN_MAC):
     """Run a workflow's `place` step as GitHub would, from the repository's root, in `repo`, with `vars.MAC_RUNNER` set
-    to `mac_runner` and `vars.LINUX_POOL` set to `linux_pool` (None: unset), `given` for the env keys it names (only
-    those the step itself maps), and every other expression empty: no token, so nothing about the runners can be read.
-    Returns (exit code, outputs, what it said)."""
+    to `mac_runner` (None: unset), `given` for the env keys it names (only those the step itself maps), and every other
+    expression empty: no token, so nothing about the runners can be read. Returns (exit code, outputs, what it said)."""
     step = next(s for s in doc["jobs"]["place"]["steps"] if s.get("id") == "place")
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "GITHUB_REPOSITORY": repo, "GITHUB_RUN_ID": "1"}
     for key, value in (step.get("env") or {}).items():
@@ -197,8 +183,6 @@ def _place_step_run(doc, given, repo=CORE, mac_runner=OWN_MAC, linux_pool=OWN_LI
             value = given[key]
         elif value == "${{ vars.MAC_RUNNER }}":
             value = json.dumps(mac_runner) if mac_runner else ""
-        elif value == "${{ vars.LINUX_POOL }}":
-            value = json.dumps(linux_pool) if linux_pool else ""
         elif "${{" in value:
             value = ""
         if value:
@@ -801,7 +785,6 @@ class WorkflowSecurityTest(unittest.TestCase):
             for draft, same_repo in ((True, True), (False, False), (True, False)):
                 self.assertFalse(_evaluate(cond, draft, same_repo), f"job {name} runs for draft={draft} same_repo={same_repo}")
             self.assertTrue(_evaluate(cond, False, True), f"job {name} never runs on a ready same-repo pull request")
-            self.assertFalse(_evaluate(cond, False, True, head_ref="revert/0123456789ab"), f"job {name} runs on a revert/* PR")
 
     def test_pr_agent_checks_the_credential_is_only_in_its_environment(self):
         jobs = self._pr_doc()["jobs"]
@@ -820,23 +803,20 @@ class WorkflowSecurityTest(unittest.TestCase):
                     self.assertNotIn("ref", step.get("with") or {}, f"job {name} checks out a ref other than the merge commit")
                 self.assertFalse(str(step.get("uses", "")).startswith(("actions/cache/save@", "actions/cache@")), f"job {name} saves a cache")
         self.assertEqual(with_secret, {"qa", "skills", "slice"}, "the model's jobs, and no other, hold the credential")
-        # This test runs on the pull request's own workflows inside the preflight `place` job before any job holding
-        # the credential may start.
-        preflight = jobs["place"]
-        self.assertNotIn("secrets", str(preflight))
-        self.assertNotIn("environment", preflight)
-        self.assertIn("python3 -I .github/scripts/test/test_workflow_security.py", str(preflight["steps"]))
+        # This test runs on the pull request's own workflows before any job holding the credential may start.
+        security = jobs["security"]
+        self.assertNotIn("secrets", str(security))
+        self.assertNotIn("environment", security)
+        self.assertIn("python3 -I .github/scripts/test/test_workflow_security.py", str(security["steps"]))
         for name in with_secret:
             needs = jobs[name].get("needs", [])
-            self.assertIn("place", [needs] if isinstance(needs, str) else needs, f"job {name} starts before preflight security test passed")
+            self.assertIn("security", [needs] if isinstance(needs, str) else needs, f"job {name} starts before the security test passed")
         self.assertNotIn("secrets", str(jobs["build"]))
         self.assertNotIn("environment", jobs["build"])
-        # The pull request's head is read for two things only: which repository it came from, and job-level `if:` skips
-        # on `revert/*` branches (never in steps, env, or checkouts).
+        # The pull request's head is read for one thing only: which repository it came from.
         text = PR_AGENT_CHECKS.read_text()
         self.assertEqual(set(re.findall(r"pull_request\.head\.[\w.]+", text)), {"pull_request.head.repo.full_name"})
-        without_revert_if = re.sub(r"(?m)^(    if:[^\n]*)startsWith\(github\.head_ref, 'revert/'\)", r"\1", text)
-        self.assertNotRegex(without_revert_if, r"refs/pull/|github\.head_ref")
+        self.assertNotRegex(text, r"refs/pull/|github\.head_ref")
         # No other workflow may use the environment, so only these guarded runs can reach what it holds.
         for workflow in [*sorted((ROOT / ".github/workflows").glob("*.y*ml"))]:
             if workflow == PR_AGENT_CHECKS:
@@ -870,12 +850,7 @@ class WorkflowSecurityTest(unittest.TestCase):
         jobs = self._pr_doc()["jobs"]
         verdict = jobs["verdict"]
         self.assertEqual(verdict["name"], "PR agent checks")
-        self.assertEqual(
-            verdict["if"],
-            "always() && !(github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'revert/'))",
-        )
-        self.assertTrue(_evaluate(verdict["if"], False, False, head_ref="revert/evil"), "a fork named revert/* must still run verdict")
-        self.assertFalse(_evaluate(verdict["if"], False, True, head_ref="revert/0123456789ab"), "same-repo revert/* skips verdict")
+        self.assertEqual(verdict["if"], "always()")
         self.assertEqual(verdict.get("permissions"), {})
         self.assertNotIn("secrets", str(verdict))
         self.assertNotIn("environment", verdict)
@@ -885,11 +860,11 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertIn('if [ "$DRAFT" != false ]; then', run)
         self.assertIn('if [ "$SAME_REPO" != true ]; then', run)
         self.assertIn(f'length == {len(others)} and (to_entries | all(.value.result == "success"))', run)
-        self.assertIn(f'length == {len(others)} and .place.result == "success"', run)
+        self.assertIn(f'length == {len(others)} and .scope.result == "success" and .security.result == "success"', run)
         env = verdict["steps"][0]["env"]
         self.assertEqual(env["DRAFT"], "${{ github.event.pull_request.draft }}")
         self.assertEqual(env["SAME_REPO"], "${{ github.event.pull_request.head.repo.full_name == github.repository }}")
-        self.assertEqual(env["QA_SCOPE"], "${{ needs.place.outputs.qa }}")
+        self.assertEqual(env["QA_SCOPE"], "${{ needs.scope.outputs.qa }}")
         self.assertEqual(env["RESULTS"], "${{ toJSON(needs) }}")
 
     def test_pr_agent_checks_a_missing_credential_fails_rather_than_passes(self):
@@ -959,29 +934,28 @@ class WorkflowSecurityTest(unittest.TestCase):
                     elif _by_hand_on_the_pool(job, runner):
                         by_hand += 1
                     else:
-                        self.assertRegex(str(runner), HOSTED_OR_ROUTED, f"{where} runs on {runner}, which has no fallback")
+                        self.assertRegex(str(runner), HOSTED, f"{where} runs on {runner}, which has no fallback")
             if "place" in jobs:
                 place = jobs["place"]
-                self.assertRegex(str(place.get("runs-on")), HOSTED_OR_ROUTED, f"{path.name}: the place job runs on a hosted or core-routed machine")
+                self.assertRegex(str(place.get("runs-on")), HOSTED, f"{path.name}: the place job runs on a hosted machine")
                 self.assertEqual(place.get("permissions"), {"actions": "read", "contents": "read"}, f"{path.name}: place reads only")
         self.assertGreaterEqual(placed, 11, "the placed agent jobs were found")
 
 
     def test_the_gate_slice_runs_only_on_lewiss_mac_never_a_hosted_runner(self):
-        # Lewis, 1 Dec 2026 ("make it not run on my mac") + 5 Dec 2026 (residential IP required for Carousell/
-        # Ticketmaster): the gate slice runs the Linux build strictly on Lewis's residential Linux pool (`linux-only`,
-        # vars.LINUX_POOL), never a Boat datacenter IP and never Lewis's Mac.
+        # Lewis, 1 Dec 2026: "make it not run on my mac". The gate slice runs the Linux build on the Linux pool
+        # (falling back to Boat when busy), never on Lewis's Mac.
         wf = ROOT / ".github/workflows"
         checked = 0
         doc = yaml.safe_load((wf / "pr-agent-checks.yml").read_text())
         names = _placed_outputs(doc["jobs"]["slice"])
         self.assertEqual(names, ["slice"], "the slice job reads its place job's slice output")
         out = _run_place_step(doc, {})
-        self.assertEqual(json.loads(out[_place_output(doc, "slice")]), OWN_LINUX, "pr-agent-checks.yml")
+        self.assertEqual(json.loads(out[_place_output(doc, "slice")]), "boat", "pr-agent-checks.yml")
         checked += 1
         qa = yaml.safe_load((wf / "qa.yml").read_text())
         handed = _run_place_step(qa, {})[_place_output(qa, "slice")]
-        self.assertEqual(json.loads(handed), OWN_LINUX, "qa.yml's place job")
+        self.assertEqual(json.loads(handed), "boat", "qa.yml's place job")
         gate = yaml.safe_load((wf / "gate-bank.yml").read_text())
         self.assertEqual(_placed_outputs(gate["jobs"]["bank"]), ["bank"])
         steps = [s.get("id") for s in gate["jobs"]["place"]["steps"]]
@@ -989,15 +963,14 @@ class WorkflowSecurityTest(unittest.TestCase):
         for placed in [handed, json.dumps("macos-15"), json.dumps(["macos-15"]), ""]:
             with self.subTest(runs_on=placed):
                 out = _run_place_step(gate, {"PLACED": placed, "SCOPE": "slice"})
-                self.assertEqual(json.loads(out[_place_output(gate, "bank")]), OWN_LINUX, "gate-bank.yml, scope slice")
+                self.assertEqual(json.loads(out[_place_output(gate, "bank")]), "boat", "gate-bank.yml, scope slice")
                 checked += 1
         self.assertEqual(checked, 5)
         out = _run_place_step(gate, {"PLACED": "", "SCOPE": "full"})
         self.assertEqual(json.loads(out[_place_output(gate, "bank")]), "boat")
 
     def test_the_public_mirror_skips_the_slice_and_core_without_a_mac_fails(self):
-        # Slice runs strictly on OWN_LINUX (vars.LINUX_POOL): in core, a missing LINUX_POOL fails loudly (never falls
-        # back to a datacenter IP); on the public mirror (no LINUX_POOL), it skips cleanly with a notice.
+        # Since slice runs on the Linux pool (not mac-only), placement succeeds even with no Mac configured.
         wf = ROOT / ".github/workflows"
         pr = yaml.safe_load((wf / "pr-agent-checks.yml").read_text())
         qa = yaml.safe_load((wf / "qa.yml").read_text())
@@ -1006,26 +979,23 @@ class WorkflowSecurityTest(unittest.TestCase):
                  (gate, {"PLACED": "", "SCOPE": "slice"}, "bank", "gate-bank.yml")]
         for doc, given, name, where in cases:
             with self.subTest(workflow=where):
-                code, _, said = _place_step_run(doc, given, CORE, None, None)
-                self.assertNotEqual(code, 0, f"{where}: core without LINUX_POOL must fail loudly, never fall back to datacenter")
-                self.assertIn("::error::", said, where)
-                code, out, said = _place_step_run(doc, given, PUBLIC, None, None)
-                self.assertEqual(code, 0, f"{where}: public mirror without LINUX_POOL skips cleanly: {said}")
-                self.assertEqual(out.get(_place_output(doc, name), ""), "", where)
-                self.assertIn("gate slice skipped", said, where)
+                code, out, _ = _place_step_run(doc, given, CORE, None)
+                self.assertEqual(code, 0, f"{where}: linux slice placement should succeed without a Mac")
+                self.assertNotEqual(json.loads(out[_place_output(doc, name)]), OWN_MAC, where)
+                self.assertNotIn("macos-15", out.get(_place_output(doc, name), ""))
         self.assertIn("needs.place.outputs.slice != ''", str(pr["jobs"]["slice"]["if"]))
         self.assertIn("needs.place.outputs.bank != ''", str(gate["jobs"]["bank"]["if"]))
 
     def test_the_verdict_takes_a_skipped_slice_only_on_another_repository(self):
-        ok = {"place": "success", "build": "success", "qa": "success",
+        ok = {"scope": "success", "place": "success", "security": "success", "build": "success", "qa": "success",
               "skills": "success", "slice": "success", "report": "success"}
         skipped = dict(ok, slice="skipped")
-        self.assertTrue(_verdict_passes(ok, CORE, json.dumps(OWN_LINUX)))
-        self.assertTrue(_verdict_passes(skipped, PUBLIC, ""), "the mirror, no own residential Linux pool: the slice skipped is fine")
+        self.assertTrue(_verdict_passes(ok, CORE, json.dumps(OWN_MAC)))
+        self.assertTrue(_verdict_passes(skipped, PUBLIC, ""), "the mirror, no own Mac: the slice skipped is fine")
         self.assertFalse(_verdict_passes(skipped, CORE, ""), "in core a skipped slice is never fine")
-        self.assertFalse(_verdict_passes(skipped, PUBLIC, json.dumps(OWN_LINUX)), "placed on a runner, then skipped: not fine")
+        self.assertFalse(_verdict_passes(skipped, PUBLIC, json.dumps(OWN_MAC)), "placed on a Mac, then skipped: not fine")
         self.assertFalse(_verdict_passes(dict(skipped, place="failure"), PUBLIC, ""), "a failed place is never fine")
-        self.assertFalse(_verdict_passes(dict(ok, slice="failure"), PUBLIC, json.dumps(OWN_LINUX)))
+        self.assertFalse(_verdict_passes(dict(ok, slice="failure"), PUBLIC, json.dumps(OWN_MAC)))
         self.assertFalse(_verdict_passes(dict(skipped, qa="skipped"), PUBLIC, ""), "only the slice may be skipped")
 
     def test_only_a_job_started_by_hand_names_the_pool_without_a_fallback(self):
@@ -1086,7 +1056,7 @@ class WorkflowSecurityTest(unittest.TestCase):
                     for runner in _runners(job):
                         if runner is None and "uses" in job:
                             continue
-                        self.assertFalse(_on_the_pool(runner) or bool(ROUTED_LINUX.match(str(runner))), f"{path.name}:{name} runs on {runner}")
+                        self.assertFalse(_on_the_pool(runner), f"{path.name}:{name} runs on {runner}")
 
     # pr-check.yml (UNB-235): the checks that need no model, on every pull request into staging or main, draft or ready.
     # Its point is that it holds nothing: each rule below fails when it starts to.
@@ -1101,18 +1071,18 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertTrue(doc["concurrency"]["cancel-in-progress"])
         self.assertIn("github.event.pull_request.number", doc["concurrency"]["group"])
         jobs = doc["jobs"]
-        self.assertEqual(set(jobs), {"scope", "check", "verdict"})
-        # A draft is the point: no job waits for ready (only `revert/*` PRs are skipped), so nothing is held back for want of a credential.
-        self.assertEqual(jobs["scope"].get("if"), "${{ !startsWith(github.head_ref, 'revert/') }}", "job scope skips more than revert/*")
+        self.assertEqual(set(jobs), {"scope", "check", "coverage", "verdict"})
+        # A draft is the point: no job waits for ready, so nothing is held back for want of a credential.
+        for name in ("scope", "coverage"):
+            self.assertNotIn("if", jobs[name], f"job {name} is skipped for some pull requests")
         self.assertIn("needs.scope.result != 'success' || needs.scope.outputs.qa == 'true'", jobs["check"]["if"])
-        self.assertIn("!startsWith(github.head_ref, 'revert/')", jobs["check"]["if"])
         self.assertNotIn("draft", jobs["check"]["if"])
-        self.assertEqual(jobs["verdict"]["if"], "${{ always() && !startsWith(github.head_ref, 'revert/') }}")
-        self.assertEqual(jobs["verdict"]["needs"], ["scope", "check"])
+        self.assertEqual(jobs["verdict"]["if"], "always()")
+        self.assertEqual(jobs["verdict"]["needs"], ["scope", "check", "coverage"])
         run = jobs["verdict"]["steps"][-1]["run"]
-        self.assertIn("length == 2", run)
+        self.assertIn("length == 3", run)
         self.assertIn('all(.value.result == "success")', run)
-        self.assertIn('.scope.result == "success"', run)
+        self.assertIn('.scope.result == "success" and .coverage.result == "success"', run)
         self.assertIn("PR_CHECK_OK", run.splitlines()[-1], "the marker prints last, after both results were read")
 
     def test_pr_check_holds_no_credential(self):
@@ -1123,12 +1093,11 @@ class WorkflowSecurityTest(unittest.TestCase):
         text = PR_CHECK.read_text()
         planted = {
             "a secret": text.replace("SHA: ${{ github.sha }}", "SHA: ${{ secrets.ANTHROPIC_API_KEY }}"),
-            "an environment": text.replace("    name: What this change reaches (PR check)\n", "    name: What this change reaches (PR check)\n    environment: pr-agent-checks\n", 1),
+            "an environment": text.replace("    name: Journey coverage\n", "    name: Journey coverage\n    environment: pr-agent-checks\n", 1),
             "a write permission": text.replace("permissions:\n      contents: read", "permissions:\n      contents: write", 1),
             "a saved cache": text.replace("actions/cache/restore@", "actions/cache@", 1),
-            "Lewis's machine": re.sub(r"runs-on: [^\n]+", "runs-on: [self-hosted, linux, x64]", text, count=1),
+            "Lewis's machine": text.replace("runs-on: boat-small", "runs-on: [self-hosted, linux, x64]", 1),
             "the head": text.replace("DRAFT: ${{ github.event.pull_request.draft }}", "DRAFT: ${{ github.event.pull_request.head.ref }}"),
-            "head_ref in a step": text.replace("DRAFT: ${{ github.event.pull_request.draft }}", "DRAFT: ${{ github.head_ref }}"),
             "a kept token": text.replace("persist-credentials: false", "persist-credentials: true", 1),
         }
         for what, bad in planted.items():
@@ -1158,7 +1127,7 @@ class WorkflowSecurityTest(unittest.TestCase):
             for name, job in (yaml.safe_load(text).get("jobs") or {}).items():
                 for runner in _runners(job):
                     r = str(runner)
-                    boat += (r == "boat" or r.startswith("boat-") or bool(ROUTED_LINUX.match(r)))
+                    boat += (r == "boat" or r.startswith("boat-"))
         self.assertEqual(on_old, [], "a job still runs on Sengi or Blacksmith")
         self.assertEqual(name_tests, [], "a step tells the pool apart by a Blacksmith runner name")
         self.assertGreater(boat, 0)
@@ -1178,7 +1147,7 @@ class WorkflowSecurityTest(unittest.TestCase):
         spec.loader.exec_module(place_jobs)
         for kind, fb in place_jobs.FALLBACK.items():
             self.assertTrue(fb == "boat" or fb.startswith("boat-"), f"FALLBACK[{kind}]={fb} uses raw GitHub runner")
-        cross_os_only = {"release.yml", "installers-device-test.yml", "npm-install-gate.yml"}
+        cross_os_only = {"release.yml", "installers-device-test.yml"}
         oidc_only = {"release.yml", "updates.yml"}
         raw_gh = re.compile(r"^(ubuntu-|macos-|windows-)")
         offenders = []
@@ -1212,8 +1181,8 @@ class WorkflowSecurityTest(unittest.TestCase):
         built = [s.get("name") for s in build].index("Build the window") + 1
         self.assertEqual(steps[:split], build[:built])
         self.assertNotIn("check", agent, "the MCP check runs once, in pr-check.yml")
-        self.assertEqual(mine["scope"]["steps"][-2:], qa["coverage"]["steps"][1:])
-        self.assertEqual(mine["scope"]["runs-on"], qa["coverage"]["runs-on"])
+        self.assertEqual(mine["coverage"]["steps"], qa["coverage"]["steps"])
+        self.assertEqual(mine["coverage"]["runs-on"], qa["coverage"]["runs-on"])
 
     def test_the_guard_evaluator_can_fail(self):
         # Positive controls: an `if` that lets a fork or a draft through is caught.
@@ -1259,26 +1228,6 @@ class WorkflowSecurityTest(unittest.TestCase):
             self.assertFalse(any(t.startswith("pull_request") for t in _triggers(doc)), name)
             self.assertEqual(doc["jobs"]["dashboard"]["uses"], "./.github/workflows/dashboard-post.yml", name)
             self.assertEqual(doc["jobs"]["dashboard"]["permissions"], {"actions": "read", "contents": "read"}, name)
-
-    def test_npm_install_gate_runs_on_pr_into_staging_across_linux_macos_and_windows(self):
-        # 4 Dec 2026 fresh-install benchmark (UNB-374): npm install -g unbrowse must be gated on PRs into staging
-        # across Linux (Boat), macOS (GitHub-hosted), and Windows (GitHub-hosted) with no secrets or local pool.
-        gate_path = ROOT / ".github/workflows/npm-install-gate.yml"
-        self.assertTrue(gate_path.is_file(), "missing .github/workflows/npm-install-gate.yml")
-        text = gate_path.read_text()
-        doc = yaml.safe_load(text)
-        triggers = _triggers(doc)
-        self.assertIn("pull_request", triggers)
-        pr_branches = (triggers["pull_request"] or {}).get("branches") or []
-        self.assertIn("staging", pr_branches)
-        self.assertNotIn("secrets.", text, "npm install gate holds no secrets")
-        self.assertEqual(doc.get("permissions"), {})
-        runners = [str(r) for job in (doc.get("jobs") or {}).values() for r in _runners(job)]
-        self.assertTrue(any(r.startswith("boat") or bool(ROUTED_LINUX.match(r)) for r in runners), f"expected Linux on Boat/routed: {runners}")
-        self.assertTrue(any(r.startswith("macos-") for r in runners), f"expected macOS GitHub runner: {runners}")
-        self.assertTrue(any(r.startswith("windows-") for r in runners), f"expected Windows GitHub runner: {runners}")
-        for r in runners:
-            self.assertFalse(_on_the_pool(r), f"npm install gate must not run on local pool: {r}")
 
 
 if __name__ == "__main__":

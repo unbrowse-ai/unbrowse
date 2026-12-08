@@ -348,13 +348,13 @@ fn listDialog(a: *App, c: *ui.Context, r: types.Route) void {
         .cancel = "",
         .width = 500,
     }) orelse return;
-    const n = if (wallet.fee > 0) wallet.fee else 0.01;
+    const n = wallet.fee;
     {
         const row_ = ui.div(c).row().wFull().gap(16).itemsCenter();
         defer row_.end();
         const col = ui.div(c).column().grow().gap(2);
-        look.label(c, if (wallet.fee > 0) c.print("${s} a fetch, your node's fee", .{fmt.usdcd(fa, n, 3)}) else c.print("${s} a fetch (default), your node's fee", .{fmt.usdcd(fa, n, 3)}));
-        look.small(c, c.print("Every route you list is priced the same{s}. ${s} of it goes to the route's coin each time an agent's fetch passes, or to you while it has none; a failed call is never charged.", .{ if (wallet.pricing.auto) ", following demand" else "", fmt.usdcd(fa, n * split.contributor / 100, 4) }));
+        look.label(c, if (n > 0) c.print("${s} a fetch, your node's fee", .{fmt.usdcd(fa, n, 3)}) else "Your node has no fee yet");
+        look.small(c, if (n > 0) c.print("Every route you list is priced the same{s}. ${s} of it goes to the route's coin each time an agent's fetch passes, or to you while it has none; a failed call is never charged.", .{ if (wallet.pricing.auto) ", following demand" else "", fmt.usdcd(fa, n * split.contributor / 100, 4) }) else "Set one on Money, under Advanced; it prices every route you list.");
         col.end();
         if (look.secondary(c, "Change on Money", .{})) {
             a.close();
@@ -368,7 +368,7 @@ fn listDialog(a: *App, c: *ui.Context, r: types.Route) void {
         defer f.end();
         if (live and look.danger(c, "Delist", .{ .loading = a.store.isBusy("delist") })) a.store.actWith(.close, "delist", "delist_route", .{ .id = r.id });
         if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
-        if (!live and look.primary(c, "List it", .{ .size = .md, .loading = a.store.isBusy("save") }))
+        if (!live and look.primary(c, "List it", .{ .size = .md, .disabled = !(n > 0), .loading = a.store.isBusy("save") }))
             a.store.actWith(.close, "save", "list_route", .{ .id = r.id });
     }
     _ = d.end();

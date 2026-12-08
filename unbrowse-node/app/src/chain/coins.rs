@@ -7,9 +7,9 @@
 //!   earlier stake and buys and stakes for the payer in the same claim (`coin.fetch-pays`, `-buys`, `-stakes`). The
 //!   node sends nothing for it; it shows what its owner's wallets hold (`holdings`). A buy that couldn't run is parked
 //!   for (coin, payer): the claim pass completes the owner's own (`complete_own_buys`), never anyone else's unless
-//!   the owner turned `coin_complete_others` on, and samples a coin's price for the fetch's drift bound when one is due
-//!   (`poke_due`), as it does for UNB's pool. A route share Settlement held because its call failed is sent on for the
-//!   owner's own payers (`LeanSettlement.sendHeld`).
+//!   the owner turned `coin_complete_others` on, and samples a coin's price for the fetch's drift bound only when a
+//!   parked buy of its own is held back by that coin's price record (`sample_coin_if_held`). A route share Settlement
+//!   held because its call failed is sent on for the owner's own payers (`LeanSettlement.sendHeld`).
 //! - **The listing's first buy is on by default** (`decide.dev-buy-default-on`). Once an entry of the wallet's is first
 //!   credited on chain (its first claim, R2.18: the contract launches no uncredited entry), the node launches its coin
 //!   with `coin_dev_buy_bps` of the UNB the wallet holds then, 1% by default, and stakes what that buys for the owner
@@ -736,9 +736,11 @@ pub async fn complete_own_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> R
         }
         let call = f.completeBuy(ev.coin, ev.payer);
         // Still can't buy (a pushed price, a coin younger than the fetch's window): it waits for the next pass. Its swap
-        // is held to UNB's pool's mean, so when that is what refused it the pool is sampled for the passes after.
+        // is held to UNB's pool's mean and the coin's own price record, so when either is what refused it, sample only
+        // that side for the passes after without idle passes burning gas.
         if call.call().await.is_err() {
             let _ = super::sample_pool_if_held(chain, keys).await;
+            let _ = sample_coin_if_held(chain, keys, ev.coin).await;
             continue;
         }
         let call = match super::gas::swap_limit(&call).await { Some(g) => call.gas(g), None => call };
@@ -787,41 +789,63 @@ pub async fn send_own_held(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Resul
     Ok(sent)
 }
 
-/// How long after its last sample a coin's price is sampled again for the fetch's drift bound (`CoinFetch.poke`): an
-/// eighth of the fetch's window, as UNB's pool is.
-pub const POKE_EVERY: u64 = FETCH_WINDOW / 8;
-
-/// Whether a coin whose price record last moved at `last` is due a sample at `now`.
-pub fn poke_due_at(last: u64, now: u64) -> bool {
-    now.saturating_sub(last) >= POKE_EVERY
+/// What decides whether the node samples a route coin's price on `CoinFetch.poke` (`samples_coin`): a write of this
+/// node's (`completeBuy`) was refused, the coin's own price record (`steadyPrice`) is why, the coin traded inside the
+/// fetch's window (after a quiet window `CoinFetch.referenceOf` already reads the spot price as its mean, so a sample
+/// moves nothing), and this node hasn't already sampled that coin inside the current window (`_poke` moves its anchor
+/// at most once a window and silently no-ops inside it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoinSampling {
+    pub writing: bool,
+    pub refused: bool,
+    pub steady_price: bool,
+    pub last_trade_at: u64,
+    pub last_poked_at: Option<u64>,
+    pub now: u64,
+    pub window: u64,
 }
 
-/// Samples the price of the coins the owner's wallets hold or stake, once a sample is due (`CoinFetch.poke`), as the
-/// claim pass samples UNB's pool: the fetch's buy is held to
-/// that record (`MAX_DRIFT_BPS` over `WINDOW`), so a node keeps the samples coming for the coins it buys.
-pub async fn poke_due(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Vec<String>, String> {
+/// Whether the node sends `CoinFetch.poke` for a route coin.
+pub fn samples_coin(s: CoinSampling) -> bool {
+    s.writing
+        && s.refused
+        && !s.steady_price
+        && s.now >= s.last_trade_at
+        && s.now - s.last_trade_at < s.window
+        && s.last_poked_at.is_none_or(|p| s.now >= p && s.now - p >= s.window)
+}
+
+static LAST_COIN_POKE: LazyLock<std::sync::Mutex<HashMap<(Address, Address), u64>>> = LazyLock::new(Default::default);
+
+/// Samples a route coin's price (`CoinFetch.poke`) after a parked buy (`completeBuy`) of this node's was refused, and
+/// only when the coin's own price record (`steadyPrice`) is why, the coin traded inside the fetch's window, and this
+/// node hasn't already sampled it inside that window (`samples_coin`). A coin idle for a window already reads its own
+/// spot price as its mean (`CoinFetch.referenceOf`), and `CoinFetch.poke` never updates `RouteCoins.lastTradeAt` and
+/// silently no-ops inside a window — so an idle node holding coins never samples them.
+pub async fn sample_coin_if_held(chain: &Chain, keys: &(dyn KeyStore + Sync), coin: Address) -> Result<Option<String>, String> {
     let d = chain.deployed()?;
-    let Ok(c) = coins_of(&d) else { return Ok(Vec::new()) };
+    let Ok(c) = coins_of(&d) else { return Ok(None) };
     let p = as_signer(owner_signer(keys)?).await?;
-    let me = p.default_signer_address();
+    let f = CoinFetch::new(c.coin_fetch, &p);
+    let steady_price = f.steadyPrice(coin).call().await.unwrap_or(true);
+    let last_trade_at = RouteCoins::new(c.route_coins, &p).lastTradeAt(coin).call().await.map_err(|e| e.to_string())?;
+    let window = f.WINDOW().call().await.map(|w| w.to::<u64>()).unwrap_or(FETCH_WINDOW);
     let now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0);
-    let rc = RouteCoins::new(c.route_coins, &p);
-    let mut sent = Vec::new();
-    for coin in coins_held(chain, me).await? {
-        let last = rc.lastTradeAt(coin).call().await.map_err(|e| e.to_string())?;
-        if !poke_due_at(last, now) {
-            continue;
-        }
-        let f = CoinFetch::new(c.coin_fetch, &p);
-        let call = f.poke(coin);
-        if call.call().await.is_err() {
-            continue;
-        }
-        let tx = send!(call, "sampling a route coin's price");
-        log("Sampled a route coin's price", "coin", None, &tx, Some(format!("{coin:#x}, so the fetch's next buy of it can read it")));
-        sent.push(tx);
+    let key = (c.coin_fetch, coin);
+    let last_poked_at = LAST_COIN_POKE.lock().ok().and_then(|m| m.get(&key).copied());
+    if !samples_coin(CoinSampling { writing: true, refused: true, steady_price, last_trade_at, last_poked_at, now, window }) {
+        return Ok(None);
     }
-    Ok(sent)
+    let call = f.poke(coin);
+    if call.call().await.is_err() {
+        return Ok(None);
+    }
+    let tx = send!(call, "sampling a route coin's price");
+    if let Ok(mut m) = LAST_COIN_POKE.lock() {
+        m.insert(key, now);
+    }
+    log("Sampled a route coin's price", "coin", None, &tx, Some(format!("{coin:#x}, so its parked buy waits on a fresh anchor")));
+    Ok(Some(tx))
 }
 
 /// One launch the listing's first buy made (`coin_dev_buy_bps`), as the owner is shown it on Money (`first_buys`).
@@ -831,11 +855,6 @@ pub async fn poke_due(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Vec
 pub struct FirstBuy {
     pub entry: String,
     pub coin: String,
-    /// The site (domain) and description of the route whose coin was launched, when known locally.
-    #[serde(default)]
-    pub site: Option<String>,
-    #[serde(default)]
-    pub what: Option<String>,
     /// The share of the wallet's UNB it spent, in basis points, and the UNB that was.
     pub bps: u32,
     pub unb: f64,
@@ -1002,112 +1021,6 @@ async fn swap_usdc_for_unb(
     Ok(true)
 }
 
-/// Reads the live inputs that size an automatic route-coin stake (`coin.dev-buy` or `coin.use-to-own`):
-/// wallet UNB, wallet USDC (excluding `paid_out_here`), gas reserve, pool quote for 1 USDC, and dust floor.
-pub(crate) async fn auto_stake_inputs(chain: &Chain, keys: &(dyn KeyStore + Sync), bps: u32) -> Result<AutoStakeInputs, String> {
-    let d = chain.deployed()?;
-    let p = ProviderBuilder::new().connect_http(url());
-    let me = owner_signer(keys)?.address();
-    let held_unb = UNB::new(d.unb, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
-    let paid_out = super::wallet::paid_out_here()?;
-    let wallet_usdc = USDC::new(d.usdc, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?.saturating_sub(paid_out);
-    let gas_reserve_usdc = d.usdc_units(super::wallet::gas_keep(chain, &p, &d).await?);
-    let one_usdc = d.usdc_units(1.0);
-    let unb_per_usdc = if d.pool != Address::ZERO { UnbPool::new(d.pool, &p).steadyQuoteUnbOut(one_usdc).call().await.unwrap_or(U256::ZERO) } else { U256::ZERO };
-    Ok(AutoStakeInputs {
-        held_unb,
-        wallet_usdc,
-        gas_reserve_usdc,
-        unb_per_usdc,
-        one_usdc,
-        min_swap_usdc: d.usdc_units(MIN_AUTO_SWAP_USDC),
-        bps,
-    })
-}
-
-/// Prepared `coin.dev-buy` launch bounded by any opt-in daily listing budget (`decide.listing-budget-opt-in`).
-struct PreparedDevBuy {
-    units: U256,
-    principal_micros: u64,
-    swapped_micros: u64,
-    swap_gas_wei: U256,
-    launch_gas_cap_wei: U256,
-    hold: crate::listing_budget::ListingHold,
-}
-
-/// Plans, reserves against `listing-spend.json`, and swaps missing USDC -> UNB for a listing's `coin.dev-buy`,
-/// respecting `Settings::listing_budget_usdc_per_day` (`None` = unlimited by default). Returns `Ok(None)` cleanly
-/// when the wallet has `$0` / below dust floor or today's opt-in daily listing budget is spent.
-async fn prepare_dev_buy_unb(
-    chain: &Chain,
-    keys: &(dyn KeyStore + Sync),
-    bps: u32,
-    budget: Option<f64>,
-    tag: &str,
-    swap: &tokio::sync::MutexGuard<'_, ()>,
-) -> Result<Option<PreparedDevBuy>, String> {
-    let d = chain.deployed()?;
-    let spent = crate::listing_budget::spent_today()?;
-    let inputs = auto_stake_inputs(chain, keys, bps).await?;
-    let gas_headroom = crate::listing_budget::estimate_dev_buy_gas_micros().await;
-    let (plan, est_charge_micros) = crate::listing_budget::plan_dev_buy(inputs, budget, spent.spent_micros, gas_headroom);
-    if plan.spend_unb.is_zero() {
-        return Ok(None);
-    }
-    let hold = crate::listing_budget::ListingHold::reserve(est_charge_micros, budget)?;
-    let total_gas_cap = if live().is_some() && budget.is_some() {
-        crate::listing_budget::micros_to_gas_wei(gas_headroom)
-    } else {
-        U256::MAX
-    };
-    let mut swapped_micros = 0u64;
-    let mut swap_gas_wei = U256::ZERO;
-    if !plan.swap_usdc.is_zero() {
-        let swap_usdc_f = d.usdc_f(plan.swap_usdc);
-        let (swapped, gas_used) = crate::rpc::within_budget(total_gas_cap, swap_usdc_for_unb(chain, keys, plan.swap_usdc, tag, None, swap)).await;
-        swap_gas_wei = gas_used;
-        match swapped {
-            Ok(true) => swapped_micros = crate::listing_budget::cost_to_micros(swap_usdc_f),
-            Ok(false) => {}
-            Err(e) => {
-                if crate::rpc::unsettled(&e) {
-                    hold.keep_reserved();
-                } else {
-                    let gas_m = if live().is_some() { crate::listing_budget::gas_wei_to_micros(swap_gas_wei) } else { 0 };
-                    hold.commit_actual(gas_m);
-                }
-                return Err(e);
-            }
-        }
-    }
-    let p = ProviderBuilder::new().connect_http(url());
-    let me = match owner_signer(keys) {
-        Ok(s) => s.address(),
-        Err(e) => {
-            let gas_m = if live().is_some() { crate::listing_budget::gas_wei_to_micros(swap_gas_wei) } else { 0 };
-            hold.commit_actual(swapped_micros.saturating_add(gas_m));
-            return Err(e);
-        }
-    };
-    let held_now = match UNB::new(d.unb, &p).balanceOf(me).call().await {
-        Ok(b) => b,
-        Err(e) => {
-            let gas_m = if live().is_some() { crate::listing_budget::gas_wei_to_micros(swap_gas_wei) } else { 0 };
-            hold.commit_actual(swapped_micros.saturating_add(gas_m));
-            return Err(e.to_string());
-        }
-    };
-    let units = plan.spend_unb.min(held_now);
-    if units.is_zero() {
-        let gas_m = if live().is_some() { crate::listing_budget::gas_wei_to_micros(swap_gas_wei) } else { 0 };
-        hold.commit_actual(swapped_micros.saturating_add(gas_m));
-        return Ok(None);
-    }
-    let principal_micros = crate::listing_budget::unb_to_usdc_micros_ceil(units, inputs.unb_per_usdc).unwrap_or(0).max(swapped_micros);
-    let launch_gas_cap_wei = if total_gas_cap == U256::MAX { U256::MAX } else { total_gas_cap.saturating_sub(swap_gas_wei) };
-    Ok(Some(PreparedDevBuy { units, principal_micros, swapped_micros, swap_gas_wei, launch_gas_cap_wei, hold }))
-}
-
 /// Reads wallet UNB + USDC above the gas reserve (excluding funds the owner already withdrew to this address,
 /// `paid_out_here`), plans the stake via `plan_auto_stake` (or `cap_auto_stake` when `agent_cap` bounds an
 /// agent-triggered feedback stake, reserving the estimated USDC under `claims::reserve_feedback_cap` BEFORE swapping),
@@ -1126,9 +1039,21 @@ async fn prepare_auto_stake_unb(
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let me = owner_signer(keys)?.address();
-    let inputs = auto_stake_inputs(chain, keys, bps).await?;
-    let one_usdc = inputs.one_usdc;
-    let unb_per_usdc = inputs.unb_per_usdc;
+    let held_unb = UNB::new(d.unb, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
+    let paid_out = super::wallet::paid_out_here()?;
+    let wallet_usdc = USDC::new(d.usdc, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?.saturating_sub(paid_out);
+    let gas_reserve_usdc = d.usdc_units(super::wallet::gas_keep(chain, &p, &d).await?);
+    let one_usdc = d.usdc_units(1.0);
+    let unb_per_usdc = if d.pool != Address::ZERO { UnbPool::new(d.pool, &p).steadyQuoteUnbOut(one_usdc).call().await.unwrap_or(U256::ZERO) } else { U256::ZERO };
+    let inputs = AutoStakeInputs {
+        held_unb,
+        wallet_usdc,
+        gas_reserve_usdc,
+        unb_per_usdc,
+        one_usdc,
+        min_swap_usdc: d.usdc_units(MIN_AUTO_SWAP_USDC),
+        bps,
+    };
     let (plan, mut cap_hold) = match agent_cap {
         Some((idx, epoch, on_chain_spent, cap)) => {
             let remaining = super::claims::remaining_cap_for_agent(idx, epoch, on_chain_spent, cap)?;
@@ -1227,27 +1152,10 @@ static LAUNCH_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::de
 /// feed and on Money (`first_buys`). A wallet with no UNB, or a share too small for the curve to sell anything for,
 /// launches nothing, and the route stays listed. Never twice: an entry with a coin is passed by, a launch or stake
 /// that may still land is not sent again, and one the node lost sight of is taken up once it lands.
-static PENDING_LAUNCH_FOR_FUNDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether at least one live own listing is waiting on wallet funds/UNB to launch or stake its route coin
-/// (`decide.delist-on-failure-and-backfill-listing`).
-pub fn waiting_for_funds() -> bool {
-    PENDING_LAUNCH_FOR_FUNDS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Arms `PENDING_LAUNCH_FOR_FUNDS` when swap/approval preparation during `launch_listed` stops for insufficient native
-/// gas so external gas funding wakes coin launch promptly instead of waiting for the 60s background pass.
-fn arm_launch_pending_on_gas_error(err: &str) {
-    if super::stopped_for_gas(err) {
-        PENDING_LAUNCH_FOR_FUNDS.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
 pub async fn launch_listed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Vec<String>, String> {
     let _launch = LAUNCH_LOCK.lock().await;
     // Retry any rooted listings whose initial `Listings.show` failed transiently before scanning credited entries.
     crate::listing::show_pending_on_chain(chain, keys).await;
-    let mut pending_funds = false;
     let d = chain.deployed()?;
     let Ok(c) = coins_of(&d) else { return Ok(Vec::new()) };
     let p = ProviderBuilder::new().connect_http(url());
@@ -1293,14 +1201,10 @@ pub async fn launch_listed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Resul
     sent.extend(stake_first_buys(chain, keys).await);
     sent.extend(stake_feedback_buys(chain, keys).await);
 
-    let settings = store::load_settings();
-    let bps = settings.coin_dev_buy_bps;
+    let bps = store::load_settings().coin_dev_buy_bps;
     if bps == 0 {
-        let unstaked = first_buys().iter().any(|b| b.launch_tx.as_deref().is_some_and(|t| !t.is_empty()) && b.stake_tx.is_none());
-        PENDING_LAUNCH_FOR_FUNDS.store(unstaked, std::sync::atomic::Ordering::Relaxed);
         return Ok(sent);
     }
-    let listing_budget = settings.listing_budget();
     let delay = fetch_delay(chain, keys).await?.max(1);
     let settlement = LeanSettlement::new(d.settlement, &p);
     for (entry, contributor, _) in super::discovery::credited(&p, &d, d.block, None).await? {
@@ -1321,63 +1225,27 @@ pub async fn launch_listed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Resul
         if on_chain.contributor != me || !on_chain.live {
             continue;
         }
-        let prepared = match prepare_dev_buy_unb(chain, keys, bps, listing_budget, &format!("dev-buy-{entry:#x}"), &_swap).await {
-            Ok(Some(p)) => p,
-            Ok(None) => {
-                if crate::listing_budget::upfront_listing_allowed_by_settings() {
-                    pending_funds = true;
-                }
-                continue;
-            }
-            Err(e) if crate::listing_budget::stopped_for_budget(&e) => continue,
-            Err(e) => {
-                arm_launch_pending_on_gas_error(&e);
-                return Err(e);
-            }
-        };
-        let PreparedDevBuy { units, principal_micros, swapped_micros, swap_gas_wei, launch_gas_cap_wei, hold } = prepared;
+        let (units, _, _, _) = prepare_auto_stake_unb(chain, keys, bps, None, None, &format!("dev-buy-{entry:#x}"), &_swap).await?;
+        if units.is_zero() {
+            continue;
+        }
         let coin = coin_address(c.route_coins, c.route_coin_implementation, entry);
-        let label = route_labels(&d).remove(&entry);
-        let mut record = FirstBuy {
-            entry: format!("{entry:#x}"),
-            coin: format!("{coin:#x}"),
-            site: label.as_ref().map(|l| l.site.clone()),
-            what: label.as_ref().map(|l| l.what.clone()),
-            bps,
-            unb: unb_f(units),
-            coins: 0.0,
-            units: "0".into(),
-            delay,
-            launch_tx: None,
-            stake_tx: None,
-            at: store::now(),
-        };
+        let mut record = FirstBuy { entry: format!("{entry:#x}"), coin: format!("{coin:#x}"), bps, unb: unb_f(units), coins: 0.0, units: "0".into(), delay, launch_tx: None, stake_tx: None, at: store::now() };
         let mut kept = first_buys();
         kept.push(record.clone());
-        if let Err(e) = keep_first_buys(&kept) {
-            let gas_m = if live().is_some() { crate::listing_budget::gas_wei_to_micros(swap_gas_wei) } else { 0 };
-            hold.commit_actual(swapped_micros.saturating_add(gas_m));
-            return Err(e);
-        }
-        let described = label.as_ref().map(|l| format!("{} ({}, entry {entry:#x})", l.what, l.site)).unwrap_or_else(|| format!("entry {entry:#x}"));
+        keep_first_buys(&kept)?;
         let told = format!(
-            "Your listing's first buy: {}% of your spendable wallet balance ({} UNB) launched {described}'s coin, and the coins it bought are staked for you with a {delay} s exit delay (`unbrowse-node coin dev-buy` sets the share; 0 turns it off)",
+            "Your listing's first buy: {}% of your spendable wallet balance ({} UNB) launched entry {entry:#x}'s coin, and the coins it bought are staked for you with a {delay} s exit delay (`unbrowse-node coin dev-buy` sets the share; 0 turns it off)",
             f64::from(bps) / 100.0,
             unb_f(units)
         );
-        let (result, launch_gas_wei) = crate::rpc::within_budget(launch_gas_cap_wei, launch_units(chain, keys, entry, units, Some(told))).await;
-        let total_gas_micros = if live().is_some() {
-            crate::listing_budget::gas_wei_to_micros(swap_gas_wei.saturating_add(launch_gas_wei))
-        } else {
-            0
-        };
+        let result = launch_units(chain, keys, entry, units, Some(told)).await;
         drop(_swap);
         drop(_book);
         let mut kept = first_buys();
         let at = kept.iter().position(|b| b.entry == record.entry && b.launch_tx.is_none());
         match result {
             Ok((done, coins)) => {
-                hold.commit_actual(principal_micros.saturating_add(total_gas_micros));
                 (record.coins, record.units, record.launch_tx) = (unb_f(coins), coins.to_string(), Some(done.tx.clone()));
                 if let Some(i) = at {
                     kept[i] = record;
@@ -1386,33 +1254,20 @@ pub async fn launch_listed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Resul
                 sent.push(done.tx);
             }
             // Kept: it may still land, and a later pass takes it up.
-            Err(e) if crate::rpc::unsettled(&e) => {
-                hold.keep_reserved();
-                eprintln!("coins: the first buy of entry {entry:#x} may still land: {e}");
-            }
+            Err(e) if crate::rpc::unsettled(&e) => eprintln!("coins: the first buy of entry {entry:#x} may still land: {e}"),
             Err(e) => {
-                hold.commit_actual(swapped_micros.saturating_add(total_gas_micros));
                 if let Some(i) = at {
                     kept.remove(i);
                     keep_first_buys(&kept)?;
                 }
-                // Too little UNB for the curve to sell anything for (or wallet out of gas): wait for funds.
-                if e == SELLS_NOTHING {
-                    pending_funds = true;
-                } else {
-                    if super::stopped_for_gas(&e) {
-                        pending_funds = true;
-                    }
+                // Too little UNB for the curve to sell anything for: launched nothing, said nothing.
+                if e != SELLS_NOTHING {
                     eprintln!("coins: launching entry {entry:#x}'s coin with the listing's first buy: {e}");
                 }
             }
         }
     }
     sent.extend(stake_first_buys(chain, keys).await);
-    if first_buys().iter().any(|b| b.launch_tx.as_deref().is_some_and(|t| !t.is_empty()) && b.stake_tx.is_none()) {
-        pending_funds = true;
-    }
-    PENDING_LAUNCH_FOR_FUNDS.store(pending_funds, std::sync::atomic::Ordering::Relaxed);
     Ok(sent)
 }
 
@@ -2183,48 +2038,11 @@ pub struct LotView {
     pub ready_at: u64,
 }
 
-/// Human-readable route identity for an on-chain entry, resolved locally from this node's routes, listing books, and
-/// held routes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RouteLabel {
-    pub site: String,
-    pub what: String,
-    pub route_id: Option<String>,
-}
-
-/// Resolves every entry this node knows about (`held.json`, `known-listings-*.json`, `listings-*.json`, and local
-/// `routes/*.json`) to its site, description, and optional local route id. Local routes win over listings book entries,
-/// which win over held routes.
-pub fn route_labels(d: &Deployment) -> HashMap<B256, RouteLabel> {
-    let mut labels: HashMap<B256, RouteLabel> = HashMap::new();
-    for h in store::load_held() {
-        if let Ok(entry) = h.entry_id.parse::<B256>() {
-            labels.insert(entry, RouteLabel { site: h.site, what: h.description, route_id: None });
-        }
-    }
-    for (entry, (site, what)) in crate::listing::held_names(d) {
-        labels.insert(entry, RouteLabel { site, what, route_id: None });
-    }
-    for r in store::load_routes() {
-        let entry_str = r.listing.as_ref().map(|l| l.entry_id.as_str()).or_else(|| r.fetched.as_ref().map(|f| f.entry_id.as_str()));
-        if let Some(entry) = entry_str.and_then(|s| s.parse::<B256>().ok()) {
-            labels.insert(entry, RouteLabel { site: r.site, what: r.what, route_id: Some(r.id) });
-        }
-    }
-    labels
-}
-
 /// What a wallet holds of one coin, for the Money screen.
 #[derive(Clone, Debug, Serialize)]
 pub struct Holding {
     pub coin: String,
     pub entry: String,
-    /// The site (domain) of the route this coin is for, when this node knows its route or listing.
-    pub site: Option<String>,
-    /// What the route does (its description), when this node knows its route or listing.
-    pub what: Option<String>,
-    /// This node's local route id for this entry, if the route is kept on this node.
-    pub route_id: Option<String>,
     /// `RouteCoins.stateOf`: "trading" or "not launched".
     pub state: &'static str,
     /// Unstaked coins in the wallet.
@@ -2300,7 +2118,6 @@ pub async fn holdings_of(chain: &Chain, who: Address) -> Result<Holdings, String
         unb_usd: unb_usd(&p, &d).await,
         ..Holdings::default()
     };
-    let labels = route_labels(&d);
     for coin in coins_held(chain, who).await? {
         let Ok(v) = verify_coin_at(&p, &d, coin).await else { continue };
         let held = RouteCoin::new(coin, &p).balanceOf(who).call().await.map_err(e)?;
@@ -2309,13 +2126,9 @@ pub async fn holdings_of(chain: &Chain, who: Address) -> Result<Holdings, String
         let latest = st.latestPassed(v.entry, who).call().await.map_err(e)?;
         let price = unb_f(rc.priceOf(coin).call().await.map_err(e)?);
         let staked: U256 = lots.iter().fold(U256::ZERO, |a, l| a + l.earning + l.pending + l.unstaking);
-        let label = labels.get(&v.entry);
         out.coins.push(Holding {
             coin: format!("{coin:#x}"),
             entry: format!("{:#x}", v.entry),
-            site: label.map(|l| l.site.clone()),
-            what: label.map(|l| l.what.clone()),
-            route_id: label.and_then(|l| l.route_id.clone()),
             state: state_name(rc.stateOf(coin).call().await.map_err(e)?),
             held: unb_f(held),
             lots: lots.iter().map(|l| LotView { delay: l.delay, earning: unb_f(l.earning), pending: unb_f(l.pending), unstaking: unb_f(l.unstaking), ready_at: l.readyAt }).collect(),
@@ -2680,10 +2493,59 @@ mod tests {
     }
 
     #[test]
-    fn a_coin_is_poked_once_a_sample_is_due() {
-        assert!(!poke_due_at(1_000, 1_000 + POKE_EVERY - 1));
-        assert!(poke_due_at(1_000, 1_000 + POKE_EVERY));
-        assert!(!poke_due_at(2_000, 1_000), "a clock behind the record isn't due");
+    fn an_idle_node_holding_coins_never_samples_them() {
+        let mut writes = 0usize;
+        for step in 0..1_500u64 {
+            let now = 10_000 + step * 60;
+            if samples_coin(CoinSampling {
+                writing: false,
+                refused: false,
+                steady_price: false,
+                last_trade_at: 1_000,
+                last_poked_at: None,
+                now,
+                window: FETCH_WINDOW,
+            }) {
+                writes += 1;
+            }
+        }
+        assert_eq!(writes, 0, "a node with no refused parked buy sends zero CoinFetch.poke writes over a day");
+    }
+
+    #[test]
+    fn a_coin_is_sampled_only_when_unsteady_inside_the_window_and_not_recently_poked() {
+        let base = CoinSampling {
+            writing: true,
+            refused: true,
+            steady_price: false,
+            last_trade_at: 1_000,
+            last_poked_at: None,
+            now: 1_000 + 60,
+            window: FETCH_WINDOW,
+        };
+        assert!(samples_coin(base), "refused parked buy on an unsteady coin inside the window samples once");
+        assert!(!samples_coin(CoinSampling { writing: false, ..base }), "never without a write of this node's");
+        assert!(!samples_coin(CoinSampling { refused: false, ..base }), "never when the write was not refused");
+        assert!(!samples_coin(CoinSampling { steady_price: true, ..base }), "never when the coin's price is already steady");
+        assert!(!samples_coin(CoinSampling { now: 1_000 + FETCH_WINDOW, ..base }), "idle coin past WINDOW already reads spot as mean");
+        assert!(!samples_coin(CoinSampling { now: 999, ..base }), "a clock behind last_trade_at never samples");
+        assert!(
+            !samples_coin(CoinSampling { last_poked_at: Some(1_000 + 10), now: 1_000 + FETCH_WINDOW - 1, ..base }),
+            "never a second poke inside the same window"
+        );
+        assert!(
+            !samples_coin(CoinSampling { last_poked_at: Some(2_000), now: 1_500, ..base }),
+            "a clock behind last_poked_at never samples"
+        );
+        assert!(
+            samples_coin(CoinSampling {
+                last_trade_at: 1_000 + FETCH_WINDOW,
+                last_poked_at: Some(1_000 + 10),
+                now: 1_000 + 10 + FETCH_WINDOW,
+                ..base
+            }),
+            "a continuously trading coin still unsteady a full window later samples again"
+        );
     }
 
     #[test]
@@ -2865,9 +2727,9 @@ mod tests {
         let launch_key = coin_key("launch", entry);
         assert!(is_tracked_auto_coin_inflight(&fb_key));
         assert!(!is_tracked_auto_coin_inflight(&launch_key), "manual launch without pending FirstBuy recovers in inflight::pass");
-        keep_first_buys(&[FirstBuy { entry: format!("{entry:#x}"), coin: format!("{:#x}", key.1), site: None, what: None, bps: 100, unb: 1.0, coins: 0.0, units: String::new(), delay: 3600, launch_tx: None, stake_tx: None, at: 1 }]).unwrap();
+        keep_first_buys(&[FirstBuy { entry: format!("{entry:#x}"), coin: format!("{:#x}", key.1), bps: 100, unb: 1.0, coins: 0.0, units: String::new(), delay: 3600, launch_tx: None, stake_tx: None, at: 1 }]).unwrap();
         assert!(is_tracked_auto_coin_inflight(&launch_key), "auto first-buy launch with pending FirstBuy waits for launch_listed");
-        keep_first_buys(&[FirstBuy { entry: format!("{entry:#x}"), coin: format!("{:#x}", key.1), site: None, what: None, bps: 100, unb: 1.0, coins: 1.0, units: "1".into(), delay: 3600, launch_tx: Some("0x1".into()), stake_tx: None, at: 1 }]).unwrap();
+        keep_first_buys(&[FirstBuy { entry: format!("{entry:#x}"), coin: format!("{:#x}", key.1), bps: 100, unb: 1.0, coins: 1.0, units: "1".into(), delay: 3600, launch_tx: Some("0x1".into()), stake_tx: None, at: 1 }]).unwrap();
         assert!(!is_tracked_auto_coin_inflight(&launch_key));
         assert!(!is_tracked_auto_coin_inflight("deposit 1"));
         // Without a proven `bought` receipt, balance increases (e.g. independent coin transfer) are NEVER staked.
@@ -2989,93 +2851,5 @@ mod tests {
         assert_eq!(stake_event(&as_log(noted.encode_log_data())), Some(StakeEvent::Noted { entry, wallet, epoch: 4, passed: false }));
         let other = CoinStakes::FetchDelaySet { wallet, delay: 60 };
         assert_eq!(stake_event(&as_log(other.encode_log_data())), None);
-    }
-
-    #[test]
-    fn route_coin_holdings_carry_route_site_and_description() {
-        let _home = store::scratch_home("route-coin-labels");
-        let d = Deployment { chain_id: 31337, settlement: Address::repeat_byte(0x5e), ..Deployment::default() };
-        let e_local = B256::repeat_byte(0x11);
-        let e_held = B256::repeat_byte(0x22);
-        let e_unknown = B256::repeat_byte(0x33);
-
-        let mut local_route: store::Route = serde_json::from_value(serde_json::json!({
-            "id": "r-hn",
-            "site": "hn.algolia.com",
-            "what": "Search Hacker News stories",
-            "method": "GET",
-            "path": "/api/v1/search",
-            "root": "https://hn.algolia.com/",
-            "inputs": [],
-            "steps": 1,
-            "browser_assisted": false,
-            "write": false,
-            "provisional": false,
-            "learned_at": 1,
-            "graph": { "steps": [], "provisional": false }
-        }))
-        .unwrap();
-        local_route.listing = Some(store::Listing { entry_id: format!("{e_local:#x}"), tx: String::new(), listed_at: 1, live: true });
-        store::save_route(&local_route).unwrap();
-
-        store::save_held(&[store::HeldRoute {
-            entry_id: format!("{e_held:#x}"),
-            site: "crates.io".into(),
-            contributor: format!("{:#x}", Address::repeat_byte(0xaa)),
-            description: "Search Rust crates".into(),
-            fee: 0.01,
-            held_at: 1,
-        }])
-        .unwrap();
-
-        let labels = route_labels(&d);
-        assert_eq!(
-            labels.get(&e_local),
-            Some(&RouteLabel { site: "hn.algolia.com".into(), what: "Search Hacker News stories".into(), route_id: Some("r-hn".into()) })
-        );
-        assert_eq!(
-            labels.get(&e_held),
-            Some(&RouteLabel { site: "crates.io".into(), what: "Search Rust crates".into(), route_id: None })
-        );
-        assert_eq!(labels.get(&e_unknown), None);
-
-        let holding = Holding {
-            coin: format!("{:#x}", Address::repeat_byte(0xc1)),
-            entry: format!("{e_local:#x}"),
-            site: labels.get(&e_local).map(|l| l.site.clone()),
-            what: labels.get(&e_local).map(|l| l.what.clone()),
-            route_id: labels.get(&e_local).and_then(|l| l.route_id.clone()),
-            state: "trading",
-            held: 10.0,
-            lots: vec![],
-            owed_usdc: 0.0,
-            parked_usdc: 0.0,
-            checked: true,
-            latest_passed: true,
-            price: 0.01,
-            value_unb: 0.1,
-            value_usd: Some(0.05),
-        };
-        let v = serde_json::to_value(&holding).unwrap();
-        assert_eq!(v["site"], "hn.algolia.com");
-        assert_eq!(v["what"], "Search Hacker News stories");
-        assert_eq!(v["route_id"], "r-hn");
-        crate::apischema::check(&crate::apischema::r("Holding"), &v, &crate::apischema::types()).unwrap();
-    }
-
-    #[test]
-    fn gas_shortage_during_swap_preparation_arms_funding_backfill() {
-        PENDING_LAUNCH_FOR_FUNDS.store(false, std::sync::atomic::Ordering::Relaxed);
-        arm_launch_pending_on_gas_error("rpc timeout");
-        assert!(!waiting_for_funds(), "non-gas preparation errors do not arm funding watch");
-        let gas_err = super::needs_gas(
-            &crate::chain::arc::ARC_TESTNET,
-            Address::repeat_byte(0x11),
-            U256::ZERO,
-            U256::from(1_000_000_000_000_000u64),
-        );
-        arm_launch_pending_on_gas_error(&gas_err);
-        assert!(waiting_for_funds(), "gas shortage during swap preparation arms funding watch");
-        PENDING_LAUNCH_FOR_FUNDS.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 }

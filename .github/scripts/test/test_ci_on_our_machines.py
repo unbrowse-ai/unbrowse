@@ -7,22 +7,17 @@ Quint spec and the papers' byte-copy check left pull-request CI on 30 Nov 2026: 
 runner-minutes (run 40713) and are run by hand when the contracts, the spec or the papers change.
 """
 import pathlib
-import re
 import unittest
 
 import yaml
 
 CI = pathlib.Path(__file__).resolve().parents[2] / "workflows" / "ci.yml"
 
-# Linux jobs run on Boat VMs (boat-small, boat, boat-large, boat-xlarge), core-routed CI_LINUX_* (Boat/Steam failover),
-# or Ubuntu; macOS jobs run on macos-15.
+# Linux jobs run on Boat VMs (boat-small, boat, boat-large, boat-xlarge) or Ubuntu; macOS jobs run on macos-15.
 LINUX_RUNNERS = {
     "boat-small", "boat", "boat-large", "boat-xlarge",
     "ubuntu-24.04", "ubuntu-latest", "core-ci-linux",
 }
-ROUTED_LINUX = re.compile(
-    r"^\$\{\{ fromJSON\(\(github\.repository == 'unbrowse-ai/unbrowse-core' && vars\.CI_LINUX_(SMALL|MEDIUM|LARGE)\) \|\| '\"(boat-small|boat|boat-large)\"'\) \}\}$"
-)
 MAC = {"macos-15", "core-ci-mac"}
 
 
@@ -41,8 +36,7 @@ class OurMachinesTest(unittest.TestCase):
     def test_every_job_runs_on_the_steam_machine_or_the_mac(self):
         for name, job in self.jobs.items():
             for runner in runners(job):
-                ok = runner in (LINUX_RUNNERS | MAC) or bool(ROUTED_LINUX.match(str(runner)))
-                self.assertTrue(ok, f"{name} runs on {runner}, which is not a Boat/Steam-routed Linux or Mac runner")
+                self.assertIn(runner, LINUX_RUNNERS | MAC, f"{name} runs on {runner}, which is not a Boat/Linux or Mac runner")
 
     def test_the_contracts_the_spec_and_the_papers_copy_are_not_pull_request_checks(self):
         names = {str(job.get("name", key)) for key, job in self.jobs.items()}

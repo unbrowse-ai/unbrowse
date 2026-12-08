@@ -89,7 +89,7 @@ jobs:
   # job. A fork's pull request is never placed on a local runner. .github/scripts/place_jobs.py
   place:
     name: Where the agent jobs run
-    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
+    runs-on: boat-small
     timeout-minutes: 5
     permissions:
       actions: read
@@ -119,12 +119,11 @@ jobs:
           # The gate bank's slice runs on Lewis's Mac on every event, and only there (Lewis, 28 Nov 2026: "run slices
           # only on my Mac"): a hosted Mac's data-centre address is refused by sites the slice asks (run 46116646462).
           OWN_MAC: ${{ vars.MAC_RUNNER }}
-          OWN_LINUX: ${{ vars.LINUX_POOL }}
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
-          FALLBACK_LINUX: ${{ github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_MEDIUM || '' }}
-        # Slice stays on Lewis's residential Linux pool (`linux-only`, never datacenter Boat IP, never Lewis's Mac).
-        # Other agent jobs use free Linux pool first, falling back to Boat when busy.
-        run: python3 -I .github/scripts/place_jobs.py slice=linux-only check=linux qa1=linux qa3=linux skills=linux qa2=linux qa4=linux
+        # All agent jobs (slice, QA shards, MCP check, skills) run the Linux build on the free Linux self-hosted pool
+        # first, falling back to Boat when busy (never on Lewis's Mac). Headless jobs go first so the two window
+        # shards (qa2, qa4) prefer Boat where Xvfb can be installed if absent on a self-hosted Linux runner.
+        run: python3 -I .github/scripts/place_jobs.py slice=linux check=linux qa1=linux qa3=linux skills=linux qa2=linux qa4=linux
 
   # A push to staging whose tree already passed these checks on its pull request does not run them again (UNB-166,
   # Lewis, 21 Nov 2026): pr-agent-checks.yml ran the MCP check, Claude QA and the slice on the pull request's merge
@@ -134,7 +133,7 @@ jobs:
   # never look. A plain job, on a hosted machine (#787).
   passed:
     name: Look up the pull request's run
-    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
+    runs-on: boat-small
     timeout-minutes: 5
     permissions:
       actions: read
@@ -166,27 +165,17 @@ jobs:
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/staging') && (github.event_name != 'push' || needs.passed.outputs.hit != 'true')
     # A plain build, no agent: on a hosted Mac (#787), so the one Mac slot stays for an agent job. Lewis's Mac and
     # GitHub's macos-15 are both Apple-silicon macOS, so the archive runs on whichever the place job picks.
-    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_LARGE) || '"boat-large"') }}
+    runs-on: boat-large
     timeout-minutes: 45
     permissions:
       contents: read
       id-token: write
-    env:
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     outputs:
       digest: ${{ steps.pack.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Tools and cargo cache on the local runner pool
-        if: startsWith(runner.name, 'steam-machine')
-        run: |
-          dpkg -s build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null; }
-          for w in unbrowse-node unbrowse-browser/cli; do
-            d="$STEAM_MACHINE_CARGO_TARGET_DIR/${RUNNER_NAME}/$(echo "$w" | tr / -)"
-            mkdir -p "$d" && ln -sfn "$d" "$w/target"
-          done
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.99.1
@@ -202,7 +191,6 @@ jobs:
       # then saves straight after the build. This job starts no node and runs no agent, so nothing but the build has
       # touched what it saves.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: ${{ !startsWith(runner.name, 'steam-machine') }}
         id: build-cache
         with:
           path: |
@@ -220,7 +208,7 @@ jobs:
           cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml
           cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
       - name: Save the build's folders before anything else runs
-        if: github.event_name == 'push' && steps.build-cache.outputs.cache-hit != 'true' && !startsWith(runner.name, 'steam-machine')
+        if: github.event_name == 'push' && steps.build-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -246,16 +234,12 @@ jobs:
       - name: Pack the build
         id: pack
         run: |
-          if command -v strip >/dev/null 2>&1; then
-            strip --strip-debug unbrowse-node/target/debug/unbrowse-node unbrowse-node/target/debug/unb \
-              unbrowse-browser/cli/target/debug/agent-browser || true
-          fi
           tar -cf "$RUNNER_TEMP/node-build.tar" \
             unbrowse-node/target/debug/unbrowse-node unbrowse-node/target/debug/unb \
             unbrowse-browser/cli/target/debug/agent-browser unbrowse-node/window/zig-out
           digest=$(shasum -a 256 "$RUNNER_TEMP/node-build.tar" | cut -d' ' -f1)
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          ls -lh "$RUNNER_TEMP/node-build.tar"
+          ls -l "$RUNNER_TEMP/node-build.tar"
           echo "sha256 $digest"
       - name: R2 artifact (qa-node-build)
         working-directory: ${{ github.workspace }}
@@ -684,14 +668,7 @@ jobs:
           python3 -I .github/scripts/ci_artifact.py put --name "qa-report-${{ matrix.shard }}" --if-no-files-found error --path "${{ runner.temp }}/qa-out/"
       - name: Verdict
         if: always()
-        run: |
-          jq -e '.pass == true' "$RUNNER_TEMP/qa-out/qa-verdict.json" > /dev/null || {
-            if [ -s "$RUNNER_TEMP/qa-out/qa-verdict.json" ] && jq -e '.checks | type == "array"' "$RUNNER_TEMP/qa-out/qa-verdict.json" > /dev/null 2>&1; then
-              jq -r '[.checks[] | select(type == "object" and .result == "fail") | (.n | if type == "number" then tostring else "?" end)] | if length > 0 then "Failing QA checks: " + join(", ") + " (see QA report for redacted notes)" else empty end' "$RUNNER_TEMP/qa-out/qa-verdict.json"
-            fi
-            echo "::error::Claude QA found a failing check, or wrote no verdict"
-            exit 1
-          }
+        run: jq -e '.pass == true' "$RUNNER_TEMP/qa-out/qa-verdict.json" > /dev/null || { echo "::error::Claude QA found a failing check, or wrote no verdict"; exit 1; }
       - name: Tool choice verdict
         if: always() && matrix.choice
         env:
@@ -715,8 +692,6 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    env:
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     outputs:
       key: ${{ steps.inputs.outputs.key }}
       pass: ${{ steps.score.outputs.pass }}
@@ -822,7 +797,7 @@ jobs:
     name: Skill triggers, remembered
     needs: skills
     if: needs.skills.outputs.pass == 'true' && needs.skills.outputs.key != ''
-    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
+    runs-on: boat-small
     timeout-minutes: 5
     permissions: {}
     steps:
@@ -838,7 +813,7 @@ jobs:
   # model, no build, no secret.
   coverage:
     name: Journey coverage
-    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
+    runs-on: boat-small
     timeout-minutes: 5
     permissions:
       contents: read
@@ -886,7 +861,7 @@ jobs:
     name: QA report
     needs: [check, qa, skills, coverage, bank]
     if: always() && needs.qa.result != 'skipped'
-    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
+    runs-on: boat-small
     permissions:
       contents: read
       id-token: write

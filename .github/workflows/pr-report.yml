@@ -14,7 +14,7 @@ name: PR report
 
 on:
   workflow_run:
-    workflows: ["PR agent checks", "PR check (no credential)", "CI", "Coverage"]
+    workflows: ["PR agent checks", "PR check (no credential)", "CI", "Coverage", "Promotion gate", "QA", "Gate bank", "Bank"]
     types: [completed]
   workflow_dispatch:
     inputs:
@@ -36,11 +36,10 @@ jobs:
       github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.event == 'pull_request' &&
        github.event.workflow_run.head_repository.full_name == github.repository &&
-       !startsWith(github.event.workflow_run.head_branch, 'revert/') &&
        github.event.workflow_run.conclusion != 'cancelled' &&
        github.event.workflow_run.conclusion != 'skipped' &&
        github.event.workflow_run.conclusion != 'startup_failure')
-    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
+    runs-on: boat-small
     timeout-minutes: 15
     permissions:
       actions: read

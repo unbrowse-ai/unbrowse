@@ -25,7 +25,7 @@ done
 mkdir -p "$UNBROWSE_HOME/networks"
 cp /shared/arc-testnet.json "$UNBROWSE_HOME/networks/arc-testnet.json"
 
-if [ ! -f "$UNBROWSE_HOME/root.key" ] && [ ! -f "$UNBROWSE_HOME/keystore.age" ]; then
+if [ ! -f "$UNBROWSE_HOME/root.key" ]; then
   echo "$NODE_NAME: first boot, seeding its home"
   printf '%s' "${NODE_KEY#0x}" > "$UNBROWSE_HOME/root.key"
   chmod 600 "$UNBROWSE_HOME/root.key"

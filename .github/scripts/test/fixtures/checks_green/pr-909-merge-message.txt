@@ -20,5 +20,5 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 ---------
 
-Co-authored-by: Lewis Tham <lewistham@users.noreply.github.com>
+Co-authored-by: Lewis Tham <lewistham@owner-laptop.local>
 Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>

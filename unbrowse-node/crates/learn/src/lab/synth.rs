@@ -22,7 +22,7 @@ use unbrowse_route::{Expr, How, Outcome, Way};
 
 use crate::graph::Wrap;
 use crate::lab::sighting::{axes, pairs, Axes, Walk};
-use crate::provenance::{a_plain_word, extract, find_origin_on_where, MIN_TRACEABLE};
+use crate::provenance::{a_plain_word, extract, find_origin_on, MIN_TRACEABLE};
 use crate::replay::Request;
 use crate::signing::Sighting;
 use crate::slots::{bound_by_key, Loc, Slot};
@@ -556,36 +556,10 @@ impl<'a> Lab<'a> {
         Expr::Slot { name: name.to_string(), or: Some(walked.to_string()), optional: false }
     }
 
-    /// The value is what the page was asked, written some way. For `Loc::Path(k)`, equal-value inputs are ordered so
-    /// the candidate matching the positional count of earlier matching path segments comes first (mirroring
-    /// `graph::input_at`, `route.value-dag`).
+    /// The value is what the page was asked, written some way.
     fn callers(&self, seen: &[Seen<'a>], loc: &Loc, moved: bool) -> Vec<Expr> {
-        let mut askable = self.askable(seen, loc, moved);
-        if let (Loc::Path(k), Some(first)) = (loc, seen.first()) {
-            let mut counts: HashMap<Vec<&str>, usize> = HashMap::new();
-            for entry in &askable {
-                *counts.entry(entry.2.clone()).or_insert(0) += 1;
-            }
-            if counts.values().any(|&c| c > 1) {
-                let mut seen_pos: HashMap<Vec<&str>, usize> = HashMap::new();
-                let (mut preferred, mut deferred) = (Vec::with_capacity(askable.len()), Vec::new());
-                for entry in askable.drain(..) {
-                    let group = counts[&entry.2];
-                    let pos = seen_pos.entry(entry.2.clone()).or_insert(0);
-                    let before = first.slots.iter().filter(|s| matches!(s.loc, Loc::Path(idx) if idx < *k) && crate::slots::piece_holds(&s.value, entry.2[0])).count();
-                    if group == 1 || *pos == before.min(group - 1) {
-                        preferred.push(entry);
-                    } else {
-                        deferred.push(entry);
-                    }
-                    *pos += 1;
-                }
-                preferred.extend(deferred);
-                askable = preferred;
-            }
-        }
         let mut out = Vec::new();
-        for (_, name, theirs) in askable {
+        for (_, name, theirs) in self.askable(seen, loc, moved) {
             for hows in writings() {
                 out.push(written_as(Self::slot(name, theirs[0]), &hows));
             }
@@ -831,15 +805,10 @@ impl<'a> Lab<'a> {
     }
 
     /// The value sits in an earlier reply of the first walk. Whether the same place of the same call's reply holds
-    /// it on every other walk is for [`Lab::rebuilds`] to say. Uses [`graph::is_echo_write_document`] so the example
-    /// learner and the classifier skip state-changing echo documents by one reader.
+    /// it on every other walk is for [`Lab::rebuilds`] to say.
     fn read(&self, seen: &[Seen<'a>], values: &[&str]) -> Option<Expr> {
         let first = &seen[0];
-        let trace = self.walks[first.walk].trace;
-        let host = first.exchange.url.host_str();
-        let origin = find_origin_on_where(trace, first.at, values[0], host, |i, at| {
-            at.is_request_side() || !crate::graph::is_echo_write_document(trace, i, values[0], host)
-        })?;
+        let origin = find_origin_on(self.walks[first.walk].trace, first.at, values[0], first.exchange.url.host_str())?;
         let read = Expr::Read { step: crate::body::step_id(origin.exchange), at: crate::body::at_of(&origin.at) };
         Some(match origin.wrap {
             Some((before, after)) => Expr::Join { parts: vec![Expr::text(before), read, Expr::text(after)], with: String::new() },
@@ -2296,118 +2265,6 @@ pub(crate) mod tests {
         assert!(holds_a_word("sha-1234", &["sha"]), "a word inside a value's own words is the word");
         assert!(!holds_a_word("4c7d21ab", &["sha"]));
         assert!(!holds_a_word("gardenia", &["garden"]), "a longer word that merely starts alike is not the word");
-    }
-
-    /// Learning by example shares `graph::is_echo_write_document` with the classifier: a form POST confirmation
-    /// echoing a Unicode case-folded ID already sent by an earlier on-site GET (`CÖD_STRAẞE_` -> `cöd_straße_`) is
-    /// skipped so the read route stays 1 step, while a distinct non-case-folded ID (`kir_` -> `kır_`) keeps the POST.
-    #[test]
-    fn example_learner_skips_echo_write_document_and_keeps_distinct_unicode_issuer() {
-        let make_trace = |prefix: &str, lookup_cid: &str, issued_cid: &str| {
-            let mut landing = call("GET", &format!("https://shop.example/{prefix}/catalog?q=lantern"), &[], None, "<!doctype html><title>Catalog</title>");
-            landing.response_mime = "text/html".into();
-            landing.resource_type = Some("Document".into());
-            let lookup_url = url::Url::parse_with_params(&format!("https://shop.example/{prefix}/lookup"), &[("cid", lookup_cid)]).unwrap();
-            let lookup = call("GET", lookup_url.as_str(), &[], None, r#"{"ready":true}"#);
-            let mut confirm = call(
-                "POST",
-                &format!("https://shop.example/{prefix}/confirm"),
-                &[("content-type", "application/x-www-form-urlencoded")],
-                Some("note=catalog"),
-                &format!(r#"<!doctype html><meta name="cid" content="{issued_cid}">"#),
-            );
-            confirm.response_mime = "text/html".into();
-            confirm.resource_type = Some("Document".into());
-            let items_url = url::Url::parse_with_params(&format!("https://shop.example/{prefix}/items"), &[("q", "lantern"), ("cid", issued_cid)]).unwrap();
-            let items = call("GET", items_url.as_str(), &[], None, r#"{"items":[{"title":"Lantern","price":12}]}"#);
-            let mut t = trace(vec![landing, lookup, confirm, items]);
-            t.inputs = vec![crate::trace::Input::new("q", "lantern")];
-            t
-        };
-
-        let sharp = make_trace("sharp", "CÖD_STRAẞE_887766554433", "cöd_straße_887766554433");
-        let sharp_learned = crate::lab::compile::body_by_example(&sharp, "https://shop.example/sharp/catalog?q=lantern", &[], |e| e.url.path() == "/sharp/items", None)
-            .expect("sharp body_by_example builds");
-        assert_eq!(sharp_learned.body.steps.len(), 1, "echo POST confirmation must be dropped in body_by_example: {:?}", sharp_learned.body.steps);
-        assert!(sharp_learned.body.steps[0].url.ends_with("/items"));
-        let sharp_graph = sharp_learned.graph.expect("sharp graph");
-        assert_eq!(sharp_graph.steps.len(), 1, "echo POST confirmation must be dropped in graph: {}", sharp_graph.describe());
-
-        // Distinct Turkish dotless `ı` vs ASCII `i` must retain the required POST issuer in BOTH body and graph.
-        let preview = make_trace("preview", "kir_887766554433", "kır_887766554433");
-        let preview_learned = crate::lab::compile::body_by_example(&preview, "https://shop.example/preview/catalog?q=lantern", &[], |e| e.url.path() == "/preview/items", None)
-            .expect("preview body_by_example builds");
-        assert_eq!(preview_learned.body.steps.len(), 2, "distinct Unicode issuer POST must be retained: {:?}", preview_learned.body.steps);
-        assert!(preview_learned.body.steps.iter().any(|s| s.url.ends_with("/confirm")));
-
-        // Distinct literal `%2F` in an HTTP request header must NOT conflate with `/` in a POST-issued reference.
-        let mut lit_landing = call("GET", "https://shop.example/literal/catalog?q=lantern", &[], None, "<!doctype html><title>Catalog</title>");
-        lit_landing.response_mime = "text/html".into();
-        lit_landing.resource_type = Some("Document".into());
-        let lit_lookup = call("GET", "https://shop.example/literal/lookup", &[("x-shelf", "rack%2F887766554433")], None, r#"{"ready":true}"#);
-        let mut lit_confirm = call(
-            "POST",
-            "https://shop.example/literal/confirm",
-            &[("content-type", "application/x-www-form-urlencoded")],
-            Some("note=catalog"),
-            r#"<!doctype html><meta name="cid" content="rack/887766554433">"#,
-        );
-        lit_confirm.response_mime = "text/html".into();
-        lit_confirm.resource_type = Some("Document".into());
-        let lit_items = call("GET", "https://shop.example/literal/items?q=lantern&cid=rack%2F887766554433", &[], None, r#"{"items":[{"title":"Lantern","price":12}]}"#);
-        let mut lit_trace = trace(vec![lit_landing, lit_lookup, lit_confirm, lit_items]);
-        lit_trace.inputs = vec![crate::trace::Input::new("q", "lantern")];
-        let lit_learned = crate::lab::compile::body_by_example(&lit_trace, "https://shop.example/literal/catalog?q=lantern", &[], |e| e.url.path() == "/literal/items", None)
-            .expect("literal header body_by_example builds");
-        assert_eq!(lit_learned.body.steps.len(), 2, "literal %2F header must retain POST issuer: {:?}", lit_learned.body.steps);
-        assert!(lit_learned.body.steps.iter().any(|s| s.url.ends_with("/confirm")));
-
-        // Skipping an earlier echo write document must NOT skip a later non-document API text issuer at a higher index.
-        let mut later_api_trace = sharp.clone();
-        let mut real_api = call("POST", "https://shop.example/sharp/api-issue", &[], Some("x=1"), "cid=cöd_straße_887766554433;");
-        real_api.response_mime = "text/plain".into();
-        real_api.resource_type = Some("Fetch".into());
-        later_api_trace.exchanges.insert(3, real_api);
-        let check_origin = || {
-            find_origin_on_where(&later_api_trace, 4, "cöd_straße_887766554433", Some("shop.example"), |i, at| {
-                at.is_request_side() || !crate::graph::is_echo_write_document(&later_api_trace, i, "cöd_straße_887766554433", Some("shop.example"))
-            })
-            .map(|o| o.exchange)
-        };
-        assert_eq!(check_origin(), Some(3), "no-memo path finds later non-document issuer past skipped echo POST");
-        let _memo = crate::provenance::Memo::start();
-        assert_eq!(check_origin(), Some(3), "memo path finds later non-document issuer past skipped echo POST");
-    }
-
-    #[test]
-    fn equal_value_path_inputs_bind_by_path_position_in_body_by_example() {
-        let mut page = call(
-            "GET",
-            "https://code.example/widget/widget",
-            &[],
-            None,
-            r#"<!doctype html><title>widget/widget</title><script type="application/json">{"owner":"widget","repo":"widget","stargazerCount":1200}</script>"#,
-        );
-        page.response_mime = "text/html".into();
-        page.resource_type = Some("Document".into());
-        page.main_frame = Some(true);
-        let mut t = trace(vec![page]);
-        t.inputs = vec![
-            crate::trace::Input::new("part0", "widget"),
-            crate::trace::Input::new("part1", "widget"),
-        ];
-        let learned = crate::lab::compile::body_by_example(&t, "https://code.example/widget/widget", &[], |e| e.url.path() == "/widget/widget", None)
-            .expect("equal-value path route builds");
-        let graph = learned.graph.expect("graph built from body");
-        let step = graph.steps.last().expect("target step");
-        let slot_name = |k: usize| {
-            step.fields.iter().find_map(|f| match (&f.loc, &f.class) {
-                (Loc::Path(idx), crate::graph::Class::Input { name, .. }) if *idx == k => Some(name.as_str()),
-                _ => None,
-            })
-        };
-        assert_eq!(slot_name(0), Some("part0"), "first path segment must bind part0: {:?}", step.fields);
-        assert_eq!(slot_name(1), Some("part1"), "second path segment must bind part1, not collapse into part0: {:?}", step.fields);
     }
 }
 

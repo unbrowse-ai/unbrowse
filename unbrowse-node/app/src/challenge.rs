@@ -597,21 +597,17 @@ impl CdpPage {
     }
 
     fn solve_with(&mut self, solver: Option<crate::solver::Solver>) -> Result<String, String> {
-        // A page with a check in its markup or in a frame is read as it stands; a challenge page draws its widget from
-        // its own script, which has already run, so the page is loaded again with `HOOK_JS` in place and read then.
-        let found = match self.check_on_the_page() {
-            Some(found) => Some(found),
-            // A page that asks for a person may draw its widget from its own script, and the page's script has already
-            // run: it is loaded again with the hook in place. A page that asks for nothing is not loaded again: a check
-            // is what the reload is for, and reloading a page the node is working on would lose its work.
-            None => {
-                if self.state().is_ok_and(|state| state.asks_a_person) {
-                    self.read_the_widgets_render();
-                }
-                self.check_on_the_page()
+        let worlds = self.main_worlds();
+        let mut found = None;
+        for (frame, context) in &worlds {
+            let Ok(said) = self.send("Runtime.evaluate", json!({ "expression": crate::solver::find_js(), "returnByValue": true, "contextId": context })) else { continue };
+            let Some(seen) = said.pointer("/result/value").and_then(Value::as_str).and_then(|s| serde_json::from_str::<Value>(s).ok()) else { continue };
+            if let Some(check) = crate::solver::check_of(&seen) {
+                found = Some((frame.clone(), *context, check));
+                break;
             }
-        };
-        let (_, context, check) = found.ok_or("no check the solver answers is on this page: no widget's public key beside a response field it fills, and no widget drawn by the page's own script")?;
+        }
+        let (_, context, check) = found.ok_or("no check the solver answers is on this page: no widget's public key beside a response field it fills")?;
         let solver = solver.ok_or("no captcha solver: the owner configures one (UNBROWSE_CAPTCHA_SOLVER), or signs in on unbrowse.ai to use Unbrowse's")?;
         let token = solver.token_for(&check)?;
         // What the page sends once it has the token is heard, for the request that redeems it (`redeem`).
@@ -627,37 +623,6 @@ impl CdpPage {
             line.push_str(&format!("; the request that redeemed it ({} {}) is kept, so a call that meets this check again passes it without a browser", kept.method, kept.to));
         }
         Ok(line)
-    }
-
-    /// The check one of the page's documents holds, with the main world it is in: the page's own first, then each
-    /// frame's in this process. `None` when no document shows a check the solver answers.
-    fn check_on_the_page(&mut self) -> Option<(String, i64, crate::solver::Check)> {
-        for (frame, context) in self.main_worlds() {
-            let Ok(said) = self.send("Runtime.evaluate", json!({ "expression": crate::solver::find_js(), "returnByValue": true, "contextId": context })) else { continue };
-            let Some(seen) = said.pointer("/result/value").and_then(Value::as_str).and_then(|s| serde_json::from_str::<Value>(s).ok()) else { continue };
-            if let Some(check) = crate::solver::check_of(&seen) {
-                return Some((frame, context, check));
-            }
-        }
-        None
-    }
-
-    /// Loads the page again with `HOOK_JS` in place, so the widget's own render call is read as the page makes it: what
-    /// a challenge page tells its widget (its key, `cData`, `chlPageData`, the callback) is nowhere in the markup, and
-    /// the page's script has already run by the time the page is read. Waits a moment for the page to draw the widget.
-    fn read_the_widgets_render(&mut self) {
-        let _ = self.send("Page.enable", json!({}));
-        let _ = self.send("Page.addScriptToEvaluateOnNewDocument", json!({ "source": crate::solver::hook_js() }));
-        let _ = self.send("Page.reload", json!({ "ignoreCache": true }));
-        self.settle(RENDER_FIRST_MS);
-        let end = std::time::Instant::now() + std::time::Duration::from_millis(RENDER_MOST_MS);
-        while std::time::Instant::now() < end {
-            let drew = self.send("Runtime.evaluate", json!({ "expression": "!!window.__ub_check", "returnByValue": true }));
-            if drew.ok().and_then(|said| said.pointer("/result/value").and_then(Value::as_bool)).unwrap_or(false) {
-                return;
-            }
-            self.settle(250);
-        }
     }
 
     /// The request the page sent with the token whose answer set cookies, read as the site's redemption of a token and
@@ -783,11 +748,6 @@ const LANDED_JS: &str = "JSON.stringify({url:location.href,ready:document.readyS
 /// How long a solve lets the page take the token on before it looks, and the most it then waits for the page to land.
 const LANDED_FIRST_MS: u64 = 1000;
 const LANDED_MOST_MS: u64 = 9000;
-
-/// How long a page is given to draw its widget once it is loaded again with the hook in place, and the most the solve
-/// waits for it to.
-const RENDER_FIRST_MS: u64 = 1500;
-const RENDER_MOST_MS: u64 = 9000;
 
 /// The most frames of the site read per step: a page of the site frames a few of its own; more is not a check.
 const FRAMES_MOST: usize = 12;

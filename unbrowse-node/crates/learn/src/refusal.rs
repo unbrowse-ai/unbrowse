@@ -18,10 +18,8 @@ use url::Url;
 pub enum Wall {
     /// The answer names the address of a check to pass (`answer::check_url`): a failure code beside a page to go to.
     Check { url: String },
-    /// A page that shows a check's widget: it waits for a person, or for a token a person's answer would make. The
-    /// address is the page that showed it, which is where a solver is asked about the check (a widget is drawn by the
-    /// page's own script, so the page is the only thing that names it).
-    Person { url: String },
+    /// A page that shows a check's widget: it waits for a person, or for a token a person's answer would make.
+    Person,
     /// A page that only waits on its own code: it runs a script, asks for nothing and links nowhere on its site. The
     /// script earns the pass by itself, wherever it is run.
     Script,
@@ -77,7 +75,7 @@ pub fn read(a: &Answer) -> Option<Wall> {
     if html {
         let door = crate::page::a_door(200, a.body, a.url);
         if crate::challenge::shows_a_widget(a.body, a.url) && (!crate::challenge::a_page_with_a_check(a.body, a.url) || stands_in_front(a)) {
-            return Some(Wall::Person { url: a.url.to_string() });
+            return Some(Wall::Person);
         }
         if door {
             return Some(Wall::Script);
@@ -138,7 +136,7 @@ impl Wall {
             // A check for a person is one the engine's own visit passes only when it passes itself; a solver the node
             // has answers it outright and asks nobody, so it goes first, before the owner's session (which asks the
             // owner, and waits on them) and the engine.
-            Wall::Check { .. } | Wall::Person { .. } | Wall::Puzzle => &[Solver, OwnerSession, Engine, Owner],
+            Wall::Check { .. } | Wall::Person | Wall::Puzzle => &[Solver, OwnerSession, Engine, Owner],
         }
     }
 
@@ -220,11 +218,6 @@ mod tests {
         read(&Answer { status, body, url: &asked, asked: Some(&asked) })
     }
 
-    /// The wall a page that shows a check is, at the address `wall` asks.
-    fn person() -> Option<Wall> {
-        Some(Wall::Person { url: "https://shop.example.com/search?q=lamp".into() })
-    }
-
     /// An answer that is only a script sending the page on to another address of its own site stands at that address:
     /// the call asked for the site's data and was handed a page that leaves for a check. Captured 2026-11-25 from a
     /// shop's results call (`tests/fixtures/answers/a-script-that-sends-the-page-to-its-check.html`).
@@ -247,7 +240,7 @@ mod tests {
         let page = r#"<html><head><script src="/w.js"></script></head><body><a href="/terms">Terms</a><form action="index"><div data-sitekey="k1"></div><textarea name="response"></textarea><input type="hidden" name="continue" value="https://shop.example.com/search?q=lamp"></form><p>Unusual traffic from your network.</p></body></html>"#;
         let asked = at("https://shop.example.com/search?q=lamp");
         let shown = at("https://shop.example.com/sorry/index?continue=https://shop.example.com/search%3Fq%3Dlamp&t=1");
-        assert_eq!(read(&Answer { status: 200, body: page, url: &shown, asked: Some(&asked) }), Some(Wall::Person { url: shown.to_string() }), "at the address that showed it");
+        assert_eq!(read(&Answer { status: 200, body: page, url: &shown, asked: Some(&asked) }), Some(Wall::Person));
         assert_eq!(read(&Answer { status: 200, body: page, url: &asked, asked: Some(&asked) }), None, "at the asked address it is that address's page, with a check on it");
         assert_eq!(read(&Answer { status: 200, body: page, url: &shown, asked: None }), None, "with no asked address known, nothing says it stands in front");
     }
@@ -273,8 +266,8 @@ mod tests {
         assert_eq!(wall(404, "<html><body><a href=\"/\">Home</a><p>Not found</p></body></html>"), None, "the site's own error is not a wall");
         assert_eq!(wall(200, WAITS), Some(Wall::Script), "a page that only waits on its own code, whatever its status");
         assert_eq!(wall(403, WAITS), Some(Wall::Script));
-        assert_eq!(wall(200, WIDGET), person());
-        assert_eq!(wall(403, WIDGET), person(), "what the page holds says more than its status");
+        assert_eq!(wall(200, WIDGET), Some(Wall::Person));
+        assert_eq!(wall(403, WIDGET), Some(Wall::Person), "what the page holds says more than its status");
         assert_eq!(wall(200, FORM_WITH_A_CHECK), None, "a form of the site with a check before its submit is the page asked for");
         assert_eq!(wall(429, "slow down"), Some(Wall::Rate));
         assert_eq!(
@@ -282,7 +275,7 @@ mod tests {
             Some(Wall::Rate),
             "out of asks is what its status says: a page that only says no beside a 429 is no door, and time is all that clears it"
         );
-        assert_eq!(wall(429, WIDGET), person(), "a check for a person beside a 429 is still one a person may pass");
+        assert_eq!(wall(429, WIDGET), Some(Wall::Person), "a check for a person beside a 429 is still one a person may pass");
         assert_eq!(wall(401, "{}"), Some(Wall::Session));
         assert_eq!(wall(403, "Forbidden"), Some(Wall::Refused));
         assert_eq!(wall(503, ""), Some(Wall::Refused));
@@ -302,7 +295,7 @@ mod tests {
         assert!(!Wall::Script.sources().contains(&Owner) && Wall::Script.clears_alone());
         assert_eq!(Wall::Rate.sources(), &[Wait]);
         assert!(!Wall::Rate.clears_alone());
-        let person = Wall::Person { url: String::new() }.sources();
+        let person = Wall::Person.sources();
         assert_eq!(person.last(), Some(&Owner), "the owner is asked last");
         assert_eq!(person.first(), Some(&Solver), "the solver, which asks nobody, first");
         assert!(person.iter().position(|s| *s == Solver) < person.iter().position(|s| *s == OwnerSession));

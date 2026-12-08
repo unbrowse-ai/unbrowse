@@ -71,12 +71,6 @@ The rules the rest of the code follows, so a change reads like the code around i
   [FORK.md](unbrowse-browser/FORK.md).
 - Never commit a capture, HAR, jar or `.env`: walks carry live cookies and tokens. `.gitignore` keeps them out; check
   fixtures by hand.
-- No key, session, home folder or account name in any tracked file: this tree is copied to the public repository. CI's
-  `python3 -I .github/scripts/secret_scan.py` (gitleaks with `.gitleaks.toml`) fails the pull request on one and prints
-  `SECRET_SCAN_OK` when there is none. A value made up for a test goes in `.github/secret-scan-allowlist` by fingerprint,
-  with its reason; a real one goes in the environment or the vault. The deploy train reads the Cloudflare account's
-  workers.dev name from `CF_WORKERS_SUBDOMAIN` (the environment, or `~/.config/unbrowse/deploy.env`; CI reads the
-  repository variable of that name), never from `.deploy/manifest.json`.
 
 ## Papers and docs
 

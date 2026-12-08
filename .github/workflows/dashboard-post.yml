@@ -33,7 +33,7 @@ permissions: {}
 jobs:
   post:
     name: Dashboard
-    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
+    runs-on: boat-small
     timeout-minutes: 10
     permissions:
       actions: read
@@ -50,7 +50,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           DASHBOARD_INGEST_KEY: ${{ secrets.DASHBOARD_INGEST_KEY }}
-          DASHBOARD_URL: ${{ vars.DASHBOARD_URL || format('https://unbrowse-dashboard-staging.{0}.workers.dev', vars.CF_WORKERS_SUBDOMAIN) }}
+          DASHBOARD_URL: ${{ vars.DASHBOARD_URL || 'https://unbrowse-dashboard-staging.$CF_WORKERS_SUBDOMAIN.workers.dev' }}
           RUN: ${{ inputs.run_id }}
           CONCLUSION: ${{ inputs.conclusion }}
         run: |

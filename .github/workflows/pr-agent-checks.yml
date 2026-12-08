@@ -51,38 +51,23 @@ env:
   AGENT_AUTH: chatgpt
 
 jobs:
-  # Single preflight job (security test -> QA scope -> runner placement) to save 2 VM starts and 2 queue hops per PR.
-  # Workflow security test runs unconditionally before any job holding the credential may start.
-  # The gate bank's slice (`linux-only`, OWN_LINUX = vars.LINUX_POOL) runs strictly on Lewis's residential Linux pool
-  # (never a Boat datacenter IP, never Lewis's Mac). On the public mirror (no OWN_LINUX), it skips with a notice.
-  place:
-    name: Preflight (security, scope, placement)
-    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (!startsWith(github.head_ref, 'revert/'))
-    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
-    timeout-minutes: 10
+  scope:
+    name: What this change reaches (agent checks)
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: boat-small
+    timeout-minutes: 5
     permissions:
-      actions: read
       contents: read
     outputs:
       qa: ${{ steps.scope.outputs.qa }}
-      qa1: ${{ steps.place.outputs.qa1 }}
-      qa2: ${{ steps.place.outputs.qa2 }}
-      qa3: ${{ steps.place.outputs.qa3 }}
-      qa4: ${{ steps.place.outputs.qa4 }}
-      slice: ${{ steps.place.outputs.slice }}
-      skills: ${{ steps.place.outputs.skills }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 2
-      - name: Tools the local runner may lack
-        if: startsWith(runner.name, 'steam-machine')
-        run: dpkg -s python3-yaml > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml > /dev/null; }
-      - name: Workflow security test
-        run: python3 -I .github/scripts/test/test_workflow_security.py
+          sparse-checkout: .github/scripts/ci-scope.py
+          sparse-checkout-cone-mode: false
       - id: scope
-        name: What this change reaches (agent checks)
         run: |
           complete=true
           : > changed.txt
@@ -94,46 +79,78 @@ jobs:
           python3 -I .github/scripts/ci-scope.py --event pull_request --complete "$complete" --qa < changed.txt 2> why.txt >> "$GITHUB_OUTPUT"
           cat why.txt
           { echo "### What this change reaches"; sed 's/^/- /' why.txt; } >> "$GITHUB_STEP_SUMMARY"
-      # No runner token here: in this workflow only the model's jobs hold a secret.
+
+  # Where this workflow's agent jobs run (UNB-166): one of Lewis's own runners while one is free, else a GitHub-hosted
+  # machine that starts at once, so a Mac that is asleep or busy never holds a run up. The summary says why for each
+  # job. A fork's pull request is never placed on a local runner. .github/scripts/place_jobs.py
+  # Except the gate bank's slice (`mac-only`; Lewis, 28 Nov 2026: "run slices only on my Mac"): it runs on Lewis's Mac
+  # and nowhere else, and waits for it when it is busy or asleep. On a hosted Mac (a data centre's address)
+  # Ticketmaster and Carousell refuse its tasks and its gate says PROMOTION_REFUSED (PR #945, run 46116646462).
+  place:
+    name: Where the agent jobs run
+    needs: scope
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true')
+    runs-on: boat-small
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      qa1: ${{ steps.place.outputs.qa1 }}
+      qa2: ${{ steps.place.outputs.qa2 }}
+      qa3: ${{ steps.place.outputs.qa3 }}
+      qa4: ${{ steps.place.outputs.qa4 }}
+      slice: ${{ steps.place.outputs.slice }}
+      skills: ${{ steps.place.outputs.skills }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/place_jobs.py
+          sparse-checkout-cone-mode: false
+      # No runner token here: in this workflow only the model's jobs hold a secret. A Mac that is asleep shows as a
+      # job waiting for it with nothing running on it.
       - id: place
-        name: Where the agent jobs run
-        if: steps.scope.outputs.qa != 'false'
         env:
           GH_TOKEN: ${{ github.token }}
           MAC_POOL: ${{ vars.MAC_RUNNER }}
           OWN_MAC: ${{ vars.MAC_RUNNER }}
-          OWN_LINUX: ${{ vars.LINUX_POOL }}
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
-          FALLBACK_LINUX: ${{ github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_MEDIUM || '' }}
-        # Slice stays on Lewis's residential Linux pool (`linux-only`, never datacenter Boat IP, never Lewis's Mac).
-        # QA shards and skills use free Linux pool first, overflowing to Boat when busy.
-        run: python3 -I .github/scripts/place_jobs.py slice=linux-only qa1=linux qa3=linux skills=linux qa2=linux qa4=linux
+        # All agent jobs (slice, QA shards, skills) run the Linux build on the free Linux self-hosted pool first,
+        # falling back to Boat only when busy (never on Lewis's Mac). Headless jobs go first so the two window
+        # shards (qa2, qa4) prefer Boat where Xvfb can be installed if absent on a self-hosted Linux runner.
+        run: python3 -I .github/scripts/place_jobs.py slice=linux qa1=linux qa3=linux skills=linux qa2=linux qa4=linux
+
+  # The credential's rules, checked on this pull request's own workflows before any job that holds it starts: a pull
+  # request that breaks them never reaches the credential here (its change to the test is in the diff for review).
+  security:
+    name: Workflow security test
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: boat-small
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -I .github/scripts/test/test_workflow_security.py
 
   build:
     name: Build the node once
-    needs: place
-    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (!startsWith(github.head_ref, 'revert/') && (needs.place.result != 'success' || needs.place.outputs.qa == 'true'))
-    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_LARGE) || '"boat-large"') }}
+    needs: scope
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true')
+    runs-on: boat-large
     timeout-minutes: 45
     permissions:
       id-token: write
       contents: read
-    env:
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     outputs:
       digest: ${{ steps.pack.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Tools and cargo cache on the local runner pool
-        if: startsWith(runner.name, 'steam-machine')
-        run: |
-          dpkg -s build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq build-essential pkg-config libssl-dev libdbus-1-dev libudev-dev cmake clang libclang-dev perl xz-utils zstd > /dev/null; }
-          for w in unbrowse-node unbrowse-browser/cli; do
-            d="$STEAM_MACHINE_CARGO_TARGET_DIR/${RUNNER_NAME}/$(echo "$w" | tr / -)"
-            mkdir -p "$d" && ln -sfn "$d" "$w/target"
-          done
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.99.1
@@ -147,7 +164,6 @@ jobs:
         working-directory: unbrowse-node
         run: sh scripts/apply-tls-patch.sh
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: ${{ !startsWith(runner.name, 'steam-machine') }}
         with:
           path: |
             ~/.cargo/registry/index
@@ -184,16 +200,12 @@ jobs:
       - name: Pack the build
         id: pack
         run: |
-          if command -v strip >/dev/null 2>&1; then
-            strip --strip-debug unbrowse-node/target/debug/unbrowse-node unbrowse-node/target/debug/unb \
-              unbrowse-browser/cli/target/debug/agent-browser || true
-          fi
           tar -cf "$RUNNER_TEMP/node-build.tar" \
             unbrowse-node/target/debug/unbrowse-node unbrowse-node/target/debug/unb \
             unbrowse-browser/cli/target/debug/agent-browser unbrowse-node/window/zig-out
           digest=$(shasum -a 256 "$RUNNER_TEMP/node-build.tar" | cut -d' ' -f1)
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          ls -lh "$RUNNER_TEMP/node-build.tar"
+          ls -l "$RUNNER_TEMP/node-build.tar"
           echo "sha256 $digest"
       - name: R2 artifact (pr-node-build)
         working-directory: ${{ github.workspace }}
@@ -203,8 +215,8 @@ jobs:
           python3 -I .github/scripts/ci_artifact.py put --name "pr-node-build" --if-no-files-found error --path "${{ runner.temp }}/node-build.tar"
   qa:
     name: Claude QA (${{ matrix.shard }})
-    needs: [place, build]
-    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (!startsWith(github.head_ref, 'revert/') && (needs.place.result != 'success' || needs.place.outputs.qa == 'true'))
+    needs: [scope, place, security, build]
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true')
     environment: pr-agent-checks
     strategy:
       fail-fast: false
@@ -434,14 +446,7 @@ jobs:
           python3 -I .github/scripts/ci_artifact.py put --name "qa-report-${{ matrix.shard }}" --if-no-files-found error --path "${{ runner.temp }}/qa-out/"
       - name: Verdict
         if: always()
-        run: |
-          jq -e '.pass == true' "$RUNNER_TEMP/qa-out/qa-verdict.json" > /dev/null || {
-            if [ -s "$RUNNER_TEMP/qa-out/qa-verdict.json" ] && jq -e '.checks | type == "array"' "$RUNNER_TEMP/qa-out/qa-verdict.json" > /dev/null 2>&1; then
-              jq -r '[.checks[] | select(type == "object" and .result == "fail") | (.n | if type == "number" then tostring else "?" end)] | if length > 0 then "Failing QA checks: " + join(", ") + " (see QA report for redacted notes)" else empty end' "$RUNNER_TEMP/qa-out/qa-verdict.json"
-            fi
-            echo "::error::Claude QA found a failing check, or wrote no verdict"
-            exit 1
-          }
+        run: jq -e '.pass == true' "$RUNNER_TEMP/qa-out/qa-verdict.json" > /dev/null || { echo "::error::Claude QA found a failing check, or wrote no verdict"; exit 1; }
       - name: Tool choice verdict
         if: always() && matrix.choice
         env:
@@ -456,8 +461,8 @@ jobs:
           python3 -I .github/scripts/ci_artifact.py put --name "qa-node-log-${{ matrix.shard }}" --if-no-files-found ignore --path "${{ runner.temp }}/unbrowse/node.log"
   skills:
     name: Skill triggers
-    needs: place
-    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (!startsWith(github.head_ref, 'revert/') && (needs.place.result != 'success' || needs.place.outputs.qa == 'true'))
+    needs: [scope, place, security]
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true')
     environment: pr-agent-checks
     runs-on: ${{ fromJSON(needs.place.outputs.skills) }}
     timeout-minutes: 25
@@ -564,8 +569,8 @@ jobs:
   # already gated): skipped there, with the place job's notice, and the verdict takes that skip. In core it never is.
   slice:
     name: Gate bank (slice)
-    needs: [place, build]
-    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (!startsWith(github.head_ref, 'revert/') && (needs.place.result != 'success' || needs.place.outputs.qa == 'true') && needs.place.outputs.slice != '')
+    needs: [scope, place, security, build]
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && ((needs.scope.result != 'success' || needs.scope.outputs.qa == 'true') && needs.place.outputs.slice != '')
     environment: pr-agent-checks
     runs-on: ${{ fromJSON(needs.place.outputs.slice) }}
     timeout-minutes: 60
@@ -642,39 +647,23 @@ jobs:
             echo "$count" > "$2"
           }
 
-          run_phase() {
-            local phase="$1"
-            local round=0
-            while [ -d "$runs/round-$round" ]; do
-              local folder="$runs/round-$round"
-              local any=0
+          round=0
+          while [ -d "$runs/round-$round" ]; do
+            while [ "$(jobs -rp | wc -l)" -ge 2 ]; do sleep 2; done
+            (
+              [ "$round" -gt 0 ] && sleep $((round * 5))
+              folder="$runs/round-$round"
+              guard="$RUNNER_TEMP/$nodes$round/guard.log"
               for f in "$folder"/*.args; do
-                [ -e "$f" ] || continue
-                if [ "$phase" = solo ] && [ ! -e "${f%.args}.has-warm" ]; then any=1; break; fi
-                if [ "$phase" = paired ] && [ -e "${f%.args}.has-warm" ]; then any=1; break; fi
+                before=$(chrome_count "$guard")
+                one "$f"
+                record_launches "$before" "${f%.args}.chrome-launches.txt"
               done
-              if [ "$any" -eq 1 ]; then
-                while [ "$(jobs -rp | wc -l)" -ge 4 ]; do sleep 2; done
-                (
-                  [ "$round" -gt 0 ] && sleep $((round * 2))
-                  guard="$RUNNER_TEMP/$nodes$round/guard.log"
-                  for f in "$folder"/*.args; do
-                    [ -e "$f" ] || continue
-                    if [ "$phase" = solo ] && [ -e "${f%.args}.has-warm" ]; then continue; fi
-                    if [ "$phase" = paired ] && [ ! -e "${f%.args}.has-warm" ]; then continue; fi
-                    before=$(chrome_count "$guard")
-                    one "$f"
-                    record_launches "$before" "${f%.args}.chrome-launches.txt"
-                  done
-                  echo "round $round cold ($phase) done"
-                ) &
-              fi
-              round=$((round + 1))
-            done
-            wait
-          }
-          run_phase solo
-          run_phase paired
+              echo "round $round cold done"
+            ) &
+            round=$((round + 1))
+          done
+          wait
       # No credential here: the cold asks have run, and each warm run is written naming the routes its cold
       # ask saved, read from that ask's own replies (run_gate.py warm-args). The nodes stay up for the warm wave.
       - name: Write the warm runs
@@ -713,9 +702,9 @@ jobs:
 
           round=0
           while [ -d "$runs/round-$round" ]; do
-            while [ "$(jobs -rp | wc -l)" -ge 4 ]; do sleep 2; done
+            while [ "$(jobs -rp | wc -l)" -ge 2 ]; do sleep 2; done
             (
-              [ "$round" -gt 0 ] && sleep $((round * 2))
+              [ "$round" -gt 0 ] && sleep $((round * 5))
               folder="$runs/round-$round"
               guard="$RUNNER_TEMP/$nodes$round/guard.log"
               if [ -d "$folder/warm" ]; then
@@ -742,159 +731,11 @@ jobs:
         run: |
           for f in "$GATE/runs/judge"/*.args; do
             [ -e "$f" ] || continue
-            while [ "$(jobs -rp | wc -l)" -ge 4 ]; do sleep 2; done
+            while [ "$(jobs -rp | wc -l)" -ge 3 ]; do sleep 2; done
             perl -e '$t=shift; $b=shift; local $/; open F, shift or die; @a=split /\0/, <F>; alarm $t; exec $b, @a' \
               300 "$CLAUDE_BIN" "$f" < /dev/null > "${f%.args}.out" 2> "${f%.args}.err" &
           done
           wait
-      - name: Collect the clients' and the judges' verdicts
-        if: ${{ !cancelled() }}
-        run: |
-          python3 -I test-banks/gate/run_gate.py collect --require-cold-browser --dir "$GATE/runs" --out "$GATE/results.jsonl"
-      # Retry tasks that measured nothing (infra/error) once on fresh scratch nodes, never retrying wrong/fail answers.
-      - name: What to run again
-        id: again
-        if: ${{ !cancelled() }}
-        run: |
-          python3 -I test-banks/gate/run_gate.py again --out "$GATE/results.jsonl" --slice test-banks/gate/slice.json \
-            --write "$GATE/again.ids" | sed 's/^/n=/' | tee -a "$GITHUB_OUTPUT"
-      - name: Start the scratch nodes again and write the clients' runs
-        if: ${{ !cancelled() && steps.again.outputs.n > 0 }}
-        env:
-          SCOPE: slice
-        run: sh test-banks/gate/start-rounds.sh "$GATE/again" a 18810 --again "$GATE/again.ids"
-      - name: The clients, cold, again
-        if: ${{ !cancelled() && steps.again.outputs.n > 0 }}
-        env:
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
-        run: |
-          runs="$GATE/again"
-          nodes=a
-          one() {
-            perl -e '$t=shift; $b=shift; local $/; open F, shift or die; @a=split /\0/, <F>; alarm $t; exec $b, @a' \
-              1200 "$CLAUDE_BIN" "$1" < /dev/null > "${1%.args}.out" 2> "${1%.args}.err" \
-              || echo "::warning::the client on $1 exited $?: its result reads what it left"
-          }
-          chrome_count() {
-            local count
-            [ -f "$1" ] || return 0
-            count=$(awk '/^chrome_(headless|headed)_launch([[:space:]]|$)/ { n++ } END { print n+0 }' "$1") || return 0
-            echo "$count"
-          }
-          record_launches() {
-            local after count=missing
-            after=$(chrome_count "$guard")
-            if [[ "$1" =~ ^[0-9]+$ && "$after" =~ ^[0-9]+$ ]]; then count=$((after - $1)); fi
-            echo "$count" > "$2"
-          }
-          run_phase() {
-            local phase="$1"
-            local round=0
-            while [ -d "$runs/round-$round" ]; do
-              local folder="$runs/round-$round"
-              local any=0
-              for f in "$folder"/*.args; do
-                [ -e "$f" ] || continue
-                if [ "$phase" = solo ] && [ ! -e "${f%.args}.has-warm" ]; then any=1; break; fi
-                if [ "$phase" = paired ] && [ -e "${f%.args}.has-warm" ]; then any=1; break; fi
-              done
-              if [ "$any" -eq 1 ]; then
-                while [ "$(jobs -rp | wc -l)" -ge 4 ]; do sleep 2; done
-                (
-                  [ "$round" -gt 0 ] && sleep $((round * 2))
-                  guard="$RUNNER_TEMP/$nodes$round/guard.log"
-                  for f in "$folder"/*.args; do
-                    [ -e "$f" ] || continue
-                    if [ "$phase" = solo ] && [ -e "${f%.args}.has-warm" ]; then continue; fi
-                    if [ "$phase" = paired ] && [ ! -e "${f%.args}.has-warm" ]; then continue; fi
-                    before=$(chrome_count "$guard")
-                    one "$f"
-                    record_launches "$before" "${f%.args}.chrome-launches.txt"
-                  done
-                  echo "round $round cold again ($phase) done"
-                ) &
-              fi
-              round=$((round + 1))
-            done
-            wait
-          }
-          run_phase solo
-          run_phase paired
-      - name: Write the warm runs, again
-        if: ${{ !cancelled() && steps.again.outputs.n > 0 }}
-        run: |
-          n=$(python3 -I test-banks/gate/run_gate.py warm-args --dir "$GATE/again")
-          echo "$n warm run(s) written with their cold asks' saved routes"
-      - name: The clients, warm, again
-        if: ${{ !cancelled() && steps.again.outputs.n > 0 }}
-        env:
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
-        run: |
-          runs="$GATE/again"
-          nodes=a
-          one() {
-            perl -e '$t=shift; $b=shift; local $/; open F, shift or die; @a=split /\0/, <F>; alarm $t; exec $b, @a' \
-              1200 "$CLAUDE_BIN" "$1" < /dev/null > "${1%.args}.out" 2> "${1%.args}.err" \
-              || echo "::warning::the client on $1 exited $?: its result reads what it left"
-          }
-          chrome_count() {
-            local count
-            [ -f "$1" ] || return 0
-            count=$(awk '/^chrome_(headless|headed)_launch([[:space:]]|$)/ { n++ } END { print n+0 }' "$1") || return 0
-            echo "$count"
-          }
-          record_launches() {
-            local after count=missing
-            after=$(chrome_count "$guard")
-            if [[ "$1" =~ ^[0-9]+$ && "$after" =~ ^[0-9]+$ ]]; then count=$((after - $1)); fi
-            echo "$count" > "$2"
-          }
-          round=0
-          while [ -d "$runs/round-$round" ]; do
-            while [ "$(jobs -rp | wc -l)" -ge 4 ]; do sleep 2; done
-            (
-              [ "$round" -gt 0 ] && sleep $((round * 2))
-              folder="$runs/round-$round"
-              guard="$RUNNER_TEMP/$nodes$round/guard.log"
-              if [ -d "$folder/warm" ]; then
-                before=$(chrome_count "$guard")
-                for f in "$folder"/warm/*.args; do one "$f" & done
-                wait
-                record_launches "$before" "$folder/warm/chrome-launches.txt"
-              fi
-              kill "$(cat "$RUNNER_TEMP/$nodes$round/node.pid")" 2>/dev/null || true
-              echo "round $round again done"
-            ) &
-            round=$((round + 1))
-          done
-          wait
-      - name: Write the judges' runs, again
-        if: ${{ !cancelled() && steps.again.outputs.n > 0 }}
-        run: |
-          n=$(python3 -I test-banks/gate/run_gate.py judges --dir "$GATE/again" --claude "$CLAUDE_BIN")
-          echo "$n answer(s) to judge"
-      - name: The judges, again
-        if: ${{ !cancelled() && steps.again.outputs.n > 0 }}
-        env:
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
-        run: |
-          for f in "$GATE/again/judge"/*.args; do
-            [ -e "$f" ] || continue
-            while [ "$(jobs -rp | wc -l)" -ge 4 ]; do sleep 2; done
-            perl -e '$t=shift; $b=shift; local $/; open F, shift or die; @a=split /\0/, <F>; alarm $t; exec $b, @a' \
-              300 "$CLAUDE_BIN" "$f" < /dev/null > "${f%.args}.out" 2> "${f%.args}.err" &
-          done
-          wait
-      - name: Collect the clients' and the judges' verdicts, again
-        if: ${{ !cancelled() && steps.again.outputs.n > 0 }}
-        run: |
-          python3 -I test-banks/gate/run_gate.py collect --require-cold-browser --dir "$GATE/again" --out "$GATE/results.jsonl"
       - name: The gate's verdict
         id: verdict
         if: ${{ !cancelled() }}
@@ -908,21 +749,12 @@ jobs:
               awk '/^eye /' "$log" > "$GATE/node-xray/${round##*/}.log"
             fi
           done
-          for round in "$GATE/again"/round-*; do
-            [ -d "$round" ] || continue
-            log="$RUNNER_TEMP/a${round##*-}/node.log"
-            if [ -f "$log" ]; then
-              awk '/^eye /' "$log" > "$GATE/node-xray/again-${round##*/}.log"
-            fi
-          done
           pick="--slice test-banks/gate/slice.json"
+          python3 -I test-banks/gate/run_gate.py collect --require-cold-browser --dir "$GATE/runs" --out "$GATE/results.jsonl"
           python3 -I test-banks/gate/run_gate.py score --out "$GATE/results.jsonl" $pick --md "$GATE/score.md" > /dev/null
           status=0
           python3 -I .github/scripts/promotion_gate.py check --tasks-only --bank-results "$GATE/results.jsonl" $pick --md "$GATE/verdict.md" || status=$?
           python3 -I test-banks/gate/run_gate.py browser-verdict --dir "$GATE/runs" --results "$GATE/results.jsonl" >> "$GATE/verdict.md" || status=$?
-          if [ -d "$GATE/again" ] && [ -n "$(find "$GATE/again" -path '*/warm/chrome-launches.txt' -print -quit 2>/dev/null)" ]; then
-            python3 -I test-banks/gate/run_gate.py browser-verdict --dir "$GATE/again" --results "$GATE/results.jsonl" >> "$GATE/verdict.md" || status=$?
-          fi
           { echo "### Gate bank (slice), tree \`$tree\`"; cat "$GATE/verdict.md"; cat "$GATE/score.md"; } >> "$GITHUB_STEP_SUMMARY"
           [ "$status" = 0 ] && echo "GATE_OK scope=slice tree=${tree::12}"
           exit "$status"
@@ -937,9 +769,9 @@ jobs:
           python3 -I .github/scripts/ci_artifact.py put --name "gate-bank-slice-${{ steps.verdict.outputs.tree || github.sha }}" --if-no-files-found ignore --path "${{ env.GATE }}/results.jsonl" --path "${{ env.GATE }}/score.md" --path "${{ env.GATE }}/verdict.md" --path "${{ env.GATE }}/node-xray/*.log"
   report:
     name: QA report
-    needs: [place, qa]
-    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (!startsWith(github.head_ref, 'revert/') && always() && needs.qa.result != 'skipped')
-    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
+    needs: [scope, qa]
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (always() && needs.qa.result != 'skipped')
+    runs-on: boat-small
     timeout-minutes: 15
     permissions:
       id-token: write
@@ -1010,10 +842,10 @@ jobs:
   # ready pull request from a branch of this repository. It holds no secret and no permission.
   verdict:
     name: PR agent checks
-    needs: [place, build, qa, skills, slice, report]
-    if: always() && !(github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'revert/'))
+    needs: [scope, place, security, build, qa, skills, slice, report]
+    if: always()
     # It runs for a fork's pull request too (to be red), so it runs on a hosted machine, never one of Lewis's (UNB-166).
-    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
+    runs-on: boat-small
     timeout-minutes: 5
     permissions: {}
     steps:
@@ -1021,21 +853,21 @@ jobs:
         env:
           DRAFT: ${{ github.event.pull_request.draft }}
           SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
-          QA_SCOPE: ${{ needs.place.outputs.qa }}
+          QA_SCOPE: ${{ needs.scope.outputs.qa }}
           RESULTS: ${{ toJSON(needs) }}
-          # The slice skipped because this repository has no own residential Linux pool: only outside
-          # unbrowse-ai/unbrowse-core, and only when the place job succeeded and placed it nowhere.
+          # The slice skipped because this repository has no own Mac: only outside unbrowse-ai/unbrowse-core, and only
+          # when the place job succeeded and placed it nowhere ("gate slice skipped" in its notice).
           SLICE_SKIP_OK: ${{ github.repository != 'unbrowse-ai/unbrowse-core' && needs.place.result == 'success' && needs.place.outputs.slice == '' }}
         run: |
           if [ "$DRAFT" != false ]; then echo "::error::A draft: the agent checks run when it is marked ready for review"; exit 1; fi
           if [ "$SAME_REPO" != true ]; then echo "::error::From a fork: the agent checks run only on a branch of this repository; push its commits to one"; exit 1; fi
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           if [ "$SLICE_SKIP_OK" = true ] && echo "$RESULTS" | jq -e '.slice.result == "skipped"' > /dev/null; then
-            echo "::notice::gate slice skipped: this repo has no own residential Linux pool; the same tree was gated in unbrowse-ai/unbrowse-core"
+            echo "::notice::gate slice skipped: this repo has no own Mac; the same tree was gated in unbrowse-ai/unbrowse-core"
             RESULTS=$(echo "$RESULTS" | jq -c '.slice.result = "success"')
           fi
           if [ "$QA_SCOPE" = false ]; then
-            echo "$RESULTS" | jq -e 'length == 6 and .place.result == "success" and (to_entries | all(.value.result == "success" or .value.result == "skipped"))' > /dev/null || { echo "::error::An agent check did not pass: see the jobs above"; exit 1; }
+            echo "$RESULTS" | jq -e 'length == 8 and .scope.result == "success" and .security.result == "success" and (to_entries | all(.value.result == "success" or .value.result == "skipped"))' > /dev/null || { echo "::error::An agent check did not pass: see the jobs above"; exit 1; }
           else
-            echo "$RESULTS" | jq -e 'length == 6 and (to_entries | all(.value.result == "success"))' > /dev/null || { echo "::error::An agent check did not pass: see the jobs above"; exit 1; }
+            echo "$RESULTS" | jq -e 'length == 8 and (to_entries | all(.value.result == "success"))' > /dev/null || { echo "::error::An agent check did not pass: see the jobs above"; exit 1; }
           fi

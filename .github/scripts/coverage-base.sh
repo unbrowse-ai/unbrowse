@@ -3,7 +3,7 @@
 #
 #   coverage-base.sh <commit> <folder>
 #
-# Walks <commit>'s first-parent history (at most 100 commits) and, for each commit whose tree has an unexpired artifact
+# Walks <commit>'s first-parent history (at most 30 commits) and, for each commit whose tree has an unexpired artifact
 # `coverage-summary-<tree>` (coverage.yml, on a push to staging), downloads it and prints the summary's path. Stops after
 # five: the ratchet compares each part with the lowest of them that measured it, so a staging run that lost a job, was
 # cancelled by the next push or had a Chrome the pull request's run did not is not held against it. Prints nothing when
@@ -15,7 +15,7 @@ dir=$2
 mkdir -p "$dir"
 found=0
 
-for c in $(git rev-list --first-parent -n 100 "$commit"); do
+for c in $(git rev-list --first-parent -n 30 "$commit"); do
   tree=$(git rev-parse "$c^{tree}")
   if [ -n "${CI_ARTIFACTS_URL:-}" ] && \
      python3 -I .github/scripts/ci_artifact.py get --scope summary --name "coverage-summary-$tree" --path "$dir/$c" >/dev/null 2>&1 && \

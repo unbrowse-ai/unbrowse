@@ -71,18 +71,8 @@ pub struct CallResult {
     /// place, None a route with no place seen. The reply says it as `records`.
     #[serde(skip)]
     pub records: Option<Option<usize>>,
-    /// Whether a failed call (`!ok`) does not indicate a broken route — either a verified missing caller item
-    /// (HTTP 404/410 on another value where `Ask::Recheck` actually ran and confirmed the route's own recorded input
-    /// still answers; never when recheck is held) or a reply-budget truncation / projection miss (`cut_error` /
-    /// `answers_none_of_the_goal`) of a valid answer — excluded from `consecutive_failures` and automatic failure
-    /// withdrawal (`decide.delist-on-failure-and-backfill-listing`).
-    #[serde(skip)]
-    pub failure_stands: bool,
     #[serde(skip)]
     pub(crate) whole: Option<std::sync::Arc<WholeAnswer>>,
-    /// Cookies issued or rotated by THIS call's own responses (never concurrent calls' jar updates).
-    #[serde(skip)]
-    pub(crate) issued_cookies: Vec<(String, String)>,
 }
 
 /// How much answer a reply carries, at most: a ceiling, not a default. It bounds what one reply costs an agent's
@@ -562,38 +552,8 @@ fn found_nothing(route: &store::Route, values: &HashMap<String, String>, asks: &
 /// address this value made (`says_nothing_is_there`), and asked once more it still answers the route's own value
 /// (`still_answers_its_own`). Where that ask is held (`own_asks::Ask::Recheck`), the node asks the site nothing of its
 /// own: the site's "not found" is the call's answer as it said it, and the call is not made again.
-/// Whether a plain-call `404`/`410` skips browser healing, and whether the route's own recorded input was actually
-/// rechecked and still answered (`VerifiedOwnAnswers`). When `Ask::Recheck` is held (the default), we still skip the
-/// extra request and browser heal (`HeldUnverified`), but MUST NOT mark `CallResult::failure_stands = true` so an
-/// endpoint returning 404 for every input still records a failure and auto-delists
-/// (`decide.delist-on-failure-and-backfill-listing`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FailureStanding {
-    Heal,
-    HeldUnverified,
-    VerifiedOwnAnswers,
-}
-
-fn failure_standing(
-    route: &store::Route,
-    e: &unbrowse_learn::ReplayError,
-    asks: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> Option<serde_json::Value>,
-) -> FailureStanding {
-    if !says_nothing_is_there(e) {
-        return FailureStanding::Heal;
-    }
-    if own_asks::held_at(own_asks::Ask::Recheck, "run::still_answers_its_own") {
-        FailureStanding::HeldUnverified
-    } else if still_answers_its_own(route, asks) {
-        FailureStanding::VerifiedOwnAnswers
-    } else {
-        FailureStanding::Heal
-    }
-}
-
-#[cfg(test)]
 fn the_failure_stands(route: &store::Route, e: &unbrowse_learn::ReplayError, asks: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> Option<serde_json::Value>) -> bool {
-    !matches!(failure_standing(route, e, asks), FailureStanding::Heal)
+    says_nothing_is_there(e) && (own_asks::held_at(own_asks::Ask::Recheck, "run::still_answers_its_own") || still_answers_its_own(route, asks))
 }
 
 fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, frames: Option<FrameSink>, asked_for: &[String], node: Option<std::sync::Arc<crate::Node>>) -> Result<CallResult, String> {
@@ -679,8 +639,6 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     let mut drifted: Option<String> = None;
     let mut rendered_links = Vec::new();
     let mut answered_with_data = false;
-    let mut issued_cookies: Vec<(String, String)> = Vec::new();
-    let mut failure_stands = false;
     let (answer, ledger): (Result<serde_json::Value, (String, String)>, unbrowse_learn::Ledger) = if route.socket.is_some() {
         let called = crate::socket::call(&mut route, &values, who, !browser_shut());
         browser_used = called.used_browser;
@@ -722,7 +680,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
                 Some((body, digest)) => client.with_owner_consent(body, digest),
                 None => client,
             };
-            let client = client.with_held_inputs(filled.held.clone(), &route.site).with_held_scopes(filled.held_scopes.clone());
+            let client = client.with_held_inputs(filled.held.clone(), &route.site);
             // Held, a failed call fails as it failed: nothing of the node's own mends it (`own_asks::Ask::Heal`).
             if own_asks::held(own_asks::Ask::Heal) { client.holding_the_heal() } else { client }
         };
@@ -802,20 +760,12 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
                     plain_answered = Some(plain);
                     (Ok(v), ledger)
                 }
-                (Err(e), ledger) => match failure_standing(&route, &e, &mut asked_plainly) {
-                    FailureStanding::VerifiedOwnAnswers => {
-                        eprintln!("   [call] the site says there is nothing at this value's address, and its word stands: not healed");
-                        plain_answered = Some(plain);
-                        failure_stands = true;
-                        (Err(e), ledger)
-                    }
-                    FailureStanding::HeldUnverified => {
-                        eprintln!("   [call] the site says there is nothing at this value's address, and recheck is held: not healed");
-                        plain_answered = Some(plain);
-                        (Err(e), ledger)
-                    }
-                    FailureStanding::Heal => client.call_with_ledger(&values),
-                },
+                (Err(e), ledger) if the_failure_stands(&route, &e, &mut asked_plainly) => {
+                    eprintln!("   [call] the site says there is nothing at this value's address, and its word stands: not healed");
+                    plain_answered = Some(plain);
+                    (Err(e), ledger)
+                }
+                _ => client.call_with_ledger(&values),
             }
         } else {
             client.call_with_ledger(&values)
@@ -837,7 +787,6 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         let answered_by = plain_answered.as_mut().unwrap_or(&mut client);
         rendered_links = answered_by.take_rendered_links();
         answered_with_data = answered_by.answered_with_data();
-        issued_cookies = answered_by.issued_cookies().to_vec();
         if route.body.is_some() && calls_the_body() {
             eprintln!("   [call] {}: ran {}", route.id, if answered_by.ran_body() { "the body it was learned as by example" } else { "its graph, the body beside it" });
         }
@@ -901,23 +850,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             Ok(base) => unbrowse_learn::fields::with_markup_read(v.clone(), &base),
             Err(_) => v.clone(),
         };
-        if !unbrowse_learn::fields::frame_without_records(&read, &route.fields) {
-            return false;
-        }
-        // When unjudged saved defaults belong to another schema the site emits for other queries, a response whose
-        // witnessed list is absent still answers if it carries a verified alternate record list for `values`.
-        if !route.judged.fields && records_where_seen(&route, v) == Some(None) && alternate_records(&route, v, &values).is_some() {
-            return false;
-        }
-        // When unjudged saved defaults mix scalar fields (e.g. `temperature`) with an optional list
-        // (`forecast[].temperature`), a reply that still carries the scalar fields is not an empty frame.
-        if !route.judged.fields && route.fields.iter().any(|p| !p.contains("[]")) {
-            let present = unbrowse_learn::fields::paths(&read);
-            if route.fields.iter().filter(|p| !p.contains("[]")).any(|p| present.iter().any(|f| &f.path == p)) {
-                return false;
-            }
-        }
-        true
+        unbrowse_learn::fields::frame_without_records(&read, &route.fields)
     };
     let answer = match answer {
         // Held against the answer as its fields were chosen from it: with the markup it carries read, since a
@@ -934,7 +867,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     let (ok, data, error, whole) = match answer {
         Ok(v) => {
             let v = scrub.json(v);
-            records = records_for_values(&route, &v, &values);
+            records = records_where_seen(&route, &v);
             let rendered_links = if rendered_links.is_empty() || records == Some(Some(0)) {
                 None
             } else {
@@ -962,7 +895,6 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             let stale = !held
                 || unbrowse_learn::fields::misses_the_records(&route.fields, &all)
                 || unbrowse_learn::fields::records_gone(&route.fields, &all)
-                || unbrowse_learn::fields::misses_the_goal(&route.fields, &all, &route.what)
                 || route.stats.fields_rule < unbrowse_learn::fields::DEFAULTS_RULE;
             // What the call drew is what it answers with: the links of the markup it carried are the defaults,
             // whatever was chosen from the flags and notes around it, unless an agent said which fields are.
@@ -985,20 +917,10 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             };
             let (v, s) = shown_of_read(&route, &values, WholeAnswer { data: v, rendered_links, answered_with_data }, all, defaults, asked_for);
             let v = unbrowse_learn::fields::without_addresses(v, &route.what, asked_for);
-            // A reply that holds none of the fields its goal names, while the answer holds them, answers nothing that
-            // was asked: it is not ok, and says which fields to ask for (UNB-373: a search's page title alone came back
-            // `ok` for a goal of titles and links). Fields an agent chose are the agent's to judge.
-            let misses = asked_for.is_empty() && !route.judged.fields && s.answers_none_of_the_goal();
-            let told = misses.then(|| format!(
-                "the reply holds none of the fields the goal asks for ({}): call again with fields naming them, from fields.goal_left_out, or [\"*\"] for the whole answer",
-                s.goal_left_out.join(", ")
-            ));
             shown = Some(s);
             let (v, cut) = fit_reply(v, REPLY_BUDGET, asked_for);
             truncated = cut.map(|cut| Truncated::of(&route.id, cut, more.clone()));
-            let told = told.or(cut_error(&route.what, truncated.as_ref(), &v));
-            failure_stands |= told.is_some();
-            (told.is_none(), Some(v), told.clone(), told)
+            (true, Some(v), None, None)
         }
         Err((told, whole)) => (false, None, Some(scrub.text(&told)), Some(scrub.text(&whole))),
     };
@@ -1013,8 +935,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // routes' lock, so a later update still starts from this one.
     {
         let (route, error) = (route.clone(), whole.clone());
-        let counts_as_failure = !ok && !possible_commit && refused.is_none() && !failure_stands;
-        beside(move || record_call(CallRecord { route: &route, socket_before, ok, counts_as_failure, ms, error, fields: learned_fields, chain: healed, said }));
+        beside(move || record(&route, socket_before, ok, ms, error, learned_fields, healed, said));
     }
     log_made(&CallMade::of(&route, ok, ms, &made, unbrowse_learn::judge::requests_made() - model_before));
     // The sighting reads the answer whole, as the site sent it, as a later call for another value is read
@@ -1063,7 +984,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         }
     }
     let variant = variant.filter(|_| !ok);
-    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, variant, fields: shown, more, browser: browser_used, fell_back, unheld, learned_again: None, records, failure_stands, whole: whole_answer, issued_cookies })
+    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, variant, fields: shown, more, browser: browser_used, fell_back, unheld, learned_again: None, records, whole: whole_answer })
 }
 
 /// What the owner is asked before a route that came from another node runs: a write of it sends a value an earlier step
@@ -1160,7 +1081,7 @@ pub fn signs_in_as_its_owner(route: &store::Route, who: &str, node: Option<&crat
     }
     let logins: Vec<crate::vault::Ref> = crate::vault::list()
         .into_iter()
-        .map(|l| crate::vault::Ref { site: l.site, account: l.account, new: false, code: false, session: false })
+        .map(|l| crate::vault::Ref { site: l.site, account: l.account, new: false, code: false })
         .filter(|r| r.fits(&site))
         .collect();
     let Some(login) = logins.first() else {
@@ -1274,33 +1195,22 @@ pub fn consent_question(site: &str, root: &str, graph: &unbrowse_learn::Graph) -
     let derived = |o: &unbrowse_learn::provenance::Origin| -> Option<String> {
         use unbrowse_learn::provenance::At;
         let from = step_of(o.exchange)?;
-        let (what, where_read) = match &o.at {
+        let what = match &o.at {
             At::Json { pointer } => {
                 let rekeyed: Vec<String> = defaults.iter().filter(|(_, d)| pointer.split('/').skip(1).any(|p| p == d.replace('~', "~0").replace('/', "~1"))).map(|(n, _)| shown(n)).collect();
                 let note = if rekeyed.is_empty() { String::new() } else { format!(" (where it names a walked value, your agent's value for {} takes its place)", rekeyed.join(", ")) };
-                (format!("the value at JSON pointer {}{note}", value(pointer)?), format!("in the answer to request {from}"))
+                format!("the value at JSON pointer {}{note}", value(pointer)?)
             }
-            At::Header { name } => (format!("its header {}", value(name)?), format!("in the answer to request {from}")),
-            At::HeaderQuery { name, key } => (format!("the {} of the address its header {} hands over", value(key)?, value(name)?), format!("in the answer to request {from}")),
-            At::SetCookie { name } => (format!("the cookie {} it sets", value(name)?), format!("in the answer to request {from}")),
-            At::Text { before, after, nth } => (format!("the text after occurrence {} of {} up to {}", nth + 1, value(before)?, value(after)?), format!("in the answer to request {from}")),
-            At::RequestHeader { name } => (format!("its header {}", value(name)?), format!("on request {from}")),
-            At::RequestJson { pointer } => (format!("the value at JSON pointer {} in its body", value(pointer)?), format!("on request {from}")),
-            At::RequestForm { name } => (format!("its form field {}", value(name)?), format!("on request {from}")),
-            At::RequestPart { name, pointer } => {
-                let what = if pointer.is_empty() {
-                    format!("its part {}", value(name)?)
-                } else {
-                    format!("the value at JSON pointer {} of its part {}", value(pointer)?, value(name)?)
-                };
-                (what, format!("on request {from}"))
-            }
+            At::Header { name } => format!("its header {}", value(name)?),
+            At::HeaderQuery { name, key } => format!("the {} of the address its header {} hands over", value(key)?, value(name)?),
+            At::SetCookie { name } => format!("the cookie {} it sets", value(name)?),
+            At::Text { before, after, nth } => format!("the text after occurrence {} of {} up to {}", nth + 1, value(before)?, value(after)?),
         };
         let around = match &o.wrap {
             Some((b, a)) => format!(", sent as {} + that value + {}", value(b)?, value(a)?),
             None => String::new(),
         };
-        Some(format!("{what} {where_read}, sent on as read{around}"))
+        Some(format!("{what} in the answer to request {from}, sent on as read{around}"))
     };
     let mut list = String::new();
     for (n, step) in graph.steps.iter().enumerate() {
@@ -1567,11 +1477,9 @@ mod found_nothing_tests {
         let said = |q: &str| HashMap::from([("q".to_string(), q.to_string())]);
         let mut never = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| -> Option<serde_json::Value> { panic!("the site is not asked the route's own value") };
         let failed = |status: u16| unbrowse_learn::ReplayError::Failed { step: 1, url: "https://papers.example/find?q=zqxv".into(), status, body: String::new() };
-        let (standing, held) = own_asks::holding(own_asks::Ask::Recheck, || failure_standing(&route, &failed(404), &mut never));
-        assert_eq!(standing, FailureStanding::HeldUnverified, "held recheck skips heal without claiming own input was verified");
-        assert_eq!(held, vec!["   [own-ask] held: recheck at run::still_answers_its_own".to_string()]);
-        let (stands, _) = own_asks::holding(own_asks::Ask::Recheck, || the_failure_stands(&route, &failed(404), &mut never));
+        let (stands, held) = own_asks::holding(own_asks::Ask::Recheck, || the_failure_stands(&route, &failed(404), &mut never));
         assert!(stands, "the site's not found is the call's answer, and the call is not made again");
+        assert_eq!(held, vec!["   [own-ask] held: recheck at run::still_answers_its_own".to_string()]);
         let (nothing, held) = own_asks::holding(own_asks::Ask::Recheck, || found_nothing(&route, &said("zqxv"), &mut never));
         assert!(!nothing, "an answer without its list fails as it came");
         assert_eq!(held, vec!["   [own-ask] held: recheck at run::found_nothing".to_string()]);
@@ -1603,25 +1511,11 @@ fn writes(route: &store::Route) -> bool {
 /// a listed route or the owner's own is repaired too and keeps its place: a listing names a body already published,
 /// which this leaves alone. A route deleted while the call ran stays deleted, and a listing set or ended meanwhile
 /// stays as it was set.
-struct CallRecord<'a> {
-    route: &'a store::Route,
-    socket_before: Option<serde_json::Value>,
-    ok: bool,
-    counts_as_failure: bool,
-    ms: u64,
-    error: Option<String>,
-    fields: Option<Vec<String>>,
-    chain: Option<unbrowse_learn::Graph>,
-    said: unbrowse_learn::health::Said,
-}
-
-fn record_call(rec: CallRecord<'_>) {
-    let CallRecord { route, socket_before, ok, counts_as_failure, ms, error, fields, chain, said } = rec;
+fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bool, ms: u64, error: Option<String>, fields: Option<Vec<String>>, chain: Option<unbrowse_learn::Graph>, said: unbrowse_learn::health::Said) {
     let healed = route.socket.clone().filter(|s| serde_json::to_value(s).ok() != socket_before);
     // The graph is read as text only where a heal brought a new one: a route's graph carries its page and scripts
     // (megabytes), and reading it twice on every call was a sixth of the call's own time.
     let graph_before = chain.as_ref().and_then(|_| serde_json::to_value(&route.graph).ok());
-    let mut recovered_auto_delisted = false;
     let kept = store::update_route(&route.id, |now| {
         if let Some(g) = chain.filter(|_| serde_json::to_value(&now.graph).ok() == graph_before) {
             now.graph = g;
@@ -1634,14 +1528,8 @@ fn record_call(rec: CallRecord<'_>) {
         }
         now.stats.calls += 1;
         if ok {
-            recovered_auto_delisted = now.auto_delisted_failure || now.stats.consecutive_failures > 0;
             now.stats.passed_at(store::now());
             now.provisional &= !now.stats.sighted();
-        } else if counts_as_failure {
-            // A real call failure (`!ok && !possible_commit && refused.is_none()`) marks the route failing so
-            // `share::listed_today` stops serving it immediately and `autolist` delists and holds it off until it
-            // passes again (`decide.delist-on-failure-and-backfill-listing`).
-            now.stats.consecutive_failures = now.stats.consecutive_failures.saturating_add(1);
         }
         now.stats.last_ms = Some(ms);
         now.stats.last_at = Some(store::now());
@@ -1654,7 +1542,6 @@ fn record_call(rec: CallRecord<'_>) {
             }
         }
     });
-    crate::autolist::note_recovered(recovered_auto_delisted);
     if let (true, Ok(Some(r))) = (ok && !browser_shut(), &kept) {
         crate::learn::try_the_page_again(r);
     }
@@ -1873,75 +1760,6 @@ pub(crate) fn records_where_seen(route: &store::Route, answer: &serde_json::Valu
     Some((!crate::learn::confirm::lacks_its_records(route, answer)).then(|| crate::learn::confirm::count_at(answer, place).unwrap_or_default()))
 }
 
-/// Like [`records_where_seen`], except when the witnessed path is completely absent (`Some(None)`, never present and
-/// empty `Some(Some(0))`) and no existing ancestor reports an unready search (`answer::search_unready`), accepts a
-/// verified alternate record list matching `route.what` and echoing the caller's non-goal query values.
-pub(crate) fn records_for_values(route: &store::Route, answer: &serde_json::Value, values: &HashMap<String, String>) -> Option<Option<usize>> {
-    match records_where_seen(route, answer) {
-        Some(None) => Some(alternate_records(route, answer, values)),
-        other => other,
-    }
-}
-
-fn has_non_empty_string(v: &serde_json::Value) -> bool {
-    match v {
-        serde_json::Value::String(s) => !s.trim().is_empty(),
-        serde_json::Value::Array(items) => items.iter().any(has_non_empty_string),
-        serde_json::Value::Object(map) => map.values().any(has_non_empty_string),
-        _ => false,
-    }
-}
-
-fn ancestor_unready(answer: &serde_json::Value, place: &str) -> bool {
-    fn walk(cur: &serde_json::Value, path: &[&str]) -> bool {
-        let Some(obj) = cur.as_object() else { return false };
-        let has_error = obj.get("error").is_some_and(|e| !e.is_null() && e.as_bool() != Some(false));
-        // An explicit error always blocks fallback. A `pending`/`loading` flag blocks fallback when the slice carries
-        // request context (any non-empty string such as `query`, `path`, or `requestID`), while an uninitialized blank
-        // state slice (`listingCards: null`, `pending: true`, empty/null/zero fields) left behind when SSR populates
-        // an alternate slice does not block that alternate slice.
-        if has_error || (unbrowse_learn::answer::search_unready(obj) && obj.values().any(has_non_empty_string)) {
-            return true;
-        }
-        let Some((seg, rest)) = path.split_first() else { return false };
-        obj.iter()
-            .filter(|(k, _)| k.split_once('(').map_or(k.as_str(), |(head, _)| head) == *seg)
-            .any(|(_, next)| walk(next, rest))
-    }
-    let segs: Vec<&str> = place.split('/').filter(|s| !s.is_empty() && *s != "[]").collect();
-    walk(answer, &segs)
-}
-
-fn alternate_records(route: &store::Route, answer: &serde_json::Value, values: &HashMap<String, String>) -> Option<usize> {
-    let place = route.heard.records_at.as_deref()?;
-    if ancestor_unready(answer, place) {
-        return None;
-    }
-    let goal_words: std::collections::HashSet<String> =
-        route.what.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
-    // Split multi-word caller values into individual non-goal tokens (len >= 3 when present, else len >= 2) so
-    // equal-length tokens like "tablet mini" check every token rather than only the last one (`goal::asked_words`).
-    let mut asked: Vec<String> = Vec::new();
-    for raw in route
-        .inputs
-        .iter()
-        .filter(|i| !i.secret && !i.file)
-        .filter_map(|i| values.get(&i.name).or(i.default.as_ref()))
-        .filter(|v| !unbrowse_learn::slots::bound_by_key(v) && !goal_words.contains(&v.to_lowercase()))
-    {
-        let tokens: Vec<String> = raw.split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase).filter(|w| !goal_words.contains(w)).collect();
-        let min = if tokens.iter().any(|w| w.chars().count() >= 3) { 3 } else { 2 };
-        asked.extend(tokens.into_iter().filter(|w| w.chars().count() >= min));
-    }
-    if asked.is_empty() {
-        return None;
-    }
-    let wanted = unbrowse_learn::goal::fields(&route.what);
-    let h = unbrowse_learn::goal::list_holding_for_goal(answer, &wanted, &asked, &route.what);
-    (h.records >= 3 && h.echoes && h.has_shapes_for(&route.what, &wanted) && h.has_record_fields(&route.what, &wanted) && !h.covered.is_empty())
-        .then_some(h.records)
-}
-
 /// An answer the browser got for `route`'s ask with `values` (a confirming browse's, `learn::confirm`), as a call of
 /// the route hands its answer back: the fields shown are the route's, else the ones its answer's own shape names for
 /// what was asked (`fields::defaults_on`), and an answer over `REPLY_BUDGET` is cut, saying so. Nothing is asked of
@@ -1950,21 +1768,7 @@ fn alternate_records(route: &store::Route, answer: &serde_json::Value, values: &
 /// the browser answered (a walk or a confirming browse) or the route's own call did. It once said that in an
 /// `answered_by` the schema never published, and left out `ms`, `paid_usdc`, `paid_unb`, `possible_commit` and
 /// `retry`: every learned `unbrowse_do` broke its schema (QA's MCP check, UNB-235).
-pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>, asked_for: &[String], answer: WholeAnswer, ms: u64, browser: bool) -> serde_json::Value {
-    as_a_reply_with_learned(route, values, asked_for, answer, ms, browser).0
-}
-
-/// [`as_a_reply`], together with any default fields freshly chosen for `route` (before `add_rendered_links` appends
-/// rendered anchors), so a cold learn that serves the walk's own answer can persist the exact defaults it chose and
-/// keep replay aligned with cold (UNB-392).
-pub(crate) fn as_a_reply_with_learned(
-    route: &store::Route,
-    values: &HashMap<String, String>,
-    asked_for: &[String],
-    mut answer: WholeAnswer,
-    ms: u64,
-    browser: bool,
-) -> (serde_json::Value, Option<Vec<String>>) {
+pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>, asked_for: &[String], mut answer: WholeAnswer, ms: u64, browser: bool) -> serde_json::Value {
     use unbrowse_learn::goal;
     let data = result_record_view(route, answer.data, asked_for);
     let wanted = goal::fields(&route.what);
@@ -1979,63 +1783,33 @@ pub(crate) fn as_a_reply_with_learned(
         && (route.judged.fields || route.stats.fields_rule >= unbrowse_learn::fields::DEFAULTS_RULE)
         && route.fields.iter().filter(|p| all.iter().any(|f| &f.path == *p)).count() * 2 > route.fields.len()
         && !unbrowse_learn::fields::misses_the_records(&route.fields, &all)
-        && !unbrowse_learn::fields::records_gone(&route.fields, &all)
-        && (route.judged.fields || !unbrowse_learn::fields::misses_the_goal(&route.fields, &all, &route.what));
-    let mut learned_fields = None;
+        && !unbrowse_learn::fields::records_gone(&route.fields, &all);
     let defaults = if !route.judged.fields && !links_drawn.is_empty() {
-        if route.fields != links_drawn {
-            learned_fields = Some(links_drawn.clone());
-        }
         links_drawn
     } else if held {
         route.fields.clone()
     } else {
-        let asked: Vec<String> = route
-            .inputs
-            .iter()
-            .filter(|i| !i.secret && !i.file)
-            .filter_map(|i| values.get(&i.name).cloned())
-            .filter(|v| !unbrowse_learn::slots::bound_by_key(v))
-            .collect();
+        let asked: Vec<String> = route.inputs.iter().filter(|i| !i.secret && !i.file).filter_map(|i| values.get(&i.name).cloned()).collect();
         let d = unbrowse_learn::fields::defaults_on(&all, &route.what, &asked, &route.root);
-        let d = unbrowse_learn::fields::page_defaults(&answer.data, d, &asked);
-        if !route.judged.fields && !d.is_empty() && answer.data.to_string().len() >= unbrowse_learn::fields::WHOLE_UNDER {
-            learned_fields = Some(d.clone());
-        }
-        d
+        unbrowse_learn::fields::page_defaults(&answer.data, d, &asked)
     };
     let (v, shown) = shown_of_read(route, values, answer, all, defaults, asked_for);
     let v = unbrowse_learn::fields::without_addresses(v, &route.what, asked_for);
     let (v, cut) = fit_reply(v, REPLY_BUDGET, asked_for);
     let truncated = cut.map(|cut| Truncated::of(&route.id, cut, None));
-    let error = cut_error(&route.what, truncated.as_ref(), &v);
-    let reply = serde_json::json!({ "ok": error.is_none(), "ms": ms, "data": v, "error": error, "paid_usdc": null, "paid_unb": null, "possible_commit": false, "retry": null, "truncated": truncated, "fields": shown, "browser": browser });
-    (reply, learned_fields)
-}
-
-fn cut_error(goal: &str, truncated: Option<&Truncated>, data: &serde_json::Value) -> Option<String> {
-    let cuts: Vec<_> = truncated?.cuts.iter().map(|c| (c.at.as_str(), c.unit, c.kept, c.total)).collect();
-    unbrowse_learn::answer::list_cut_too_far(goal, &cuts, data)
+    serde_json::json!({ "ok": true, "ms": ms, "data": v, "error": null, "paid_usdc": null, "paid_unb": null, "possible_commit": false, "retry": null, "truncated": truncated, "fields": shown, "browser": browser })
 }
 
 fn read_reply_markup(route: &store::Route, data: serde_json::Value, asked_for: &[String], wanted: &[unbrowse_learn::goal::Field]) -> (serde_json::Value, Vec<String>) {
     let (true, Ok(base)) = (asked_for.is_empty(), url::Url::parse(&route.root)) else { return (data, Vec::new()) };
     use unbrowse_learn::goal;
-    if !wanted.is_empty() {
+    if wanted.iter().any(|field| field.shape == goal::Shape::Link) {
         let holding = if goal::wants_one(&route.what) {
             goal::holding_for_goal(&data, wanted, &[], &route.what)
         } else {
             goal::list_holding_for_goal(&data, wanted, &[], &route.what)
         };
-        let asks_links = wanted.iter().any(|field| field.shape == goal::Shape::Link);
-        let answered = if asks_links {
-            holding.has_shapes() && holding.has_record_fields(&route.what, wanted)
-        } else if goal::wants_one(&route.what) {
-            !holding.covered.is_empty() && holding.has_shapes()
-        } else {
-            !holding.covered.is_empty() && holding.has_shapes() && holding.records >= 3
-        };
-        if answered {
+        if holding.has_shapes() && holding.has_record_fields(&route.what, wanted) {
             return (data, Vec::new());
         }
     }
@@ -2307,20 +2081,11 @@ impl From<serde_json::Value> for WholeAnswer {
 
 /// Keeps a whole answer a reply was cut from, for its caller to read on the node's machine: the newest few only.
 fn keep_whole(route: &str, v: &serde_json::Value) -> Option<String> {
-    keep_whole_at(now_ms(), route, v)
-}
-
-/// `keep_whole` at the clock reading `ms`. Each file is named by the clock and this node's count of the answers it has
-/// kept, so the pages of one batch a route answers in the same millisecond each keep a file of their own, and the
-/// names still sort oldest first for the prune.
-fn keep_whole_at(ms: u64, route: &str, v: &serde_json::Value) -> Option<String> {
     const KEPT: usize = 20;
-    static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = store::home().join("answers");
     unbrowse_files::private::dir_at(&dir).ok()?;
     let name: String = route.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(40).collect();
-    let n = WRITTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1_000_000;
-    let path = dir.join(format!("{ms}-{n:06}-{name}.json"));
+    let path = dir.join(format!("{}-{name}.json", now_ms()));
     unbrowse_files::private::write(&path, &serde_json::to_vec(v).ok()?).ok()?;
     let mut old: Vec<std::path::PathBuf> = std::fs::read_dir(&dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
     old.sort();
@@ -2358,10 +2123,6 @@ pub(crate) fn test_site(pages: Vec<(&'static str, u16, &'static str, String)>) -
 
 #[cfg(test)]
 mod tests {
-    fn record(route: &crate::store::Route, socket_before: Option<serde_json::Value>, ok: bool, ms: u64, error: Option<String>, fields: Option<Vec<String>>, chain: Option<unbrowse_learn::Graph>, said: unbrowse_learn::health::Said) {
-        super::record_call(super::CallRecord { route, socket_before, ok, counts_as_failure: !ok, ms, error, fields, chain, said });
-    }
-
     #[test]
     fn a_call_for_an_ask_that_said_browser_never_opens_no_browser() {
         crate::browsers::for_this_test(Some("/bin/true".to_string()));
@@ -2697,7 +2458,7 @@ mod tests {
         let a = CallEvent::start(&r, "Claude", Some(0));
         let b = CallEvent::start(&r, "Claude", Some(0));
         assert_ne!(a.id, b.id);
-        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, variant: None, fields: None, more: None, browser: false, fell_back: Vec::new(), unheld: None, learned_again: None, records: None, failure_stands: false, whole: None, issued_cookies: Vec::new() };
+        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, variant: None, fields: None, more: None, browser: false, fell_back: Vec::new(), unheld: None, learned_again: None, records: None, whole: None };
         let end = b.end(&res, None);
         assert_eq!((end.id, end.phase, end.ok, end.ms), (b.id, "end", Some(true), Some(412)));
         assert!(end.at_ms >= b.at_ms);
@@ -2941,7 +2702,7 @@ mod tests {
         let filled = crate::vault::Filled {
             values: HashMap::from([("pin".to_string(), secret_value.clone())]),
             secrets: vec![(secret_value.clone(), "vault:card:shop.example:me".to_string())],
-            ..Default::default()
+            held: Vec::new(),
         };
         let res = call_with(route("pages-secret", true), &filled, "You", None, &[], None).unwrap();
         assert!(res.ok, "{:?}", res.error);
@@ -3311,59 +3072,6 @@ mod tests {
         assert!(store::load_route("r1").is_none());
     }
 
-    #[test]
-    fn record_call_tracks_real_failures_ignores_possible_commit_and_wakes_on_recovery() {
-        let _one = crate::testchain::one_at_a_time_blocking();
-        store::scratch_home("run-record-failures");
-        let r = route();
-        store::save_route(&r).unwrap();
-
-        // Unconfirmed write timeout (`counts_as_failure = false`) must not increment consecutive_failures.
-        record_call(CallRecord {
-            route: &r,
-            socket_before: None,
-            ok: false,
-            counts_as_failure: false,
-            ms: 15,
-            error: Some("timeout".into()),
-            fields: None,
-            chain: None,
-            said: unbrowse_learn::health::Said::Nothing,
-        });
-        assert_eq!(store::load_route("r1").unwrap().stats.consecutive_failures, 0);
-
-        // Real call failure increments consecutive_failures.
-        record_call(CallRecord {
-            route: &r,
-            socket_before: None,
-            ok: false,
-            counts_as_failure: true,
-            ms: 15,
-            error: Some("HTTP 500".into()),
-            fields: None,
-            chain: None,
-            said: unbrowse_learn::health::Said::Nothing,
-        });
-        assert_eq!(store::load_route("r1").unwrap().stats.consecutive_failures, 1);
-
-        // Passing call on an auto-delisted route resets consecutive_failures to 0 and wakes backfill.
-        store::update_route("r1", |now| now.auto_delisted_failure = true).unwrap();
-        record_call(CallRecord {
-            route: &r,
-            socket_before: None,
-            ok: true,
-            counts_as_failure: false,
-            ms: 12,
-            error: None,
-            fields: None,
-            chain: None,
-            said: unbrowse_learn::health::Said::Answered,
-        });
-        let recovered = store::load_route("r1").unwrap();
-        assert_eq!(recovered.stats.consecutive_failures, 0);
-        assert!(recovered.auto_delisted_failure, "flag stays set until relist clears it");
-    }
-
     /// A search's answers differ a little from value to value. One that lacks a small field the route's defaults name is
     /// still the same answer, so the defaults stay. Chosen again from that answer alone, they fell on its facets and slot
     /// ids, and an agent asking for that value got no product named.
@@ -3510,7 +3218,7 @@ mod tests {
     fn each_failure_is_told_in_its_own_words_and_counted_under_its_variant() {
         use unbrowse_learn::ReplayError as E;
         let url = || "https://shop.example/api/x".to_string();
-        let door = unbrowse_learn::graph::Door { kind: unbrowse_learn::graph::DoorKind::Cloudflare, statuses: vec![403], credential: Some("cf_clearance".into()), ttl: None, earn: unbrowse_learn::graph::Earn::BrowserOrOwner, at: None, press: None };
+        let door = unbrowse_learn::graph::Door { kind: unbrowse_learn::graph::DoorKind::Cloudflare, statuses: vec![403], credential: Some("cf_clearance".into()), ttl: None, earn: unbrowse_learn::graph::Earn::BrowserOrOwner, at: None };
         let loc = || unbrowse_learn::Loc::Header("x-sig".into());
         let said = |e: E| told(&e, 3);
         let door_said = said(E::Door { step: 2, url: url(), status: 403, door: door.clone(), wall: None });
@@ -3594,123 +3302,8 @@ mod tests {
         seen.lock().unwrap().clear();
         let none = crate::learn::own_asks::asking(&[crate::learn::own_asks::Ask::Recheck], || ask("zzz"));
         assert!(!none.ok && none.error.as_deref().unwrap_or_default().starts_with("the site answered 404"), "{:?}", none.error);
-        assert!(none.failure_stands, "missing item while route's own value still answers marks failure_stands");
-        assert_eq!(store::load_route("hears").unwrap().stats.consecutive_failures, 0, "verified missing item must not mark a healthy route failing");
-        let mut live_hears = store::load_route("hears").unwrap();
-        live_hears.listing = Some(store::Listing { entry_id: "0x1".into(), tx: "0x2".into(), listed_at: 1, live: true });
-        assert_eq!(crate::autolist::auto_delist_reason(&live_hears, &none), None, "verified missing item must not auto-delist a healthy listed route");
         let asks = seen.lock().unwrap().clone();
         assert!(asks.len() == 2 && asks[0].contains("q=zzz") && asks[1].contains("q=cats"), "asked its value, then its own once more, and no more: {asks:?}");
-
-        // Contrast: when the route's own default value ALSO returns 404, the route itself is broken -> counts as failure and triggers auto-delist.
-        let (broken_port, _) = site_by(|_, _| (404, "", serde_json::json!({ "error": "endpoint gone" }).to_string()));
-        let mut broken = store::load_route("hears").unwrap();
-        broken.id = "broken-hears".into();
-        broken.root = format!("http://127.0.0.1:{broken_port}/rows?q=cats");
-        broken.graph.steps[0].url = format!("http://127.0.0.1:{broken_port}/rows?q={{q}}");
-        broken.listing = Some(store::Listing { entry_id: "0x2".into(), tx: "0x3".into(), listed_at: 1, live: true });
-        store::save_route(&broken).unwrap();
-        let broken_res = with_the_browser_shut(true, || {
-            crate::learn::own_asks::asking(&[crate::learn::own_asks::Ask::Recheck], || {
-                call("broken-hears", &HashMap::from([("q".to_string(), "zzz".to_string())]), "You").unwrap()
-            })
-        });
-        assert!(!broken_res.ok && !broken_res.failure_stands, "broken route whose own default also 404s does not stand");
-        assert_eq!(store::load_route("broken-hears").unwrap().stats.consecutive_failures, 1);
-        assert!(crate::autolist::auto_delist_reason(&broken, &broken_res).is_some());
-    }
-
-    /// Under default settings (`Ask::Recheck` held), a listed plain-call route whose endpoint starts returning 404 for
-    /// every input still skips the extra recheck request and browser heal, but MUST NOT set `failure_stands = true`,
-    /// so `consecutive_failures` increments and automatic failure delisting triggers (`decide.delist-on-failure-and-backfill-listing`).
-    #[test]
-    fn default_held_recheck_404_still_counts_as_failure_and_delists() {
-        let _home = store::scratch_home("run-held-recheck-404");
-        let (port, seen) = site_by(|_, _| (404, "", serde_json::json!({ "error": "endpoint gone" }).to_string()));
-        let url = format!("http://127.0.0.1:{port}/rows?q=cats");
-        let mut r: store::Route = serde_json::from_value(serde_json::json!({
-            "id": "dead-default", "site": "127.0.0.1", "what": "list rows", "method": "GET", "path": "/rows?q={q}",
-            "root": url, "inputs": [{ "name": "q", "secret": false, "default": "cats" }], "steps": 1, "browser_assisted": false, "walk_without_fragment": true,
-            "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
-            "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": format!("http://127.0.0.1:{port}/rows?q={{q}}"), "needs_browser": false,
-                "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "cats" }] }] }
-        }))
-        .unwrap();
-        r.heard.probed = true;
-        r.fields = vec!["rows[].name".into()];
-        r.listing = Some(store::Listing { entry_id: "0xdead".into(), tx: "0xbeef".into(), listed_at: 1, live: true });
-        store::save_route(&r).unwrap();
-
-        let (res, held) = crate::learn::own_asks::holding(crate::learn::own_asks::Ask::Recheck, || {
-            call("dead-default", &HashMap::from([("q".to_string(), "zzz".to_string())]), "You").unwrap()
-        });
-        assert!(!res.ok, "404 must fail the call");
-        assert!(!res.failure_stands, "unverified 404 while Ask::Recheck is held must not set failure_stands");
-        assert_eq!(held, vec!["   [own-ask] held: recheck at run::still_answers_its_own".to_string()]);
-        assert_eq!(seen.lock().unwrap().len(), 1, "held recheck sends only the caller's request");
-        let after = store::load_route("dead-default").unwrap();
-        assert_eq!(after.stats.consecutive_failures, 1, "unverified 404 must increment consecutive_failures");
-        assert!(crate::autolist::auto_delist_reason(&after, &res).is_some(), "listed dead-endpoint route must trigger auto-delist");
-    }
-
-    /// A valid oversized list truncated down to <= 1 item by `REPLY_BUDGET` (`cut_error`), or a valid answer whose
-    /// default reply projection omits all fields named in the goal (`answers_none_of_the_goal`), sets `ok = false` for
-    /// caller guidance, but MUST NOT increment `consecutive_failures` or auto-delist a healthy listed route.
-    #[test]
-    fn oversized_reply_truncation_does_not_count_as_failure_or_delist_healthy_route() {
-        store::scratch_home("run-cut-error-no-delist");
-        let big = "x".repeat(25 * 1024);
-        let body = serde_json::json!({
-            "items": [
-                { "title": "first item", "blob": big },
-                { "title": "second item", "blob": big },
-            ]
-        })
-        .to_string();
-        let pad = "p".repeat(600);
-        let rows: Vec<serde_json::Value> = (0..10)
-            .map(|i| serde_json::json!({ "title": format!("Story {i}"), "summary": format!("Summary {i} {pad}") }))
-            .collect();
-        let goal_miss_body = serde_json::json!({
-            "items": rows,
-            "footer": [
-                { "label": "About", "url": "https://links.example/about" },
-                { "label": "Docs", "url": "https://links.example/docs" }
-            ]
-        })
-        .to_string();
-        let port = test_site(vec![
-            ("/items", 200, "application/json", body),
-            ("/links", 200, "application/json", goal_miss_body),
-        ]);
-        let mut r = read_route("big-list", &format!("http://127.0.0.1:{port}/items"));
-        r.what = "list items".into();
-        r.listing = Some(store::Listing { entry_id: "0x1".into(), tx: "0x2".into(), listed_at: 1, live: true });
-        store::save_route(&r).unwrap();
-
-        let res = with_the_browser_shut(true, || {
-            call_with(r.clone(), &crate::vault::Filled { values: HashMap::new(), secrets: Vec::new(), held: Vec::new(), held_scopes: Vec::new(), claimed_sent: Vec::new() }, "You", None, &["*".to_string()], None).unwrap()
-        });
-        assert!(!res.ok, "cut_error still reports ok=false for caller projection");
-        assert!(res.error.as_deref().unwrap_or_default().contains("call again with narrower fields"), "{:?}", res.error);
-        assert!(res.failure_stands, "reply truncation of a valid answer sets failure_stands");
-        assert_eq!(store::load_route("big-list").unwrap().stats.consecutive_failures, 0, "reply truncation must not mark a healthy route failing");
-        assert_eq!(crate::autolist::auto_delist_reason(&r, &res), None, "reply truncation must not auto-delist a healthy listed route");
-
-        // Default projection omitting goal-requested links (`answers_none_of_the_goal`) while full answer has them.
-        let mut miss = read_route("goal-miss", &format!("http://127.0.0.1:{port}/links"));
-        miss.what = "get links".into();
-        miss.listing = Some(store::Listing { entry_id: "0x3".into(), tx: "0x4".into(), listed_at: 1, live: true });
-        store::save_route(&miss).unwrap();
-
-        let miss_res = with_the_browser_shut(true, || {
-            call_with(miss.clone(), &crate::vault::Filled { values: HashMap::new(), secrets: Vec::new(), held: Vec::new(), held_scopes: Vec::new(), claimed_sent: Vec::new() }, "You", None, &[], None).unwrap()
-        });
-        assert!(!miss_res.ok, "answers_none_of_the_goal still reports ok=false for caller projection");
-        assert!(miss_res.error.as_deref().unwrap_or_default().contains("holds none of the fields the goal asks for"), "{:?}", miss_res.error);
-        assert!(miss_res.failure_stands, "default reply projection miss on a valid answer sets failure_stands");
-        assert_eq!(store::load_route("goal-miss").unwrap().stats.consecutive_failures, 0, "default reply projection miss must not mark a healthy route failing");
-        assert_eq!(crate::autolist::auto_delist_reason(&miss, &miss_res), None, "default reply projection miss must not auto-delist a healthy listed route");
     }
 
     /// One plain ask of a route's graph, as a learn-time probe makes it: the site's answer when it answers, nothing
@@ -3738,20 +3331,6 @@ mod tests {
         let left = std::fs::read_dir(home.join("answers")).unwrap().flatten().count();
         assert_eq!(left, 20, "the newest twenty");
         assert!(!std::path::Path::new(&paths[0]).exists() && std::path::Path::new(&paths[23]).exists(), "the oldest went, the newest stays");
-    }
-
-    /// The pages of one batch a route answered in the same millisecond each keep their own whole answer: the file a cut
-    /// reply points to holds that reply's answer, never a later page's written over it.
-    #[test]
-    fn whole_answers_kept_in_one_millisecond_are_kept_apart() {
-        store::scratch_home("run-keep-whole-same-ms");
-        let paths: Vec<String> = (0..3).map(|i| keep_whole_at(1_796_385_004_700, "0a09e83bed8d048f", &serde_json::json!({ "page": i })).expect("kept")).collect();
-        let apart: std::collections::BTreeSet<&String> = paths.iter().collect();
-        assert_eq!(apart.len(), 3, "a file a page: {paths:?}");
-        for (i, p) in paths.iter().enumerate() {
-            let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
-            assert_eq!(kept["page"], i, "{p} holds its own page's answer");
-        }
     }
 
     /// A reply a do wraps (its `result` is a call's answer) that is over the ceiling is cut again, and its outcome
@@ -3955,127 +3534,5 @@ mod tests {
         assert!(!changed.ok, "changing f to 'top' when SearchTimeline only has Latest must not succeed browserless");
         assert!(seen.lock().unwrap().iter().all(|p| !p.contains("q=seedance")), "changed f=top must not send the stale Latest request: {:?}", seen.lock().unwrap());
         let _ = &mut r;
-    }
-
-    /// Regression for Steve's RC2 Windows report (4 Dec 2026, UNB-377): replaying a repository route for a
-    /// different repo dropped `stargazerCount` because `read_reply_markup` unconditionally extracted links from
-    /// embedded README HTML (`overviewFiles[].richText`) and overwrote `route.fields`, even though the goal did
-    /// not ask for links and the structured JSON already held the star count.
-    #[test]
-    fn github_replay_for_different_repo_keeps_star_count_over_readme_markup() {
-        store::scratch_home("run-github-replay-stars");
-        let readme_links: String = (0..24)
-            .map(|i| format!(r#"<p><a href="https://docs.example/section-{i}">Section {i} documentation guide with extra detail to cross markup threshold</a></p>"#))
-            .collect();
-        let readme_html = format!("<article><h1>Serde</h1>{readme_links}</article>");
-        assert!(readme_html.len() >= 2000);
-        let body = serde_json::json!({
-            "payload": {
-                "codeViewRepoRoute": {
-                    "overview": {
-                        "sidebarAboutData": {
-                            "repoName": "serde",
-                            "description": "Serialization framework for Rust",
-                            "stargazerCount": 11108,
-                            "star": { "viewerHasStarred": false, "canStar": false }
-                        },
-                        "overviewFiles": [
-                            { "displayName": "README.md", "richText": readme_html }
-                        ]
-                    }
-                }
-            }
-        });
-        let port = test_site(vec![("/serde-rs/serde", 200, "application/json", body.to_string())]);
-        let mut route: store::Route = serde_json::from_value(serde_json::json!({
-            "id": "repo-stars",
-            "site": "127.0.0.1",
-            "what": "get repository stars",
-            "method": "GET",
-            "path": "/{path[0]}/{path[1]}",
-            "root": format!("http://127.0.0.1:{port}/tokio-rs/tokio"),
-            "inputs": [
-                { "name": "part0", "secret": false, "default": "tokio-rs" },
-                { "name": "part1", "secret": false, "default": "tokio" }
-            ],
-            "steps": 1,
-            "browser_assisted": false,
-            "walk_without_fragment": true,
-            "read_by": crate::store::ReadBy::current(),
-            "write": false,
-            "provisional": false,
-            "learned_at": 1,
-            "fields": [
-                "payload.codeViewRepoRoute.overview.sidebarAboutData.stargazerCount",
-                "payload.codeViewRepoRoute.overview.sidebarAboutData.repoName"
-            ],
-            "graph": {
-                "provisional": false,
-                "steps": [{
-                    "exchange": 0,
-                    "method": "GET",
-                    "status": 200,
-                    "url": format!("http://127.0.0.1:{port}/{{path[0]}}/{{path[1]}}"),
-                    "needs_browser": false,
-                    "fields": [
-                        { "loc": { "in": "path", "key": 0 }, "class": "input", "name": "part0", "secret": false, "default": "tokio-rs" },
-                        { "loc": { "in": "path", "key": 1 }, "class": "input", "name": "part1", "secret": false, "default": "tokio" }
-                    ]
-                }]
-            }
-        }))
-        .unwrap();
-        route.stats.fields_rule = unbrowse_learn::fields::DEFAULTS_RULE;
-        store::save_route(&route).unwrap();
-
-        let replayed = call(
-            "repo-stars",
-            &HashMap::from([("part0".into(), "serde-rs".into()), ("part1".into(), "serde".into())]),
-            "You",
-        )
-        .unwrap();
-        assert!(replayed.ok, "replay for another repo must succeed: {:?}", replayed.error);
-        let data = replayed.data.expect("replay data");
-        assert_eq!(
-            data["payload"]["codeViewRepoRoute"]["overview"]["sidebarAboutData"]["stargazerCount"],
-            11108,
-            "replayed reply must keep stargazerCount instead of README links: {data}"
-        );
-    }
-
-    /// 5 Dec 2026 benchmark rerun (T15, UNB-385): when a list reply is cut down to a single item (or cuts raw markup
-    /// text), `as_a_reply` must never report `ok: true`.
-    #[test]
-    fn a_list_reply_cut_down_to_one_item_is_never_ok() {
-        let mut route: store::Route = serde_json::from_value(serde_json::json!({
-            "id": "list-cut-one", "site": "forum.example", "what": "top posts this week with titles and scores",
-            "method": "GET", "path": "/feed", "root": "https://forum.example/r/city/top/",
-            "inputs": [], "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
-            "graph": { "provisional": false, "steps": [] }
-        })).unwrap();
-        route.fields = vec!["items[].title".into(), "items[].body".into()];
-        route.judged.fields = true;
-        let big = "x".repeat(REPLY_BUDGET);
-        let data = serde_json::json!({
-            "items": [
-                { "title": "Post 1", "body": big },
-                { "title": "Post 2", "body": big },
-                { "title": "Post 3", "body": big }
-            ]
-        });
-        let reply = as_a_reply(&route, &HashMap::new(), &[], data.into(), 12, false);
-        assert!(!reply["truncated"].is_null(), "expected the oversized list to be truncated: {reply}");
-        assert_eq!(reply["ok"].as_bool(), Some(false), "a list cut down to <=1 item must not be ok:true: {reply}");
-        assert!(reply["error"].as_str().is_some(), "should explain why the cut failed: {reply}");
-
-        let mut markup_route = route.clone();
-        markup_route.fields.clear();
-        markup_route.judged.fields = false;
-        let raw_markup = serde_json::json!({
-            "text": format!("<widget-loader>{}</widget-loader>", "<div>post</div>".repeat(3000))
-        });
-        let reply = as_a_reply(&markup_route, &HashMap::new(), &[], raw_markup.into(), 12, false);
-        assert!(!reply["truncated"].is_null(), "expected oversized raw markup to be truncated: {reply}");
-        assert_eq!(reply["ok"].as_bool(), Some(false), "cut raw markup for a list goal must not be ok:true: {reply}");
     }
 }

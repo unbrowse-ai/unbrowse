@@ -49,7 +49,7 @@ pub fn appsBody(a: *App, c: *ui.Context) void {
 /// Unbrowse account.
 pub fn webBody(a: *App, c: *ui.Context) void {
     const x = look.x(c);
-    look.title(c, "Use ChatGPT, Claude or Gemini on the web?");
+    look.title(c, "Use ChatGPT or Claude on the web?");
     {
         const sheet = ui.div(c).column().wFull().minW(0).bg(c.theme.surface).border(x.frame).rounded(14).shadowMd().clip();
         defer sheet.end();

@@ -250,19 +250,12 @@ pub fn bullets(c: *ui.Context, lines: []const []const u8) void {
 }
 
 const coin_cols = [_]look.Col{
-    .{ .name = "Route" },
+    .{ .name = "Entry" },
     .{ .name = "Staked", .w = 150, .end = true },
     .{ .name = "Asked back", .w = 170, .end = true },
     .{ .name = "To claim", .w = 110, .end = true },
     .{ .name = "Parked", .w = 96, .end = true },
 };
-
-fn routeForEntry(a: *App, entry: []const u8) ?types.Route {
-    for (a.store.list(.routes)) |r| {
-        if (r.listing) |l| if (std.ascii.eqlIgnoreCase(l.entry_id, entry)) return r;
-    }
-    return null;
-}
 
 /// Route coins, said plainly: what buys them, what makes their stake earn, and how they come back.
 pub const coins_said = [_][]const u8{
@@ -305,24 +298,11 @@ fn routeCoins(a: *App, c: *ui.Context) void {
         {
             const cell = look.cellBox(c, coin_cols[0]);
             defer cell.end();
-            const local = routeForEntry(a, x.entry);
-            const title: ?[]const u8 = if (x.what) |w| (if (w.len > 0) w else null) else if (local) |r| (if (r.what.len > 0) r.what else null) else null;
-            const site: ?[]const u8 = if (x.site) |s| (if (s.len > 0) s else null) else if (local) |r| (if (r.site.len > 0) r.site else null) else null;
             {
                 const rr = ui.div(c).row().gap(8).itemsCenter();
                 defer rr.end();
-                if (title) |w| {
-                    look.label(c, w);
-                } else if (site) |s| {
-                    look.label(c, s);
-                } else {
-                    look.mono(c, fmt.short(fa, x.entry), c.theme.text);
-                }
+                look.mono(c, fmt.short(fa, x.entry), c.theme.text);
                 if (x.state.len > 0) look.chip(c, fmt.capital(fa, x.state), false);
-            }
-            if (title != null or site != null) {
-                const sub = if (site) |s| (if (title != null) c.print("{s}  {s}", .{ s, fmt.short(fa, x.entry) }) else fmt.short(fa, x.entry)) else fmt.short(fa, x.entry);
-                look.mono(c, sub, muted);
             }
             if (x.held > 0) look.small(c, c.print("{s} coins not staked", .{fmt.unb(fa, x.held)}));
             if (!x.checked or !x.latest_passed) look.small(c, "Not earning: its stake earns once you have checked the entry, while your latest paid call on it passed.");
@@ -632,16 +612,15 @@ fn price(a: *App, c: *ui.Context, w: types.Wallet) void {
     defer b.end();
     const r = ui.div(c).row().wFull().gap(16).itemsCenter();
     defer r.end();
-    const effective = if (w.fee > 0) w.fee else 0.01;
     const col = ui.div(c).column().grow().gap(2);
-    look.label(c, if (w.fee > 0) c.print("{s} USDC a fetch, for every route you list", .{fmt.usdcd(fa, effective, 3)}) else c.print("{s} USDC a fetch (default), for every route you list", .{fmt.usdcd(fa, effective, 3)}));
+    look.label(c, if (w.fee > 0) c.print("{s} USDC a fetch, for every route you list", .{fmt.usdcd(fa, w.fee, 3)}) else "No fee set on the chain: each listing carries its own price");
     look.small(c, if (w.pricing.auto) c.print("Each new day the fee moves up a tenth if more paid fetches came than the day before, down a tenth if fewer or none. Yesterday: {d} paid fetches.", .{w.pricing.lines}) else "One write on the chain reprices every listed route at once.");
     col.end();
-    if (look.secondary(c, "Change price", .{})) {
+    if (look.secondary(c, if (w.fee > 0) "Change price" else "Set price", .{})) {
         a.open(.pricing);
         a.auto_fee = w.pricing.auto;
         var buf: [32]u8 = undefined;
-        a.fields[0].set(std.fmt.bufPrint(&buf, "{d}", .{effective}) catch "");
+        a.fields[0].set(std.fmt.bufPrint(&buf, "{d}", .{if (w.fee > 0) w.fee else 0.1}) catch "");
         a.fields[1].set(std.fmt.bufPrint(&buf, "{d}", .{w.pricing.floor}) catch "");
         a.fields[2].set(std.fmt.bufPrint(&buf, "{d}", .{w.pricing.ceiling}) catch "");
     }

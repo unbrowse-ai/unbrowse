@@ -214,14 +214,10 @@ fn topbar(a: *App, c: *ui.Context) void {
     const x = look.x(c);
     const bar = ui.div(c).row().wFull().h(48).pt(4).pr(12).gap(8).itemsCenter();
     defer bar.end();
-    // Shrinkable breadcrumb so a long node hostname never pushes the right-side ask button off the window edge.
-    {
-        const crumb = ui.div(c).row().grow().minW(0).gap(8).itemsCenter().clip();
-        defer crumb.end();
-        ui.text(c, a.nodeName(), .{ .size = 13, .color = x.text3 });
-        ui.text(c, "/", .{ .size = 13, .color = x.text3 });
-        ui.text(c, app_mod.screen_labels[@intFromEnum(a.screen)], .{ .size = 13, .weight = .medium });
-    }
+    ui.text(c, a.nodeName(), .{ .size = 13, .color = x.text3 });
+    ui.text(c, "/", .{ .size = 13, .color = x.text3 });
+    ui.text(c, app_mod.screen_labels[@intFromEnum(a.screen)], .{ .size = 13, .weight = .medium });
+    ui.spacer(c);
     // What the node can spend, on every screen, and the way to raise it: one control, as Money's Add funds.
     if (a.store.get(.money)) |m| {
         if (look.creditBadge(c, c.print("${s}", .{m.balance}), m.add_funds_url != null)) a.store.act(.generic, "add", "add_funds", "{}");

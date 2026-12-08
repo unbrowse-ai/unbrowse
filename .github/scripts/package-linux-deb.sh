@@ -35,8 +35,6 @@ done
 install -m 0644 "$programs/README.md" "$pkg/usr/share/doc/unbrowse/README.md"
 # agent-browser stays in /opt/unbrowse: the node finds it there, and a PATH entry would shadow another agent-browser.
 for p in unbrowse-node unb unbrowse-window; do ln -s "/opt/unbrowse/$p" "$pkg/usr/bin/$p"; done
-# `unbrowse` is the same user-facing CLI name as npm/pip (`unb.rs`: the install links `unbrowse` to `unb`).
-ln -s "/opt/unbrowse/unb" "$pkg/usr/bin/unbrowse"
 install -m 0644 "$root/.github/installers/linux/unbrowse.desktop" "$pkg/usr/share/applications/unbrowse.desktop"
 install -m 0644 "$root/unbrowse-node/app/icons/icon.png" "$pkg/usr/share/icons/hicolor/1024x1024/apps/unbrowse.png"
 

@@ -13,8 +13,6 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import { ASKED_BY_THE_SITE } from "./asked.mjs";
-
 const base = (process.argv[2] || "").replace(/\/$/, "");
 const real = process.argv.includes("--real-installs");
 if (!/^https:\/\//.test(base)) {
@@ -70,8 +68,7 @@ const after = await stat("gate");
 const n0 = before.body.rows?.[0]?.events ?? -1;
 const n1 = after.body.rows?.[0]?.events ?? -1;
 check(n1 === n0 + 2, `the events sent were kept, the tagged start among them (gate count ${n0} -> ${n1})`);
-// Every question unbrowse.ai's /admin asks (asked.mjs): one this worker lacks rolls back every site deploy (UNB-354).
-for (const name of ASKED_BY_THE_SITE) {
+for (const name of ["funnel", "funnel_by_from", "arms", "ours", "days", "cohorts", "releases", "release_errors", "tool_weeks", "error_weeks", "arm_weeks", "period?days=30"]) {
   const q = await stat(name);
   check(q.status === 200 && Array.isArray(q.body.rows), `the ${name} question answers (got ${q.status})`);
 }

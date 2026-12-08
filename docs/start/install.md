@@ -22,14 +22,13 @@ there's no Chromium, the first time a goal needs a browser ([the-browser.md](../
 
 | Way | What you get | The agent skill | The `unbrowse` command |
 |---|---|---|---|
-| `npm install -g unbrowse` | the node, `unb` and the window for this machine, as the optional dependency `@unbrowse/<platform>-<arch>`, plus the client and the skill; no browser | put lazily in `~/.claude/skills/unbrowse` on the first `unbrowse` run when `~/.claude` exists (`cli.ts` `ensureSkillInstalled`; no `postinstall` script) | yes |
-| `pip install unbrowse-py` (or release wheel `unbrowse_py-<v>-py3-none-<machine>.whl`) | the same, for Python (imported as `unbrowse`) | not placed: run `unbrowse skill` | yes |
-| `unbrowse_py-<v>-py3-none-any.whl` | the Python client alone, for any other machine | not placed | yes, but it finds no programs |
+| `npm install -g unbrowse` | the node, `unb` and the window for this machine, as the optional dependency `@unbrowse/<platform>-<arch>`, plus the client and the skill; no browser | put in `~/.claude/skills/unbrowse` when `~/.claude` exists (`cli.ts` `postinstall`) | yes |
+| The release's wheel, `unbrowse-<v>-py3-none-<machine>.whl` | the same, for Python | not placed: run `unbrowse skill` | yes |
+| `unbrowse-<v>-py3-none-any.whl` | the Python client alone, for any other machine | not placed | yes, but it finds no programs |
 | The Mac disk image or `Unbrowse-<v>-macos-<arch>.zip` | `Unbrowse.app`: the window, with the node and `unb` in `Contents/MacOS`; the browser comes when a goal needs it | put in the skills folder of every agent found on this machine, from the copy the app carries: on the first start after the terms are accepted, and again when a newer version carries a different skill | yes: `unb`, `unbrowse-node` and `unbrowse` in `~/.local/bin`, from the same start |
-| The Windows installer (`Unbrowse-<v>-windows-x64-setup.exe`) | per-user install under `%LOCALAPPDATA%\Programs\Unbrowse` (no admin prompt), Start Menu shortcut, and **Settings → Apps** uninstaller | the same, on the node's first start after the terms are accepted | yes: `unb`, `unbrowse-node` and `unbrowse` in `%LOCALAPPDATA%\Programs\Unbrowse`, added to `HKCU\Environment\Path` at install time and removed on uninstall |
 | `unbrowse-<v>-<os>-<arch>.tar.gz` or `.zip` | the four programs in a folder, with a README (`.github/scripts/package-programs.sh`) | the same, on the node's first start after the terms are accepted | the same |
 
-The Python SDK is published on PyPI as `unbrowse-py` (imported as `unbrowse`; the bare `unbrowse` package on PyPI is unrelated), and platform wheels are also attached to the GitHub release.
+The wheels are attached to the GitHub release; nothing is published to PyPI ([OPERATIONS.md §10](../OPERATIONS.md#10-known-gaps)).
 npm still serves an older `unbrowse` today; until the current releases reach it, install from the release page
 ([TROUBLESHOOTING.md](../TROUBLESHOOTING.md#npm-install--g-unbrowse-installs-an-old-version)).
 
@@ -51,10 +50,7 @@ Anything already at the skill's name that Unbrowse didn't write is kept beside i
 --dry-run` says what it would do, `--skill` or `--commands` does one half, and the same step is in the app's setup list
 (`unbrowse_setup`, `do: "tools"`). A program running from a mounted disk image or a translocated copy puts no commands
 on the PATH — the links would break when the image went away — and says to open the app from Applications first.
-On Windows, the installer (as well as `unbrowse install --commands` and the app's first start after accepting terms)
-places `unbrowse.exe` beside `unb.exe` and appends the install folder to the signed-in user's `HKCU\Environment\Path`
-(broadcasting `WM_SETTINGCHANGE` so new terminals pick it up immediately); uninstalling removes that folder from user
-`PATH` while leaving `%USERPROFILE%\.unbrowse` intact.
+Windows keeps the commands in the installer's own folder: nothing adds it to the user PATH yet.
 
 **macOS signing:** Production releases are signed with Unbrowse's Developer ID and notarized by Apple, so the app opens normally. Unsigned local or dev builds are blocked by Gatekeeper on first launch; open via right-click → Open, or `xattr -dr com.apple.quarantine /Applications/Unbrowse.app`.
 
@@ -80,7 +76,7 @@ Chromium. Safari and Firefox open links but carry no Chromium, so the node can't
 |---|---|---|
 | macOS, Apple silicon and Intel | npm, wheel, disk image, zip, `.tar.gz` without the window | native |
 | Linux x64 and arm64, glibc 2.35 or later | npm, wheel, `.tar.gz` | native (GTK) |
-| Windows x64 | npm, wheel, installer (`.exe`), `.zip` | native |
+| Windows x64 | npm, wheel, `.zip` | native |
 
 The node is the same everywhere. What differs underneath:
 

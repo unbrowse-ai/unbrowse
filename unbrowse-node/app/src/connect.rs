@@ -982,13 +982,6 @@ pub fn undo(records: &Path) -> Result<Vec<(Client, PathBuf)>, String> {
 /// How long an entry has to answer `tools/list`: a node started on demand takes a few seconds.
 const VERIFY_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
 
-fn write_mcp_line(w: &mut impl std::io::Write, line: &str) -> Result<(), String> {
-    writeln!(w, "{line}").map_err(|e| match e.kind() {
-        std::io::ErrorKind::BrokenPipe => "it stopped before answering".to_string(),
-        _ => e.to_string(),
-    })
-}
-
 /// Starts the entry's program as its client would and asks it `initialize` then `tools/list`: how many tools it lists.
 pub fn verify(entry: &Value) -> Result<usize, String> {
     use std::io::{BufRead, BufReader};
@@ -1032,10 +1025,10 @@ pub fn verify(entry: &Value) -> Result<usize, String> {
         }
     };
     let result = (|| {
-        write_mcp_line(&mut stdin, &init.to_string())?;
+        writeln!(stdin, "{init}").map_err(|e| e.to_string())?;
         wait_for(1, &rx)?;
-        write_mcp_line(&mut stdin, &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string())?;
-        write_mcp_line(&mut stdin, &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }).to_string())?;
+        writeln!(stdin, "{}", json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).map_err(|e| e.to_string())?;
+        writeln!(stdin, "{}", json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).map_err(|e| e.to_string())?;
         let tools = wait_for(2, &rx)?;
         match tools["tools"].as_array() {
             // The one tool an unconnected `unb mcp` lists says how to connect: not the node's server.

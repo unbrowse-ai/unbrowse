@@ -28,7 +28,6 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
@@ -38,13 +37,6 @@ use tokio::net::{TcpListener, TcpStream};
 /// How long the proxy waits for a client that connected and says nothing, and for a target to accept.
 const HELLO: Duration = Duration::from_secs(10);
 const CONNECT: Duration = Duration::from_secs(10);
-/// How long a tunnel stays open after one side finishes sending (EOF) so the peer can drain its final reply
-/// before both sockets are closed. Without a bound, a server that closes its write half while the browser holds
-/// its side open leaves both descriptors stuck in FIN_WAIT_2 / CLOSE_WAIT until the node runs out of files.
-const HALF_CLOSE: Duration = Duration::from_secs(5);
-/// How long a tunnel with zero bytes moving in either direction stays open before being reaped so silent
-/// keep-alive sockets cannot accumulate indefinitely.
-const TUNNEL_IDLE: Duration = Duration::from_secs(300);
 
 /// How many times a launch tries to start a proxy that isn't up before it is refused.
 const START_TRIES: u32 = 3;
@@ -58,21 +50,11 @@ enum Carries {
     Calls,
 }
 
-/// A site browser's dedicated proxy listener and the channel that stops both its accept loop and every active
-/// tunnel carried on it when that browser closes (`release`).
-struct LabelledListener {
-    port: u16,
-    stop: tokio::sync::watch::Sender<bool>,
-}
-
-/// One shared async runtime for every proxy listener so opening browsers for many sites never leaks a thread,
-/// kqueue, or eventfd pair per site.
-static RUNTIME: Mutex<Option<tokio::runtime::Handle>> = Mutex::new(None);
 /// Each listener's port for this process, once it is up. Only a start that worked is kept.
 static BROWSER: Mutex<Option<u16>> = Mutex::new(None);
 /// A site's own browser's listener, by the site: a connection on it is that browser's, so the checkout hold can tell
 /// the checkout's own browser from every other (`hold::browser_refused`).
-static LABELLED: Mutex<BTreeMap<String, LabelledListener>> = Mutex::new(BTreeMap::new());
+static LABELLED: Mutex<BTreeMap<String, u16>> = Mutex::new(BTreeMap::new());
 static CALLS: Mutex<Option<u16>> = Mutex::new(None);
 
 /// Which sites leave through which upstream: a registrable site (or `*`) to a `socks5://user:pass@host:port`. A site
@@ -122,30 +104,14 @@ pub fn switches() -> Result<Vec<String>, String> {
 /// carries are known to be that browser's.
 pub fn switches_for(label: &str) -> Result<Vec<String>, String> {
     let mut all = LABELLED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(entry) = all.get(label) {
-        return switches_from(entry.port);
+    if let Some(port) = all.get(label) {
+        return switches_from(*port);
     }
     let held = Mutex::new(None);
     let named: std::sync::Arc<str> = std::sync::Arc::from(label);
-    let mut stop_tx = None;
-    let port = up(&held, || {
-        let (tx, rx) = tokio::sync::watch::channel(false);
-        let port = start_stoppable(Carries::Browser, Some(named.clone()), Some(rx))?;
-        stop_tx = Some(tx);
-        Some(port)
-    })?;
-    let stop = stop_tx.expect("a started listener created its stop channel");
-    all.insert(label.to_string(), LabelledListener { port, stop });
+    let port = up(&held, || start(Carries::Browser, Some(named.clone())))?;
+    all.insert(label.to_string(), port);
     switches_from(port)
-}
-
-/// Stops the site browser listener for `label`, closing its listening socket and cancelling every active tunnel
-/// carried on it. Safe to call when no listener is running for `label`.
-pub fn release(label: &str) {
-    let mut all = LABELLED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(entry) = all.remove(label) {
-        let _ = entry.stop.send(true);
-    }
 }
 
 fn switches_from(port: u16) -> Result<Vec<String>, String> {
@@ -159,7 +125,7 @@ fn switches_from(port: u16) -> Result<Vec<String>, String> {
 
 /// The port `held` names, starting it with `start` when it isn't up: a few tries, a short wait between them. A start
 /// that failed leaves nothing behind, so the next ask tries again.
-fn up(held: &Mutex<Option<u16>>, mut start: impl FnMut() -> Option<u16>) -> Result<u16, String> {
+fn up(held: &Mutex<Option<u16>>, start: impl Fn() -> Option<u16>) -> Result<u16, String> {
     let mut held = held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(port) = *held {
         return Ok(port);
@@ -179,69 +145,28 @@ fn up(held: &Mutex<Option<u16>>, mut start: impl FnMut() -> Option<u16>) -> Resu
     ))
 }
 
-/// Returns the shared proxy runtime handle, creating its single thread on first use. A failure is not remembered so
-/// a later launch can retry.
-fn proxy_runtime() -> Option<tokio::runtime::Handle> {
-    let mut held = RUNTIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(handle) = held.as_ref() {
-        return Some(handle.clone());
-    }
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
-    let handle = rt.handle().clone();
-    std::thread::Builder::new()
-        .name("unbrowse-browser-proxy".into())
-        .spawn(move || {
-            rt.block_on(std::future::pending::<()>());
-        })
-        .ok()?;
-    *held = Some(handle.clone());
-    Some(handle)
-}
-
-/// Resolves once `stop` is signalled (`true`) or its sender has been dropped.
-async fn stop_signalled(stop: &mut tokio::sync::watch::Receiver<bool>) {
-    if *stop.borrow() {
-        return;
-    }
-    while stop.changed().await.is_ok() {
-        if *stop.borrow() {
-            return;
-        }
-    }
-}
-
-/// Starts a proxy carrying `carries` on the shared proxy runtime: `None` when it couldn't bind or couldn't run.
-/// Everything that can fail is done before the port is handed back, so a port handed back is one that answers.
+/// Starts a proxy carrying `carries` on a thread of its own: `None` when it couldn't bind or couldn't run. Everything
+/// that can fail is done before the port is handed back, so a port handed back is one that answers.
 fn start(carries: Carries, label: Option<std::sync::Arc<str>>) -> Option<u16> {
-    start_stoppable(carries, label, None)
-}
-
-/// Starts a proxy listener on the shared runtime; when `stop` is signalled, the accept loop exits (dropping the
-/// listener socket) and every active tunnel spawned from it is cancelled immediately.
-fn start_stoppable(carries: Carries, label: Option<std::sync::Arc<str>>, mut stop: Option<tokio::sync::watch::Receiver<bool>>) -> Option<u16> {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
     let port = listener.local_addr().ok()?.port();
     listener.set_nonblocking(true).ok()?;
-    let handle = proxy_runtime()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
     let listener = {
-        let _in = handle.enter();
+        let _in = rt.enter();
         TcpListener::from_std(listener).ok()?
     };
-    handle.spawn(async move {
-        loop {
-            let accepted = match stop.as_mut() {
-                Some(rx) => tokio::select! {
-                    biased;
-                    _ = stop_signalled(rx) => break,
-                    res = listener.accept() => res,
-                },
-                None => listener.accept().await,
-            };
-            let Ok((client, _)) = accepted else { continue };
-            tokio::spawn(serve(client, carries, label.clone(), stop.clone()));
-        }
-        drop(listener);
-    });
+    std::thread::Builder::new()
+        .name("unbrowse-browser-proxy".into())
+        .spawn(move || {
+            rt.block_on(async move {
+                loop {
+                    let Ok((client, _)) = listener.accept().await else { continue };
+                    tokio::spawn(serve(client, carries, label.clone()));
+                }
+            });
+        })
+        .ok()?;
     Some(port)
 }
 
@@ -303,22 +228,8 @@ fn is_this_machine(ip: IpAddr) -> bool {
         || if_addrs::get_if_addrs().map(|all| all.iter().any(|i| i.ip() == ip)).unwrap_or(false)
 }
 
-/// One client: runs [`serve_inner`] and drops both sockets immediately if its site listener is released.
-async fn serve(client: TcpStream, carries: Carries, label: Option<std::sync::Arc<str>>, stop: Option<tokio::sync::watch::Receiver<bool>>) {
-    match stop {
-        Some(mut rx) => {
-            tokio::select! {
-                biased;
-                _ = stop_signalled(&mut rx) => {}
-                _ = serve_inner(client, carries, label) => {}
-            }
-        }
-        None => serve_inner(client, carries, label).await,
-    }
-}
-
 /// One client: greet, take its CONNECT, resolve and check the name, open the target, and tunnel.
-async fn serve_inner(mut client: TcpStream, carries: Carries, label: Option<std::sync::Arc<str>>) {
+async fn serve(mut client: TcpStream, carries: Carries, label: Option<std::sync::Arc<str>>) {
     let Some((host, port)) = tokio::time::timeout(HELLO, handshake(&mut client)).await.ok().flatten() else { return };
     // While a card checkout waits for the owner, a browser connects only as the hold lets it (`hold`). The connection
     // listens for a change in the hold before its first check, so a hold that begins while it resolves or connects is
@@ -344,7 +255,7 @@ async fn serve_inner(mut client: TcpStream, carries: Carries, label: Option<std:
     // A pinned site leaves through its upstream: the address is the one resolved and checked here, while the public
     // address the site sees is the upstream's.
     let target = match pinned(&host) {
-        Some(upstream) => match tokio::time::timeout(CONNECT, chain(&upstream, &addrs)).await.ok().flatten() {
+        Some(upstream) => match chain(&upstream, &addrs).await {
             Some(t) => Some(t),
             None => {
                 eprintln!("browser proxy: {host}: the pinned upstream {} did not carry it", named(&upstream));
@@ -368,7 +279,7 @@ async fn serve_inner(mut client: TcpStream, carries: Carries, label: Option<std:
 
 /// The end of [`serve`], once the target is connected (or not): the final authorisation, the reply, and the carrying.
 async fn serve_to(mut client: TcpStream, carries: Carries, label: Option<std::sync::Arc<str>>, host: String, changes: Option<tokio::sync::watch::Receiver<u64>>, target: Option<TcpStream>) {
-    let Some(target) = target else {
+    let Some(mut target) = target else {
         let _ = reply(&mut client, false).await;
         return;
     };
@@ -395,109 +306,8 @@ async fn serve_to(mut client: TcpStream, carries: Carries, label: Option<std::sy
     tests::pause(&host, "replied").await;
     match changes {
         Some(changes) => carry_while_allowed(client, target, label, host, changes, seen).await,
-        None => carry_plain(client, target).await,
-    }
-}
-
-/// Lock-free last-activity timestamp for a tunnel so idle reaping resets whenever bytes move in either direction.
-struct Activity {
-    origin: tokio::time::Instant,
-    last_us: AtomicU64,
-}
-
-impl Activity {
-    fn new() -> Self {
-        Self { origin: tokio::time::Instant::now(), last_us: AtomicU64::new(0) }
-    }
-
-    fn touch(&self) {
-        let us = self.origin.elapsed().as_micros().min(u64::MAX as u128) as u64;
-        self.last_us.store(us, Ordering::Relaxed);
-    }
-
-    fn deadline(&self, limit: Duration) -> tokio::time::Instant {
-        self.origin + Duration::from_micros(self.last_us.load(Ordering::Relaxed)) + limit
-    }
-}
-
-/// Copies bytes from `from` to `to`, refreshing `activity` on each chunk and shutting down `to` on clean EOF.
-async fn copy_stream<R, W>(from: &mut R, to: &mut W, activity: &Activity) -> std::io::Result<()>
-where
-    R: tokio::io::AsyncRead + Unpin,
-    W: tokio::io::AsyncWrite + Unpin,
-{
-    let mut buf = vec![0u8; 16 * 1024];
-    loop {
-        let n = from.read(&mut buf).await?;
-        if n == 0 {
-            let _ = to.shutdown().await;
-            return Ok(());
-        }
-        activity.touch();
-        to.write_all(&buf[..n]).await?;
-        activity.touch();
-    }
-}
-
-/// Carries a pinned-call tunnel (`Carries::Calls`) with bounded half-close and idle reaping so silent or broken
-/// connections cannot hold descriptors indefinitely.
-async fn carry_plain<A, B>(client: A, target: B)
-where
-    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    carry_plain_with(client, target, HALF_CLOSE, TUNNEL_IDLE).await;
-}
-
-async fn carry_plain_with<A, B>(client: A, target: B, half_close: Duration, idle_limit: Duration)
-where
-    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let (mut client_rd, mut client_wr) = tokio::io::split(client);
-    let (mut target_rd, mut target_wr) = tokio::io::split(target);
-    let activity = Activity::new();
-    let up = copy_stream(&mut client_rd, &mut target_wr, &activity);
-    let down = copy_stream(&mut target_rd, &mut client_wr, &activity);
-    let half_sleep = tokio::time::sleep(half_close);
-    let idle_sleep = tokio::time::sleep_until(activity.deadline(idle_limit));
-    tokio::pin!(up, down, half_sleep, idle_sleep);
-    let (mut up_done, mut down_done, mut half_armed) = (false, false, false);
-    loop {
-        tokio::select! {
-            sent = &mut up, if !up_done => {
-                if sent.is_err() {
-                    return;
-                }
-                up_done = true;
-                if !down_done && !half_armed {
-                    half_sleep.as_mut().reset(tokio::time::Instant::now() + half_close);
-                    half_armed = true;
-                }
-            }
-            got = &mut down, if !down_done => {
-                if got.is_err() {
-                    return;
-                }
-                down_done = true;
-                if !up_done && !half_armed {
-                    half_sleep.as_mut().reset(tokio::time::Instant::now() + half_close);
-                    half_armed = true;
-                }
-            }
-            () = &mut half_sleep, if half_armed => {
-                return;
-            }
-            () = &mut idle_sleep => {
-                let next = activity.deadline(idle_limit);
-                if tokio::time::Instant::now() >= next {
-                    return;
-                }
-                idle_sleep.as_mut().reset(next);
-            }
-        }
-        if up_done && down_done {
-            return;
+        None => {
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut target).await;
         }
     }
 }
@@ -508,36 +318,22 @@ where
 /// browser hears that end, as `copy_bidirectional` passes it on (an answer that ends by closing is otherwise waited on
 /// for ever). A keep-alive connection opened before a hold began carries nothing past it, not even a chunk read just as
 /// the hold was made durable.
-async fn carry_while_allowed<A, B>(client: A, target: B, label: Option<std::sync::Arc<str>>, host: String, changes: tokio::sync::watch::Receiver<u64>, seen: u64)
+async fn carry_while_allowed<A, B>(client: A, target: B, label: Option<std::sync::Arc<str>>, host: String, mut changes: tokio::sync::watch::Receiver<u64>, seen: u64)
 where
-    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    carry_while_allowed_with(client, target, label, host, changes, seen, HALF_CLOSE, TUNNEL_IDLE).await;
-}
-
-async fn carry_while_allowed_with<A, B>(
-    client: A,
-    target: B,
-    label: Option<std::sync::Arc<str>>,
-    host: String,
-    mut changes: tokio::sync::watch::Receiver<u64>,
-    seen: u64,
-    half_close: Duration,
-    idle_limit: Duration,
-) where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let (mut client_rd, mut client_wr) = tokio::io::split(client);
     let (mut target_rd, mut target_wr) = tokio::io::split(target);
-    let activity = Activity::new();
-    let up = forward_with(&mut client_rd, &mut target_wr, label.as_deref(), &host, seen, Some(&activity));
-    let down = copy_stream(&mut target_rd, &mut client_wr, &activity);
-    let half_sleep = tokio::time::sleep(half_close);
-    let idle_sleep = tokio::time::sleep_until(activity.deadline(idle_limit));
-    tokio::pin!(up, down, half_sleep, idle_sleep);
-    let (mut up_done, mut down_done, mut half_armed) = (false, false, false);
+    let up = forward(&mut client_rd, &mut target_wr, label.as_deref(), &host, seen);
+    let down = async {
+        let copied = tokio::io::copy(&mut target_rd, &mut client_wr).await;
+        let _ = client_wr.shutdown().await;
+        copied
+    };
+    tokio::pin!(up);
+    tokio::pin!(down);
+    let (mut up_done, mut down_done) = (false, false);
     loop {
         // A change is heard before any byte is carried: `changes` was subscribed before the connection's first check,
         // so one that came while it was set up is waiting here already, and is met first.
@@ -554,30 +350,9 @@ async fn carry_while_allowed_with<A, B>(
                     return;
                 }
                 up_done = true;
-                if !down_done && !half_armed {
-                    half_sleep.as_mut().reset(tokio::time::Instant::now() + half_close);
-                    half_armed = true;
-                }
             }
-            got = &mut down, if !down_done => {
-                if got.is_err() {
-                    return;
-                }
+            _ = &mut down, if !down_done => {
                 down_done = true;
-                if !up_done && !half_armed {
-                    half_sleep.as_mut().reset(tokio::time::Instant::now() + half_close);
-                    half_armed = true;
-                }
-            }
-            () = &mut half_sleep, if half_armed => {
-                return;
-            }
-            () = &mut idle_sleep => {
-                let next = activity.deadline(idle_limit);
-                if tokio::time::Instant::now() >= next {
-                    return;
-                }
-                idle_sleep.as_mut().reset(next);
             }
         }
         if up_done && down_done {
@@ -593,16 +368,7 @@ const WRITE_WAIT: Duration = Duration::from_secs(10);
 /// read, then written only while nothing changed since the connection was last authorised (`hold::Writing`), and a
 /// commit waits for a write under way. When the hold changed, the commit is let finish and the connection is
 /// authorised again before the chunk goes; refused, the chunk is dropped and the connection ends.
-#[cfg(test)]
-async fn forward<R, W>(from: &mut R, to: &mut W, label: Option<&str>, host: &str, seen: u64) -> std::io::Result<()>
-where
-    R: tokio::io::AsyncRead + Unpin,
-    W: tokio::io::AsyncWrite + Unpin,
-{
-    forward_with(from, to, label, host, seen, None).await
-}
-
-async fn forward_with<R, W>(from: &mut R, to: &mut W, label: Option<&str>, host: &str, mut seen: u64, activity: Option<&Activity>) -> std::io::Result<()>
+async fn forward<R, W>(from: &mut R, to: &mut W, label: Option<&str>, host: &str, mut seen: u64) -> std::io::Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
@@ -615,9 +381,6 @@ where
             let _ = to.shutdown().await;
             return Ok(());
         }
-        if let Some(a) = activity {
-            a.touch();
-        }
         #[cfg(test)]
         tests::pause(host, "read").await;
         loop {
@@ -625,12 +388,7 @@ where
                 let wrote = tokio::time::timeout(WRITE_WAIT, to.write_all(&buf[..n])).await;
                 drop(writing);
                 match wrote {
-                    Ok(Ok(())) => {
-                        if let Some(a) = activity {
-                            a.touch();
-                        }
-                        break;
-                    }
+                    Ok(Ok(())) => break,
                     Ok(Err(e)) => return Err(e),
                     Err(_) => return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the site didn't take the bytes")),
                 }
@@ -1559,216 +1317,6 @@ mod tests {
             page.write_all(b"data").await.unwrap();
             let ended = tokio::time::timeout(Duration::from_secs(5), forward(&mut page_end, &mut site_end, None, "gone.invalid", 0)).await.expect("the copy ended, not waited on the page");
             assert!(ended.is_err(), "{ended:?}");
-        });
-    }
-
-    /// Releasing a site browser's proxy listener closes its listening socket and cancels active tunnels on it so
-    /// neither the listener FD nor lingering client/target FDs survive browser shutdown.
-    #[test]
-    fn releasing_a_site_proxy_closes_its_listener_and_cancels_active_tunnels() {
-        let label = "release-site-proxy.invalid";
-        let host = "release-target.invalid".to_string();
-        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = target.local_addr().unwrap();
-        let (target_ready_tx, target_ready_rx) = std::sync::mpsc::channel();
-        let target_done = std::thread::spawn(move || {
-            let (mut s, _) = target.accept().unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            let mut got = [0u8; 4];
-            s.read_exact(&mut got).unwrap();
-            assert_eq!(&got, b"ping");
-            let _ = target_ready_tx.send(());
-            let mut tail = Vec::new();
-            let _ = s.read_to_end(&mut tail);
-            tail
-        });
-        TARGETS.lock().unwrap().push((host.clone(), addr));
-
-        let switches = super::switches_for(label).expect("site proxy starts");
-        let port: u16 = switches[0]
-            .strip_prefix("--proxy-server=socks5://127.0.0.1:")
-            .expect("socks5 switch")
-            .parse()
-            .expect("numeric port");
-
-        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect to site proxy");
-        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        client.write_all(&[5, 1, 0]).unwrap();
-        let mut greeting = [0u8; 2];
-        client.read_exact(&mut greeting).unwrap();
-        assert_eq!(greeting, [5, 0]);
-        let mut req = vec![5u8, 1, 0, 3, host.len() as u8];
-        req.extend_from_slice(host.as_bytes());
-        req.extend_from_slice(&443u16.to_be_bytes());
-        client.write_all(&req).unwrap();
-        let mut answer = [0u8; 10];
-        client.read_exact(&mut answer).unwrap();
-        assert_eq!(answer[1], 0, "tunnel opened");
-        client.write_all(b"ping").unwrap();
-        target_ready_rx.recv_timeout(Duration::from_secs(5)).expect("target received ping");
-
-        super::release(label);
-
-        let mut buf = [0u8; 16];
-        let closed = match client.read(&mut buf) {
-            Ok(0) => true,
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionAborted) => true,
-            other => panic!("active tunnel should close after release, got {other:?}"),
-        };
-        assert!(closed);
-        assert!(target_done.join().unwrap().is_empty(), "target side also closed without trailing data");
-
-        let mut refused = false;
-        for _ in 0..40 {
-            if std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-                refused = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        assert!(refused, "released listener on port {port} should stop accepting connections");
-
-        let restarted = super::switches_for(label).expect("site proxy restarts after release");
-        assert!(restarted[0].starts_with("--proxy-server=socks5://127.0.0.1:"));
-        super::release(label);
-        TARGETS.lock().unwrap().retain(|(h, _)| *h != host);
-    }
-
-    /// A reader that stays pending forever while every write fails immediately (simulates a dropped client socket
-    /// whose read half hasn't delivered EOF yet).
-    struct BrokenWrite;
-
-    impl tokio::io::AsyncRead for BrokenWrite {
-        fn poll_read(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-            _buf: &mut tokio::io::ReadBuf<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            std::task::Poll::Pending
-        }
-    }
-
-    impl tokio::io::AsyncWrite for BrokenWrite {
-        fn poll_write(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>, _buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
-            std::task::Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "client gone")))
-        }
-
-        fn poll_flush(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
-            std::task::Poll::Ready(Ok(()))
-        }
-
-        fn poll_shutdown(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
-            std::task::Poll::Ready(Ok(()))
-        }
-    }
-
-    /// A tunnel whose remote side closes its write half while the peer stays open closes once `half_close` elapses
-    /// instead of hanging forever in FIN_WAIT_2 / CLOSE_WAIT, and a downstream write error tears down both halves
-    /// immediately rather than waiting on `up`.
-    #[test]
-    fn half_closed_or_errored_proxy_tunnel_closes_promptly_without_leaking() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        rt.block_on(async {
-            // 1. Browser tunnel: server sends a reply and half-closes while client holds its write half open.
-            let (mut page, page_end) = tokio::io::duplex(1024);
-            let (site_end, mut site) = tokio::io::duplex(1024);
-            let seen = crate::hold::browser_authorized(None, "half-close.invalid").unwrap();
-            let carried = tokio::spawn(carry_while_allowed_with(
-                page_end,
-                site_end,
-                None,
-                "half-close.invalid".to_string(),
-                crate::hold::watch(),
-                seen,
-                Duration::from_millis(80),
-                Duration::from_secs(5),
-            ));
-            site.write_all(b"done").await.unwrap();
-            site.shutdown().await.unwrap();
-            let mut got = Vec::new();
-            page.read_to_end(&mut got).await.unwrap();
-            assert_eq!(got, b"done", "browser still receives the full reply and EOF");
-            tokio::time::timeout(Duration::from_secs(1), carried)
-                .await
-                .expect("half-closed browser tunnel closed promptly")
-                .unwrap();
-
-            // 2. Browser tunnel: downstream write error tears down immediately even while `up` stays pending.
-            let (site_end, mut site) = tokio::io::duplex(1024);
-            let carried = tokio::spawn(carry_while_allowed_with(
-                BrokenWrite,
-                site_end,
-                None,
-                "down-error.invalid".to_string(),
-                crate::hold::watch(),
-                seen,
-                Duration::from_secs(5),
-                Duration::from_secs(5),
-            ));
-            site.write_all(b"boom").await.unwrap();
-            tokio::time::timeout(Duration::from_millis(500), carried)
-                .await
-                .expect("downstream error tore down tunnel immediately")
-                .unwrap();
-
-            // 3. Pinned-calls tunnel (`carry_plain_with`): half-close also closes promptly.
-            let (mut caller, caller_end) = tokio::io::duplex(1024);
-            let (site_end, mut site) = tokio::io::duplex(1024);
-            let carried = tokio::spawn(carry_plain_with(caller_end, site_end, Duration::from_millis(80), Duration::from_secs(5)));
-            site.write_all(b"ok").await.unwrap();
-            site.shutdown().await.unwrap();
-            let mut got = Vec::new();
-            caller.read_to_end(&mut got).await.unwrap();
-            assert_eq!(got, b"ok");
-            tokio::time::timeout(Duration::from_secs(1), carried)
-                .await
-                .expect("half-closed plain tunnel closed promptly")
-                .unwrap();
-        });
-    }
-
-    /// Active traffic refreshes a tunnel's idle timer, and once silent past `idle_limit` both browser and plain
-    /// tunnels reap themselves so silent keep-alive connections cannot pile up forever.
-    #[test]
-    fn idle_proxy_tunnel_reaps_after_idle_limit() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        rt.block_on(async {
-            let (mut page, page_end) = tokio::io::duplex(1024);
-            let (site_end, mut site) = tokio::io::duplex(1024);
-            let seen = crate::hold::browser_authorized(None, "idle-reap.invalid").unwrap();
-            let carried = tokio::spawn(carry_while_allowed_with(
-                page_end,
-                site_end,
-                None,
-                "idle-reap.invalid".to_string(),
-                crate::hold::watch(),
-                seen,
-                Duration::from_secs(5),
-                Duration::from_millis(120),
-            ));
-            // Keep traffic moving past the first 120 ms window so activity visibly resets the idle timer.
-            for _ in 0..3 {
-                tokio::time::sleep(Duration::from_millis(60)).await;
-                page.write_all(b"a").await.unwrap();
-                let mut b = [0u8; 1];
-                site.read_exact(&mut b).await.unwrap();
-                assert_eq!(&b, b"a");
-            }
-            assert!(!carried.is_finished(), "active traffic keeps tunnel alive past initial idle window");
-            tokio::time::timeout(Duration::from_secs(1), carried)
-                .await
-                .expect("silent browser tunnel reaped after idle limit")
-                .unwrap();
-
-            let (_caller, caller_end) = tokio::io::duplex(1024);
-            let (site_end, _site) = tokio::io::duplex(1024);
-            let plain = tokio::spawn(carry_plain_with(caller_end, site_end, Duration::from_secs(5), Duration::from_millis(80)));
-            tokio::time::timeout(Duration::from_secs(1), plain)
-                .await
-                .expect("silent plain tunnel reaped after idle limit")
-                .unwrap();
         });
     }
 }

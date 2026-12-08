@@ -94,30 +94,6 @@ fn a_server_that_stops_before_answering_says_its_last_words() {
     assert_eq!(verify(&silent).unwrap_err(), "it stopped before answering", "no stderr, nothing to add");
 }
 
-#[test]
-fn write_mcp_line_maps_broken_pipe_and_preserves_other_errors() {
-    struct FailWriter(std::io::ErrorKind);
-    impl std::io::Write for FailWriter {
-        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
-            Err(std::io::Error::new(self.0, "disk full"))
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    assert_eq!(
-        write_mcp_line(&mut FailWriter(std::io::ErrorKind::BrokenPipe), "{}"),
-        Err("it stopped before answering".to_string())
-    );
-    assert_eq!(
-        write_mcp_line(&mut FailWriter(std::io::ErrorKind::Other), "{}"),
-        Err("disk full".to_string())
-    );
-    let mut ok = Vec::new();
-    assert_eq!(write_mcp_line(&mut ok, "{}"), Ok(()));
-    assert_eq!(ok, b"{}\n");
-}
-
 #[cfg(unix)]
 #[test]
 fn a_server_that_answers_initialize_with_an_error_says_the_error() {

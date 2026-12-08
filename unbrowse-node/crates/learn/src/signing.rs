@@ -1545,7 +1545,7 @@ mod tests {
             foreign: false,
             held: vec![],
             reads_page: false,
-            fields: vec![Field { description: None, loc: Loc::Header(name.into()), class }],
+            fields: vec![Field { loc: Loc::Header(name.into()), class }],
             body: None,
             fallbacks: Vec::new(),
         }
@@ -1778,7 +1778,7 @@ mod tests {
     fn only_a_step_with_nothing_left_to_compute_is_sent_plain() {
         let trace = Trace { exchanges: vec![script(r#"headers["x-sig"]="1";headers["x-other"]="2""#)], inputs: vec![] };
         let mut mixed = step_with(Class::Computed, "x-sig");
-        mixed.fields.push(Field { description: None, loc: Loc::Header("x-other".into()), class: Class::Computed });
+        mixed.fields.push(Field { loc: Loc::Header("x-other".into()), class: Class::Computed });
         let mut graph = Graph { steps: vec![mixed], provisional: false, page_origin: None, ..Graph::default() };
         assert_eq!(discover(&mut graph, &trace, &[], &crate::generated::Environment::default(), &[]), 2, "both headers are named");
         assert!(graph.steps[0].is_page_signed());
@@ -2210,7 +2210,7 @@ mod tests {
         step.method = "GET".into();
         step.url = address.into();
         step.needs_browser = false;
-        step.fields = vec![Field { description: None, loc: Loc::Query("sign".into()), class: Class::Computed }];
+        step.fields = vec![Field { loc: Loc::Query("sign".into()), class: Class::Computed }];
         let mut graph = plain_graph(step);
         assert_eq!(discover(&mut graph, &trace, &[], &crate::generated::Environment::default(), &[]), 1);
         assert!(matches!(&graph.steps[0].fields[0].class, Class::Recipe { recipe: r } if r.algo == Algo::Md5), "{:?}", graph.steps[0].fields[0].class);

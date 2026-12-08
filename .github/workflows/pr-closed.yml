@@ -24,8 +24,8 @@ permissions: {}
 jobs:
   stop:
     name: Stop the closed pull request's checks
-    if: github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.head_ref, 'revert/')
-    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: boat-small
     timeout-minutes: 5
     permissions:
       actions: write
@@ -52,9 +52,8 @@ jobs:
     name: A merge with checks not green is reverted
     if: >-
       github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'staging' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      !startsWith(github.head_ref, 'revert/')
-    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: boat-small
     timeout-minutes: 10
     permissions:
       actions: write

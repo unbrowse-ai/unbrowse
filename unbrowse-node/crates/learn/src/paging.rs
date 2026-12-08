@@ -230,7 +230,7 @@ fn bind(step: &mut Step, loc: &Loc, name: &str, first: Option<&str>, sample: Opt
     let class = Class::Input { name: name.to_string(), secret: false, default: Some(first.to_string()), optional: true };
     match step.fields.iter_mut().find(|f| f.loc == *loc) {
         Some(f) => f.class = class,
-        None => step.fields.push(Field { description: None, loc: loc.clone(), class }),
+        None => step.fields.push(Field { loc: loc.clone(), class }),
     }
     if let (Loc::Json(pointer), Some(Body::Json { template, types })) = (loc, step.body.as_mut()) {
         if let Some(slot) = template.pointer_mut(pointer) {
@@ -294,7 +294,7 @@ pub fn place_optional(step: &mut Step, loc: &Loc, name: &str, sample: Option<&st
     }
     match step.fields.iter_mut().find(|f| f.loc == *loc) {
         Some(f) => f.class = class,
-        None => step.fields.push(Field { description: None, loc: loc.clone(), class }),
+        None => step.fields.push(Field { loc: loc.clone(), class }),
     }
 }
 

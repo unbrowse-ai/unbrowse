@@ -510,22 +510,12 @@ impl Bodies for Served {
 /// One whose site opted out for Unbrowse in its robots rules, as the node last read them (`optout::known_refusal`,
 /// R4.32), stands no more either: nothing is sent to the chain for it, and the owner is told (`autolist::opted_out`).
 pub fn listed_today(r: &store::Route) -> bool {
-    r.listing.as_ref().is_some_and(|l| l.live)
-        && r.fetched.is_none()
-        && r.stats.consecutive_failures == 0
-        && recipe::of_route(r).is_ok()
-        && crate::optout::known_refusal(r).is_none()
-}
-
-#[cfg(test)]
-pub(crate) fn held_entries_for_test(chain: &chain::Chain, content_id: &str) -> Vec<FixedBytes<32>> {
-    held(chain, content_id).into_iter().map(|(e, _, _)| e).collect()
+    r.listing.as_ref().is_some_and(|l| l.live) && r.fetched.is_none() && recipe::of_route(r).is_ok() && crate::optout::known_refusal(r).is_none()
 }
 
 /// Whether this node serves its own listing of `route_id`: only while the route stands as listed ([`listed_today`]). A
 /// delisted route is withdrawn between nodes by no longer being served or spread (R2.16), whatever its listing's book
 /// entry or the chain still say, and so is one whose route would no longer be listed.
-#[cfg(test)]
 fn serves_own(route_id: &str, routes: &[store::Route]) -> bool {
     routes.iter().any(|r| r.id == route_id && listed_today(r))
 }
@@ -548,26 +538,10 @@ pub async fn stop_serving_own(node: &Node, route_id: &str) {
 /// keeps (R7.18).
 /// Entries that list byte-identical bodies share one content id, so a body may serve several; the body is held once,
 /// by its content id, and each entry is paid for as itself.
-fn serves_own_entry(route_id: &str, entry: FixedBytes<32>, routes: &[store::Route]) -> bool {
-    routes.iter().any(|r| {
-        r.id == route_id
-            && listed_today(r)
-            && (r.listing
-                .as_ref()
-                .and_then(|l| l.entry_id.parse::<FixedBytes<32>>().ok())
-                == Some(entry)
-                || !chain::has_pending_delist(entry))
-    })
-}
-
 fn held(chain: &chain::Chain, content_id: &str) -> Vec<(FixedBytes<32>, String, Whose)> {
     let mut out: Vec<(FixedBytes<32>, String, Whose)> = Vec::new();
     let routes = store::load_routes();
-    for k in listing::load_book(chain)
-        .listings
-        .into_iter()
-        .filter(|k| k.listing.content_id == content_id && serves_own_entry(&k.listing.route_id, k.listing.entry(), &routes))
-    {
+    for k in listing::load_book(chain).listings.into_iter().filter(|k| k.listing.content_id == content_id && serves_own(&k.listing.route_id, &routes)) {
         let entry = k.listing.entry();
         if !out.iter().any(|(e, _, _)| *e == entry) {
             out.push((entry, k.listing.site, Whose::Own));

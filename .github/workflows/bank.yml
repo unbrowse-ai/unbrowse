@@ -66,7 +66,7 @@ jobs:
   place:
     if: inputs.scope != 'top1000'
     name: Where the agent jobs run
-    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
+    runs-on: boat-small
     timeout-minutes: 5
     permissions:
       actions: read
@@ -86,7 +86,6 @@ jobs:
           RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
           MAC_POOL: ${{ vars.MAC_RUNNER }}
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
-          FALLBACK_LINUX: ${{ github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_MEDIUM || '' }}
         run: python3 -I .github/scripts/place_jobs.py hard_sites=linux writes=mac
 
   # The node and its browser, built once with no secret and no write permission, and packed into one archive whose
@@ -99,7 +98,7 @@ jobs:
     name: Build the node once
     # A plain build, no agent: on a hosted Mac (#787), so the one Mac slot stays for an agent job. Lewis's Mac and
     # GitHub's macos-15 are both Apple-silicon macOS, so the archive runs on whichever the place job picks.
-    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_LARGE) || '"boat-large"') }}
+    runs-on: boat-large
     timeout-minutes: 45
     permissions:
       contents: read
@@ -174,7 +173,7 @@ jobs:
   build-linux:
     if: github.ref == 'refs/heads/staging' || github.event_name == 'workflow_dispatch'
     name: Build the node once (Linux)
-    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_MEDIUM) || '"boat"') }}
+    runs-on: boat
     timeout-minutes: 45
     permissions:
       contents: read
@@ -335,7 +334,7 @@ jobs:
     if: always() && (github.ref == 'refs/heads/staging' || github.event_name == 'workflow_dispatch') && inputs.scope != 'top1000'
     needs: hard-sites
     name: Hard sites, report
-    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
+    runs-on: boat-small
     timeout-minutes: 10
     permissions:
       contents: read
@@ -374,7 +373,7 @@ jobs:
   top-plan:
     if: github.event_name == 'workflow_dispatch' && inputs.scope == 'top1000'
     name: Top sites, the shards
-    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
+    runs-on: boat-small
     timeout-minutes: 5
     permissions: {}
     outputs:
@@ -496,7 +495,7 @@ jobs:
     if: always() && github.event_name == 'workflow_dispatch' && inputs.scope == 'top1000'
     needs: top-sites
     name: Top sites, report
-    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
+    runs-on: boat-small
     timeout-minutes: 15
     permissions:
       contents: read

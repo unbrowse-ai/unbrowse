@@ -30,60 +30,35 @@ import pathlib
 import subprocess
 import sys
 
-# Each scoped job, as ci.yml, coverage.yml and npm-install-gate.yml name their `if:` outputs.
-JOBS = ("settlement", "spec", "engine", "node", "window", "scripts", "short", "sdk_ts", "sdk_py", "npm_gate")
-RUST = {"engine", "node"}
+# Each long job, as ci.yml names its `if:` output.
+JOBS = ("settlement", "spec", "engine", "node", "elsewhere", "window")
+RUST = {"engine", "node", "elsewhere"}
 # The contracts' tests (forge) and the Quint spec of them.
 CONTRACTS = {"settlement", "spec"}
 ALL = set(JOBS)
-# Conservative fallback for an unlisted path: Rust suites (which scan docs/test-banks/SDKs/plugins) plus scripts/short.
-DEFAULT = RUST | {"scripts", "short"}
 
-# First match wins, so a deeper prefix comes before the folder it sits in. A path no prefix matches reaches DEFAULT.
+# First match wins, so a deeper prefix comes before the folder it sits in. A path no prefix matches reaches RUST.
 TABLE = (
     # The workflows, their scripts and their pinned tools: what every job is.
     (".github/", ALL),
-    (".gitleaks.toml", {"scripts"}),
     # The node embeds these artifacts and the runtime manifest; the settlement job checks they are this build's.
-    ("unbrowse-node/app/contracts/", {"settlement", "node", "short", "npm_gate"}),
+    ("unbrowse-node/app/contracts/", {"settlement", "node", "elsewhere"}),
     # The window's icon is the app's (unbrowse-node/window/build.zig).
-    ("unbrowse-node/app/icons/", {"node", "window", "short", "npm_gate"}),
-    # The window is a zig build of its own (build.zig reads src/ and the icons above).
-    ("unbrowse-node/window/", {"window", "short", "npm_gate"}),
+    ("unbrowse-node/app/icons/", {"node", "elsewhere", "window"}),
+    # The window is a zig build of its own (build.zig reads src/ and the icons above): the window job tests it, the
+    # builds elsewhere build it.
+    ("unbrowse-node/window/", {"window", "elsewhere"}),
     # The browser engine the node links and the browser's CLI writes its capture log with: the engine job tests it.
-    ("unbrowse-node/crates/browser/", {"engine", "node", "short", "npm_gate"}),
-    # agent-api.json drives the SDK codegen, plugin manifests and npm CLI surface.
-    ("unbrowse-node/agent-api.json", {"node", "short", "sdk_ts", "sdk_py", "npm_gate"}),
-    ("unbrowse-node/", {"node", "short", "npm_gate"}),
+    ("unbrowse-node/crates/browser/", RUST),
+    ("unbrowse-node/", {"node", "elsewhere"}),
     # The node builds on the browser's engine, its tests drive the browser's CLI, and the CLI embeds the dashboard.
-    ("unbrowse-browser/", {"engine", "node", "short", "npm_gate"}),
-    # SDKs and codegen: node tests scan SDKs (migrate.rs), and rules check SDK sources.
-    ("unbrowse-sdk/typescript/", {"sdk_ts", "short", "npm_gate"} | RUST),
-    ("unbrowse-sdk/python/", {"sdk_py", "short"} | RUST),
-    ("unbrowse-sdk/codegen/", {"sdk_ts", "sdk_py", "short"} | RUST),
-    ("unbrowse-sdk/", {"sdk_ts", "sdk_py", "short", "npm_gate"} | RUST),
-    # Skills and agent integrations.
-    ("skills/unbrowse/", {"short", "sdk_ts", "npm_gate"} | RUST),
-    ("skills/", {"short"} | RUST),
-    ("integrations/openclaw/", {"short", "sdk_ts"} | RUST),
-    ("integrations/elizaos/", {"short", "sdk_ts"} | RUST),
-    ("integrations/hermes/", {"short", "sdk_py"} | RUST),
-    ("integrations/", {"short"} | RUST),
-    # Telemetry, RPC, x-ray and source rules.
-    ("unbrowse-telemetry/", {"short"} | RUST),
-    ("unbrowse-rpc/", {"short"} | RUST),
-    ("scripts/", {"scripts", "short"} | RUST),
-    # Test banks and docs: node tests read docs/ (engine_is_general.rs) and test-banks/ (primitives.rs).
-    ("test-banks/", {"scripts"} | RUST),
-    ("docs/", {"scripts"} | RUST),
-    ("CLAUDE.md", {"scripts", "short"} | RUST),
-    ("AGENTS.md", {"scripts", "short"} | RUST),
+    ("unbrowse-browser/", RUST),
     # The contracts and their spec. Forge reads no file outside this folder (foundry.toml grants no fs_permissions),
     # and no Rust or zig reads it.
     ("unbrowse-settlement/", CONTRACTS),
     # The Antithesis harness reads the contracts' ABIs, and builds the node with features of its own.
     ("antithesis/", {"settlement"} | RUST),
-    # No scoped job reads the papers.
+    # No long job reads the papers.
     ("papers/", set()),
 )
 
@@ -119,7 +94,7 @@ QA_SKIP_PREFIXES = (
 
 def reaches(path):
     """The jobs a changed path can reach."""
-    return next((jobs for prefix, jobs in TABLE if path.startswith(prefix)), DEFAULT)
+    return next((jobs for prefix, jobs in TABLE if path.startswith(prefix)), RUST)
 
 
 def qa_scope(paths, event):

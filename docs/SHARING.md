@@ -329,8 +329,8 @@ shares grows at a pace they can review:
 
 | Mode | Lists | A day, unless the owner sets `list_per_day` |
 |---|---|---|
-| `used` (the default) | a route once the node's agents keep using it: passed on 3 different days, or 5 times (`DAYS_EARNED`, `RUNS_EARNED`). The most used first | unlimited |
-| `all` | every route, once it has run successfully once | unlimited |
+| `used` (the default) | a route once the node's agents keep using it: passed on 3 different days, or 5 times (`DAYS_EARNED`, `RUNS_EARNED`). The most used first | 5 |
+| `all` | every route, once it has run successfully once | 20 |
 | `off` | nothing by itself | 0 |
 
 A release can change the default for fresh installs with `UNBROWSE_SHARE_DEFAULT` at build time
@@ -338,43 +338,23 @@ A release can change the default for fresh installs with `UNBROWSE_SHARE_DEFAULT
 
 A route is listed only when all of these hold (`autolist::plan`, `blocked`):
 
-- the node is on the peer network (`decide.delist-on-failure-and-backfill-listing`): routes learned while off the
-  network stay local only while off it and backfill automatically once the owner turns the peer network and sharing on.
-  Explicitly turning the peer network on (`accept_terms` with network on, `network on`, or `save_settings` flipping
-  `peer_network` from `false` to `true` while sharing isn't `off`) or turning sharing on (`share used|all` or
-  `save_settings` moving `share_routes` from `off` to `used`/`all`) approves the preview immediately
-  (`share_previewed = true`) with no 24-hour stall — including when `share_routes` was already `used` or `all` before
-  joining the network. Only a node already on the network with sharing already on and `share_previewed == false` (no
-  explicit enable yet) waits for `share_approve` or a day (`PREVIEW_GRACE_SECS`) after `share_preview_told`; reading
-  `share_status` is neither. Explicitly sharing one route (`share_route(id, true)`) bypasses preview for that route
-  alone without flipping global `share_previewed`;
-- it has run successfully through this node and its last real call did not fail (`consecutive_failures == 0`): a live
-  listed route that fails a real call (`!ok && !possible_commit`) stops serving immediately, delists automatically
-  on-chain, and stays off until a passing call clears the failure streak (while its launched route coin remains
-  tradable under `coin.no-expiry`). If a passing call arrives while `delistEntry` is still confirming on chain, the
-  node restores the listing immediately once confirmation lands;
-- in `used` mode it has earned it, unless the owner shared it by hand (`share == Some(true)`) or it is recovering from
-  a failure auto-delist (`auto_delisted_failure`: a previously live route — including one listed via `list_route` below
-  threshold — restores on its next passing call without re-earning `RUNS_EARNED` or waiting on preview);
+- the owner has signed in, and the route was learned after (a route learned before stays on the node, `Route::local`),
+  and the owner has let the node share (Share them now in My routes, `share_approve`), or a day has passed since it told
+  them which routes (`share_preview_told`). Reading `share_status` is neither;
+- it has run successfully through this node: a recording that never worked is never published;
+- in `used` mode it has earned it, unless the owner shared it by hand;
 - the mode isn't `off`, its own `share` isn't `false`, no host it reaches is excluded, and it isn't one the owner
-  manually delisted before (a manually delisted route comes back only when they share it again);
+  delisted before (a delisted route comes back only when they share it again);
 - it can be shared at all: not another contributor's body, and `of_route` takes its body (a route from the owner's own
   browsing is shared as its recipe, with placeholders);
-- the node can list: its key is unlocked, it is on the peer network, and Settlement is deployed. Money is not required
-  to list (`decide.listing-budget-opt-in`): a `$0` wallet (or one whose opt-in `listing_budget_usdc_per_day` is spent)
-  skips upfront `Listings.show` / `coin.dev-buy` spend and still lists for free so it earns USDC directly (on a chain
-  requiring a one-time ERC-8004 registration, a wallet without an identity yet waits until it has one;
-  [ONBOARDING.md §3](ONBOARDING.md#3-paying-your-own-way)). Turning network/sharing on or funding the wallet
-  (`faucet`, `deposit`, `top_up`, or an external wallet transfer while listings/coins are waiting on funds) wakes the
-  background pass promptly (`autolist::WAKE` / `FUNDED` / `wait_external_funding`) to backfill queued listings and
-  launch + stake coins on already-live uncoined listings (`chain::coins::launch_listed`).
+- the node can list: its key is unlocked, it is on the peer network, Settlement is deployed, and its key can pay the
+  gas ([ONBOARDING.md §3](ONBOARDING.md#3-paying-your-own-way)). When it can't, it says so once on the log and tries
+  again each pass; a sign-in wakes it at once (`retry_now`).
 
-Each minute's pass lists at most 2 (`PER_TICK`) and, for new listings, no more than the day's cap (`list_per_day`)
-leaves — restoring an already-listed route recovering from failure auto-delist (`auto_delisted_failure`) does not
-consume the daily new-listing cap. The day's count is kept in `~/.unbrowse/autolist.json`, so a restart never resets
-it, and a new listing is counted before its write. A listing that failed for any reason but gas is tried again an hour
-later (`RETRY_AFTER`); out of gas, the rest wait for funds. The first run with sharing on says so once, on the log and
-in the window (`autolist::notice`).
+Each minute's pass lists at most 2 (`PER_TICK`) and no more than the day's cap leaves; the day's count is kept in
+`~/.unbrowse/autolist.json`, so a restart never resets it, and a listing is counted before its write. A listing that
+failed for any reason but gas is tried again an hour later (`RETRY_AFTER`); out of gas, the rest wait for funds. The
+first run with sharing on says so once, on the log and in the window (`autolist::notice`).
 
 **Opting out:**
 

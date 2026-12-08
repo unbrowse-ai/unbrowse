@@ -637,66 +637,6 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertEqual((d / "home.txt").read_text(), os.environ["HOME"])
             self.assertEqual(disabled.read_text(), "0")
 
-    def test_strict_mcp_discovery_runs_inside_private_home(self):
-        with tempfile.TemporaryDirectory() as d:
-            d = pathlib.Path(d)
-            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
-            mcp_bin = fake(d, "fake-mcp", (
-                f'printf "%s" "$HOME" > "{d / "mcp-home.txt"}"\n'
-                f'pwd > "{d / "mcp-cwd.txt"}"\n'
-                f'printf "%s" "${{OPENAI_API_KEY:-}}" > "{d / "mcp-openai-key.txt"}"\n'
-                'printf \'{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"unbrowse_do"}]}}\\n\'\n'
-            ))
-            mcp_cfg = d / "mcp.json"
-            mcp_cfg.write_text(json.dumps({"mcpServers": {"unbrowse": {"command": str(mcp_bin), "args": []}}}))
-            env = self.env(d, AGENT_EMPTY_WORKSPACE="1",
-                           AGENT_MODEL="openai/gpt-6.2-sol#ultrafast-high",
-                           OPENAI_API_KEY="wrong")
-            got = run(env, ["-p", "x", "--output-format", "json", "--strict-mcp-config",
-                            "--mcp-config", str(mcp_cfg), "--allowedTools", "mcp__unbrowse"], cwd=d)
-            self.assertEqual(got.returncode, 0, got.stderr)
-            mcp_home = (d / "mcp-home.txt").read_text()
-            self.assertEqual(mcp_home, (d / "home.txt").read_text(), "MCP discovery must use the same private HOME as opencode")
-            self.assertNotEqual(mcp_home, os.environ["HOME"])
-            self.assertEqual(os.path.realpath((d / "mcp-cwd.txt").read_text().strip()),
-                             os.path.realpath((d / "cwd.txt").read_text().strip()))
-            self.assertEqual((d / "mcp-openai-key.txt").read_text(), "",
-                             "MCP discovery must strip OPENAI_API_KEY when running SUBSCRIPTION_MODEL")
-            # JSON mode with no bare mcp__<server> prefix in --allowedTools must not invoke MCP discovery at all.
-            (d / "mcp-home.txt").unlink()
-            got_json = run(env, ["-p", "x", "--output-format", "json", "--strict-mcp-config",
-                                 "--mcp-config", str(mcp_cfg)], cwd=d)
-            self.assertEqual(got_json.returncode, 0, got_json.stderr)
-            self.assertFalse((d / "mcp-home.txt").exists(),
-                             "JSON mode without stream or mcp__<server> prefix must skip MCP discovery")
-
-    def test_mcp_tools_errors_do_not_leak_command_args(self):
-        import importlib.util
-        import io
-        from unittest import mock
-
-        spec = importlib.util.spec_from_file_location("agent_cli_under_test", SCRIPT)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        servers = {"unbrowse": {"command": "/hidden/bin/mcp", "args": ["--header", "arg-value-hidden"]}}
-        for exc, expect in [
-            (subprocess.TimeoutExpired(["/hidden/bin/mcp", "--header", "arg-value-hidden"], 30), "timed out after 30s"),
-            (FileNotFoundError(2, "No such file or directory", "/hidden/bin/mcp"), "No such file or directory"),
-        ]:
-            said: list[str] = []
-            stderr = io.StringIO()
-            with mock.patch.object(mod.subprocess, "run", side_effect=exc), \
-                    mock.patch.object(mod.time, "sleep"), \
-                    mock.patch.object(mod.sys, "stderr", stderr):
-                got = mod.mcp_tools(servers, said)
-            self.assertEqual(got, [])
-            self.assertEqual(len(said), 1)
-            self.assertIn(expect, said[0])
-            self.assertNotIn("arg-value-hidden", said[0])
-            self.assertNotIn("/hidden/bin/mcp", said[0])
-            self.assertNotIn("arg-value-hidden", stderr.getvalue())
-            self.assertNotIn("/hidden/bin/mcp", stderr.getvalue())
-
     def test_gate_cli_does_not_run_in_the_checkout(self):
         with tempfile.TemporaryDirectory() as d:
             d = pathlib.Path(d).resolve()

@@ -43,14 +43,6 @@ class ReleaseVersion(unittest.TestCase):
         self.remote("release/13.19")
         self.assertEqual(self.version("refs/heads/staging")[1], "13.20.0-staging.7")
 
-    def test_staging_version_stays_above_npm_latest_when_repo_tags_lag(self):
-        # 4 Dec 2026 fresh-install benchmark (UNB-374): unbrowse@staging was 13.2.0-staging.193
-        # while npm latest was 13.22.0 because git tags lagged npm latest.
-        self.env["NPM_LATEST"] = "13.22.0"
-        self.assertEqual(self.version("refs/heads/staging", run="194"), (0, "13.23.0-staging.194", ""))
-        self.env["NPM_LATEST"] = "13.1.0"
-        self.assertEqual(self.version("refs/heads/staging", run="195"), (0, "13.19.0-staging.195", ""))
-
     def test_a_release_branch_counts_its_patches_from_its_tags(self):
         self.remote("release/13.19")
         self.assertEqual(self.version("refs/heads/release/13.19")[1], "13.19.0-rc.7")

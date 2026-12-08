@@ -199,39 +199,6 @@ fn a_page_with_no_check_on_it_is_left_to_time_with_nothing_spent() {
     assert_eq!(spent.get(), 0, "no token bought and no browser opened for a page that holds no check");
 }
 
-/// A wall that is a page showing a check (never a named check page) is cleared the same ways: its markup read for the
-/// key the frame under it holds, then the solver and the kept redemption. A page whose widget its own script draws
-/// holds no key the transport can read, and that is when the node's browser is the way — where a named check page with
-/// no check is the site's word and is left to time, spending nothing.
-#[test]
-fn a_page_that_shows_a_check_is_solved_where_a_named_check_page_with_no_check_is_left_to_time() {
-    let page = "https://www.lazada.sg//tag/air-fryer//_____tmd_____/punish?x5secdata=xf";
-    let mut site = Site { sets: true, asked: Vec::new() };
-    let pass = clear_with(&Wall::Person { url: page.into() }, &[proposed()], &mut site, &mut |_| Some("SOLVED".into()), None).expect("the page's check was read in the frame under it");
-    assert_eq!((pass.cookies.get("x5sec").map(String::as_str), pass.by), (Some("the-pass"), Some(Source::Solver)));
-
-    struct NoCheck;
-    impl Fetch for NoCheck {
-        fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
-            let page = "<html><head><title>Just a moment...</title></head><body>Verify you are human<script src=\"/w.js\"></script></body></html>";
-            Ok(Exchange { method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 403, response_headers: vec![], response_body: Some(page.into()), response_mime: "text/html".into(), resource_type: None, main_frame: None })
-        }
-        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
-            self.fetch(req)
-        }
-    }
-    let asked = std::cell::Cell::new(0u32);
-    let mut browser = |_: &str| {
-        asked.set(asked.get() + 1);
-        Some(in_the_browser(vec![("cf_clearance".into(), "the-pass".into(), None)], &[], 0.0))
-    };
-    let pass = clear_with(&Wall::Person { url: "https://guard.example/verify?x=1".into() }, &[], &mut NoCheck, &mut |_| None, Some(&mut browser)).expect("the page's widget is drawn by its script: the node's browser runs it");
-    assert!(pass.browser && asked.get() == 1, "the browser is the way where the markup holds no check");
-    // The same page as a *named* check is the site's word that it won't answer this caller: nothing more is spent.
-    assert!(clear_with(&Wall::Check { url: "https://guard.example/verify?x=1".into() }, &[], &mut NoCheck, &mut |_| None, Some(&mut browser)).is_none());
-    assert_eq!(asked.get(), 1, "no second browser open for the page the site named");
-}
-
 /// The solver clears a site at most once in a while: a wall back sooner is left to time.
 #[test]
 fn a_site_is_cleared_again_only_once_its_spacing_has_passed() {

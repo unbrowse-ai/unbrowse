@@ -1,7 +1,7 @@
 # A merge that turns staging red is taken back out, so the pull requests cut from staging stop inheriting its red
 # (19-22 Nov 2026: 32 failed core runs, many on pull requests that were fine but were tested against a red staging).
 # When CI fails on a push to staging, its failed jobs run once more first, so a flaky test reverts nothing. If they fail
-# again, and the staging commit before was green, this opens a pull request that reverts the merge (without starting CI on it) and
+# again, and the staging commit before was green, this opens a pull request that reverts the merge, starts CI on it and
 # tells the merged pull request why. It merges nothing: a person merges the revert, or fixes forward and closes it.
 # A red staging whose commit before was red too is left alone: this merge is not what broke it.
 name: Staging revert
@@ -22,7 +22,7 @@ jobs:
   revert:
     name: Revert the merge that turned staging red
     if: github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.repository.full_name == github.repository
-    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
+    runs-on: boat-small
     timeout-minutes: 10
     permissions:
       contents: write

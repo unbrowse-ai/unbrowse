@@ -24,12 +24,7 @@ lines=$(git for-each-ref --format='%(refname:lstrip=4)' refs/remotes/origin/rele
 
 case $ref in
   refs/heads/staging)
-    npm_latest_line=""
-    if [ -n "${NPM_LATEST:-}" ]; then
-      printf '%s\n' "$NPM_LATEST" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "release-version.sh: NPM_LATEST must be MAJOR.MINOR.PATCH, not '$NPM_LATEST'" >&2; exit 2; }
-      npm_latest_line=$(printf '%s\n' "$NPM_LATEST" | cut -d. -f1,2)
-    fi
-    newest=$({ echo "$tags" | cut -d. -f1,2; echo "$lines"; [ -n "$npm_latest_line" ] && echo "$npm_latest_line"; } | grep . | sort -t. -k1,1n -k2,2n | tail -n 1)
+    newest=$({ echo "$tags" | cut -d. -f1,2; echo "$lines"; } | grep . | sort -t. -k1,1n -k2,2n | tail -n 1)
     [ -n "$newest" ] || { echo "release-version.sh: no vX.Y.Z tag or release/X.Y branch to count from" >&2; exit 1; }
     echo "${newest%.*}.$((${newest#*.} + 1)).0-staging.$run"
     ;;

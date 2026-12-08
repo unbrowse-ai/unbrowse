@@ -19,8 +19,7 @@ zeroize = { version = "1", features = ["zeroize_derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 bip39 = { version = "2", features = ["zeroize"] }
-# Sealing vault records kept on disk (website passkeys) and encrypting the built-in fallback keystore.
-age = { version = "0.13", default-features = false }
+# Sealing vault records kept on disk (website passkeys).
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 getrandom = "0.3"
 scrypt = { version = "0.11", default-features = false }

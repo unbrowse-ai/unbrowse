@@ -131,83 +131,6 @@ pub fn reap_left_by_the_dead(dir: &Path) -> usize {
     reaped
 }
 
-/// Whether a process command line names `profile` as a complete path token (not a prefix of a sibling directory like
-/// `try-1` matching `try-10` or `"C:\profiles\try-1 backup"`), ignoring Windows `\\?\` verbatim prefixes and, on
-/// Windows, ASCII letter case.
-fn command_line_names_profile(cmdline: &str, profile: &str, case_insensitive: bool) -> bool {
-    let needle = profile.strip_prefix(r"\\?\").unwrap_or(profile).trim_end_matches(['\\', '/']);
-    if needle.is_empty() {
-        return false;
-    }
-    let (hay, pat): (std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>) = if case_insensitive {
-        (cmdline.to_ascii_lowercase().into(), needle.to_ascii_lowercase().into())
-    } else {
-        (cmdline.into(), needle.into())
-    };
-    let bytes = hay.as_bytes();
-    // Collect balanced quoted spans `(open, close)` that begin at an argument/value boundary and end at a closing
-    // quote followed by end-of-line, whitespace, or a path separator. Unmatched literal apostrophes in Unix `ps`
-    // output (e.g. `/Users/O'Brien/Chrome` or `/opt/Chrome 'Beta/chrome`) do not open a span, balanced earlier quotes
-    // (e.g. `/opt/Chromium 'Beta'/chrome`) close before the profile flag, and an unrelated quoted argument that merely
-    // mentions the profile inside text (e.g. `"--label=backup of C:\profiles\try-1 today"`) encloses the match so it
-    // is rejected unless the quoted span itself is `"path"` or `"--flag=path"`.
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        let at_open_boundary = i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'=');
-        if b == b'"' || (b == b'\'' && at_open_boundary) {
-            let mut j = i + 1;
-            let mut found_close = None;
-            while j < bytes.len() {
-                if bytes[j] == b
-                    && (b == b'"'
-                        || j + 1 == bytes.len()
-                        || matches!(bytes[j + 1], b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'\\'))
-                {
-                    found_close = Some(j);
-                    break;
-                }
-                j += 1;
-            }
-            if let Some(close) = found_close {
-                spans.push((i, close));
-                i = close + 1;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    let mut start = 0;
-    while let Some(rel) = hay[start..].find(pat.as_ref()) {
-        let at = start + rel;
-        let end = at + pat.len();
-        let after_sep = if matches!(bytes.get(end).copied(), Some(b'\\' | b'/')) { end + 1 } else { end };
-        let before = if at >= 4 && &bytes[at - 4..at] == br"\\?\" { at - 4 } else { at };
-        let enclosed = spans.iter().find(|&&(open, close)| open < at && after_sep <= close).copied();
-        let matched = match enclosed {
-            Some((open, close)) => {
-                let starts_value = before == open + 1
-                    || (before > open + 1
-                        && bytes[before - 1] == b'='
-                        && !bytes[open + 1..before - 1].iter().any(|c| matches!(c, b' ' | b'\t' | b'\r' | b'\n')));
-                let close_ok = matches!(bytes.get(close + 1).copied(), None | Some(b' ' | b'\t' | b'\r' | b'\n'));
-                starts_value && after_sep == close && close_ok
-            }
-            None => {
-                let before_ok = before == 0 || matches!(bytes[before - 1], b' ' | b'\t' | b'=');
-                let after_ok = matches!(bytes.get(after_sep).copied(), None | Some(b' ' | b'\t' | b'\r' | b'\n'));
-                before_ok && after_ok
-            }
-        };
-        if matched {
-            return true;
-        }
-        start = at + hay[at..].chars().next().map_or(1, char::len_utf8);
-    }
-    false
-}
-
 /// Whether the process at `pid` is still the browser launched in `profile`: its command line names it.
 fn names_profile(pid: u32, profile: &str) -> bool {
     #[cfg(unix)]
@@ -215,33 +138,17 @@ fn names_profile(pid: u32, profile: &str) -> bool {
         std::process::Command::new("ps")
             .args(["-o", "command=", "-p", &pid.to_string()])
             .output()
-            .is_ok_and(|out| command_line_names_profile(&String::from_utf8_lossy(&out.stdout), profile, false))
+            .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(profile))
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let script = format!("(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine");
-        std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .is_ok_and(|out| {
-                out.status.success()
-                    && command_line_names_profile(&String::from_utf8_lossy(&out.stdout), profile, true)
-            })
-    }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(unix))]
     {
         let _ = (pid, profile);
         false
     }
 }
 
-/// Kills the process group or process tree `pid` leads, and `pid` itself should it have left it.
-pub(super) fn kill_group(pid: u32) {
+/// Kills the process group `pid` leads, and `pid` itself should it have left it.
+fn kill_group(pid: u32) {
     #[cfg(unix)]
     if let Ok(pid) = i32::try_from(pid) {
         if pid > 1 {
@@ -251,32 +158,7 @@ pub(super) fn kill_group(pid: u32) {
             }
         }
     }
-    #[cfg(windows)]
-    if pid > 0 {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let killed = std::process::Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !killed && crate::process::alive(pid) {
-            use windows_sys::Win32::Foundation::CloseHandle;
-            use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
-            // SAFETY: handle opened for termination only and closed before returning.
-            unsafe {
-                let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
-                if handle != 0 {
-                    let _ = TerminateProcess(handle, 1);
-                    CloseHandle(handle);
-                }
-            }
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(unix))]
     let _ = pid;
 }
 
@@ -420,184 +302,5 @@ mod every_system_tests {
         let _ = owner.wait();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(kept, "the record of a launcher still running was removed");
-    }
-
-    /// Regression for Steve's RC2 Windows report (4 Dec 2026, UNB-379): profile command-line matching handles both
-    /// Unix paths and Windows case-insensitive / `\\?\` verbatim paths.
-    #[test]
-    fn profile_command_line_matches_unix_and_windows_paths() {
-        assert!(command_line_names_profile(
-            r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --user-data-dir=c:\users\steve\.unbrowse\profiles\try-1"#,
-            r"\\?\C:\Users\Steve\.unbrowse\profiles\try-1",
-            true
-        ));
-        assert!(!command_line_names_profile(
-            r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --user-data-dir=C:\Users\Steve\other"#,
-            r"C:\Users\Steve\.unbrowse\profiles\try-1",
-            true
-        ));
-        assert!(command_line_names_profile("chrome --user-data-dir=/tmp/profile-1", "/tmp/profile-1", false));
-        assert!(!command_line_names_profile("chrome --user-data-dir=/tmp/Profile-1", "/tmp/profile-1", false));
-        assert!(
-            !command_line_names_profile(
-                r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --user-data-dir=C:\profiles\try-10"#,
-                r"C:\profiles\try-1",
-                true
-            ),
-            "prefix of a sibling profile directory must not match"
-        );
-        assert!(command_line_names_profile(
-            r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --user-data-dir="C:\profiles\try-1""#,
-            r"C:\profiles\try-1",
-            true
-        ));
-        assert!(
-            !command_line_names_profile(
-                r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --user-data-dir="C:\profiles\try-1 backup""#,
-                r"C:\profiles\try-1",
-                true
-            ),
-            "space inside a quoted profile path must not terminate the profile token"
-        );
-        assert!(command_line_names_profile(
-            r#""C:\Program Files\Google\Chrome\Application\chrome.exe" "--user-data-dir=C:\My Profiles\try-1""#,
-            r"C:\My Profiles\try-1",
-            true
-        ));
-        assert!(command_line_names_profile(
-            "chrome --user-data-dir=/Users/alice/Application Support/try-1 --headless",
-            "/Users/alice/Application Support/try-1",
-            false
-        ));
-        assert!(
-            !command_line_names_profile(
-                "chrome --user-data-dir=étoile-10 --user-data-dir=étoile-2",
-                "étoile-1",
-                false
-            ),
-            "non-ASCII prefix mismatch must advance cleanly along UTF-8 char boundaries"
-        );
-    }
-
-    /// Regression (Nov 27 vs staging, B3): Unix `ps -o command=` output with an apostrophe in `$HOME` (e.g. `O'Brien`)
-    /// must not trip quote tracking, and Windows command lines carrying a `\\?\` verbatim prefix must still match.
-    #[test]
-    fn command_line_names_profile_handles_apostrophe_paths_and_windows_verbatim_prefix() {
-        assert!(
-            command_line_names_profile(
-                "/Users/O'Brien/Chrome --user-data-dir=/Users/O'Brien/.unbrowse/profiles/shop.example --headless",
-                "/Users/O'Brien/.unbrowse/profiles/shop.example",
-                false
-            ),
-            "apostrophe in Unix ps command line must not open an unmatched quote"
-        );
-        assert!(
-            command_line_names_profile(
-                "/opt/Chromium 'Beta'/chrome --user-data-dir=/tmp/profile --headless",
-                "/tmp/profile",
-                false
-            ),
-            "quoted directory segment in executable path must not hide the real profile"
-        );
-        assert!(
-            !command_line_names_profile(
-                r#""C:\Program Files\Google\Chrome\Application\chrome.exe" "--user-data-dir=C:\My Profiles\try-1 backup""#,
-                r"C:\My Profiles\try-1",
-                true
-            ),
-            "quoted whole flag with sibling suffix must still be rejected"
-        );
-        assert!(
-            command_line_names_profile(
-                r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --user-data-dir=\\?\C:\profiles\try-1 --headless"#,
-                r"C:\profiles\try-1",
-                true
-            ),
-            "unquoted Windows \\\\?\\ verbatim prefix in cmdline must match profile"
-        );
-        assert!(
-            command_line_names_profile(
-                r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --user-data-dir="\\?\C:\profiles\my shop" --headless"#,
-                r"C:\profiles\my shop",
-                true
-            ),
-            "quoted Windows \\\\?\\ verbatim prefix in cmdline must match profile"
-        );
-        assert!(
-            !command_line_names_profile(
-                r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --user-data-dir="\\?\C:\profiles\try-1 backup" --headless"#,
-                r"C:\profiles\try-1",
-                true
-            ),
-            "quoted Windows \\\\?\\ sibling path must still be rejected"
-        );
-        assert!(
-            !command_line_names_profile(
-                r#"backup.exe "--label=backup of C:\profiles\try-1 today""#,
-                r"C:\profiles\try-1",
-                true
-            ),
-            "profile mentioned inside an unrelated quoted argument must not authorize killing the process"
-        );
-        assert!(
-            !command_line_names_profile(
-                r#"backup.exe "prefix --user-data-dir=C:\profiles\try-1""#,
-                r"C:\profiles\try-1",
-                true
-            ),
-            "flag text after whitespace inside a quoted argument must not match"
-        );
-        assert!(
-            !command_line_names_profile(
-                r#"backup.exe --label=prefix" backup of C:\profiles\try-1 today""#,
-                r"C:\profiles\try-1",
-                true
-            ),
-            "profile mentioned inside a mid-argument quoted span must not match"
-        );
-        assert!(
-            !command_line_names_profile(
-                r#"backup.exe "--label=backup of C:\profiles\try-1 today"suffix"#,
-                r"C:\profiles\try-1",
-                true
-            ),
-            "quoted segment followed immediately by an unquoted suffix must still close its span"
-        );
-        assert!(
-            command_line_names_profile(
-                "/opt/Chrome 'Beta/chrome --user-data-dir=/Users/O'Brien/.unbrowse/profiles/shop.example --headless",
-                "/Users/O'Brien/.unbrowse/profiles/shop.example",
-                false
-            ),
-            "unmatched leading quote in executable plus apostrophe in profile path must still match"
-        );
-    }
-
-    /// Regression for Steve's RC2 Windows report (4 Dec 2026, UNB-379): closing launched browsers on Windows must
-    /// terminate the process tree rather than being a no-op.
-    #[cfg(windows)]
-    #[test]
-    fn windows_closing_all_terminates_launched_process_tree() {
-        let dir = std::env::temp_dir().join(format!("launched-win-close-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut child = std::process::Command::new("cmd")
-            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        opened(pid, &dir);
-        assert_eq!(close_these(|p| p == pid), 1);
-        let _ = child.wait();
-        for _ in 0..40 {
-            if !crate::process::alive(pid) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(!crate::process::alive(pid), "Windows close_these must terminate the launched process tree");
     }
 }

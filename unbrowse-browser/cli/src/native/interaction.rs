@@ -132,9 +132,6 @@ pub async fn hover(
     .await?;
     let offset =
         session_viewport_offset(client, session_id, &effective_session_id, iframe_sessions).await?;
-    // Like a click, dispatch in the element's renderer so an OOPIF receives
-    // the trusted move that paints its recording cursor. Only the position
-    // returned to the daemon is in the top-level viewport.
     client
         .send_command_typed::<_, Value>(
             "Input.dispatchMouseEvent",

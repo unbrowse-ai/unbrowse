@@ -13,14 +13,11 @@
 //!   `{session}` and nothing reaches the page's own world; a command that activates an element never runs a
 //!   script address in the page's world.
 //! - [`busy`]: the node's own questions are answered while an agent's command holds the daemon.
-//! - [`launch`]: the browser starts with FedCM off, so a site's "Sign in with Google" window has an opener the
-//!   session that clicked follows.
 
 pub mod busy;
 pub mod capture;
 pub mod eval;
 pub mod fill;
-pub mod launch;
 pub mod network;
 pub mod saved;
 pub mod tab;

@@ -54,12 +54,12 @@ mod tests {
         std::fs::write(store::jar_path(host), unbrowse_files::JAR.to_vec_pretty(&jar).unwrap()).unwrap();
         let kept = |cookies| Some(Ok(import::Kept { host: host.into(), cookies, profiles: 0, profile_error: None }));
 
-        let pass = owners_session_from(host.into(), move |_| kept(1))(&Wall::Person { url: "www.shop.example/check".into() }).expect("the import kept a session");
+        let pass = owners_session_from(host.into(), move |_| kept(1))(&Wall::Person).expect("the import kept a session");
         assert_eq!(pass.cookies.get("cleared").map(String::as_str), Some("in-the-owners-browser"));
         assert_eq!((pass.bound_to.as_deref(), pass.by), (Some(OWNERS_BROWSER), Some(Source::OwnerSession)));
 
-        assert!(owners_session_from(host.into(), |_| None)(&Wall::Person { url: "www.shop.example/check".into() }).is_none(), "reached for too recently");
-        assert!(owners_session_from(host.into(), |_| Some(Err("no browser".into())))(&Wall::Person { url: "www.shop.example/check".into() }).is_none(), "the import failed");
-        assert!(owners_session_from(host.into(), move |_| kept(0))(&Wall::Person { url: "www.shop.example/check".into() }).is_none(), "the import kept nothing");
+        assert!(owners_session_from(host.into(), |_| None)(&Wall::Person).is_none(), "reached for too recently");
+        assert!(owners_session_from(host.into(), |_| Some(Err("no browser".into())))(&Wall::Person).is_none(), "the import failed");
+        assert!(owners_session_from(host.into(), move |_| kept(0))(&Wall::Person).is_none(), "the import kept nothing");
     }
 }

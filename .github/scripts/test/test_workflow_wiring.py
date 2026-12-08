@@ -210,7 +210,7 @@ class TheWarmRunsAreWrittenAfterTheColdWave(unittest.TestCase):
                         self.assertEqual(step.get("if"), steps[i].get("if"), "it runs whenever the cold wave ran")
                         self.assertNotIn("kill", steps[i]["run"], "the round's node stays up for its warm wave")
                         self.assertIn("node.pid", steps[warm]["run"], "the warm wave stops each round's node")
-        self.assertEqual(seen, 4, "the bank's run, the bank's run again, the pull request's slice and its infra retry")
+        self.assertEqual(seen, 3, "the bank's run, the bank's run again and the pull request's slice")
 
 
 class WhatAJobIsHandedIsWhatItUses(unittest.TestCase):

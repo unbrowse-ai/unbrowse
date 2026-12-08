@@ -266,12 +266,7 @@ pub fn clearer_with(
             return None;
         }
         let kept = load(&site);
-        // No solver is a source the node lacks, and the wall's own order passes over it (`Wall::sources`): say so,
-        // so a report of a wall never has to be read as "the solver failed" when there was none.
-        let Some(mut token) = solver() else {
-            eprintln!("   [redeem] {site}: no captcha solver is configured, and the site's check is one a solver answers: the wall stands (UNBROWSE_CAPTCHA_SOLVER, or a node signed in on unbrowse.ai)");
-            return None;
-        };
+        let mut token = solver()?;
         // With no redemption that earns the pass, the check is met in the node's own browser where the call may open it.
         let mut in_browser = |url: &str| -> Option<Cleared> {
             match meet(url) {
@@ -317,19 +312,12 @@ fn in_the_browser(cookies: Vec<(String, String, Option<f64>)>, earns: &[String],
 /// tried with the token until the site sets what one earned before; and, where none earns it and `in_browser` is
 /// given, the check met there instead.
 pub fn clear_with(wall: &Wall, kept: &[Redemption], net: &mut dyn Fetch, token: &mut dyn FnMut(&crate::solver::Check) -> Option<String>, in_browser: Option<&mut dyn FnMut(&str) -> Option<Cleared>>) -> Option<Cleared> {
-    // A wall names the check's page, or is a page that shows the check: either way the address to solve is the wall's
-    // own. A widget is drawn by the page's script, which the transport doesn't run, so a page whose markup holds no
-    // key is read in the node's browser instead (below).
-    let (Wall::Check { url } | Wall::Person { url }) = wall else { return None };
+    let Wall::Check { url } = wall else { return None };
     let start = Url::parse(url).ok()?;
     let mut visit = Visit { net, jar: BTreeMap::new(), ages: HashMap::new() };
     // The page is read before anything is spent on it: one that holds no check is the site's word that it won't
     // answer this caller, which no token passes and only time clears.
     let Some((check, at)) = visit.find(&start) else {
-        if matches!(wall, Wall::Person { .. }) {
-            eprintln!("   [redeem] {}: the page's markup holds no check, and its widget is drawn by its own script: the node's browser runs that", start.host_str().unwrap_or_default());
-            return in_browser.and_then(|meet| meet(url));
-        }
         eprintln!("   [redeem] {}: the page the call was sent to holds no check to pass: the site said no, and only time clears that", start.host_str().unwrap_or_default());
         return None;
     };

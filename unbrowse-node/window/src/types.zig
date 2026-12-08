@@ -27,10 +27,8 @@ pub const Settings = struct {
     share_routes: []const u8 = "used",
     /// The owner has seen, once, that the node shares what it learns and how to stop it.
     share_notice_seen: bool = false,
-    /// The most routes listed by itself in a day; null is unlimited (no daily limit).
+    /// The most routes listed by itself in a day; null is the mode's own.
     list_per_day: ?f64 = null,
-    /// Optional daily USDC budget for route-listing spend (coin dev-buy + listing gas); null is unlimited (default).
-    listing_budget_usdc_per_day: ?f64 = null,
     /// Calls may follow a public name to an address inside this network.
     private_network: bool = false,
     /// The version of the terms the owner acknowledged.
@@ -285,7 +283,7 @@ pub const ShareRoute = struct {
     reason: std.json.Value = .null,
     @"error": []const u8 = "",
 };
-pub const ShareStatus = struct { mode: []const u8 = "used", per_day: ?f64 = null, listed_today: f64 = 0, listing_budget_usdc_per_day: ?f64 = null, listing_spent_today_usdc: f64 = 0, routes: []const ShareRoute = &.{} };
+pub const ShareStatus = struct { mode: []const u8 = "used", per_day: f64 = 0, listed_today: f64 = 0, routes: []const ShareRoute = &.{} };
 /// What the node's key lacks for gas on a live chain.
 pub const GasShort = wire.GasShort;
 /// What the node's own key needs in USDC on a live chain (no sponsor, spec §76): `short` is null on the devnet and
@@ -307,9 +305,6 @@ pub const CoinLot = struct { delay: f64 = 0, earning: f64 = 0, pending: f64 = 0,
 pub const Holding = struct {
     coin: []const u8 = "",
     entry: []const u8 = "",
-    site: ?[]const u8 = null,
-    what: ?[]const u8 = null,
-    route_id: ?[]const u8 = null,
     state: []const u8 = "",
     held: f64 = 0,
     lots: []const CoinLot = &.{},

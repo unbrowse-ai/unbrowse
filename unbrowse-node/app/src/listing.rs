@@ -370,20 +370,6 @@ async fn wallet_identity(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), own
     Ok(agent_id.map(|a| (w, a)))
 }
 
-/// Whether this node can sign listings without sending a one-time ERC-8004 registration transaction:
-/// true on chains without an ERC-8004 registry, when listing under a linked wallet with an identity, or when this
-/// node's own wallet already holds an ERC-8004 identity (`decide.listing-budget-opt-in`).
-pub async fn has_free_identity(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> bool {
-    let Ok(own) = chain::owner_address(keys) else { return false };
-    if erc8004::registry_of(chain).is_none() {
-        return true;
-    }
-    if wallet_identity(chain, keys, own).await.ok().flatten().is_some() {
-        return true;
-    }
-    erc8004::identity_of(chain, own).await.ok().flatten().is_some()
-}
-
 /// The first version a node takes for a route under an identity (R2.14). The node that holds the identity's key starts
 /// at 1. Every other node under the identity starts at a place of its own, drawn from its own address, so two nodes that
 /// learned one route never sign two bodies under one version of it: that pair, signed by one wallet, is the fraud R6.15
@@ -759,24 +745,6 @@ pub fn listed_bodies() -> std::collections::HashSet<String> {
         .collect()
 }
 
-/// Every distinct entry hash ever listed for `route_id` across all deployment books on disk, so sync guards like
-/// `delete_route` block deleting a route while any superseded entry still has a pending show or withdrawal.
-pub fn entries_for_route_any_deployment(route_id: &str) -> Vec<FixedBytes<32>> {
-    let Ok(files) = std::fs::read_dir(store::home()) else { return Vec::new() };
-    let mut out = Vec::new();
-    for f in files.flatten().filter(|f| f.file_name().to_string_lossy().starts_with("listings-")) {
-        for k in store::read_json::<Book>(&f.path(), &unbrowse_files::LISTINGS).listings.into_iter().rev() {
-            if k.listing.route_id == route_id {
-                let e = k.listing.entry();
-                if !out.contains(&e) {
-                    out.push(e);
-                }
-            }
-        }
-    }
-    out
-}
-
 pub fn load_book(chain: &chain::Chain) -> Book {
     chain.deployed().map(|d| store::read_json(&book_path(&d), &unbrowse_files::LISTINGS)).unwrap_or_default()
 }
@@ -1134,17 +1102,14 @@ pub fn held_listing_at(d: &chain::Deployment, entry: FixedBytes<32>) -> Option<P
 /// root (R2.20), and until then the listing waits, unspread. Listing the same body again changes nothing. Returns the
 /// listing as it now spreads, or `None` while it waits for the reserve's root. `fee` prices it when the wallet has set
 /// no fee on the chain, as a wallet that lists with no gas hasn't.
-#[cfg(test)]
 pub async fn publish(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &str, route_id: &str, description: &str, recipe: &Recipe, fee: f64) -> Result<Option<Proven>, String> {
-    let (proven, held) = publish_held(chain, keys, PublishArgs { name, route_id, description, recipe, fee, again: false, automatic: false }).await?;
-    if let Some(latest) = load_book(chain).latest(route_id) {
-        let _ = chain::clear_pending_delist(latest.listing.entry());
-    }
-    drop(held);
-    if let Err(e) = chain::coins::launch_listed(chain, keys).await {
-        eprintln!("coins: {e}");
-    }
-    Ok(proven)
+    publish_as(chain, keys, name, route_id, description, recipe, fee, false).await
+}
+
+/// `publish`, for a route its owner delisted and lists again: even the same body takes a new version. A node that
+/// heard the withdrawal holds the version withdrawn, and only a later one tells it the listing is back (R2.16).
+pub async fn republish(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &str, route_id: &str, description: &str, recipe: &Recipe, fee: f64) -> Result<Option<Proven>, String> {
+    publish_as(chain, keys, name, route_id, description, recipe, fee, true).await
 }
 
 /// The version after `latest` for `content_id`, and the one it supersedes: `first` when there is none, `None` when
@@ -1169,67 +1134,35 @@ fn next_listing(book: &Book, route_id: &str, content_id: &str, terms: &Terms, ag
     })
 }
 
-/// Inputs for `publish_held`: the route metadata, compiled recipe, fallback fee, and whether this is a re-list of a
-/// previously delisted route (`again`) or an automatic background listing (`automatic`).
-pub(crate) struct PublishArgs<'a> {
-    pub name: &'a str,
-    pub route_id: &'a str,
-    pub description: &'a str,
-    pub recipe: &'a Recipe,
-    pub fee: f64,
-    pub again: bool,
-    pub automatic: bool,
-}
-
-/// Signs, persists, and posts a listing while keeping `BOOK` locked so `list_route_with` can finish on-chain relist
-/// checks and route marker updates without letting `share_route(false)` or `delist_route` interleave. When
-/// `req.automatic` is true, re-checks under `BOOK` before mutating the book or route marker that the route has not
-/// been opted out, manually delisted, deleted, or failed (`decide.delist-on-failure-and-backfill-listing`).
-pub(crate) async fn publish_held(
-    chain: &chain::Chain,
-    keys: &(dyn KeyStore + Sync),
-    req: PublishArgs<'_>,
-) -> Result<(Option<Proven>, tokio::sync::MutexGuard<'static, ()>), String> {
+#[allow(clippy::too_many_arguments)] // Two callers, each `publish`'s own arguments and whether it lists again.
+async fn publish_as(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &str, route_id: &str, description: &str, recipe: &Recipe, fee: f64, again: bool) -> Result<Option<Proven>, String> {
     let d = chain.deployed()?;
     let domain = chain::domain(&d);
-    let body = serde_json::to_value(req.recipe).map_err(|_| "the route body could not be serialized")?;
-    let response = bounded_shape(req.recipe.response.clone());
-    crate::vault::check_route_publication(keys, &body, &[req.route_id, req.description], response.as_ref())?;
+    let body = serde_json::to_value(recipe).map_err(|_| "the route body could not be serialized")?;
+    let response = bounded_shape(recipe.response.clone());
+    crate::vault::check_route_publication(keys, &body, &[route_id, description], response.as_ref())?;
     let content_id = recipe::save_body(&recipe::canonical_json(&body))?;
     // A recipe calls a site, so it lists as a route, naming its site, never as a skill (a listing with no site): a
     // skill that calls a site is fraud (R6.15 (c), spec §76.2 item 7).
-    if req.recipe.site.trim().is_empty() {
+    if recipe.site.trim().is_empty() {
         return Err("a recipe calls a site, so it lists as a route naming that site, never as a skill".into());
     }
-    let who = lister(chain, keys, req.name).await?;
+    let who = lister(chain, keys, name).await?;
     let agent_id = who.agent_id.clone();
     // The listed price: the least a use pays and what a check is held to (R6.29). The fee on the chain when the wallet
     // set one, else `fee`: a wallet that sends no transaction prices its routes in its listings alone.
     let on_chain = d.usdc_f(chain::fee_of_wallet(chain, who.wallet).await?);
-    let fee = if on_chain > 0.0 { on_chain } else { req.fee };
+    let fee = if on_chain > 0.0 { on_chain } else { fee };
     let price = if fee > 0.0 { Price::listed(d.fee_units(fee)) } else { Price::default() };
-    let terms = Terms { description: req.description.into(), response, price };
+    let terms = Terms { description: description.into(), response, price };
     let first = first_version(chain::owner_address(keys)?, who.key.is_none());
-    let held = BOOK.lock().await;
-    let current_route = store::load_route(req.route_id);
-    if req.automatic {
-        let Some(cur) = current_route.as_ref() else {
-            return Err("no such route".into());
-        };
-        if crate::auto_list_opted_out(cur) {
-            return Err(crate::LIST_REFUSED_OPTED_OUT_PREFIX.into());
-        }
-        if cur.stats.consecutive_failures > 0 {
-            return Err(crate::LIST_REFUSED_FAILING_PREFIX.into());
-        }
-    }
+    let _held = BOOK.lock().await;
     let mut book: Book = store::read_json_strict(&book_path(&d), &unbrowse_files::LISTINGS)?;
-    let prev_here = current_route.as_ref().and_then(|r| crate::autolist::listing_here(r, &book));
-    let prev_listing = current_route.and_then(|r| r.listing);
-    if let Some((version, supersedes)) = next_listing(&book, req.route_id, &content_id, &terms, req.again, &agent_id, first) {
+    let prev_listing = store::load_route(route_id).and_then(|r| r.listing);
+    if let Some((version, supersedes)) = next_listing(&book, route_id, &content_id, &terms, again, &agent_id, first) {
         let listing = SignedListing {
-            route_id: req.route_id.into(),
-            site: req.recipe.site.clone(),
+            route_id: route_id.into(),
+            site: recipe.site.clone(),
             content_id,
             agent_id,
             version,
@@ -1238,14 +1171,10 @@ pub(crate) async fn publish_held(
             sig: String::new(),
         };
         let next_entry = listing.entry();
-        // Settle any unsettled `Listings.show` and require any pending chain-delist for the route's previous entry to
-        // complete BEFORE appending a new body or replacing the local listing marker, so a timed-out show or failed
-        // corrective delist for the old body can never be stranded live on chain.
+        // Settle any unsettled `Listings.show` for the route's previous entry BEFORE appending a new body or replacing
+        // the local listing marker, so a timed-out show for the previous body cannot land untracked.
         if let Some(prev_entry) = prev_listing.as_ref().and_then(|l| l.entry_id.parse::<FixedBytes<32>>().ok()).filter(|p| *p != next_entry) {
             chain::settle_pending_show(chain, prev_entry).await?;
-            if chain::has_pending_delist(prev_entry) {
-                return Err(format!("previous entry {prev_entry:#x} is still pending delist on chain; delist it before replacing the route's listing"));
-            }
         }
         // Signed now by the identity's own key when this node holds it; else kept for the owner's wallet to sign
         // (`to_sign`), and spread nowhere until it has.
@@ -1257,70 +1186,40 @@ pub(crate) async fn publish_held(
         book.listings.push(Kept { listing, leaf, root: None });
         store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
     }
-    let latest_kept = book.latest(req.route_id).ok_or("the listing wasn't kept")?.clone();
+    let latest_kept = book.latest(route_id).ok_or("the listing wasn't kept")?.clone();
     let entry = latest_kept.listing.entry();
     if let Some(prev_entry) = prev_listing.as_ref().and_then(|l| l.entry_id.parse::<FixedBytes<32>>().ok()).filter(|p| *p != entry) {
         chain::settle_pending_show(chain, prev_entry).await?;
-        if chain::has_pending_delist(prev_entry) {
-            return Err(format!("previous entry {prev_entry:#x} is still pending delist on chain; delist it before replacing the route's listing"));
-        }
     }
     // Persist a brand-new entry ID BEFORE `post_pending` posts a root or calls `Listings.show`, so even if the node
     // stops mid-publish or during coin launch, restart still knows the entry ID for `delist_route` and blocks
     // `delete_route` from orphaning a live on-chain entry. Keep an existing delisted marker (`live: false`) unchanged
     // until `list_route` finishes `relistEntry`, so background `mend_listings` cannot race an early `live: true`.
     let marker = store::Listing { entry_id: format!("{entry:#x}"), tx: String::new(), listed_at: store::now(), live: true };
-    let restore_unlisted = prev_here.is_none();
-    let relisting_same_entry = prev_here.as_ref().is_some_and(|l| !l.live && l.entry_id.eq_ignore_ascii_case(&marker.entry_id));
-    // Persist the in-flight publish/auto-relist guard BEFORE `post_pending` (and preserve it inside
-    // `chain::note_pending_shows`) so an unsettled `Listings.show` or subsequent `settle_pending_show` error can never
-    // let a paused/failing/repaired route land live unguarded (`decide.delist-on-failure-and-backfill-listing`).
-    // Skip when another locally live route already shares `entry` so pausing sharing cannot disturb that live route.
-    let guarded_entry = !crate::entry_live_elsewhere(chain, req.route_id, entry);
-    if guarded_entry {
-        if req.automatic {
-            let _ = chain::note_pending_auto_relist(entry, restore_unlisted);
-        } else {
-            let _ = chain::note_pending_manual_relist(entry, restore_unlisted);
-        }
-    }
+    let relisting_same_entry = prev_listing.as_ref().is_some_and(|l| !l.live && l.entry_id.eq_ignore_ascii_case(&marker.entry_id));
     if !relisting_same_entry {
-        let _ = store::update_route(req.route_id, |r| {
+        let _ = store::update_route(route_id, |r| {
             if r.listing.as_ref().is_none_or(|l| !l.live || !l.entry_id.eq_ignore_ascii_case(&marker.entry_id)) {
                 r.listing = Some(marker);
             }
         })?;
     }
     if let Err(e) = post_pending(chain, keys, &mut book, Some(latest_kept.leaf)).await {
-        if !crate::rpc::unsettled(&e) && !chain::has_pending_show(entry) && book.latest(req.route_id).is_none_or(|k| k.root.is_none()) {
-            let _ = store::update_route(req.route_id, |r| r.listing = prev_listing);
-            if guarded_entry {
-                let _ = chain::clear_pending_delist(entry);
-            }
-        } else if !guarded_entry {
-            if store::load_route(req.route_id).is_some_and(|r| {
-                r.stats.consecutive_failures > 0 || (req.automatic && crate::auto_list_opted_out(&r)) || crate::compiled_entry_id(&r) != Some(entry)
-            }) {
-                let _ = store::update_route(req.route_id, |r| r.listing = prev_here);
-            }
-        } else if store::load_route(req.route_id).is_some_and(|r| crate::late_relist_ineligible(&r, entry)) {
-            crate::note_prior_entries_pending_delist(chain, req.route_id, entry);
-            let _ = store::update_route(req.route_id, |r| {
-                if r.stats.consecutive_failures > 0 && r.share != Some(false) && !restore_unlisted {
-                    r.auto_delisted_failure = true;
-                }
-                if let Some(l) = r.listing.as_mut() {
-                    l.live = false;
-                }
-            });
-            crate::autolist::wake();
+        if !crate::rpc::unsettled(&e) && book.latest(route_id).is_none_or(|k| k.root.is_none()) {
+            let _ = store::update_route(route_id, |r| r.listing = prev_listing);
         }
         return Err(e);
     }
     store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
-    let latest = book.latest(req.route_id).ok_or("the listing wasn't kept")?;
+    let latest = book.latest(route_id).ok_or("the listing wasn't kept")?;
     let proven = book.proven(latest);
-    Ok((proven, held))
+    drop(_held);
+    // Listing = launching + staking (`decide.list-launch-and-use-to-own`, `coin.dev-buy`): now that `post_pending` has
+    // shown the listing on chain, launch and stake its route coin in the same flow.
+    if let Err(e) = chain::coins::launch_listed(chain, keys).await {
+        eprintln!("coins: {e}");
+    }
+    Ok(proven)
 }
 
 /// All distinct entry hashes ever listed for `route_id` in this chain's book, newest first, so `delist_route` settles
@@ -1349,47 +1248,13 @@ fn is_locally_live(route_id: &str, entry: FixedBytes<32>) -> bool {
     let want = format!("{entry:#x}");
     store::load_route(route_id).is_some_and(|r| {
         r.listing.as_ref().is_some_and(|l| l.live && l.entry_id.eq_ignore_ascii_case(&want))
-            && r.stats.consecutive_failures == 0
             && crate::optout::known_refusal(&r).is_none()
     })
 }
 
-/// True while `route_id` is still allowed to be credited as the `active` leaf currently being published: returns
-/// `false` if a local route record exists on disk and has since failed (`consecutive_failures > 0`) or opted out
-/// (`optout::known_refusal`). Pure book-only callers with no local route file keep returning `true`.
-fn active_leaf_allowed(route_id: &str) -> bool {
-    store::load_route(route_id).is_none_or(|r| {
-        r.stats.consecutive_failures == 0
-            && crate::optout::known_refusal(&r).is_none()
-    })
-}
-
-/// Shows every rooted live latest listing (plus the exact `active` leaf currently being published, provided the route
-/// has not failed or opted out while publishing) not yet confirmed credited via `Listings.show`, caching shown leaves
-/// only once on-chain credit is confirmed so transient RPC failures automatically retry on the next pass
-/// (`decide.list-launch-and-use-to-own`).
-///
-/// Skips cleanly with zero gas spent when the wallet has `$0` (no upfront funds for `coin.dev-buy`) or when an opt-in
-/// daily listing budget (`listing_budget_usdc_per_day`) is exhausted (`decide.listing-budget-opt-in`): the rooted
-/// listing still spreads and earns USDC directly via the payer's `Listings.showAndClaim` (R2.18).
-static PENDING_FOR_FUNDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether at least one live signed listing is waiting for wallet funds/gas before it can be rooted or shown on chain
-/// (`decide.delist-on-failure-and-backfill-listing`).
-pub fn pending_for_funds() -> bool {
-    PENDING_FOR_FUNDS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Whether `book` still holds a live latest signed listing waiting for its Merkle root to be posted.
-fn has_unrooted_signed(book: &Book) -> bool {
-    book.listings.iter().any(|k| {
-        k.root.is_none()
-            && k.signed()
-            && book.latest(&k.listing.route_id).is_some_and(|l| l.leaf == k.leaf)
-            && is_locally_live(&k.listing.route_id, k.listing.entry())
-    })
-}
-
+/// Shows every rooted live latest listing (plus the exact `active` leaf currently being published) not yet confirmed
+/// credited via `Listings.show`, caching shown leaves only once on-chain credit is confirmed so transient RPC failures
+/// automatically retry on the next pass (`decide.list-launch-and-use-to-own`).
 async fn show_unshown(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: &Book, active: Option<FixedBytes<32>>) -> bool {
     let pending: Vec<(FixedBytes<32>, Proven)> = book
         .listings
@@ -1398,45 +1263,24 @@ async fn show_unshown(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: 
             k.root.is_some()
                 && !leaf_shown(&k.leaf)
                 && book.latest(&k.listing.route_id).is_some_and(|l| l.leaf == k.leaf)
-                && ((active == Some(k.leaf) && active_leaf_allowed(&k.listing.route_id)) || is_locally_live(&k.listing.route_id, k.listing.entry()))
+                && (active == Some(k.leaf) || is_locally_live(&k.listing.route_id, k.listing.entry()))
         })
         .filter_map(|k| book.proven(k).map(|p| (k.leaf, p)))
         .collect();
     if pending.is_empty() {
-        if !has_unrooted_signed(book) {
-            PENDING_FOR_FUNDS.store(false, std::sync::atomic::Ordering::Relaxed);
-        }
-        return false;
-    }
-    if !crate::listing_budget::wallet_can_fund_upfront_listing(chain, keys).await {
-        // Arm the external-funding watch only when settings & daily budget allow upfront spend (so we genuinely wait
-        // on wallet funds/gas, rather than polling RPC when `coin_dev_buy_bps == 0` or the daily budget is spent).
-        if crate::listing_budget::upfront_listing_allowed_by_settings() {
-            PENDING_FOR_FUNDS.store(true, std::sync::atomic::Ordering::Relaxed);
-        } else if !has_unrooted_signed(book) {
-            PENDING_FOR_FUNDS.store(false, std::sync::atomic::Ordering::Relaxed);
-        }
         return false;
     }
     let proven: Vec<Proven> = pending.iter().map(|(_, p)| p.clone()).collect();
-    match crate::listing_budget::within_listing_gas_budget(chain::show_listings(chain, keys, &proven)).await {
+    match chain::show_listings(chain, keys, &proven).await {
         Ok(Some(tx)) => {
             if let Ok(mut s) = SHOWN_LEAVES.lock() {
                 for (leaf, _) in pending {
                     s.insert(leaf);
                 }
             }
-            if !has_unrooted_signed(book) {
-                PENDING_FOR_FUNDS.store(false, std::sync::atomic::Ordering::Relaxed);
-            }
             !tx.is_empty()
         }
         Ok(None) => false,
-        Err(e) if chain::stopped_for_gas(&e) => {
-            PENDING_FOR_FUNDS.store(true, std::sync::atomic::Ordering::Relaxed);
-            false
-        }
-        Err(e) if crate::listing_budget::stopped_for_budget(&e) => false,
         Err(e) => {
             eprintln!("listings: showing rooted listings: {e}");
             false
@@ -1512,23 +1356,8 @@ async fn post_pending(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: 
         show_unshown(chain, keys, book, active).await;
         return Ok(());
     }
-    if !crate::listing_budget::allows_root_post_gas()? {
-        // Opt-in daily listing budget is spent ($0 remaining): keep the signed listing queued without spending gas
-        // (`decide.listing-budget-opt-in`).
-        return Ok(());
-    }
     let (root, _) = positional(&leaves);
-    let (tx, block) = match crate::listing_budget::within_listing_gas_budget(chain::post_root(chain, keys, root)).await {
-        Ok(posted) => posted,
-        // `$0` wallet (no gas) or daily listing budget exhausted: keep the signed listing queued without failing so
-        // it roots automatically once a reserve poster, tiny gas, or tomorrow's listing budget is available.
-        Err(e) if chain::stopped_for_gas(&e) => {
-            PENDING_FOR_FUNDS.store(true, std::sync::atomic::Ordering::Relaxed);
-            return Ok(());
-        }
-        Err(e) if crate::listing_budget::stopped_for_budget(&e) => return Ok(()),
-        Err(e) => return Err(e),
-    };
+    let (tx, block) = chain::post_root(chain, keys, root).await?;
     for k in book.listings.iter_mut().filter(|k| k.root.is_none() && leaves.contains(&k.leaf)) {
         k.root = Some(root);
     }
@@ -2247,15 +2076,6 @@ mod tests {
         route.listing.as_mut().unwrap().live = true;
         store::save_route(&route).unwrap();
         assert!(is_locally_live("r1", e1));
-        assert!(active_leaf_allowed("missing-route"), "book-only active leaf without local route file stays allowed");
-        assert!(active_leaf_allowed("r1"), "healthy route active leaf stays allowed");
-        route.stats.consecutive_failures = 1;
-        store::save_route(&route).unwrap();
-        assert!(!is_locally_live("r1", e1), "failing route is never treated as locally live");
-        assert!(!active_leaf_allowed("r1"), "active leaf for a route that failed mid-publish is never credited on-chain");
-        route.stats.consecutive_failures = 0;
-        store::save_route(&route).unwrap();
-        assert!(active_leaf_allowed("r1"));
         assert!(!is_locally_live("r1", e2), "withdrawn or superseded body entry_id is never treated as locally live");
         assert!(try_delete("r1", || Ok(())).is_ok());
         {

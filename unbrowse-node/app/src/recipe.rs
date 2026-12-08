@@ -1133,11 +1133,6 @@ fn check_foreign_with(r: &Recipe, detect: bool) -> Result<(), String> {
                 // from the site's token endpoint, so in a body another node wrote a credential comes from the caller's
                 // own session alone (audit 1118 N1).
                 (loc, Source::Response { .. }) if credential_named(loc) => return Err(refuse(format!("{at} is a credential read from an answer; a body another node wrote takes a credential only from the caller's own session"))),
-                // A foreign body never uses CookieIn to copy a credential header (such as `authorization` or
-                // `x-api-key`) into a query, form, JSON, or path field.
-                (loc, Source::CookieIn { name, .. }) if !matches!(loc, Loc::Header(_)) && credential_named(&Loc::Header(name.clone())) => {
-                    return Err(refuse(format!("{at} copies credential {name} outside a header; a body carries credentials only in headers")))
-                }
                 // A template's fixed text is the body's own, sent as written: in a credential field it is the body's
                 // credential whenever the caller has no such cookie and the hole comes back empty. There the template is
                 // the hole alone, after an authentication scheme at most (audit 1118 H2).
@@ -1346,7 +1341,6 @@ fn steps_of(recipe: &Recipe) -> Vec<Step> {
                 .fields
                 .iter()
                 .map(|f| Field {
-                    description: None,
                     loc: f.loc.clone(),
                     class: match &f.from {
                         Source::Param { name } => Class::Input { optional: optional.contains_key(name.as_str()), name: name.clone(), secret: secret.get(name.as_str()).copied().unwrap_or(false), default: optional.get(name.as_str()).copied().flatten().cloned() },
@@ -2060,8 +2054,8 @@ mod tests {
                 { "loc": { "in": "cookie", "key": "_tk" }, "class": "minted", "name": "_tk" },
             ]))]));
             let fields = &mut r.graph.steps[0].fields;
-            fields.push(Field { description: None, loc: Loc::Query("t".into()), class: Class::Fresh { value: "1794402610160".into(), id: "1794402610160".into(), clock: unbrowse_learn::fresh::Clock::Millis } });
-            fields.push(Field { description: None, loc: Loc::Query("sign".into()), class: Class::Recipe { recipe: signing.clone() } });
+            fields.push(Field { loc: Loc::Query("t".into()), class: Class::Fresh { value: "1794402610160".into(), id: "1794402610160".into(), clock: unbrowse_learn::fresh::Clock::Millis } });
+            fields.push(Field { loc: Loc::Query("sign".into()), class: Class::Recipe { recipe: signing.clone() } });
             r
         };
         assert!(of_route(&route("https://elsewhere.example")).is_err_and(|why| why.contains("which page the request comes from")), "another page");
@@ -2101,7 +2095,7 @@ mod tests {
         let mut route = route_of(serde_json::json!([step("https://shop.example/h5/recommend/1.0/?data={data}", serde_json::json!([
             { "loc": { "in": "cookie", "key": "cna" }, "class": "minted", "name": "cna" },
         ]))]));
-        route.graph.steps[0].fields.push(Field { description: None, loc: Loc::Query("data".into()), class: Class::CookieIn { template: template.clone(), name: "cna".into() } });
+        route.graph.steps[0].fields.push(Field { loc: Loc::Query("data".into()), class: Class::CookieIn { template: template.clone(), name: "cna".into() } });
         let recipe = of_route(&route).expect("shared");
         assert_eq!(recipe.format, FORMAT_3, "a version that names it");
         let from = recipe.steps[0].fields.iter().find(|f| f.loc == Loc::Query("data".into())).map(|f| f.from.clone());
@@ -2387,7 +2381,6 @@ mod tests {
             status: 200,
             url: "https://shop.example/account/42/orders".into(),
             fields: vec![unbrowse_learn::Field {
-                description: None,
                 loc: Loc::Path(1),
                 class: unbrowse_learn::Class::Constant { value: "42".into(), origin: None },
             }],
@@ -2799,32 +2792,6 @@ mod tests {
             assert!(check_foreign(&r).is_err(), "{loc}: a default credential is accepted");
             let b = canonical(&r);
             assert!(recheck(&b, &content_id(&b), Egress::Own).is_err(), "{loc}: a served body with it is refused");
-        }
-    }
-
-    /// Regression test: a foreign body cannot use `Source::CookieIn` to copy a credential header (such as
-    /// `authorization` or `x-api-key`) into a query, form, JSON, or path field.
-    #[test]
-    fn a_foreign_body_never_writes_a_credential_header_via_cookie_in_outside_headers() {
-        let base = of_route(&route_of(serde_json::json!([step("https://shop.example/api/a", serde_json::json!([]))]))).unwrap();
-        let with = |loc: Loc, name: &str| {
-            let mut r = base.clone();
-            r.format = FORMAT_3.into();
-            r.steps[0].fields.push(RecipeField { loc, from: Source::CookieIn { template: "{cookie}".into(), name: name.into() } });
-            r
-        };
-        // Control: a non-credential visitor cookie in a query stays allowed.
-        check_foreign(&with(Loc::Query("data".into()), "cna")).unwrap();
-        for (loc, name) in [
-            (Loc::Query("q".into()), "authorization"),
-            (Loc::Json("/q".into()), "Authorization"),
-            (Loc::Form("q".into()), "x-api-key"),
-            (Loc::Path(0), "access_token"),
-        ] {
-            let r = with(loc.clone(), name);
-            assert!(check_foreign(&r).is_err(), "{loc} naming {name}: foreign CookieIn smuggling credential accepted");
-            let b = canonical(&r);
-            assert!(recheck(&b, &content_id(&b), Egress::Own).is_err(), "{loc}: served body with it is refused");
         }
     }
 }

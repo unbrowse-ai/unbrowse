@@ -178,17 +178,7 @@ class Doors(unittest.TestCase):
         a['graph']['door'] = {'kind': 'challenge', 'statuses': [403], 'credential': 'visitor', 'earn': 'browser'}
         g = graph([a, search('b')])
         self.assertEqual([d['key'] for d in g['doors']], ['door:shop.example'])
-        self.assertEqual(g['doors'][0]['press'], [])
         self.assertEqual(sorted((e['from'], e['to'], e['kind']) for e in g['edges']), [('door:shop.example', 'a', 'door'), ('door:shop.example', 'b', 'door')])
-        self.assertFalse(any('pressed' in (ev.get('why') or '') for e in g['edges'] if e['kind'] == 'door' for ev in e['evidence']))
-
-    def test_a_recorded_press_is_how_the_door_gives_its_credential(self):
-        a = search('a')
-        a['graph']['door'] = {'kind': 'challenge', 'statuses': [403], 'credential': 'visitor', 'earn': 'browser', 'press': 'widget'}
-        g = graph([a, search('b')])
-        self.assertEqual(g['doors'][0]['press'], ['widget'])
-        whys = [ev.get('why') or '' for e in g['edges'] if e['kind'] == 'door' for ev in e['evidence']]
-        self.assertTrue(any('pressed the one widget' in w for w in whys))
 
     def test_a_sign_in_or_a_choice_kept_for_the_site_gives_as_a_door_does(self):
         g = RG.build([RG.read_route(bearer(), 'profile'), RG.read_route(search(), 'search')],

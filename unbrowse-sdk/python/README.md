@@ -1,6 +1,4 @@
-# unbrowse-py
-
-The official Python SDK for [Unbrowse](https://unbrowse.ai) (imported as `unbrowse`, installed from PyPI as `unbrowse-py`).
+# unbrowse
 
 Unbrowse on your machine: the node, the agent skill, and the Python client for the node. Say what you want
 from a website and get the site's own answer back. The client has no browser on the calling side and no dependencies.
@@ -11,7 +9,7 @@ The node keeps the routes, the logins and, once something needs it, the browser;
 script talks to it.
 
 ```bash
-pip install unbrowse-py
+pip install unbrowse
 unbrowse app          # opens the window, which starts the node
 unbrowse start        # or runs the node without the window
 unbrowse skill        # puts the agent skill in ~/.claude/skills/unbrowse
@@ -242,16 +240,16 @@ the MCP server's name, description and input schema, so a framework agent sees w
 
 | Framework | Module | Gives | Install |
 |---|---|---|---|
-| LangChain | `unbrowse.adapters.langchain` | `StructuredTool`s for `create_agent` or `bind_tools` | `pip install "unbrowse-py[langchain]"` |
-| OpenAI Agents | `unbrowse.adapters.openai_agents` | `FunctionTool`s for `Agent(tools=...)` | `pip install "unbrowse-py[openai-agents]"` |
+| LangChain | `unbrowse.adapters.langchain` | `StructuredTool`s for `create_agent` or `bind_tools` | `pip install "unbrowse[langchain]"` |
+| OpenAI Agents | `unbrowse.adapters.openai_agents` | `FunctionTool`s for `Agent(tools=...)` | `pip install "unbrowse[openai-agents]"` |
 
-The frameworks are optional extras, so `pip install unbrowse-py` installs neither. They need Python 3.10 or later. A tool
+The frameworks are optional extras, so `pip install unbrowse` installs neither. They need Python 3.10 or later. A tool
 answers what the MCP server would, as JSON text: the node's answer, or `{"error", "code"}` when a call fails, so the
 model reads what went wrong and the run doesn't crash. A node without a browser answers `"code": "browser_missing"` with
 a hint; it can still call the routes it has.
 
 ```python
-# pip install "unbrowse-py[langchain]" langchain langchain-openai
+# pip install "unbrowse[langchain]" langchain langchain-openai
 from langchain.agents import create_agent
 from langchain_openai import ChatOpenAI
 from unbrowse.adapters.langchain import unbrowse_tools
@@ -262,7 +260,7 @@ print(agent.invoke({"messages": [{"role": "user", "content": question}]})["messa
 ```
 
 ```python
-# pip install "unbrowse-py[openai-agents]"
+# pip install "unbrowse[openai-agents]"
 from agents import Agent, Runner
 from unbrowse.adapters.openai_agents import unbrowse_tools
 

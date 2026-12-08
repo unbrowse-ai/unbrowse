@@ -119,8 +119,7 @@ class EveryMergeIsMeasuredAgain(unittest.TestCase):
     ships and refuses without them."""
 
     def test_coverage_and_the_task_slice_run_on_every_push_to_staging(self):
-        # promotion-gate.yml's harness moved into ci.yml:scripts; both coverage.yml and ci.yml run on every push to staging.
-        for name in ("coverage.yml", "ci.yml"):
+        for name in ("coverage.yml", "promotion-gate.yml"):
             branches, narrowed = push_branches(workflow(name))
             self.assertIn("staging", branches, f"{name} runs on a push to staging")
             self.assertFalse(narrowed, f"{name}'s push to staging is not narrowed by paths: a merge touching any file is measured")
@@ -189,13 +188,11 @@ class EveryMergeIsMeasuredAgain(unittest.TestCase):
     def test_the_coverage_of_staging_is_kept_by_its_tree_whatever_part_failed(self):
         cov = workflow("coverage.yml")
         report = cov[cov.index("\n  report:") : cov.index("\n  ratchet:")]
-        # The pool's same-repository guard may open the `if` (UNB-166) and revert/* branches skip CI (#1183);
-        # the report still runs after a part's job fails (`!cancelled()`).
+        # The pool's same-repository guard may open the `if` (UNB-166); the report still runs after a part's job fails.
         self.assertRegex(
             report,
             r"\n    if: \$\{\{ (?:\(github\.event_name != 'pull_request' \|\| github\.event\.pull_request\.head\.repo\.full_name"
-            r" == github\.repository\) && \()?!cancelled\(\)"
-            r"(?: && !startsWith\(github\.head_ref, 'revert/'\) && !startsWith\(github\.ref, 'refs/heads/revert/'\))?\)? \}\}",
+            r" == github\.repository\) && \()?!cancelled\(\)\)? \}\}",
             "the report runs after a part's job fails",
         )
         has_gh_artifact = (

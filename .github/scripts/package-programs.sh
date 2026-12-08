@@ -53,9 +53,7 @@ Then:
     ./unbrowse-window$x     # optional: the window (on Linux it needs GTK 4 or 3)
 
 The root key lives in the system's keystore (the Secret Service on Linux, the Credential Manager on Windows); on a
-Linux machine with no desktop session or working keyring, the node automatically creates its own built-in \`age\`-encrypted
-keystore at \`~/.unbrowse/keystore.age\`, readable by its user alone (set \`UNBROWSE_KEYSTORE_PASSPHRASE\` to protect it
-with an \`age\` scrypt passphrase). The node browses in
+Linux machine with no desktop session it is \`~/.unbrowse/root.key\`, readable by its user alone. The node browses in
 Chrome or another Chromium browser here, and downloads Chrome for Testing the first time a goal needs a browser and
 there is none (\`unbrowse-node$x browser install\` does it now). Everything else runs without a browser.
 
