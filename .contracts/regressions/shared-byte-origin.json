@@ -1,0 +1,31 @@
+{
+  "claim": "Shared bytes in an earlier response header, request header, or request body are an origin a later call reads, and the call sends the live bytes, not the walked constant.",
+  "test": [
+    "sh",
+    ".contracts/regressions/shared_byte_origin.sh"
+  ],
+  "requires": [
+    "place-id-from-caller"
+  ],
+  "uses_evidence_from": [
+    "place-id-from-caller"
+  ],
+  "inputs": [
+    "unbrowse-node/crates/learn/src/graph.rs",
+    "unbrowse-node/crates/learn/src/provenance.rs",
+    "unbrowse-node/crates/learn/src/replay.rs",
+    "unbrowse-node/crates/learn/src/body.rs"
+  ],
+  "role": "behavioral",
+  "against": "1912cf4e",
+  "verifier_inputs": [
+    ".contracts/regressions/learn_test.sh",
+    ".contracts/regressions/shared_byte_origin.sh"
+  ],
+  "repair": "review",
+  "qualified": {
+    "at": "2026-12-05T16:53:44.382673+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

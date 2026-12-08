@@ -1,0 +1,17 @@
+{
+  "enabled": true,
+  "reason": "GitHub Actions org cap (startup_failure): run Actions PR check (no credential) and QA checks locally until GitHub Actions recovers.",
+  "disable_how": "Set \"enabled\": false here (or run `contract.py remove local-actions-qa`) once GitHub Actions is green again.",
+  "checks": {
+    "codegen": true,
+    "public_tree": true,
+    "repo_checks": true,
+    "journey_coverage": true,
+    "qa_unit_tests": true,
+    "window_unit_tests": true,
+    "mcp_check": true,
+    "skill_check": true,
+    "window_e2e": true,
+    "attack_bank": true
+  }
+}

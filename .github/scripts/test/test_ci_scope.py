@@ -43,54 +43,58 @@ class ScopeTest(unittest.TestCase):
         self.assertEqual(runs(".github/workflows/ci.yml"), module.ALL)
         self.assertEqual(runs(".github/scripts/ci-scope.py"), module.ALL)
 
-    def test_a_path_the_table_does_not_name_runs_every_rust_job(self):
-        # The node's tests read docs/ (engine_is_general.rs), test-banks/ (primitives.rs), the telemetry schema
-        # (report.rs), and scan the SDKs and plugins (migrate.rs).
-        for path in ("docs/GENERALITY.md", "test-banks/popular-sites/run_bank.py", "unbrowse-telemetry/schema.json",
-                     "unbrowse-sdk/python/unbrowse/client.py", "integrations/openclaw/index.ts", "skills/unbrowse/SKILL.md",
-                     "TERMS.md", "a-folder-made-tomorrow/x.rs"):
-            self.assertEqual(runs(path), module.RUST, path)
+    def test_a_path_the_table_does_not_name_runs_default_jobs(self):
+        # Unlisted paths conservatively reach RUST + scripts + short; explicitly tabled paths reach their exact sets.
+        for path in ("TERMS.md", "a-folder-made-tomorrow/x.rs"):
+            self.assertEqual(runs(path), module.DEFAULT, path)
+        self.assertEqual(runs("docs/GENERALITY.md"), {"scripts"} | module.RUST)
+        self.assertEqual(runs("test-banks/popular-sites/run_bank.py"), {"scripts"} | module.RUST)
+        self.assertEqual(runs("unbrowse-telemetry/schema.json"), {"short"} | module.RUST)
+        self.assertEqual(runs("unbrowse-sdk/python/unbrowse/client.py"), {"sdk_py", "short"} | module.RUST)
+        self.assertEqual(runs("unbrowse-sdk/typescript/src/index.ts"), {"sdk_ts", "short", "npm_gate"} | module.RUST)
+        self.assertEqual(runs("integrations/openclaw/index.ts"), {"short", "sdk_ts"} | module.RUST)
+        self.assertEqual(runs("integrations/hermes/index.py"), {"short", "sdk_py"} | module.RUST)
+        self.assertEqual(runs("skills/unbrowse/SKILL.md"), {"short", "sdk_ts", "npm_gate"} | module.RUST)
 
-    def test_the_node_alone_leaves_out_the_contracts_the_window_and_the_engine(self):
-        self.assertEqual(runs("unbrowse-node/app/src/main.rs"), {"node", "elsewhere"})
+    def test_the_node_alone_leaves_out_the_contracts_the_window_sdks_scripts_and_engine(self):
+        self.assertEqual(runs("unbrowse-node/app/src/main.rs"), {"node", "short", "npm_gate"})
 
     def test_the_contracts_alone_leave_out_the_rust_jobs(self):
         self.assertEqual(runs("unbrowse-settlement/src/LeanSettlement.sol"), {"settlement", "spec"})
         self.assertEqual(runs("unbrowse-settlement/spec/coins/coins.qnt"), {"settlement", "spec"})
 
     def test_what_the_node_embeds_from_the_contracts_runs_both(self):
-        self.assertEqual(runs("unbrowse-node/app/contracts/runtime.json"), {"settlement", "node", "elsewhere"})
+        self.assertEqual(runs("unbrowse-node/app/contracts/runtime.json"), {"settlement", "node", "short", "npm_gate"})
         self.assertIn("settlement", runs("antithesis/test/check_contract_reads.py"))
         self.assertTrue(module.RUST <= runs("antithesis/Dockerfile"))
 
     def test_the_window_and_its_icons(self):
-        self.assertEqual(runs("unbrowse-node/window/src/main.zig"), {"window", "elsewhere"})
-        self.assertEqual(runs("unbrowse-node/app/icons/icon.png"), {"window", "node", "elsewhere"})
+        self.assertEqual(runs("unbrowse-node/window/src/main.zig"), {"window", "short", "npm_gate"})
+        self.assertEqual(runs("unbrowse-node/app/icons/icon.png"), {"window", "node", "short", "npm_gate"})
 
     def test_the_browser_reaches_the_node(self):
-        self.assertEqual(runs("unbrowse-node/crates/browser/src/lib.rs"), module.RUST)
-        self.assertEqual(runs("unbrowse-browser/packages/dashboard/src/app.ts"), module.RUST)
+        self.assertEqual(runs("unbrowse-node/crates/browser/src/lib.rs"), {"engine", "node", "short", "npm_gate"})
+        self.assertEqual(runs("unbrowse-browser/packages/dashboard/src/app.ts"), {"engine", "node", "short", "npm_gate"})
 
     def test_the_papers_reach_no_long_job(self):
         self.assertEqual(runs("papers/params.toml"), set())
 
     def test_one_path_that_reaches_a_job_is_enough(self):
         self.assertEqual(runs("papers/params.toml", "unbrowse-settlement/src/Pool.sol", "unbrowse-node/app/src/a.rs"),
-                         {"settlement", "spec", "node", "elsewhere"})
+                         {"settlement", "spec", "node", "short", "npm_gate"})
 
     def test_every_long_job_in_ci_yml_is_gated_with_a_fallback(self):
         jobs = yaml.safe_load(CI.read_text())["jobs"]
         outputs = jobs["scope"]["outputs"]
-        # The contracts' tests and the spec left pull-request CI (Lewis, 30 Nov 2026): ci-scope.py still answers for
-        # them, for coverage.yml, and ci.yml reads the rest.
-        self.assertEqual(set(outputs), set(module.JOBS) - {"settlement", "spec"})
+        self.assertEqual(set(outputs), set(module.JOBS) - {"settlement", "spec", "npm_gate"})
         gated = {name: job for name, job in jobs.items() if "needs.scope" in str(job.get("if", ""))}
-        self.assertEqual(set(gated), {"engine", "node", "lint", "elsewhere", "window"})
-        # The node's lint runs exactly when its tests do (UNB-235: beside them, not before them).
-        self.assertEqual(gated["lint"]["if"], gated["node"]["if"])
+        self.assertEqual(set(gated), {"engine", "node", "lint", "window", "scripts", "short", "sdk-typescript", "sdk-python"})
+        # The node's lint runs when node is in scope (even on staging PRs where coverage.yml runs node tests).
+        self.assertIn("needs.scope.outputs.node == 'true'", gated["lint"]["if"])
+        self.assertIn("needs.scope.outputs.node == 'true'", gated["node"]["if"])
         for name, job in gated.items():
             self.assertEqual(job["needs"], "scope", name)
-            # A scope job that failed runs the long job rather than leaving it out.
+            # A scope job that failed runs the job rather than leaving it out.
             self.assertIn("needs.scope.result != 'success'", job["if"], name)
             self.assertIn("!cancelled()", job["if"], name)
 
@@ -118,18 +122,17 @@ class ScopeTest(unittest.TestCase):
         gated = {name: job for name, job in jobs.items() if "needs.scope.outputs" in str(job.get("if", ""))}
         self.assertEqual({name: job["if"].split("needs.scope.outputs.")[1].split(" ")[0] for name, job in gated.items()},
                          {"rust-node": "node", "rust-browser": "engine", "settlement": "settlement", "window": "window",
-                          "behaviour": "node"})
+                          "sdk-typescript": "sdk_ts", "sdk-python": "sdk_py"})
         for name, job in gated.items():
             self.assertIn("scope", job["needs"] if isinstance(job["needs"], list) else [job["needs"]], name)
             self.assertIn("needs.scope.result != 'success'", job["if"], name)
             self.assertIn("!cancelled()", job["if"], name)
-        # The SDKs' parts are short and always measured; the report and the ratchet are told what was left out.
-        for name in ("sdk-typescript", "sdk-python"):
-            self.assertNotIn("needs", jobs[name], name)
         for name in ("report", "ratchet"):
             run = "\n".join(str(step.get("run", "")) for step in jobs[name]["steps"])
             self.assertIn("--not-reached rust:unbrowse-node", run, name)
             self.assertIn("--not-reached rust:browser-core --not-reached rust:browser-cli", run, name)
+            self.assertIn("--not-reached sdk:typescript", run, name)
+            self.assertIn("--not-reached sdk:python", run, name)
 
     def test_the_browser_tests_run_once_on_linux(self):
         # coverage.yml's browser jobs fail when a test fails, and ci.yml's engine job stands down for exactly the

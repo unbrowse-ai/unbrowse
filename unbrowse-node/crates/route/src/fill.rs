@@ -125,7 +125,7 @@ pub fn start_below<'s>(step: &'s Step, world: &mut dyn World, from: &dyn Fn(&Pla
                 filled = true;
                 break;
             }
-            match way.expr.eval(&mut Cx { world: &mut *world, host: host.as_deref(), sent: None }) {
+            match way.expr.eval_in(&mut Cx { world: &mut *world, host: host.as_deref(), sent: None }, Some(&hole.at)) {
                 Ok(Outcome::Is(value)) => {
                     values.push((hole.at.clone(), value));
                     made.push((hole.at.clone(), way.rung.max(way.expr.least_rung())));
@@ -185,7 +185,7 @@ impl Draft<'_> {
             let mut first: Option<Why> = None;
             let mut done = false;
             for (n, way) in hole.ways.iter().enumerate().skip(from) {
-                match way.expr.eval(&mut Cx { world: &mut *world, host: host.as_deref(), sent: Some(&built) }) {
+                match way.expr.eval_in(&mut Cx { world: &mut *world, host: host.as_deref(), sent: Some(&built) }, Some(&hole.at)) {
                     Ok(Outcome::Is(value)) => {
                         match &hole.at {
                             Place::Header(name) => {

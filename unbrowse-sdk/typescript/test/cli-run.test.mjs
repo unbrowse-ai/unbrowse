@@ -39,6 +39,17 @@ test("help, with or without a flag, lists what the command does and exits 0", ()
   }
 });
 
+// 4 Dec 2026 fresh-install benchmark (UNB-372), Fix A item 1:
+// `unbrowse --version` / `-V` prints the version and exits 0 without needing an agent token or running node.
+test("version flag prints package version and exits 0 without an agent token", () => {
+  const pkg = JSON.parse(readFileSync(fileURLToPath(new URL("../package.json", import.meta.url)), "utf8"));
+  for (const flag of ["--version", "-V"]) {
+    const r = spawnSync(process.execPath, [cli, flag], { env: clean({ UNBROWSE_BIN: join(tmpdir(), "nowhere-version") }) });
+    assert.equal(r.status, 0, `unbrowse ${flag}: ${r.stderr}`);
+    assert.equal(r.stdout.toString().trim(), `unbrowse ${pkg.version}`);
+  }
+});
+
 test("where says the folder the programs are in, or that they're looked up on PATH", () => {
   const bin = tmp("bin");
   assert.equal(spawnSync(process.execPath, [cli, "where"], { env: clean({ UNBROWSE_BIN: bin }) }).stdout.toString().trim(), bin);

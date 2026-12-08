@@ -11,6 +11,8 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync",
 futures-util = "0.3"
 base64 = "0.22"
 percent-encoding = "2"
+unicode-normalization = "0.1"
+unicase = "2"
 psl = "2"
 regex = "1"
 aho-corasick = "1"

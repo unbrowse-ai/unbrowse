@@ -8043,6 +8043,11 @@ async fn handle_cookies_get(cmd: &Value, state: &DaemonState) -> Result<Value, S
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
 
+    if cmd.get("all").and_then(|v| v.as_bool()) == Some(true) {
+        let cookies_list = cookies::get_all_cookies(&mgr.client, &session_id).await?;
+        return Ok(json!({ "cookies": cookies_list }));
+    }
+
     let urls = cmd.get("urls").and_then(|v| v.as_array()).map(|arr| {
         arr.iter()
             .filter_map(|v| v.as_str().map(String::from))

@@ -99,9 +99,12 @@ until "$node" agent token >/dev/null 2>&1; do
 done
 [ "$(sha "$HOME/.unbrowse/config.json")" = "$v1" ] || fail "the fresh node changed ~/.unbrowse/config.json"
 
-# Without a terminal and without --yes: the plan is shown and nothing changes.
-"$unb" connect < /dev/null > "$work/out1" 2>&1 || fail "connect without --yes: $(cat "$work/out1")"
+# Without a terminal and without --yes: the plan is shown, nothing changes, and it exits 2 (UNB-372).
+rc=0
+"$unb" connect < /dev/null > "$work/out1" 2>&1 || rc=$?
+[ "$rc" -eq 2 ] || fail "connect without --yes exited $rc (expected 2): $(cat "$work/out1")"
 grep -q "Nothing was changed" "$work/out1" || fail "connect without a terminal went ahead: $(cat "$work/out1")"
+grep -q "unbrowse connect --yes" "$work/out1" || fail "connect without a terminal didn't name --yes: $(cat "$work/out1")"
 grep -q "key …a1f3" "$work/out1" || fail "the plan doesn't name the old key by its last 4: $(cat "$work/out1")"
 [ ! -s "$FAKE_CLAUDE_LOG" ] || fail "connect without --yes ran claude: $(cat "$FAKE_CLAUDE_LOG")"
 cmp -s "$HOME/.claude.json" "$work/claude.before.json" || fail "connect without --yes changed ~/.claude.json"

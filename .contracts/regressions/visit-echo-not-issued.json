@@ -1,0 +1,23 @@
+{
+  "claim": "A value a later answer only says back was not issued this visit, so the header that kept it is the session's and the step needs no browser",
+  "test": [
+    "sh",
+    ".contracts/regressions/learn_test.sh",
+    "graph::session_header_tests::a_value_an_answer_only_says_back_was_not_issued_for_the_visit"
+  ],
+  "inputs": [
+    "unbrowse-node/crates/learn/src/graph.rs",
+    "unbrowse-node/crates/learn/src/provenance.rs"
+  ],
+  "verifier_inputs": [
+    ".contracts/regressions/learn_test.sh",
+    ".contracts/regressions/break_visit_echo.py"
+  ],
+  "repair": "review",
+  "qualified": {
+    "at": "2026-12-05T13:15:16.726382+00:00",
+    "by": "control",
+    "control": "python3 .contracts/regressions/break_visit_echo.py",
+    "exit": 1
+  }
+}

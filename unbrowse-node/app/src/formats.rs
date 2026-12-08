@@ -86,6 +86,7 @@ fn checks() -> Vec<Check> {
         Check { format: &f::COIN_FEEDBACK_BUYS, at: "devnet/coin-feedback-buys.json", round: round::<Vec<crate::chain::coins::FeedbackBuyRecord>>, found: |v| v[0]["bought"] == "400000000000000000000" },
         Check { format: &f::LISTING_SHOWS, at: "devnet/listing-shows.json", round: round::<Vec<crate::chain::PendingShow>>, found: |v| v[0]["nonce"] == 4 },
         Check { format: &f::GAS_SPENT, at: "devnet/gas-spent.json", round: round::<crate::rpc::GasSpent>, found: |v| v["day"] == 20402 && v["spent"] == "0x0" },
+        Check { format: &f::LISTING_SPEND, at: "devnet/listing-spend.json", round: round::<crate::listing_budget::ListingSpend>, found: |v| v["day"] == 20402 && v["spent_micros"] == 1_250_000 },
         Check { format: &f::SENDING, at: "devnet/sending.json", round: round::<Vec<crate::inflight::Sending>>, found: |v| v[0]["key"] == "deposit" && v[0]["nonce"] == 7 && v[0]["book"].is_null() },
         Check { format: &f::BOUNTY_AUTO, at: "devnet/bounty-auto-0x00000000000000000000000000000000000000cc.json", round: round::<crate::autobounty::Memory>, found: |v| v["said"].as_object().is_some_and(|m| m.is_empty()) && v["approved"].as_array().is_some_and(|a| a.is_empty()) },
         Check { format: &f::WATCHING, at: "devnet/watching.json", round: round::<Vec<crate::chain::PaidLine>>, found: |v| v[0]["passed"] == true },

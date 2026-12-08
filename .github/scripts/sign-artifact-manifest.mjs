@@ -16,7 +16,7 @@ if (!privatePem) throw new Error("UNBROWSE_RELEASE_KEY is not set");
 const hashes = JSON.parse(hashesText);
 if (!hashes || typeof hashes !== "object" || Array.isArray(hashes) || Object.keys(hashes).length === 0) throw new Error("artifact hashes are empty or invalid");
 for (const [name, digest] of Object.entries(hashes)) {
-  if (!/^(?:unbrowse-.*\.tgz|unbrowse-.*\.whl)$/.test(name) || !/^[0-9a-f]{64}$/.test(digest)) throw new Error(`invalid artifact hash entry: ${name}`);
+  if (!/^(?:unbrowse-.*\.tgz|unbrowse(?:_py|-).*\.whl)$/.test(name) || !/^[0-9a-f]{64}$/.test(digest)) throw new Error(`invalid artifact hash entry: ${name}`);
 }
 const trusted = /^const RELEASE_KEY: &str = "([0-9a-f]{64})";$/m.exec(readFileSync(updateSource, "utf8"))?.[1];
 if (!trusted) throw new Error(`no RELEASE_KEY in ${updateSource}`);

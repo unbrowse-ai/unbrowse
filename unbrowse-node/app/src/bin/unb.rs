@@ -1,7 +1,7 @@
 //! `unb`: the node from a shell, for agents and scripts. It talks to the node app's local API with an agent's token
 //! (`UNBROWSE_NODE`, `UNBROWSE_AGENT_TOKEN`, both from the setup the app shows when it makes the key).
 //!
-//!   unb do <goal words...> [--url <page>] [name=value ...] [--fields <path,path> | --fields '*']
+//!   unb do <goal words...> [--url <page>] [name=value ...] [--fields <path,path> | --fields '*'] [--browser auto|if_present|never] [--wait <seconds>] [--ask <id>]
 //!                                           what you want: the route that does it, or one learned from the page
 //!   unb search [words]                      routes this node knows
 //!   unb call <route id> [name=value ...] [--browser auto|never]
@@ -91,11 +91,71 @@ mod connect;
 #[allow(dead_code)]
 mod install;
 
+const UNB_USAGE: &str = "usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] [--browser auto|if_present|never] [--wait <seconds>] [--ask <id>] | unb browse <command...> [--site <site>] [--goal <words>] | unb challenge <look|click|drag|type --text -|press|wait|done> [--url <page>] [--site <site>] [--session <name>] | unb search [words] | unb open <unbrowse://link> | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb setup [accept_terms|sign_in|connect_apps|tools|web|connect_site <host>] | unb install [--skill] [--commands] [--dry-run] | unb skill [dir] | unb where | unb app | unb start [<words>…] | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--bounty <id> --entry <entry>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]";
+
+/// Default wall-clock budget `unb do` spends waiting/polling for a slow ask (`how: "working"`),
+/// matching the node's live walk wall (`LIVE_WALL = 120 s`).
+const DO_WAIT_SECS: u64 = 120;
+/// Maximum wall-clock seconds accepted for `unb do --wait <seconds>`, matching `MAX_WAIT_MS` (300 s).
+const DO_MAX_WAIT_SECS: u64 = 300;
+const DO_POLL_PAUSE: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn version_text(program: &str) -> String {
+    let name = std::path::Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or("unb");
+    format!("{name} {}", env!("CARGO_PKG_VERSION"))
+}
+
+/// Usage line for `unb --help` or `unb <subcommand> --help`, handled before any token lookup or node call.
+fn subcommand_help(args: &[String]) -> Option<&'static str> {
+    let first = args.first().map(String::as_str)?;
+    if matches!(first, "--help" | "-h" | "help") {
+        return Some(UNB_USAGE);
+    }
+    if !args[1..].iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
+        return None;
+    }
+    Some(match first {
+        "do" => "usage: unb do <goal words...> [--url <page>] [name=value ...] [--fields <path,...> | --fields '*'] [--browser auto|if_present|never] [--wait <seconds>] [--ask <id>]",
+        "search" => "usage: unb search [words]",
+        "call" => "usage: unb call <route id> [name=value ...] [--fields <path,...>] [--browser auto|never]",
+        "browse" => "usage: unb browse <command...> [--site <site>] [--goal <words>] [--session <name>]",
+        "challenge" => "usage: unb challenge <look|click x y|drag x y to_x to_y|type --text -|press --key <key>|wait --ms <ms>|done> [--url <page>] [--site <site>] [--session <name>]",
+        "open" => "usage: unb open <unbrowse://link>",
+        "logins" => "usage: unb logins",
+        "whoami" => "usage: unb whoami",
+        "judge" => "usage: unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--bounty <id> --entry <entry>]",
+        "report" => "usage: unb report <kind> <summary...> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]",
+        "setup" => "usage: unb setup [accept_terms|sign_in|connect_apps|tools|web|connect_site <host>]",
+        "inspect" => "usage: unb inspect <route id>",
+        "observe" => "usage: unb observe [--site <site>] [--session <name>] [--goal <words>]",
+        "walk" => "usage: unb walk <url> [--goal <words>] [--pick <n>] [--what <words>] [--session <name>]",
+        _ => return None,
+    })
+}
+
+/// Resolves the agent token for CLI subcommands: `UNBROWSE_AGENT_TOKEN` when set and non-empty,
+/// else the granted token for the node's first agent (`bridges/first` -> `bridges/agent-<n>.token`).
+fn resolve_token(env_token: Option<String>, home: &std::path::Path) -> Option<String> {
+    env_token
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .or_else(|| granted_token(home, None).ok())
+}
+
 fn main() -> ExitCode {
+    let program = std::env::args().next().unwrap_or_default();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("--version" | "-V")) {
+        println!("{}", version_text(&program));
+        return ExitCode::SUCCESS;
+    }
     let base = std::env::var("UNBROWSE_NODE").unwrap_or_else(|_| "http://127.0.0.1:7788".into());
     if let Some(code) = own(&args) {
         return code;
+    }
+    if let Some(help) = subcommand_help(&args) {
+        println!("{help}");
+        return ExitCode::SUCCESS;
     }
     if args.first().map(String::as_str) == Some("connect") {
         return connect(&base, &args[1..]);
@@ -143,7 +203,7 @@ fn main() -> ExitCode {
             }
         };
     }
-    let Ok(token) = std::env::var("UNBROWSE_AGENT_TOKEN") else {
+    let Some(token) = resolve_token(std::env::var("UNBROWSE_AGENT_TOKEN").ok(), &unbrowse_files::private::home()) else {
         eprintln!("set UNBROWSE_AGENT_TOKEN, or run `unbrowse connect`: add an agent in the Unbrowse app (Agents) to get its setup");
         return ExitCode::from(2);
     };
@@ -154,7 +214,7 @@ fn main() -> ExitCode {
     // What the command asks for, worked out before anything is sent: a command unb doesn't know says its usage and
     // reaches no one, so the token never leaves for it.
     let Some(req) = request(&args) else {
-        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] | unb browse <command...> [--site <site>] [--goal <words>] | unb challenge <look|click|drag|type --text -|press|wait|done> [--url <page>] [--site <site>] [--session <name>] | unb search [words] | unb open <unbrowse://link> | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb setup [accept_terms|sign_in|connect_apps|tools|web|connect_site <host>] | unb install [--skill] [--commands] [--dry-run] | unb skill [dir] | unb where | unb app | unb start [<words>…] | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--bounty <id> --entry <entry>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
+        eprintln!("{UNB_USAGE}");
         return ExitCode::from(2);
     };
     let http = client(WAIT);
@@ -175,7 +235,11 @@ fn main() -> ExitCode {
             }
         }
     }
-    match ask(&base, &token, req) {
+    let reply = match req {
+        Req::Post(path, body) if path == "/v1/do" => ask_do_with(&base, &token, body, DO_POLL_PAUSE),
+        other => ask(&base, &token, other),
+    };
+    match reply {
         Ok(v) => {
             println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
             if failed(&v) { ExitCode::FAILURE } else { ExitCode::SUCCESS }
@@ -184,6 +248,45 @@ fn main() -> ExitCode {
             eprintln!("{e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Sends `POST /v1/do` and, when the node answers `how: "working"`, polls `{"ask": id}` until
+/// the answer lands or the wait budget expires (default 120 s, configurable via `--wait`).
+fn ask_do_with(base: &str, token: &str, mut body: Value, poll_pause: std::time::Duration) -> Result<Value, String> {
+    let budget_ms = body
+        .get("wait_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(DO_WAIT_SECS * 1000)
+        .clamp(1_000, DO_MAX_WAIT_SECS * 1000);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(budget_ms);
+    let mut first = true;
+    loop {
+        let wait_ms = if first {
+            first = false;
+            budget_ms
+        } else {
+            (deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as u64).clamp(1_000, DO_MAX_WAIT_SECS * 1000)
+        };
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("wait_ms".into(), json!(wait_ms));
+        }
+        let started = std::time::Instant::now();
+        let reply = ask(base, token, Req::Post("/v1/do".into(), body.clone()))?;
+        let still_working = reply.get("how").and_then(Value::as_str) == Some("working");
+        let ask_id = reply.get("ask").and_then(Value::as_str).filter(|s| !s.is_empty());
+        let Some(ask_id) = still_working.then_some(ask_id).flatten() else {
+            return Ok(reply);
+        };
+        let pause = poll_pause.saturating_sub(started.elapsed());
+        if deadline.saturating_duration_since(std::time::Instant::now()) <= pause {
+            eprintln!("Still working (ask {ask_id}); collect the answer with: unbrowse do --ask {ask_id}");
+            return Ok(reply);
+        }
+        if !pause.is_zero() {
+            std::thread::sleep(pause);
+        }
+        body = json!({ "ask": ask_id });
     }
 }
 
@@ -429,11 +532,16 @@ const CONNECT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// The client unb asks the node with for what isn't signed (the node's proof of itself, its health), waiting `wait` for
 /// an answer. Like the signed client (`signed_client::plain`), it follows no redirect: a request to the node goes only
 /// to the address it was made for.
+const CLIENT_POOL_MAX_IDLE: usize = 2;
+const CLIENT_POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 fn client(wait: std::time::Duration) -> reqwest::blocking::Client {
     reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_WAIT)
         .timeout(wait)
+        .pool_max_idle_per_host(CLIENT_POOL_MAX_IDLE)
+        .pool_idle_timeout(Some(CLIENT_POOL_IDLE_TIMEOUT))
         .build()
         .expect("a client with only timeouts set builds")
 }
@@ -595,8 +703,20 @@ fn request_with(args: &[String], stdin: &mut dyn FnMut() -> Option<String>) -> O
         }
         Some("open") if args.len() >= 2 => Req::Get("/v1/open".into(), Some(args[1].clone())),
         Some("do") if args.len() >= 2 => {
-            let (goal, url, inputs, fields) = parts(&args[1..]);
-            Req::Post("/v1/do".into(), json!({ "goal": goal.join(" "), "url": url.unwrap_or_default(), "inputs": inputs, "session": env_session(), "fields": fields }))
+            let p = do_parts(&args[1..])?;
+            let body = if let Some(ask_id) = p.ask_id {
+                json!({ "ask": ask_id, "wait_ms": p.wait_ms })
+            } else {
+                if p.goal.is_empty() && p.url.is_none() && p.inputs.is_empty() {
+                    return None;
+                }
+                let mut body = json!({ "goal": p.goal.join(" "), "url": p.url.unwrap_or_default(), "inputs": p.inputs, "session": env_session(), "fields": p.fields, "wait_ms": p.wait_ms });
+                if let Some(browser) = p.browser {
+                    body["browser"] = json!(browser);
+                }
+                body
+            };
+            Req::Post("/v1/do".into(), body)
         }
         Some("report") if args.len() >= 2 => {
             let mut body = serde_json::Map::new();
@@ -690,6 +810,61 @@ fn proven(http: &reqwest::blocking::Client, base: &str, token: &str) -> Result<(
 /// the same site at once each keep their own page. None names the key's own.
 fn env_session() -> String {
     std::env::var("UNB_SESSION").unwrap_or_default()
+}
+
+struct DoParts {
+    goal: Vec<String>,
+    url: Option<String>,
+    inputs: serde_json::Map<String, Value>,
+    fields: Vec<String>,
+    ask_id: Option<String>,
+    wait_ms: u64,
+    browser: Option<String>,
+}
+
+/// Parses `unb do` arguments, extracting `--ask <id>`, `--wait <seconds>`, and `--browser <auto|if_present|never>`
+/// alongside `parts`.
+fn do_parts(args: &[String]) -> Option<DoParts> {
+    let mut rest_args = Vec::with_capacity(args.len());
+    let mut ask_id = None;
+    let mut wait_secs = DO_WAIT_SECS;
+    let mut browser = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--ask" => {
+                let id = it.next()?.trim().to_string();
+                if id.is_empty() {
+                    return None;
+                }
+                ask_id = Some(id);
+            }
+            "--wait" => {
+                let secs: u64 = it.next()?.parse().ok()?;
+                if secs == 0 {
+                    return None;
+                }
+                wait_secs = secs.min(DO_MAX_WAIT_SECS);
+            }
+            "--browser" => {
+                let mode = it.next()?.trim();
+                if !matches!(mode, "auto" | "if_present" | "never") {
+                    return None;
+                }
+                browser = Some(mode.to_string());
+            }
+            s if s.starts_with("--browser=") => {
+                let mode = s["--browser=".len()..].trim();
+                if !matches!(mode, "auto" | "if_present" | "never") {
+                    return None;
+                }
+                browser = Some(mode.to_string());
+            }
+            _ => rest_args.push(a.clone()),
+        }
+    }
+    let (goal, url, inputs, fields) = parts(&rest_args);
+    Some(DoParts { goal, url, inputs, fields, ask_id, wait_ms: wait_secs * 1000, browser })
 }
 
 fn parts(args: &[String]) -> (Vec<String>, Option<String>, serde_json::Map<String, Value>, Vec<String>) {
@@ -798,8 +973,11 @@ fn connect(base: &str, args: &[String]) -> ExitCode {
             return ExitCode::SUCCESS;
         }
         migrate::Next::OnlyShow => {
-            println!("\nNothing was changed. Run `unbrowse connect` in a terminal to answer, or `unbrowse connect --yes` to go ahead.");
-            return ExitCode::SUCCESS;
+            eprintln!("\nNothing was changed (no terminal). Run: unbrowse connect --yes");
+            if !terms_accepted_in(&unbrowse_files::private::home()) {
+                eprintln!("To accept the terms without the desktop app, run: unbrowse terms accept");
+            }
+            return ExitCode::from(2);
         }
         migrate::Next::Go => {}
         migrate::Next::Ask => {
@@ -856,7 +1034,12 @@ fn connect(base: &str, args: &[String]) -> ExitCode {
         }
     }
     if let Some(said) = http.get(format!("{base}/v1/health")).send().and_then(|r| r.json::<Value>()).ok().as_ref().and_then(waiting_on_owner) {
-        eprintln!("{said}");
+        if let Some(line) = handle_waiting_on_owner(said, !opts.yes && std::io::stdin().is_terminal(), || prompt_terms_on_terminal(&program)) {
+            eprintln!("{line}");
+        }
+    }
+    if let Some(note) = start_browser_fetch(base, &unbrowse_files::private::home()) {
+        eprintln!("{note}");
     }
     // Claude Code starts `unb mcp --agent <index>`, which reads the agent's token from the grant the owner's yes left
     // (`agent_token` above) and signs each message with it: the token is in no command line and no config, and Claude
@@ -1055,6 +1238,84 @@ fn waiting_on_owner(health: &Value) -> Option<&str> {
     health["checks"]["network"]["detail"].as_str()?.strip_prefix("waiting: ")
 }
 
+/// Whether `settings.json` in `home` already records an accepted terms version.
+fn terms_accepted_in(home: &std::path::Path) -> bool {
+    std::fs::read_to_string(home.join("settings.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v["terms_accepted"].as_str().map(|s| !s.trim().is_empty()))
+        .unwrap_or(false)
+}
+
+/// Decides what `connect` prints (or prompts) when `/v1/health` reports the node is waiting on its owner.
+fn handle_waiting_on_owner(said: &str, interactive: bool, prompt: impl FnOnce() -> bool) -> Option<String> {
+    if !said.contains("terms") {
+        return Some(said.to_string());
+    }
+    if interactive {
+        if prompt() {
+            return None;
+        }
+        return Some("Terms not accepted yet. Run: unbrowse terms accept".into());
+    }
+    Some("Terms are not accepted yet (node stays off the peer network until accepted). Run: unbrowse terms accept".into())
+}
+
+/// Prompts the owner on an interactive terminal to accept or view the terms without requiring the desktop app.
+fn prompt_terms_on_terminal(program: &std::path::Path) -> bool {
+    let mut stdin = std::io::stdin().lock();
+    let mut stdout = std::io::stdout();
+    prompt_terms_with(&mut stdin, &mut stdout, |args| run_node_at(program, args) == ExitCode::SUCCESS)
+}
+
+fn prompt_terms_with(
+    input: &mut dyn std::io::BufRead,
+    output: &mut dyn std::io::Write,
+    mut run_terms: impl FnMut(&[String]) -> bool,
+) -> bool {
+    let _ = writeln!(output, "\nThe Unbrowse terms are not acknowledged yet.");
+    for _ in 0..3 {
+        let _ = write!(output, "Type accept to acknowledge the terms, show to read them, or press Enter to skip: ");
+        let _ = output.flush();
+        let mut line = String::new();
+        if input.read_line(&mut line).unwrap_or(0) == 0 {
+            return false;
+        }
+        match line.trim().to_ascii_lowercase().as_str() {
+            "accept" | "yes" | "y" => return run_terms(&["terms".into(), "accept".into()]),
+            "show" => {
+                let _ = run_terms(&["terms".into(), "show".into()]);
+            }
+            "" => return false,
+            other => {
+                let _ = writeln!(output, "{other:?} isn't one of accept, show, or Enter.");
+            }
+        }
+    }
+    false
+}
+
+/// Starts the node's background browser fetch when the browser is missing and auto-fetch is on,
+/// returning one plain status line without blocking for the download to finish.
+fn start_browser_fetch(base: &str, home: &std::path::Path) -> Option<String> {
+    let owner_token = std::fs::read_to_string(home.join("owner.token")).ok()?.trim().to_string();
+    if owner_token.is_empty() {
+        return None;
+    }
+    let wait = Some(std::time::Duration::from_secs(5));
+    let status = signed_client::send(reqwest::Method::POST, &format!("{base}/owner/browsers"), &owner_token, Some(b"{}"), &[], wait).ok()?;
+    let view: Value = serde_json::from_slice(&status.body).ok()?;
+    let line = "Fetching the browser in the background (check with: unbrowse browser status).".to_string();
+    if view["state"].as_str() == Some("installing") {
+        return Some(line);
+    }
+    if view["state"].as_str() == Some("missing") && view["fetch"].as_bool() == Some(true) {
+        let _ = signed_client::send(reqwest::Method::POST, &format!("{base}/owner/download_browser"), &owner_token, Some(b"{}"), &[], wait).ok()?;
+        return Some(line);
+    }
+    None
+}
+
 /// The program as it really is on disk: through the links the install made (`~/.local/bin/unbrowse` is the app's `unb`),
 /// so the programs beside it are the ones of the install that made them, not the links pointing back at it.
 fn program_path() -> std::path::PathBuf {
@@ -1082,7 +1343,12 @@ const OWN_WORDS: &[&str] = &[
 
 /// Whether this program was run as `unbrowse`, the name a person types, rather than `unb`.
 fn named(program: &str) -> bool {
-    std::path::Path::new(program).file_name().map(|n| n == "unbrowse").unwrap_or(false)
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    if cfg!(windows) {
+        name.eq_ignore_ascii_case("unbrowse") || name.eq_ignore_ascii_case("unbrowse.exe")
+    } else {
+        name == "unbrowse" || name.eq_ignore_ascii_case("unbrowse.exe")
+    }
 }
 
 /// The half of an install nobody types first: the app, the node, where the programs are, the skill, and the install
@@ -1118,9 +1384,11 @@ fn own_usage() -> ExitCode {
         "usage: unbrowse <command>\n\n\
          Commands:\n\
          \x20 app      Open the Unbrowse desktop app\n\
+         \x20 onboard  Guided setup (includes optional sign up and login)\n\
          \x20 connect  Connect your AI apps (Claude, Cursor, ChatGPT, and more)\n\
          \x20 status   Check whether Unbrowse is running\n\
-         \x20 sign-in  Sign in to your Unbrowse account\n\
+         \x20 sign-up  Create an Unbrowse account (optional)\n\
+         \x20 login    Log in to your Unbrowse account (optional)\n\
          \x20 update   Check for and install updates\n\n\
          Run 'unbrowse --help-all' for developer and protocol commands."
     );
@@ -1132,8 +1400,8 @@ fn own_usage_all() -> ExitCode {
     println!(
         "usage: unbrowse app | unbrowse start [--from <tag>] | unbrowse install [--skill] [--commands] [--dry-run] | unbrowse skill [dir] | unbrowse where\n\
          \x20      unbrowse do <goal> [--url <page>] | unbrowse browse <command…> | unbrowse search [words] | unbrowse call <id> [name=value …]\n\
-         \x20      unbrowse connect | unbrowse mcp [--agent <n|first>] | unbrowse agent new | unbrowse vault … | unbrowse session …\n\
-         \x20      unbrowse update [channel …] | unbrowse restart | unbrowse share … | unbrowse sign-in … | unbrowse browser …\n\
+         \x20      unbrowse onboard … | unbrowse connect | unbrowse mcp [--agent <n|first>] | unbrowse agent new | unbrowse vault … | unbrowse session …\n\
+         \x20      unbrowse update [channel …] | unbrowse restart | unbrowse share … | unbrowse sign-up | unbrowse login | unbrowse sign-in … | unbrowse browser …\n\
          The node's own commands are read by the node, so every word the node takes is an unbrowse command too."
     );
     ExitCode::SUCCESS
@@ -1195,19 +1463,35 @@ fn where_it_is() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `unb install [--skill] [--commands] [--dry-run]`: what the app does on first run, from a shell.
+/// `unb install [--skill] [--commands] [--remove-commands] [--dry-run]`: what the app does on first run, from a shell.
 fn install(args: &[String]) -> ExitCode {
     let dry = args.iter().any(|a| a == "--dry-run");
-    let parts = install::Parts {
-        skill: !args.iter().any(|a| a == "--commands"),
-        commands: !args.iter().any(|a| a == "--skill"),
-    };
+    let remove = args.iter().any(|a| a == "--remove-commands");
     for a in args {
-        if !matches!(a.as_str(), "--skill" | "--commands" | "--dry-run") {
+        if !matches!(a.as_str(), "--skill" | "--commands" | "--remove-commands" | "--dry-run") {
             eprintln!("usage: unb install [--skill] [--commands] [--dry-run]");
             return ExitCode::from(2);
         }
     }
+    if remove {
+        if args.iter().any(|a| matches!(a.as_str(), "--skill" | "--commands")) {
+            eprintln!("usage: unb install [--skill] [--commands] [--dry-run]");
+            return ExitCode::from(2);
+        }
+        let done = install::run(
+            &legacy::Machine::here(""),
+            &programs_dir(),
+            install::Parts { skill: false, commands: false, remove_commands: true },
+            dry,
+        );
+        println!("{}", serde_json::to_string_pretty(&done).unwrap_or_default());
+        return if done.skipped.is_some() { ExitCode::FAILURE } else { ExitCode::SUCCESS };
+    }
+    let parts = install::Parts {
+        skill: !args.iter().any(|a| a == "--commands"),
+        commands: !args.iter().any(|a| a == "--skill"),
+        remove_commands: false,
+    };
     let done = install::run(&legacy::Machine::here(""), &programs_dir(), parts, dry);
     println!("{}", serde_json::to_string_pretty(&done).unwrap_or_default());
     println!("{}", done.said());
@@ -1234,7 +1518,7 @@ fn skill(args: &[String]) -> ExitCode {
             }
         },
         None => {
-            let done = install::run(&legacy::Machine::here(""), &programs_dir(), install::Parts { skill: true, commands: false }, dry);
+            let done = install::run(&legacy::Machine::here(""), &programs_dir(), install::Parts { skill: true, commands: false, remove_commands: false }, dry);
             println!("{}", serde_json::to_string_pretty(&done).unwrap_or_default());
             println!("{}", done.said());
             ExitCode::SUCCESS
@@ -1903,6 +2187,33 @@ mod tests {
         assert_eq!(body["inputs"]["q"], "lamps");
     }
 
+    #[test]
+    fn do_can_pass_its_browser_policy() {
+        let a = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let Some(Req::Post(path, body)) = request(&a(&["do", "get fixture title", "--url", "http://127.0.0.1:9/", "--browser", "never"])) else {
+            panic!("a do request")
+        };
+        assert_eq!(path, "/v1/do");
+        assert_eq!(body["goal"], "get fixture title");
+        assert_eq!(body["url"], "http://127.0.0.1:9/");
+        assert_eq!(body["browser"], "never");
+
+        let Some(Req::Post(_, body)) = request(&a(&["do", "--browser=if_present", "find", "lamps"])) else { panic!("do =if_present") };
+        assert_eq!(body["goal"], "find lamps");
+        assert_eq!(body["browser"], "if_present");
+
+        let Some(Req::Post(_, body)) = request(&a(&["do", "find", "lamps", "--browser", "auto"])) else { panic!("do auto") };
+        assert_eq!(body["browser"], "auto");
+
+        let Some(Req::Post(_, body)) = request(&a(&["do", "find", "lamps"])) else { panic!("do default") };
+        assert!(body.get("browser").is_none(), "omits browser when unset: {body}");
+
+        assert!(request(&a(&["do", "find", "lamps", "--browser"])).is_none());
+        assert!(request(&a(&["do", "find", "lamps", "--browser", "bogus"])).is_none());
+        assert!(request(&a(&["do", "find", "lamps", "--browser="])).is_none());
+        assert!(request(&a(&["do", "--browser", "never"])).is_none());
+    }
+
     /// A grant for an agent that isn't a number, and a connect that is given a flag it doesn't have, say the usage and
     /// exit 2, reaching no node and changing nothing.
     #[test]
@@ -1910,6 +2221,122 @@ mod tests {
         let two = format!("{:?}", ExitCode::from(2));
         assert_eq!(format!("{:?}", grant(Some("two"))), two);
         assert_eq!(format!("{:?}", connect("http://127.0.0.1:1", &["--wat".to_string()])), two);
+    }
+
+    /// 4 Dec 2026 fresh-install benchmark (UNB-372): unit coverage for version, subcommand help,
+    /// granted-token fallback, `do --wait`/`--ask` polling, terms prompt, and background browser fetch.
+    #[test]
+    fn first_run_helpers_cover_version_help_token_fallback_do_poll_terms_and_browser_fetch() {
+        let a = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        // Version and subcommand help.
+        assert_eq!(version_text("/usr/local/bin/unbrowse"), format!("unbrowse {}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(version_text(""), format!("unb {}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(subcommand_help(&a(&["--help"])), Some(UNB_USAGE));
+        assert_eq!(subcommand_help(&a(&["-h"])), Some(UNB_USAGE));
+        assert_eq!(subcommand_help(&a(&["help"])), Some(UNB_USAGE));
+        assert_eq!(subcommand_help(&a(&["do", "check"])), None);
+        assert_eq!(subcommand_help(&a(&["unknown", "--help"])), None);
+        for cmd in ["do", "search", "call", "browse", "challenge", "open", "logins", "whoami", "judge", "report", "setup", "inspect", "observe", "walk"] {
+            assert!(subcommand_help(&a(&[cmd, "--help"])).is_some_and(|u| u.contains("usage:")), "{cmd}");
+        }
+
+        // Granted token fallback & terms_accepted_in.
+        let dir = std::env::temp_dir().join(format!("unb-first-run-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bridges")).unwrap();
+        assert_eq!(resolve_token(None, &dir), None);
+        assert_eq!(resolve_token(Some("  ".into()), &dir), None);
+        assert_eq!(resolve_token(Some(" env_tok ".into()), &dir).as_deref(), Some("env_tok"));
+        std::fs::write(dir.join("bridges/first"), "0").unwrap();
+        std::fs::write(dir.join("bridges/agent-0.token"), "granted_tok\n").unwrap();
+        assert_eq!(resolve_token(None, &dir).as_deref(), Some("granted_tok"));
+        assert!(!terms_accepted_in(&dir));
+        std::fs::write(dir.join("settings.json"), r#"{"terms_accepted":"2026-11-01"}"#).unwrap();
+        assert!(terms_accepted_in(&dir));
+
+        // `do --wait` and `--ask` parsing.
+        assert!(do_parts(&a(&["--ask"])).is_none());
+        assert!(do_parts(&a(&["--ask", "  "])).is_none());
+        assert!(do_parts(&a(&["--wait"])).is_none());
+        assert!(do_parts(&a(&["--wait", "0"])).is_none());
+        assert!(do_parts(&a(&["--wait", "nope"])).is_none());
+        assert!(request(&a(&["do", "--wait", "10"])).is_none());
+        let Some(Req::Post(_, body)) = request(&a(&["do", "find", "price", "--wait", "999"])) else { panic!("do") };
+        assert_eq!(body["wait_ms"], DO_MAX_WAIT_SECS * 1000);
+        let Some(Req::Post(_, body)) = request(&a(&["do", "--ask", "ask_1", "--wait", "5"])) else { panic!("do ask") };
+        assert_eq!((body["ask"].as_str(), body["wait_ms"].as_u64()), (Some("ask_1"), Some(5_000)));
+
+        // `ask_do_with` polling until final answer, and returning working on deadline.
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = calls.clone();
+        let (base, srv) = fake_node(TOKEN, 2, move |_| {
+            let n = c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                Say::Signed(200, r#"{"how":"working","ask":"ask_u1"}"#.into(), vec![])
+            } else {
+                Say::Signed(200, r#"{"how":"called","ask":"ask_u1","result":{"ok":true}}"#.into(), vec![])
+            }
+        });
+        let got = ask_do_with(&base, TOKEN, json!({ "goal": "g", "wait_ms": 5000 }), std::time::Duration::from_millis(10)).unwrap();
+        assert_eq!(got["how"], "called");
+        srv.join().unwrap();
+
+        let (base2, srv2) = fake_node(TOKEN, 1, |_| {
+            std::thread::sleep(std::time::Duration::from_millis(1050));
+            Say::Signed(200, r#"{"how":"working","ask":"ask_u2"}"#.into(), vec![])
+        });
+        let got2 = ask_do_with(&base2, TOKEN, json!({ "goal": "g", "wait_ms": 1000 }), std::time::Duration::from_millis(10)).unwrap();
+        assert_eq!(got2["how"], "working");
+        srv2.join().unwrap();
+
+        // Interactive terms prompt & waiting-on-owner helper.
+        assert_eq!(handle_waiting_on_owner("waiting for key", false, || false).as_deref(), Some("waiting for key"));
+        assert_eq!(handle_waiting_on_owner("terms due", true, || true), None);
+        assert!(handle_waiting_on_owner("terms due", true, || false).unwrap().contains("unbrowse terms accept"));
+        assert!(handle_waiting_on_owner("terms due", false, || true).unwrap().contains("unbrowse terms accept"));
+
+        let mut out = Vec::new();
+        let mut seen = Vec::new();
+        let mut input = std::io::Cursor::new(b"wat\nshow\naccept\n");
+        assert!(prompt_terms_with(&mut input, &mut out, |args| {
+            seen.push(args.join(" "));
+            true
+        }));
+        assert_eq!(seen, vec!["terms show", "terms accept"]);
+        let mut out2 = Vec::new();
+        let mut input2 = std::io::Cursor::new(b"\n");
+        assert!(!prompt_terms_with(&mut input2, &mut out2, |_| true));
+        let mut out3 = Vec::new();
+        let mut input3 = std::io::Cursor::new(b"");
+        assert!(!prompt_terms_with(&mut input3, &mut out3, |_| true));
+        let mut out4 = Vec::new();
+        let mut input4 = std::io::Cursor::new(b"a\nb\nc\n");
+        assert!(!prompt_terms_with(&mut input4, &mut out4, |_| true));
+
+        // Background browser fetch helper.
+        assert!(start_browser_fetch("http://127.0.0.1:1", &dir).is_none());
+        std::fs::write(dir.join("owner.token"), "   \n").unwrap();
+        assert!(start_browser_fetch("http://127.0.0.1:1", &dir).is_none());
+        std::fs::write(dir.join("owner.token"), TOKEN).unwrap();
+        let (bbase, bsrv) = fake_node(TOKEN, 2, |s| match s.target.as_str() {
+            "/owner/browsers" => Say::Signed(200, r#"{"state":"missing","fetch":true}"#.into(), vec![]),
+            "/owner/download_browser" => Say::Signed(200, r#"{"state":"installing","fetch":true}"#.into(), vec![]),
+            _ => Say::Plain(404, "{}".into()),
+        });
+        let note = start_browser_fetch(&bbase, &dir).unwrap();
+        assert!(note.contains("Fetching the browser in the background"), "{note}");
+        bsrv.join().unwrap();
+
+        let (bbase2, bsrv2) = fake_node(TOKEN, 1, |_| Say::Signed(200, r#"{"state":"installing","fetch":true}"#.into(), vec![]));
+        assert!(start_browser_fetch(&bbase2, &dir).is_some());
+        bsrv2.join().unwrap();
+
+        let (bbase3, bsrv3) = fake_node(TOKEN, 1, |_| Say::Signed(200, r#"{"state":"missing","fetch":false}"#.into(), vec![]));
+        assert!(start_browser_fetch(&bbase3, &dir).is_none());
+        bsrv3.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

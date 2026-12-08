@@ -102,6 +102,17 @@ fn site_for_background_learn(result: Result<&str, &str>, stopped: bool, previous
     }
 }
 
+fn should_relaunch_no_window(done_ok: bool, closes: bool, windowed: bool, headless_only: bool) -> bool {
+    done_ok && !closes && !windowed && !headless_only
+}
+
+fn background_learn_site(result: Result<&str, &str>, stopped: bool, relaunching: bool, previous: impl FnOnce() -> Option<String>) -> Option<String> {
+    if relaunching {
+        return None;
+    }
+    site_for_background_learn(result, stopped, previous)
+}
+
 pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String, goal: String, named: &str) -> Result<Value, Fail> {
     // A command whose words came as one item is the agent's to resend, said before any browser starts.
     if let Some(said) = crate::browse::words_run_together(&args) {
@@ -296,6 +307,26 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
             passed = p2;
             shown = Some((landed_status, s2));
         }
+        // A sign-in that refuses a browser with no window on a page of its own, answered 200 (Google's,
+        // `browse::refuses_no_window`): the site's browser is launched again with a window and the agent starts the
+        // sign-in again, as the page it had open went with the old browser. Read on every step, as the refusal loads
+        // after the click that sent the address has answered; acted on once a launch, never when the owner keeps
+        // windows off.
+        let no_window = if !card_held && should_relaunch_no_window(done.is_ok(), closes, crate::browse::windowed(&on), crate::browsers::headless_only()) {
+            crate::browse::refused_no_window_since(&on, mark)
+        } else {
+            // Preserve the first step's log mark even when that step fails (e.g., timeout after Chrome logged a
+            // sign-in refusal) or while the owner holds checkout (`card_held`), so a permitted read-only command
+            // never closes an active checkout browser and the next eligible step still scans from `mark`.
+            if !closes && !crate::browse::windowed(&on) && !crate::browsers::headless_only() {
+                crate::browse::note_no_window_mark(&on, mark);
+            }
+            false
+        };
+        if no_window {
+            eprintln!("   [browse] {on}: a sign-in refused the browser for having no window; launching it again with one");
+            crate::browse::relaunch_in_a_window(&on);
+        }
         // A check at the very address asked for may be the page itself, an app whose first HTML is only a shell with
         // a check's widget in it (a help widget, a form further down): rendered, a working page shows its own
         // controls, where a check that stands in for the page shows little but its widget.
@@ -356,7 +387,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
             Err(_) => Vec::new(),
         };
         let waiting = crate::browse::sign_ups_waiting(&on);
-        done.map(|text| (on, text, came, sent, unfillable, kept, waiting, shown))
+        done.map(|text| (on, text, came, sent, unfillable, kept, waiting, shown, no_window))
     }))
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -364,7 +395,8 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
     // A command that timed out may still have done its work (a page that never goes quiet still loaded): the node
     // learns from what the browser did either way.
     let stopped = stop.load(std::sync::atomic::Ordering::Relaxed);
-    let on = site_for_background_learn(out.as_ref().map(|(on, ..)| on.as_str()).map_err(String::as_str), stopped, || crate::browse::last_site(&session));
+    let relaunching = out.as_ref().is_ok_and(|(.., no_window)| *no_window);
+    let on = background_learn_site(out.as_ref().map(|(on, ..)| on.as_str()).map_err(String::as_str), stopped, relaunching, || crate::browse::last_site(&session));
     if let (true, false, Some(on)) = (learning, closes, on) {
         let (n, session) = (node.clone(), session.clone());
         tokio::task::spawn_blocking(move || {
@@ -403,7 +435,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         });
     }
     // A step the owner's pause stopped is the pause, not a step that failed.
-    let (on, output, came, sent, unfillable, kept, waiting, shown) = out.map_err(|e| (if e == crate::outcome::PAUSED { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::UNPROCESSABLE_ENTITY }, e))?;
+    let (on, output, came, sent, unfillable, kept, waiting, shown, no_window) = out.map_err(|e| (if e == crate::outcome::PAUSED { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::UNPROCESSABLE_ENTITY }, e))?;
     let mut reply = json!({ "site": on, "output": output });
     // A step that landed elsewhere than asked, on a page that isn't there or asks for a person, or a click that
     // changed nothing, isn't done: the reply says where it landed, and what to do next.
@@ -429,6 +461,21 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         if let Some(o) = reply["output"].as_str().map(str::to_string) {
             reply["output"] = json!(format!("{o}{note}"));
         }
+    }
+    // A sign-in refused the browser for having no window, and it was launched again with one: the step's own answer is
+    // the old browser's, and the agent starts the sign-in again from the site's page.
+    if no_window {
+        let page = std::fs::read_to_string(crate::browse::page_file(&on)).ok().map(|p| p.trim().to_string()).filter(|p| p.starts_with("http"));
+        reply["output"] = json!(REFUSED_NO_WINDOW);
+        if let Some(o) = reply.as_object_mut() {
+            o.remove("needs_owner");
+        }
+        let said = crate::outcome::Said::new(crate::outcome::Outcome::NeedsHands, "browse.refused_no_window");
+        match page {
+            Some(page) => said.then("unbrowse_browse", json!({ "do": ["open", page], "site": on })),
+            None => said,
+        }
+        .put(&mut reply);
     }
     // What this browsing has learned so far, and a route that already does what the page was opened for: from here the
     // agent calls the route, no more clicking through that flow.
@@ -520,6 +567,10 @@ fn learn_starts(site: &str, session: &str) {
 
 /// What the reply to the first script in a tab says: the tab takes no vault fill from then on, and the order that keeps
 /// one possible (`browse::no_secret_after_a_script`).
+/// What a step says when a sign-in refused the site's browser for having no window and the node launched it again
+/// with one (`browse::refuses_no_window`).
+pub(super) const REFUSED_NO_WINDOW: &str = "The sign-in refused this browser for running with no window (\"This browser or app may not be secure\"), so the node has launched the site's browser again with a window. The page you had open went with the old browser: start the sign-in again from the site's page (next opens it) and take the same steps. This needs no owner.";
+
 pub(super) const NO_FILL_AFTER_A_SCRIPT: &str = "Your script ran in this tab, so it takes no vault fill from now until it closes: what a script leaves on a page could hear what the node types. To fill a login, close this tab, open the page again and fill before any script; click, type and press run no code of yours, and so do unbrowse_challenge's steps for a human check, so the tab stays fillable.";
 
 /// What a step on a site with a sign-up under way says of its new logins: the ones kept now the site accepted them,
@@ -820,7 +871,7 @@ async fn ask_for_login(node: &Arc<Node>, a: &Agent, args: &[String], site: &str,
         return Err((StatusCode::CONFLICT, format!("{on}'s page is already waiting on the owner")));
     }
     let watching = node.events.clone();
-    crate::hands::reach_owner(move || watching.watchers(), crate::hands::open_window, crate::hands::WINDOW_WAIT)
+    crate::hands::reach_owner_with(move || watching.watchers(), crate::hands::open_window_watching, crate::hands::WINDOW_WAIT)
         .await
         .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     let why = format!("add the login for {} on {} to the vault", r.account, r.site);
@@ -899,7 +950,7 @@ pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site
     // (the daemon hub's Telegram bot, calling `remote_answers` with `via`) reaches them too.
     let watching = node.events.clone();
     let away = crate::hands::away_there() && crate::owner_dialog::remote_answers(node.key().ok().map(|k| k as &dyn unbrowse_core::KeyStore)).on;
-    crate::hands::reach_owner(move || watching.watchers() + usize::from(away), crate::hands::open_window, crate::hands::WINDOW_WAIT)
+    crate::hands::reach_owner_with(move || watching.watchers() + usize::from(away), crate::hands::open_window_watching, crate::hands::WINDOW_WAIT)
         .await
         .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     store::log_activity(&store::Activity {
@@ -1065,6 +1116,22 @@ mod observe_tests {
         assert_eq!(site_for_background_learn(Err("the browser timed out"), false, previous).as_deref(), Some("before.example"));
         assert_eq!(site_for_background_learn(Ok("after.example"), false, previous).as_deref(), Some("after.example"));
         assert_eq!(site_for_background_learn(Ok("after.example"), true, previous).as_deref(), Some("after.example"));
+    }
+
+    /// Regression (Nov 27 vs staging, B1): a failed step must never relaunch the browser into windowed mode, and a
+    /// `browse.refused_no_window` relaunch must skip background `learn_now`/`refresh_jar` so `cookies get --all` does
+    /// not relaunch the browser early or overwrite the cookie jar.
+    #[test]
+    fn refused_no_window_gates_relaunch_and_skips_background_learn() {
+        assert!(!should_relaunch_no_window(false, false, false, false), "failed step must not mutate windowed state");
+        assert!(!should_relaunch_no_window(true, true, false, false), "close step must not relaunch");
+        assert!(!should_relaunch_no_window(true, false, true, false), "already windowed must not relaunch again");
+        assert!(!should_relaunch_no_window(true, false, false, true), "headless_only must not relaunch windowed");
+        assert!(should_relaunch_no_window(true, false, false, false));
+
+        let previous = || Some("before.example".to_string());
+        assert_eq!(background_learn_site(Ok("site.example"), false, true, previous), None, "relaunching for no_window must skip background learn and refresh_jar");
+        assert_eq!(background_learn_site(Ok("site.example"), false, false, previous).as_deref(), Some("site.example"));
     }
 
     /// Loom's library, opened signed in, was told "a check that asks for a person, not the page asked for": its first

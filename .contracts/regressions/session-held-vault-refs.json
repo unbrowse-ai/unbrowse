@@ -1,0 +1,22 @@
+{
+  "claim": "Held session values masked from agent replies are emitted as per-value vault:session:<site>:<handle> references using the vault reference layer (credential.reference), never bare {session} or raw bytes, and die when rotated or removed",
+  "test": [
+    "sh",
+    ".contracts/regressions/session_held_vault_refs.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/session_held.rs",
+    "unbrowse-node/app/src/vault.rs",
+    "unbrowse-node/app/src/api.rs",
+    "unbrowse-node/app/src/browse.rs"
+  ],
+  "role": "behavioral",
+  "verifier_inputs": [
+    ".contracts/regressions/session_held_vault_refs.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-07T13:00:59.299701+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

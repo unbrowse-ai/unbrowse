@@ -287,6 +287,7 @@ class CallResult(_CallResultRequired, total=False):
     outcome_from: str
     next: Next
     ask: str
+    session_refs: List[str]
     network: CallResultNetwork
 
 
@@ -619,11 +620,14 @@ class _FieldsRequired(TypedDict):
 class Fields(_FieldsRequired, total=False):
     add: str
     copies: List[str]
+    goal_left_out: List[str]
 
 
 class FirstBuy(TypedDict):
     entry: str
     coin: str
+    site: Optional[str]
+    what: Optional[str]
     bps: int
     unb: float
     coins: float
@@ -766,6 +770,9 @@ class HandsPage(TypedDict):
 class Holding(TypedDict):
     coin: str
     entry: str
+    site: Optional[str]
+    what: Optional[str]
+    route_id: Optional[str]
     state: Literal["trading", "not launched"]
     held: float
     lots: List[CoinLot]
@@ -800,12 +807,22 @@ class InspectArgs(TypedDict):
     """From unbrowse_do, unbrowse_call or unbrowse_walk."""
 
 
-class InspectResult(TypedDict):
+class _InspectResultRequired(TypedDict):
     route: Dict[str, Any]
     browser: bool
     scripts: InspectResultScripts
     steps: List[Dict[str, Any]]
     describe: str
+
+
+class InspectResult(_InspectResultRequired, total=False):
+    page_signed_steps: int
+    carried_page: bool
+    page_reads: str
+    plain_trial: Optional[bool]
+    door: Dict[str, Any]
+    flow: Dict[str, Any]
+    harness: Dict[str, Any]
 
 
 class InspectResultScripts(TypedDict):
@@ -825,7 +842,7 @@ class JudgeArgs(_JudgeArgsRequired, total=False):
     what: str
     fields: List[str]
     links: List[JudgeArgsLinksItem]
-    """Rewire values unbrowse_inspect shows. is: fixed (the walk's value), drop (an unneeded header), session (a header from page storage), input:<name> (the caller's input), from:<step>:<json pointer> (read each call from that step's answer), keep. Kept only if the walk and the site both answer, with word too, and word gets its own answer; else unchanged, the error says why. Alone, with verdict right; never on a write."""
+    """Rewire values unbrowse_inspect shows. is: fixed, drop (header), session (header in page storage), clock (fresh timestamp), input:<name>, from:<step>:<pointer|text:a|b|header:h|req_header:h|req_json:p>, keep. Kept only if the walk and the site both answer, with word getting its own answer; else unchanged. Alone, verdict right; never on a write."""
     word: str
     """With links: another value the site surely answers there; default the one already asked."""
     writes: bool
@@ -1402,6 +1419,7 @@ class RouteInput(_RouteInputRequired, total=False):
     kind: Literal["text", "file"]
     optional: bool
     supply: bool
+    description: str
     options: List[RouteInputOptionsItem]
 
 
@@ -1464,6 +1482,7 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     bounty_auto: bool
     keep_card_codes: bool
     accept_bearer: bool
+    listing_budget_usdc_per_day: Optional[float]
 
 
 class SearchArgs(TypedDict, total=False):
@@ -1524,6 +1543,7 @@ class _SettingsRequired(TypedDict):
     bounty_auto: bool
     keep_card_codes: bool
     accept_bearer: bool
+    listing_budget_usdc_per_day: Optional[float]
 
 
 class Settings(_SettingsRequired, total=False):
@@ -1634,8 +1654,10 @@ class ShareStandingUnspread(TypedDict):
 
 class ShareStatus(TypedDict):
     mode: ShareMode
-    per_day: int
+    per_day: Optional[int]
     listed_today: int
+    listing_budget_usdc_per_day: Optional[float]
+    listing_spent_today_usdc: float
     blocked: Optional[ShareBlocked]
     routes: List[ShareRoute]
 
@@ -1824,6 +1846,16 @@ class Whoami(_WhoamiRequired, total=False):
 class WrongPage(TypedDict):
     page: str
     why: str
+
+
+class _YoloResultRequired(TypedDict):
+    on: bool
+    sealed: bool
+    flag: bool
+
+
+class YoloResult(_YoloResultRequired, total=False):
+    since: int
 
 
 BrowserState = Literal["present", "missing", "installing"]
@@ -2186,9 +2218,9 @@ class OwnerCommands:
         """Starts a sign-in with the owner's own wallet: the message that wallet signs (EIP-191) naming this node, and the nonce the node drew for it."""
         return self.command("link_message", {"owner": owner})
 
-    def link_start(self) -> LinkStart:
-        """Opens the website's sign-in in the owner's browser and waits for the wallet the owner signs with there."""
-        return self.command("link_start")
+    def link_start(self, mode: Optional[str] = None) -> LinkStart:
+        """Opens the website's sign-up or login page in the owner's browser and waits for the wallet the owner signs with there. Optional mode ('signup' or 'login') hints the page's initial framing."""
+        return self.command("link_start", _args({}, mode=mode))
 
     def link_status(self) -> OwnerLink:
         """The owner's wallet this node is linked to, if any, and whether a sign-in is being waited on."""
@@ -2433,3 +2465,7 @@ class OwnerCommands:
     def withdraw(self) -> str:
         """Completes a withdrawal whose two epochs have passed, answering the transaction."""
         return self.command("withdraw")
+
+    def yolo(self, on: Optional[bool] = None) -> YoloResult:
+        """Opt-in auto-approve mode (`--yolo`): off by default. When on (via `--yolo` at launch or the sealed `owner.yolo` record on disk), routine approvals (browser session imports, agent grants, passkey sign-ins, vault actions, and routine settings) proceed automatically and are logged in activity. Card checkouts, wallet sends/exports/restores/links, coin/chain spends, and turning `yolo` on always ask in the dialog. `on` seals or removes `owner.yolo`; null only reads current status."""
+        return self.command("yolo", _args({}, on=on))

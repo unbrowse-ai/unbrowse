@@ -140,11 +140,16 @@ pub fn retrying<T>(mut op: impl FnMut() -> keyring::Result<T>) -> keyring::Resul
 /// key, named `<key file>.seed` (`root.key.seed`), kept the same way.
 pub struct FileStore {
     path: std::path::PathBuf,
-    migrate_from: Option<KeychainStore>,
+    migrate_from: Option<Box<dyn KeyStore + Send + Sync>>,
 }
 
 impl FileStore {
     pub fn new(path: std::path::PathBuf, migrate_from: Option<KeychainStore>) -> Self {
+        Self { path, migrate_from: migrate_from.map(|k| Box::new(k) as Box<dyn KeyStore + Send + Sync>) }
+    }
+
+    /// A file store with any legacy store to migrate from on first read.
+    pub fn with_migration(path: std::path::PathBuf, migrate_from: Option<Box<dyn KeyStore + Send + Sync>>) -> Self {
         Self { path, migrate_from }
     }
 }
@@ -163,7 +168,17 @@ impl KeyStore for FileStore {
             return Ok(Some(found));
         }
         let Some(old) = &self.migrate_from else { return Ok(None) };
-        let found = old.get()?;
+        // Reading an earlier OS keystore item is best-effort migration: on Linux without a Secret Service / D-Bus
+        // keyring `KeychainStore::new` succeeds lazily and fails only here. Pass over an unavailable store so the node
+        // can create its file key; keep refusing an explicit owner cancellation so a real Keychain key isn't replaced.
+        let found = match old.get() {
+            Ok(found) => found,
+            Err(e) if !is_refusal(&e) => {
+                eprintln!("unbrowse-node: passing over unavailable OS keystore while checking for a previous key: {e}");
+                None
+            }
+            Err(e) => return Err(e),
+        };
         if let Some(secret) = &found {
             self.set(secret)?;
         }
@@ -180,8 +195,19 @@ impl KeyStore for FileStore {
             return Ok(Some(found).filter(|s| !s.is_empty()));
         }
         let Some(old) = &self.migrate_from else { return Ok(None) };
-        let Some(found) = old.seed()? else { return Ok(None) };
-        if old.get()? != self.get()? {
+        let Some(found) = (match old.seed() {
+            Ok(found) => found,
+            Err(e) if !is_refusal(&e) => None,
+            Err(e) => return Err(e),
+        }) else {
+            return Ok(None);
+        };
+        let old_key = match old.get() {
+            Ok(k) => k,
+            Err(e) if !is_refusal(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if old_key != self.get()? {
             return Ok(None);
         }
         self.set_seed(&found)?;
@@ -252,7 +278,7 @@ pub fn keep_private(path: &std::path::Path) -> Result<(), KeystoreError> {
 /// The user this process runs as, without a C call: `/proc/self` belongs to it on Linux; where there is no `/proc`
 /// (macOS, the BSDs) a file this process has just made belongs to it.
 #[cfg(unix)]
-fn this_user() -> Option<u32> {
+pub(crate) fn this_user() -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata("/proc/self").ok().map(|m| m.uid()).or_else(made_file_owner)
 }
@@ -606,6 +632,36 @@ mod tests {
             assert!(got.is_err());
             assert_eq!(calls, 1, "{}", make());
         }
+    }
+
+    #[test]
+    fn a_file_store_passes_over_an_unavailable_migration_keystore() {
+        let dir = std::env::temp_dir().join(format!("unbrowse-filestore-headless-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let unavailable = Counting::default();
+        *unavailable.fail.lock().unwrap() = Some("Platform secure storage failure: No DBus session or Secret Service provider found".into());
+        let store = FileStore::with_migration(dir.join("root.key"), Some(Box::new(unavailable)));
+        // On a headless Linux machine with no Secret Service, checking for a legacy Keychain key must not abort first run.
+        assert!(store.get().unwrap().is_none());
+        assert!(store.seed().unwrap().is_none());
+        let created = crate::load_or_create(&store).expect("headless node creates root.key without an OS keyring");
+        assert!(dir.join("root.key").exists());
+        assert_eq!(crate::load_or_create(&store).unwrap().address, created.address);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_store_refuses_when_the_owner_cancels_migration() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = std::env::temp_dir().join(format!("unbrowse-filestore-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let refused = Counting::default();
+        refused.refuse.store(true, SeqCst);
+        let store = FileStore::with_migration(dir.join("root.key"), Some(Box::new(refused)));
+        let err = store.get().unwrap_err().to_string();
+        assert!(err.contains("User canceled"), "{err}");
+        assert!(!dir.join("root.key").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Reports this machine's real OS keystore round-trip. Ignored in CI (no keystore there); run by hand on a box

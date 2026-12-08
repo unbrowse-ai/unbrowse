@@ -814,7 +814,7 @@ pub fn confirm_by_use(walks: &Walks, url: &str, goal: &str, who: &str, route: &R
     let second = walks.0.locked().get(&walk).map(|w| w.trace.clone()).ok_or(Unlearned::Loading)?;
     let earlier = first_walk(walks, &walk, url, &first);
     // The one call beside the walk: the route as it was first learned, for the new value, answered as it stands.
-    let filled = crate::vault::Filled { values: given.clone(), secrets: Vec::new(), held: Vec::new() };
+    let filled = crate::vault::Filled { values: given.clone(), ..Default::default() };
     let sent_before = unbrowse_learn::http::sent_so_far();
     let called = not_learning_again(|| crate::run::call_watched(first.clone(), &filled, who, None, &["*".to_string()], None));
     let sent_beside = unbrowse_learn::http::sent_so_far().saturating_sub(sent_before);
@@ -2211,7 +2211,7 @@ mod tests {
     /// that made another call is not it, and with none the browse has no first walk to hold the second beside.
     #[test]
     fn the_first_walk_is_the_newest_other_walk_that_made_the_routes_call() {
-        let held = |trace: Trace, url: &str, age: u64| crate::learn::Walk { url: url.into(), trace: trace.into(), probes: Vec::new(), recording: None, at: std::time::Instant::now() - std::time::Duration::from_secs(age), addresses: None };
+        let held = |trace: Trace, url: &str, age: u64| crate::learn::Walk { url: url.into(), trace: trace.into(), probes: Vec::new(), recording: None, at: std::time::Instant::now() - std::time::Duration::from_secs(age), addresses: None, press: None };
         let walks = Walks::default();
         walks.0.locked().insert("second".into(), held(walk("glass", true), "https://shop.example/search?q=glass", 1));
         assert!(first_walk(&walks, "second", "https://shop.example/search?q=glass", &route()).is_none(), "no other walk");

@@ -1,0 +1,21 @@
+{
+  "claim": "a page that shows a check is solved from the address that showed it, and left to time where the site named a check page that holds none",
+  "test": [
+    "sh",
+    ".contracts/regressions/solver_on_a_wall.sh",
+    "person"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/redeem.rs"
+  ],
+  "role": "behavioral",
+  "against": "05495def",
+  "verifier_inputs": [
+    ".contracts/regressions/solver_on_a_wall.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-07T06:41:09.869693+00:00",
+    "by": "unqualified",
+    "reason": "The qualify harness's scratch copy is a git snapshot worktree, and unbrowse-node/vendor/btls-sys is gitignored, so cargo cannot resolve the workspace there and any control would only break the build. The control was run by hand in the checkout with the same edit and the test failed on its own assertion (verbatim in the PR's Verification section)."
+  }
+}

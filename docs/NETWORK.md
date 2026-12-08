@@ -541,24 +541,24 @@ network from its next start; `network on` joins as soon as the running node sees
 Whatever that setting says, a node joins only with the current terms acknowledged (`terms::standing`): on the window's
 first-run screen, which also offers keeping it off, or with `unbrowse-node terms accept` on a node with no window. Until
 then it serves its agents and stays off the network, and its health says why. Raising `TERMS_VERSION` holds every node
-off until its owner answers again; routes learned meanwhile stay on the node, as they do for a node kept off.
+off until its owner answers again; routes learned meanwhile stay local while the node is off, and eligible routes backfill once the owner turns the peer network and sharing on (`decide.delist-on-failure-and-backfill-listing`).
 The window has the same switch.
 
 Off the network the node, whether or not it joined before (`link::on_network`):
 
 - writes no node ad, registers no identity, publishes nothing, provides nothing;
 - lists nothing, by itself or when asked (`autolist::Blocked::NetworkOff`, `list_route`);
-- grants no agent key on the chain, and sends no telemetry and no bug report (what it queued waits);
-- keeps what it learns on it for good, also after it joins again (R2.8);
+- grants no agent key on the chain;
+- keeps what it learns local while off the network; once the owner turns the peer network and sharing on, eligible routes backfill automatically (`decide.delist-on-failure-and-backfill-listing`, replacing R2.8's permanent local lock);
 - can't fetch another node's body, so a network route fails with "the node isn't on the peer network";
-- still learns, calls its own routes, and claims what its agents paid for (`claim_loop` runs either way).
+- still learns, calls its own routes, claims what its agents paid for (`claim_loop` runs either way), and sends usage telemetry and bug reports according to their own switches (`telemetry off` / `reports off` turn them off).
 
-The switch keeps what the node shares on the machine; it doesn't stop the node's chain work. That is the owner's rule
+The switch keeps what the node shares on the machine; it doesn't stop the node's chain work or its telemetry/bug-report switches. That is the owner's rule
 (audit TRUST-03.6, `chain_pass_runs`): off the network the chain pass runs as it does on it, whenever the identity is
 unlocked. It claims what agents paid before their window closes, keeps the stake `autostake` put on the routes it
 uses and tops up its deposit (`top_up`). Each of those is a write from the node's own wallet to the chain, so
-off the network the node still sends to the chain, and to nothing else of the network. Settings says so beside the
-switch.
+off the network the node still sends to the chain (and telemetry/reports if enabled), and to nothing of the peer
+network. Settings says so beside the switch.
 
 A search still asks the chain for listed entries matching the words (`network::search_network`), the work an index
 node does, so an agent may still see network routes it can't fetch.

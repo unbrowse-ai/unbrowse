@@ -7,7 +7,8 @@
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "bin": {
-    "unbrowse": "dist/cli.js"
+    "unbrowse": "dist/cli.js",
+    "unb": "dist/cli.js"
   },
   "exports": {
     ".": {
@@ -74,7 +75,6 @@
     "gen": "python3 ../codegen/generate.py",
     "gen:check": "python3 ../codegen/generate.py --check",
     "test": "npm run build && node --test --test-timeout=10000 test/*.test.mjs",
-    "postinstall": "node dist/cli.js postinstall",
     "prepublishOnly": "npm test"
   },
   "devDependencies": {

@@ -1,0 +1,28 @@
+{
+  "claim": "Hands check 7 fix, fast R2 artifact client, parallel sharded browser tests, scope, placement, and all workflow security/wiring tests pass",
+  "test": [
+    "python3",
+    ".contracts/regressions/ci_fast_reliable_behavioral.py"
+  ],
+  "requires": [
+    "ci-fast-reliable-opt-a-source"
+  ],
+  "uses_evidence_from": [
+    "ci-fast-reliable-opt-a-source"
+  ],
+  "inputs": [
+    ".github/workflows/*.yml",
+    ".github/scripts/*.py",
+    "unbrowse-node/app/src/hands.rs"
+  ],
+  "role": "behavioral",
+  "against": "45670ee4",
+  "verifier_inputs": [
+    ".contracts/regressions/ci_fast_reliable_behavioral.py"
+  ],
+  "qualified": {
+    "at": "2026-12-05T04:17:48.306356+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

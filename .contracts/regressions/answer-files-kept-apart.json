@@ -1,0 +1,20 @@
+{
+  "claim": "Whole answers a route keeps in the same millisecond each get their own file holding their own answer, so a batch's cut pages never point at another page's answer",
+  "test": [
+    ".contracts/regressions/node_test.sh",
+    "run::tests::whole_answers_kept_in_one_millisecond_are_kept_apart"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/run.rs"
+  ],
+  "role": "source",
+  "against": "898edbb1",
+  "verifier_inputs": [
+    ".contracts/regressions/node_test.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-04T12:23:17.512899+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

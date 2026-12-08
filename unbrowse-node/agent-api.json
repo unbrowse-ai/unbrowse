@@ -806,6 +806,12 @@
         "ask": {
           "type": "string"
         },
+        "session_refs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "network": {
           "type": "object",
           "properties": {
@@ -1714,6 +1720,12 @@
           "items": {
             "type": "string"
           }
+        },
+        "goal_left_out": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": [
@@ -1733,6 +1745,18 @@
         },
         "coin": {
           "type": "string"
+        },
+        "site": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "what": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "bps": {
           "type": "integer"
@@ -1768,6 +1792,8 @@
       "required": [
         "entry",
         "coin",
+        "site",
+        "what",
         "bps",
         "unb",
         "coins",
@@ -2205,6 +2231,24 @@
         "entry": {
           "type": "string"
         },
+        "site": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "what": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "route_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "state": {
           "type": "string",
           "enum": [
@@ -2249,6 +2293,9 @@
       "required": [
         "coin",
         "entry",
+        "site",
+        "what",
+        "route_id",
         "state",
         "held",
         "lots",
@@ -4198,6 +4245,9 @@
         "supply": {
           "type": "boolean"
         },
+        "description": {
+          "type": "string"
+        },
         "options": {
           "type": "array",
           "items": {
@@ -4424,6 +4474,12 @@
         },
         "accept_bearer": {
           "type": "boolean"
+        },
+        "listing_budget_usdc_per_day": {
+          "type": [
+            "number",
+            "null"
+          ]
         }
       },
       "required": [
@@ -4465,7 +4521,8 @@
         "claim_gas_share",
         "bounty_auto",
         "keep_card_codes",
-        "accept_bearer"
+        "accept_bearer",
+        "listing_budget_usdc_per_day"
       ],
       "additionalProperties": false
     },
@@ -4881,10 +4938,22 @@
           "$ref": "#/types/ShareMode"
         },
         "per_day": {
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "listed_today": {
           "type": "integer"
+        },
+        "listing_budget_usdc_per_day": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "listing_spent_today_usdc": {
+          "type": "number"
         },
         "blocked": {
           "anyOf": [
@@ -4907,6 +4976,8 @@
         "mode",
         "per_day",
         "listed_today",
+        "listing_budget_usdc_per_day",
+        "listing_spent_today_usdc",
         "blocked",
         "routes"
       ],
@@ -6136,7 +6207,7 @@
     },
     {
       "tool": "unbrowse_inspect",
-      "description": "A route's makeup, before you call or change it: steps; each field's at (its place in the request, as unbrowse_judge links name it), class and source (input, constant, earlier answer, session, recipe, generated program, page code, browser); where scripts and programs come from; steps that need a browser; carried scripts; its description. Nothing called or paid; no values, only class and source.",
+      "description": "A route's makeup before you call or rewire it: steps, each field's at (as unbrowse_judge links name it), class, source, and slot description; door, flow (session refs, minted names, edges), harness (ready, opaque leaves, wire_ops, next), scripts, and graph description. Nothing called or paid; no values, only class and source.",
       "method": "GET",
       "path": "/v1/routes/{id}/inspect",
       "renamed": [
@@ -6176,6 +6247,21 @@
           "browser": {
             "type": "boolean"
           },
+          "page_signed_steps": {
+            "type": "integer"
+          },
+          "carried_page": {
+            "type": "boolean"
+          },
+          "page_reads": {
+            "type": "string"
+          },
+          "plain_trial": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "scripts": {
             "type": "object",
             "properties": {
@@ -6191,6 +6277,15 @@
               "bytes"
             ],
             "additionalProperties": false
+          },
+          "door": {
+            "type": "object"
+          },
+          "flow": {
+            "type": "object"
+          },
+          "harness": {
+            "type": "object"
           },
           "steps": {
             "type": "array",
@@ -6296,7 +6391,7 @@
                 "is"
               ]
             },
-            "description": "Rewire values unbrowse_inspect shows. is: fixed (the walk's value), drop (an unneeded header), session (a header from page storage), input:<name> (the caller's input), from:<step>:<json pointer> (read each call from that step's answer), keep. Kept only if the walk and the site both answer, with word too, and word gets its own answer; else unchanged, the error says why. Alone, with verdict right; never on a write."
+            "description": "Rewire values unbrowse_inspect shows. is: fixed, drop (header), session (header in page storage), clock (fresh timestamp), input:<name>, from:<step>:<pointer|text:a|b|header:h|req_header:h|req_json:p>, keep. Kept only if the walk and the site both answer, with word getting its own answer; else unchanged. Alone, verdict right; never on a write."
           },
           "word": {
             "type": "string",
@@ -8284,10 +8379,17 @@
     },
     {
       "command": "link_start",
-      "description": "Opens the website's sign-in in the owner's browser and waits for the wallet the owner signs with there.",
+      "description": "Opens the website's sign-up or login page in the owner's browser and waits for the wallet the owner signs with there. Optional mode ('signup' or 'login') hints the page's initial framing.",
       "input": {
         "type": "object",
-        "properties": {},
+        "properties": {
+          "mode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "required": []
       },
       "returns": {
@@ -9162,6 +9264,12 @@
               },
               "accept_bearer": {
                 "type": "boolean"
+              },
+              "listing_budget_usdc_per_day": {
+                "type": [
+                  "number",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -9859,6 +9967,49 @@
       "sdk": {
         "ts": "withdraw",
         "py": "withdraw"
+      }
+    },
+    {
+      "command": "yolo",
+      "description": "Opt-in auto-approve mode (`--yolo`): off by default. When on (via `--yolo` at launch or the sealed `owner.yolo` record on disk), routine approvals (browser session imports, agent grants, passkey sign-ins, vault actions, and routine settings) proceed automatically and are logged in activity. Card checkouts, wallet sends/exports/restores/links, coin/chain spends, and turning `yolo` on always ask in the dialog. `on` seals or removes `owner.yolo`; null only reads current status.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "on": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": []
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "on": {
+            "type": "boolean"
+          },
+          "sealed": {
+            "type": "boolean"
+          },
+          "flag": {
+            "type": "boolean"
+          },
+          "since": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "on",
+          "sealed",
+          "flag"
+        ],
+        "additionalProperties": false
+      },
+      "sdk": {
+        "ts": "yolo",
+        "py": "yolo"
       }
     }
   ]

@@ -236,6 +236,46 @@ class ThePublicMirrorSkipsTheSlice(unittest.TestCase):
                                              "GITHUB_OUTPUT": os.devnull})
 
 
+class TheSliceRunsOnlyOnResidentialLinuxPool(unittest.TestCase):
+    """`linux-only` keeps the gate bank slice on Lewis's residential Linux pool (OWN_LINUX, vars.LINUX_POOL), never a
+    Boat datacenter IP and never Lewis's Mac."""
+
+    def test_busy_linux_pool_keeps_slice_and_qa_overflows_to_boat(self):
+        placed, why = pj.place(
+            [("slice", "linux-only"), ("qa1", "linux")],
+            {"linux": LINUX, "linux-only": LINUX},
+            {"linux": (0, "busy")},
+            False,
+        )
+        self.assertEqual(placed, {"slice": LINUX, "qa1": pj.FALLBACK["linux"]})
+        self.assertIn("waits", why["slice"])
+
+    def test_free_linux_pool_decrements_slot_for_slice_first(self):
+        placed, _ = pj.place(
+            [("slice", "linux-only"), ("qa1", "linux")],
+            {"linux": LINUX, "linux-only": LINUX},
+            {"linux": (1, "idle")},
+            False,
+        )
+        self.assertEqual(placed, {"slice": LINUX, "qa1": pj.FALLBACK["linux"]})
+
+    def test_fork_or_missing_own_linux_refused_in_core_and_skipped_in_mirror(self):
+        with self.assertRaisesRegex(ValueError, "residential Linux pool"):
+            pj.place([("slice", "linux-only")], {"linux": LINUX, "linux-only": LINUX}, {"linux": (1, "")}, True)
+        with self.assertRaisesRegex(ValueError, "residential Linux pool"):
+            pj.place([("slice", "linux-only")], {"linux": LINUX, "linux-only": None}, {"linux": (1, "")}, False, repo=CORE)
+        placed, why = pj.place([("slice", "linux-only")], {"linux": LINUX, "linux-only": None}, {"linux": (1, "")}, False, repo=PUBLIC)
+        self.assertIsNone(placed["slice"])
+        self.assertIn("gate slice skipped", why["slice"])
+
+    def test_main_places_linux_only_even_without_gh_token(self):
+        env = {"GITHUB_REPOSITORY": CORE, "OWN_LINUX": json.dumps(LINUX), "LINUX_POOL": json.dumps(LINUX)}
+        placed, out, summary = Main.run_main(self, ["slice=linux-only", "qa1=linux"], env)
+        self.assertEqual(placed, {"slice": LINUX, "qa1": pj.FALLBACK["linux"]})
+        self.assertIn(f"slice={json.dumps(LINUX)}", out)
+        self.assertIn("| slice |", summary)
+
+
 class Main(unittest.TestCase):
     def run_main(self, argv, env):
         with tempfile.TemporaryDirectory() as d:
@@ -267,6 +307,20 @@ class Main(unittest.TestCase):
         self.assertIsNone(pj._labels(""))
         with self.assertRaises(ValueError):
             pj._labels("[1]")
+
+    def test_fallback_linux_override_routes_overflow_when_boat_capped_but_never_for_forks(self):
+        steam = ["self-hosted", "Linux", "X64", "steam-machine"]
+        placed, _, _ = self.run_main(
+            ["qa=linux", "skills=linux"],
+            {"GITHUB_REPOSITORY": CORE, "FALLBACK_LINUX": json.dumps(steam)},
+        )
+        self.assertEqual(placed, {"qa": steam, "skills": steam})
+        # A fork PR always falls back to hosted Boat, even when FALLBACK_LINUX is set to steam-machine.
+        fork_placed, _, _ = self.run_main(
+            ["qa=linux", "skills=linux"],
+            {"GITHUB_REPOSITORY": CORE, "FORK": "true", "FALLBACK_LINUX": json.dumps(steam)},
+        )
+        self.assertEqual(fork_placed, {"qa": pj.FALLBACK["linux"], "skills": pj.FALLBACK["linux"]})
 
 
 if __name__ == "__main__":

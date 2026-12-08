@@ -1,0 +1,24 @@
+{
+  "claim": "The walk copies its press onto the route door, and a failed walk notes the press from the same capture",
+  "test": [
+    "python3",
+    ".contracts/regressions/door_press_stamp.py"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/learn.rs"
+  ],
+  "cache": true,
+  "role": "source",
+  "against": "1199de08",
+  "verifier_inputs": [
+    ".contracts/regressions/door_press_stamp.py",
+    ".contracts/regressions/break_door_press.py"
+  ],
+  "repair": "review",
+  "qualified": {
+    "at": "2026-12-05T10:47:08.070736+00:00",
+    "by": "control",
+    "control": "python3 .contracts/regressions/break_door_press.py stamp",
+    "exit": 1
+  }
+}

@@ -298,15 +298,25 @@ fn browser_went(closed: bool, running: bool) -> bool {
     closed || !running
 }
 
-/// `site`'s browser has gone, by a close or by itself: what the node noted of it goes the same way each time.
-fn browser_gone(site: &str) {
-    closed(&sockets(), site);
+/// Clears in-memory tab/window/approval/script tracking for `site`'s closed browser without touching its persisted
+/// profile file or `WINDOWED` flag (used by both `browser_gone` and `relaunch_in_a_window`). When `clear_goals` is
+/// false (automatic windowed retry), the active session's browsing goal stays attached to the retried open.
+fn clear_browser_state(site: &str, clear_goals: bool) {
     OPENED.locked().retain(|s| s != site);
     TABS.locked().retain(|h| h.site != site);
-    GOALS.locked().retain(|(s, ..)| s != site);
+    if clear_goals {
+        GOALS.locked().retain(|(s, ..)| s != site);
+    }
     LAST.locked().retain(|(_, s)| s != site);
     forget_approvals(site, None);
     scripts_closed(site, None);
+    unbrowse_learn::proxy::release(&site_of(site));
+}
+
+/// `site`'s browser has gone, by a close or by itself: what the node noted of it goes the same way each time.
+fn browser_gone(site: &str) {
+    closed(&sockets(), site);
+    clear_browser_state(site, true);
 }
 
 /// Looks over every site's tabs for ones gone idle, with no command needed to ask: a page handed to an agent that never
@@ -466,7 +476,7 @@ const KNOWN_SHORTEST: usize = 4;
 pub fn know_vault(site: &str, keys: &dyn unbrowse_core::KeyStore) -> Result<(), String> {
     let logins: Vec<_> = crate::vault::list()
         .into_iter()
-        .map(|l| crate::vault::Ref { site: l.site, account: l.account, new: false, code: false })
+        .map(|l| crate::vault::Ref { site: l.site, account: l.account, new: false, code: false, session: false })
         .filter(|r| r.fits(site))
         .filter(|r| !KNOWN.locked().iter().any(|(s, _, name)| s == site && *name == r.name()))
         .collect();
@@ -509,8 +519,15 @@ fn place_of(url: &str) -> String {
 
 /// The document `tab` of `site`'s browser shows, as the browser names it (`document`: its main frame's loader id),
 /// which only a new load changes. `None` for a browser that can't say.
-fn document_of(site: &str, tab: &str) -> Option<String> {
-    let said = send(site, serde_json::json!({ "id": format!("document-{}", store::now()), "action": "document", "tab": tab })).ok()?;
+/// The document `tab` of `site`'s browser shows, as the browser names it (`document:<loader id>`), asked while the
+/// caller already holds the site's turn (`_turn`) so it never re-enters `take_turn`.
+fn document_of(site: &str, tab: &str, _turn: &Turn<'_>) -> Option<String> {
+    let said = send_now(
+        site,
+        serde_json::json!({ "id": format!("document-{}", store::now()), "action": "document", "tab": tab }),
+        std::time::Duration::from_secs(60),
+    )
+    .ok()?;
     said.get("document").and_then(|d| d.as_str()).filter(|d| !d.is_empty()).map(|d| format!("document:{d}"))
 }
 
@@ -1955,12 +1972,60 @@ pub fn vault_fill(args: &[String]) -> Option<crate::vault::Ref> {
 
 /// What the browser's own frame check holds the field to: the login's site, and for a port-scoped login its whole
 /// origin (https, that port), so a frame of the right site on another port or scheme gets nothing either.
-fn frame_site(r: &crate::vault::Ref) -> String {
-    let site = unbrowse_learn::identity::site_of(&r.site);
+/// What the browser holds a vault fill's field frame to: the validated page's own site (so an official regional or
+/// sign-in twin approved by `Ref::fits_page`, such as `amazon.com.sg` filled on `amazon.sg`, checks the frame against
+/// the page's site rather than the vault ref's), falling back to `r`'s own site, and `https://<site>:<port>` for a
+/// port-scoped login.
+fn frame_site_for(r: &crate::vault::Ref, page: &str) -> String {
+    let site = url::Url::parse(page)
+        .ok()
+        .and_then(|u| u.host_str().map(unbrowse_learn::identity::site_of))
+        .filter(|_| r.fits_page(page))
+        .unwrap_or_else(|| unbrowse_learn::identity::site_of(&r.site));
     match r.port() {
         Some(port) => format!("https://{site}:{port}"),
         None => site,
     }
+}
+
+fn frame_site(r: &crate::vault::Ref) -> String {
+    frame_site_for(r, "")
+}
+
+/// Sites the browser's frame-origin check may accept for a validated `page` and vault ref `r`: the validated page's own
+/// site first, plus the ref's own site when `page` is an approved official twin (so an embedded login iframe on the
+/// login's own site, e.g. `www.amazon.com.sg` inside `www.amazon.sg`, still fills while any other origin fails closed).
+fn frame_sites_for(r: &crate::vault::Ref, page: &str) -> Vec<String> {
+    let page_site = frame_site_for(r, page);
+    let ref_site = frame_site(r);
+    if page_site != ref_site {
+        vec![page_site, ref_site]
+    } else {
+        vec![ref_site]
+    }
+}
+
+fn is_frame_site_mismatch(err: &str) -> bool {
+    err.contains("the field is in a document from ") && err.contains("nothing was filled")
+}
+
+fn try_frame_sites<T>(
+    sites: &[String],
+    mut before_retry: impl FnMut() -> Result<(), String>,
+    mut attempt: impl FnMut(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut last_err = String::new();
+    for (i, on) in sites.iter().enumerate() {
+        if i > 0 {
+            before_retry()?;
+        }
+        match attempt(on) {
+            Ok(v) => return Ok(v),
+            Err(err) if i + 1 < sites.len() && is_frame_site_mismatch(&err) => last_err = err,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err)
 }
 
 /// Fills a login from the vault into `target`, for `who`. The node types the password itself, and only into a field
@@ -1990,8 +2055,13 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
         return Err(why);
     }
     let target = &args[1];
-    let page = run(&site, Some(&tab), &["get", "url"])?;
-    let page = String::from_utf8_lossy(&page.stdout).trim().to_string();
+    let gate = gate(&format!("site:{site}"));
+    let turn = take_turn(&gate, &site, format!("the node filling {}", r.name()))?;
+    let read_page = |turn: &Turn<'_>| -> Result<String, String> {
+        let out = run_held(&site, Some(&tab), &["get", "url"], turn, "reading the login page's address")?;
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let page = read_page(&turn)?;
     let at = url::Url::parse(&page).ok().and_then(|u| Some(format!("{}://{}", u.scheme(), u.host_str()?))).ok_or("open the login page first")?;
     if !r.fits_page(&page) {
         return Err(format!(
@@ -2002,16 +2072,18 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
     }
     let keep = crate::vault_keep(Ok(keys))?;
     let password = crate::vault::secret_for(&keep, keys, &r)?;
-    // The page's address is on the login's site, and the browser checks the field's own frame too: a frame from
-    // another site inside a page of the right one gets nothing.
-    let on = frame_site(&r);
+    // The page's address is on the login's site (or an approved official twin), and the browser checks the field's own
+    // frame too: a frame from another site inside a page of the right one gets nothing, while a twin page embedding a
+    // frame on the login's own site still fills.
+    let frame_sites = frame_sites_for(&r, &page);
     // A password goes only into a password field, a code only into a field made for one: the browser checks the
     // field it writes into, so a comment box on the right site never takes the login and posts it.
     let field = if r.code { "code" } else { "password" };
     // Held before it is typed, whatever the browser answers: a browser that types it and then fails (one too old to
     // check the field, a reply that times out) leaves the page holding it, and the hold must already be there.
-    let held = document_of(&site, &tab).unwrap_or_else(|| place_of(&page));
-    let mut cmd = serde_json::json!({ "id": format!("vault-{}", store::now()), "action": "fill", "selector": target, "value": password.as_str(), "as": r.name(), "site": on, "field": field, "tab": tab });
+    let held_doc = document_of(&site, &tab, &turn);
+    let held = held_doc.clone().unwrap_or_else(|| place_of(&page));
+    let mut cmd = serde_json::json!({ "id": format!("vault-{}", store::now()), "action": "fill", "selector": target, "value": password.as_str(), "as": r.name(), "site": frame_sites[0], "field": field, "tab": tab });
     // A login kept in the vault goes in whole and is sent at once: its account name beside the password, its
     // one-time code where the form asks for one on the same page, then the form's own submit. What the page still
     // holds of it afterwards the browser clears, so a sign-in that didn't go through leaves no password in a page
@@ -2032,7 +2104,30 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
         cmd["codeAs"] = serde_json::json!(code_name);
         hold_secret(&site, code, &code_name, &held, &page);
     }
-    let sent = held_then_typed(&site, &tab, &password, &r.name(), &held, &page, || send(&site, cmd).and_then(|said| checked_field(&said)));
+    let sent = held_then_typed(&site, &tab, &password, &r.name(), &held, &page, || {
+        try_frame_sites(
+            &frame_sites,
+            || {
+                let now_page = read_page(&turn)?;
+                let now_doc = document_of(&site, &tab, &turn);
+                let same_doc = match (&held_doc, &now_doc) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, None) => now_page == page,
+                    _ => false,
+                };
+                if !r.fits_page(&now_page) || !same_doc {
+                    return Err("the page navigated before the vault fill could retry on the fallback frame site".into());
+                }
+                Ok(())
+            },
+            |on| {
+                let mut try_cmd = cmd.clone();
+                try_cmd["site"] = serde_json::json!(on);
+                send_now(&site, try_cmd, std::time::Duration::from_secs(60)).and_then(|said| checked_field(&said))
+            },
+        )
+    });
+    drop(turn);
     store::log_activity(&Activity {
         at: store::now(),
         who: who.to_string(),
@@ -2768,14 +2863,6 @@ pub fn forget(site: &str, value: &str) -> Result<(), String> {
 /// once (the value is named before it writes anything else), so a wait this long is a browser that hung.
 const FORGET_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// One request to a site's browser over its socket, as the CLI sends it, in its turn behind other sessions' commands:
-/// for what must never be on a command line.
-fn send(site: &str, cmd: serde_json::Value) -> Result<serde_json::Value, String> {
-    let gate = gate(&format!("site:{site}"));
-    let _turn = take_turn(&gate, site, format!("the node's own `{}`", cmd["action"].as_str().unwrap_or("request")))?;
-    send_now(site, cmd, std::time::Duration::from_secs(60))
-}
-
 /// One request to a site's browser over its socket now, waiting up to `wait` for its answer: for the node's own
 /// housekeeping (a secret to forget, the browser's tabs and DevTools address), which never waits its turn behind
 /// the agents' commands. A browser busy with one answers these without waiting for it. Never launches a browser.
@@ -2871,6 +2958,8 @@ fn closed(sockets: &Path, site: &str) {
     // A fresh launch starts as it always does: a window is for the step that found a door refusing this client, and
     // it is set again by that step after this (`open_in_a_window`).
     WINDOWED.locked().retain(|s| s != site);
+    // Its log starts again with its next launch: a refusal is read from that step's own mark.
+    READ_FOR_NO_WINDOW.locked().retain(|(s, _)| s != site);
 }
 
 /// Sites whose browser this node opened with a window because a door refused a client with none: read by `cli` on
@@ -2891,11 +2980,84 @@ pub fn open_in_a_window(site: &str) {
     }
 }
 
-/// Launches `site`'s browser again with a window, for the step that found a door refusing a client with none: the
-/// running browser is closed, so the next command starts one that shows itself.
-pub fn relaunch_in_a_window(site: &str) {
-    closed(&sockets(), site);
+/// Applies the post-close state update for [`relaunch_in_a_window`]. Only clears live tab/script tracking when the
+/// browser actually went (`went == true`, per [`browser_went`]) so a failed or cancelled close never drops script
+/// protections on surviving tabs; always preserves `GOALS`, `profile_file`, and `WINDOWED` for the retried open.
+fn finish_windowed_relaunch(site: &str, went: bool) {
+    if went {
+        clear_browser_state(site, false);
+        READ_FOR_NO_WINDOW.locked().retain(|(s, _)| s != site);
+    }
     open_in_a_window(site);
+}
+
+/// Launches `site`'s browser again with a window, for the step that found a door refusing a client with none: the
+/// running browser is closed and its stale tab/session tracking cleared without forgetting the site's recorded host
+/// profile, browsing goal, or `WINDOWED` flag (so a background `sweep_idle` before the next `open` cannot treat the
+/// intentional shutdown as a crash and wipe them, and a failed close leaves surviving tabs' script marks intact).
+pub fn relaunch_in_a_window(site: &str) {
+    // Hold the site's turn across both `close` and `finish_windowed_relaunch` so no concurrent session can spawn a
+    // replacement browser and no `sweep_idle` can mistake the shutdown for a crash before state is cleared.
+    let gate = gate(&format!("site:{site}"));
+    let what = "relaunching the browser in a window";
+    let Ok(turn) = take_turn(&gate, site, what.into()) else {
+        open_in_a_window(site);
+        return;
+    };
+    let went = if running(site) {
+        let said = run_held(site, None, &["close"], &turn, what);
+        browser_went(said.as_ref().is_ok_and(|o| o.status.success()), running(site))
+    } else {
+        true
+    };
+    finish_windowed_relaunch(site, went);
+    drop(turn);
+}
+
+/// Pages a door shows, answered 200, to a browser it refuses for running with no window, as (host, end of the path).
+/// Google's sign-in: "Couldn't sign you in: this browser or app may not be secure" (eatigo.com's "Sign in with Google",
+/// 4 December 2026, Chrome 158 headless). The same address in the same Chrome with a window went on to the account's
+/// own check, twice each way, and kept clean Google cookies and an honest user agent did not change the headless answer.
+const REFUSES_NO_WINDOW: &[(&str, &str)] = &[("accounts.google.com", "/signin/rejected")];
+
+/// Whether `url` is a page a door shows a browser it refuses for having no window (`REFUSES_NO_WINDOW`).
+pub fn refuses_no_window(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| REFUSES_NO_WINDOW.iter().any(|(host, end)| u.host_str() == Some(*host) && u.path().ends_with(end)))
+}
+
+/// How far each site's browsing log has been read for such a page. A step reads on from where the last one stopped:
+/// Google's refusal loads a moment after the click that sent the address, once that click's reply has gone, so the
+/// next step is the one that finds it.
+static READ_FOR_NO_WINDOW: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+
+/// Records `mark` as the initial no-window scan cursor for `site` if none is stored yet, so a failed first step
+/// (e.g. a timeout after Chrome logged a sign-in refusal) never lets the next step's higher `mark` skip the refusal.
+pub fn note_no_window_mark(site: &str, mark: u64) {
+    let end = log_mark(site);
+    let mut read = READ_FOR_NO_WINDOW.locked();
+    if !read.iter().any(|(s, at)| s == site && *at <= end) {
+        read.retain(|(s, _)| s != site);
+        read.push((site.to_string(), mark.min(end)));
+    }
+}
+
+/// Whether `site`'s browser showed a page refusing it for having no window since the last read, else since `mark` (the
+/// step's own): a page the browser loaded (a document), each found once.
+pub fn refused_no_window_since(site: &str, mark: u64) -> bool {
+    let end = log_mark(site);
+    let mut read = READ_FOR_NO_WINDOW.locked();
+    let from = read.iter().find(|(s, _)| s == site).map(|(_, at)| *at).filter(|at| *at <= end).map_or(mark, |at| at.min(mark));
+    let lines = lines_since(site, from);
+    let to = from + lines.len() as u64;
+    match read.iter_mut().find(|(s, _)| s == site) {
+        Some(r) => r.1 = to,
+        None => read.push((site.to_string(), to)),
+    }
+    drop(read);
+    lines
+        .lines()
+        .filter(|l| REFUSES_NO_WINDOW.iter().any(|(_, end)| l.contains(end)))
+        .any(|l| exchange_lines(l).any(|(kind, v)| kind == "Document" && v["entry"]["request"]["url"].as_str().is_some_and(refuses_no_window)))
 }
 
 /// Whether a landing is one a door makes to a client it refuses before it looks at the page: no answer at all
@@ -3099,22 +3261,26 @@ fn whose(site: &str, tab: Option<&str>) -> String {
 /// browser, waits for a walk working in the profile it opens (`hold_profile`): the profile opens in one browser at a
 /// time. The command ends when the CLI does, at the latest at its bound (`mint::most_for`), never when the browser or
 /// the daemon it left running lets go of its output (`mint::ran`).
-fn run<S: AsRef<std::ffi::OsStr>>(site: &str, tab: Option<&str>, args: &[S]) -> Result<std::process::Output, String> {
-    let gate = gate(&format!("site:{site}"));
-    let verb = args.first().map(|a| a.as_ref().to_string_lossy().into_owned()).unwrap_or_default();
-    let what = format!("`{verb}` for {}", whose(site, tab));
-    let turn = take_turn(&gate, site, what.clone())?;
+fn run_held<S: AsRef<std::ffi::OsStr>>(site: &str, tab: Option<&str>, args: &[S], turn: &Turn<'_>, what: &str) -> Result<std::process::Output, String> {
     let _profile = (!running(site)).then(|| {
         let profile = launch_profile(site);
         if let Some(walk) = profile_holder(&profile) {
             turn.doing(format!("{what}, waiting for {walk} to give the site's profile back"));
         }
-        hold_profile(&profile, &what)
+        hold_profile(&profile, what)
     });
-    turn.doing(what.clone());
+    turn.doing(what.to_string());
     let mut cmd = cli(site, tab)?;
     cmd.args(args);
     unbrowse_learn::mint::ran(cmd, unbrowse_learn::mint::most_for(args)).map_err(|e| format!("the node's browser didn't run {what}: {e}"))
+}
+
+fn run<S: AsRef<std::ffi::OsStr>>(site: &str, tab: Option<&str>, args: &[S]) -> Result<std::process::Output, String> {
+    let gate = gate(&format!("site:{site}"));
+    let verb = args.first().map(|a| a.as_ref().to_string_lossy().into_owned()).unwrap_or_default();
+    let what = format!("`{verb}` for {}", whose(site, tab));
+    let turn = take_turn(&gate, site, what.clone())?;
+    run_held(site, tab, args, &turn, &what)
 }
 
 /// The profile `site`'s browser runs in, or starts in.
@@ -3270,7 +3436,7 @@ pub fn cookies_answer(site: &str) -> String {
     if !running(site) {
         return String::new();
     }
-    let Ok(out) = run(site, None, &["--json", "cookies", "get"]) else { return String::new() };
+    let Ok(out) = run(site, None, unbrowse_learn::mint::EVERY_COOKIE) else { return String::new() };
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
@@ -3279,7 +3445,14 @@ pub fn cookies_answer(site: &str) -> String {
 /// (`Storage.getCookies` at its DevTools address), not a page, which holds only what it can send. The browsers are
 /// asked at once, and all of them within [`ASK_WAIT`]: one that answers at its door but whose cookies aren't read by
 /// then fails the whole, since its session can't be hidden.
+#[cfg(test)]
 pub(crate) fn session_cookies() -> Result<Vec<String>, String> {
+    session_cookies_with_sites().map(|xs| xs.into_iter().map(|(_, v)| v).collect())
+}
+
+/// Every `(domain, value)` cookie pair held by the node's running site browsers (`Storage.getCookies`), asked at
+/// once within [`ASK_WAIT`] so `session_held` binds each masked cookie to its issuing site (`credential.reference`).
+pub(crate) fn session_cookies_with_sites() -> Result<Vec<(String, String)>, String> {
     // No browser folder is no browser running; one that is there and can't be read may hold running browsers whose
     // sessions can't be hidden.
     let dir = match std::fs::read_dir(sockets()) {
@@ -3316,7 +3489,7 @@ pub(crate) fn session_cookies() -> Result<Vec<String>, String> {
                     if gone_at(&ws) {
                         return Ok(Vec::new());
                     }
-                    cookie_values_at(&ws)
+                    cookie_entries_at(&ws)
                 }),
             };
             let _ = tx.send(read);
@@ -3353,29 +3526,33 @@ fn gone_at(ws: &str) -> bool {
     ip.is_loopback() && std::net::TcpStream::connect_timeout(&(ip, port).into(), std::time::Duration::from_secs(2)).is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
 }
 
-/// The value of every cookie the browser at the DevTools address `ws` holds (`Storage.getCookies`), asked on a thread
-/// of its own so a caller inside the node's runtime can wait for it.
-pub(crate) fn cookie_values_at(ws: &str) -> Result<Vec<String>, String> {
+/// The `(domain, value)` pair of every cookie the browser at `ws` holds (`Storage.getCookies`).
+fn cookie_entries_at(ws: &str) -> Result<Vec<(String, String)>, String> {
     let ws = ws.to_string();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
         rt.block_on(async {
             let cdp = agent_browser_core::cdp::client::CdpClient::connect(&ws).await.map_err(|e| e.to_string())?;
             let said = tokio::time::timeout(ASK_WAIT, cdp.send_command("Storage.getCookies", None, None)).await.map_err(|_| "it didn't answer".to_string())??;
-            cookie_values_of(&said)
+            cookie_entries_of(&said)
         })
     })
     .join()
     .map_err(|_| "the read stopped".to_string())?
 }
 
-/// The values in a browser's answer to which cookies it holds, read by the one reader of that answer
-/// (`mint::browser_cookie_list`: a list of cookies, each with a name, a value and a domain as text). An answer of any
-/// other shape is the browser not saying, never a browser that holds nothing: an error, and the answer to the agent
-/// isn't given.
-fn cookie_values_of(said: &serde_json::Value) -> Result<Vec<String>, String> {
+/// The `(domain, value)` pairs in a browser's cookie-list answer, read by the one reader (`mint::browser_cookie_list`).
+fn cookie_entries_of(said: &serde_json::Value) -> Result<Vec<(String, String)>, String> {
     let list = unbrowse_learn::mint::browser_cookie_list(&said.to_string()).ok_or("its answer wasn't a list of cookies")?;
-    Ok(list.iter().filter_map(|c| c["value"].as_str().map(String::from)).collect())
+    Ok(list
+        .iter()
+        .filter_map(|c| Some((c["domain"].as_str().unwrap_or_default().to_string(), c["value"].as_str()?.to_string())))
+        .collect())
+}
+
+#[cfg(test)]
+fn cookie_values_of(said: &serde_json::Value) -> Result<Vec<String>, String> {
+    cookie_entries_of(said).map(|xs| xs.into_iter().map(|(_, v)| v).collect())
 }
 
 /// The DevTools address of the node's browser for a site, when one is running: a walk or a heal on that site
@@ -3793,6 +3970,45 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         closed(&dir, site);
         assert!(!windowed(site), "a fresh launch starts headless again");
+    }
+
+    /// Seen on eatigo.com, 4 December 2026: "Sign in with Google" reached the agent, the agent typed the owner's
+    /// address and pressed Next, and Google answered 200 with a page of its own, "Couldn't sign you in: this browser or
+    /// app may not be secure" (`/v3/signin/rejected`). The same address in the same browser with a window went on to the
+    /// account's own check, twice each way. That page is a door refusing a browser with no window, read from the
+    /// browsing log, from where the last read stopped: Google loads it after the click's reply has gone, so the next
+    /// step is the one that finds it.
+    #[test]
+    fn a_sign_in_that_refuses_a_browser_with_no_window_is_read_from_the_log() {
+        assert!(refuses_no_window("https://accounts.google.com/v3/signin/rejected?app_domain=https%3A%2F%2Featigo.com"));
+        assert!(refuses_no_window("https://accounts.google.com/signin/rejected"));
+        assert!(!refuses_no_window("https://accounts.google.com/v3/signin/identifier?flowName=GeneralOAuthLite"), "the sign-in itself");
+        assert!(!refuses_no_window("https://accounts.google.com/v3/signin/challenge/pk"), "the account's own check");
+        assert!(!refuses_no_window("https://shop.example/v3/signin/rejected"), "another site's page of that name");
+        assert!(!refuses_no_window("https://accounts.google.com.shop.example/signin/rejected"), "a host that only starts like Google's");
+
+        let site = "no-window-refusal.example";
+        let log = capture_dir().join(format!("{}.jsonl", session_of(site)));
+        std::fs::create_dir_all(capture_dir()).unwrap();
+        std::fs::write(&log, "").unwrap();
+        let doc = |url: &str, status: u64| format!("{}\n", serde_json::json!({ "type": "exchange", "resourceType": "Document", "entry": { "request": { "url": url, "method": "GET" }, "response": { "status": status } } }));
+        let append = |line: String| std::fs::OpenOptions::new().append(true).open(&log).and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes())).unwrap();
+        append(doc("https://accounts.google.com/v3/signin/identifier?x=1", 200));
+        assert!(!refused_no_window_since(site, 0), "the sign-in page is no refusal");
+        // The click's reply has gone; Google's refusal loads after it, before the next step takes its mark.
+        append(doc("https://accounts.google.com/v3/signin/identifier?x=1", 302));
+        append(doc("https://accounts.google.com/v3/signin/rejected?app_domain=x", 200));
+        assert!(refused_no_window_since(site, log_mark(site)), "the next step finds it, from where the last read stopped");
+        assert!(!refused_no_window_since(site, log_mark(site)), "found once: the read goes on past it");
+        // A script's fetch of that address is no page the browser shows.
+        append(format!("{}\n", serde_json::json!({ "type": "exchange", "resourceType": "Fetch", "entry": { "request": { "url": "https://accounts.google.com/v3/signin/rejected" }, "response": { "status": 200 } } })));
+        assert!(!refused_no_window_since(site, log_mark(site)), "a fetch is not the page");
+        // A closed browser's log starts again: the read starts from the step's own mark.
+        closed(&sockets(), site);
+        std::fs::write(&log, "").unwrap();
+        append(doc("https://accounts.google.com/v3/signin/rejected", 200));
+        assert!(refused_no_window_since(site, 0), "a new log is read from the step's mark");
+        closed(&sockets(), site);
     }
 
     /// External security review (round 4 follow-up, untangle 2026-11-06): every check of where a script ran fails
@@ -5708,6 +5924,137 @@ mod tests {
         assert_eq!(frame_site(&p), "https://example.org:2083");
         let g = crate::vault::Ref::parse("vault:github.com:me").unwrap();
         assert_eq!(frame_site(&g), "github.com");
+    }
+
+    /// Regression (Nov 27 vs staging, B1 + review fixes): `relaunch_in_a_window` must preserve the site's recorded host
+    /// profile (`profile_file`, e.g. `www.<site>`) and active `GOALS`, clear `OPENED`/`TABS`/`SCRIPTED` only when the
+    /// browser actually went (`browser_went`), and survive a background `sweep_idle` without losing `WINDOWED`/profile.
+    #[test]
+    fn relaunch_in_a_window_preserves_recorded_host_profile() {
+        let _home = store::scratch_home("relaunch-keeps-profile");
+        let site = "relaunch-profile.example";
+        let socks = sockets();
+        let prof = store::profiles_dir().join("www.relaunch-profile.example");
+        runs_in(&socks, site, &prof);
+        OPENED.locked().push(site.to_string());
+        TABS.locked().push(Held { site: site.to_string(), session: "s1".into(), tab: "t1".into(), at: std::time::Instant::now() });
+        GOALS.locked().push((site.to_string(), "s1".into(), "read account balance".into()));
+        let _ = mark_scripted(site, "t1");
+        assert_eq!(profile_of(&socks, &store::profiles_dir(), site), prof.to_string_lossy());
+
+        // When close fails and the browser is still running (`went == false`), surviving tabs must keep SCRIPTED,
+        // OPENED, TABS, and GOALS intact so no vault fill can bypass `no_secret_after_a_script`.
+        finish_windowed_relaunch(site, false);
+        assert!(SCRIPTED.locked().iter().any(|(s, t)| s == site && t == "t1"), "failed close must keep SCRIPTED marks");
+        assert!(OPENED.locked().iter().any(|s| s == site), "failed close must keep OPENED");
+        assert!(TABS.locked().iter().any(|h| h.site == site), "failed close must keep TABS");
+        assert_eq!(goal_of(site, "s1").as_deref(), Some("read account balance"));
+
+        // Once the browser actually closes, tab/script/opened state clears, while GOALS, WINDOWED, and profile stay.
+        relaunch_in_a_window(site);
+        assert!(windowed(site), "relaunch_in_a_window must mark site windowed");
+        assert!(!OPENED.locked().iter().any(|s| s == site), "relaunch_in_a_window must clear OPENED");
+        assert!(!TABS.locked().iter().any(|h| h.site == site), "relaunch_in_a_window must clear TABS");
+        assert!(!SCRIPTED.locked().iter().any(|(s, _)| s == site), "closed browser clears SCRIPTED");
+        assert_eq!(
+            goal_of(site, "s1").as_deref(),
+            Some("read account balance"),
+            "automatic windowed retry must preserve the original open's goal"
+        );
+        // An idle sweep running between the relaunch close and the agent's next open must keep both flags intact.
+        {
+            let _sweep = SWEEPING.write().unwrap_or_else(|e| e.into_inner());
+            sweep_idle();
+        }
+        assert!(windowed(site), "sweep_idle must not cancel a pending windowed relaunch");
+        assert_eq!(
+            profile_of(&socks, &store::profiles_dir(), site),
+            prof.to_string_lossy(),
+            "relaunch_in_a_window must preserve the recorded www.<site> profile file across sweep_idle"
+        );
+        assert_eq!(goal_of(site, "s1").as_deref(), Some("read account balance"));
+        clear_browser_state(site, true);
+        closed(&socks, site);
+    }
+
+    /// Regression (Nov 27 vs staging, B2 + review fix): an official twin-site vault login (`vault:amazon.com.sg:me`)
+    /// approved by `Ref::fits_page` for `https://www.amazon.sg/ap/signin` must allow fields on BOTH the validated twin
+    /// (`amazon.sg`) and an embedded frame on the login's own site (`amazon.com.sg`), while failing closed on any other
+    /// origin or unvalidated page.
+    #[test]
+    fn official_twin_site_login_holds_frame_check_to_the_validated_pages_site() {
+        let r = crate::vault::Ref::parse("vault:amazon.com.sg:me").unwrap();
+        let page = "https://www.amazon.sg/ap/signin";
+        assert!(r.fits_page(page), "amazon.com.sg login is approved for official twin amazon.sg");
+        assert_eq!(frame_site_for(&r, page), "amazon.sg", "frame check tries validated page's site first");
+        assert_eq!(frame_sites_for(&r, page), vec!["amazon.sg", "amazon.com.sg"]);
+        assert_eq!(frame_sites_for(&r, "https://evil.example/ap/signin"), vec!["amazon.com.sg"], "unvalidated page must fail closed to ref site");
+
+        // Twin page with an embedded frame on the login's own site (`amazon.com.sg`) falls back after frame mismatch.
+        let mut tried = Vec::new();
+        let ok = try_frame_sites(&frame_sites_for(&r, page), || Ok(()), |on| {
+            tried.push(on.to_string());
+            if on == "amazon.com.sg" {
+                Ok("filled")
+            } else {
+                Err(format!("the field is in a document from https://www.amazon.com.sg, not on {on}: nothing was filled"))
+            }
+        });
+        assert_eq!(ok.unwrap(), "filled");
+        assert_eq!(tried, vec!["amazon.sg", "amazon.com.sg"]);
+
+        // If the top-level document changed before fallback, `before_retry` aborts and never tries the second site.
+        let mut fallback_tried = Vec::new();
+        let navigated = try_frame_sites(
+            &frame_sites_for(&r, page),
+            || Err("the page navigated before the vault fill could retry on the fallback frame site".into()),
+            |on| {
+                fallback_tried.push(on.to_string());
+                Err::<&str, _>(format!("the field is in a document from https://www.amazon.com.sg, not on {on}: nothing was filled"))
+            },
+        );
+        assert!(navigated.unwrap_err().contains("navigated"));
+        assert_eq!(fallback_tried, vec!["amazon.sg"], "must never send fallback fill after navigation");
+
+        // An untrusted third-party iframe inside the twin page is still rejected on both candidates.
+        let denied = try_frame_sites(&frame_sites_for(&r, page), || Ok(()), |on| {
+            Err::<&str, _>(format!("the field is in a document from https://evil.example, not on {on}: nothing was filled"))
+        });
+        assert!(denied.is_err());
+
+        // Non-origin errors (e.g. wrong field type) must not retry.
+        let mut attempts = 0;
+        let wrong_field = try_frame_sites(&frame_sites_for(&r, page), || Ok(()), |_| {
+            attempts += 1;
+            Err::<&str, _>("not a password field: nothing was filled".into())
+        });
+        assert!(wrong_field.is_err() && attempts == 1);
+
+        let g = crate::vault::Ref::parse("vault:google.com:me").unwrap();
+        assert_eq!(frame_site_for(&g, "https://www.youtube.com/signin"), "youtube.com");
+        assert_eq!(frame_sites_for(&g, "https://www.youtube.com/signin"), vec!["youtube.com", "google.com"]);
+
+        let p = crate::vault::Ref::parse("vault:example.org:2083:admin").unwrap();
+        assert_eq!(frame_site_for(&p, "https://panel.example.org:2083/login"), "https://example.org:2083");
+
+        // Preserving the initial no-window mark on a failed first step keeps a logged refusal visible to the next step.
+        let site = "failed-first-step-refusal.example";
+        let log = capture_dir().join(format!("{}.jsonl", session_of(site)));
+        std::fs::create_dir_all(capture_dir()).unwrap();
+        std::fs::write(&log, "").unwrap();
+        READ_FOR_NO_WINDOW.locked().retain(|(s, _)| s != site);
+        let mark1 = log_mark(site);
+        let rejected_line = format!(
+            "{}\n",
+            serde_json::json!({ "type": "exchange", "resourceType": "Document", "entry": { "request": { "url": "https://accounts.google.com/v3/signin/rejected" }, "response": { "status": 200 } } })
+        );
+        std::fs::write(&log, rejected_line).unwrap();
+        note_no_window_mark(site, mark1);
+        let mark2 = log_mark(site);
+        assert!(mark2 > mark1);
+        assert!(refused_no_window_since(site, mark2), "subsequent step must still see refusal logged before step 1 failed");
+        READ_FOR_NO_WINDOW.locked().retain(|(s, _)| s != site);
+        let _ = std::fs::remove_file(&log);
     }
 }
 

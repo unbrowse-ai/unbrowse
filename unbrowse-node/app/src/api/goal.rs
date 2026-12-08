@@ -258,7 +258,16 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             let answered = match whole {
                 Some(answer) => {
                     crate::run::served_by_the_browser(&standing, true, began.elapsed().as_millis() as u64, None);
-                    Ok(crate::run::as_a_reply(&standing, &given, &body.fields, answer.clone(), began.elapsed().as_millis() as u64, true))
+                    let (reply, learned_fields) = crate::run::as_a_reply_with_learned(&standing, &given, &body.fields, answer.clone(), began.elapsed().as_millis() as u64, true);
+                    if let Some(f) = learned_fields {
+                        let _ = store::update_route(&standing.id, |now| {
+                            if !now.judged.fields && (now.fields.is_empty() || now.fields == standing.fields) {
+                                now.fields = f.clone();
+                                now.stats.fields_rule = unbrowse_learn::fields::DEFAULTS_RULE;
+                            }
+                        });
+                    }
+                    Ok(reply)
                 }
                 None => do_call_fields(node, a, standing.id.clone(), given.clone(), body.fields.clone()).await,
             };
@@ -647,6 +656,11 @@ pub(super) fn hands_said(why: &Unlearned, goal: &str, url: &str, site: Option<&s
             if let Some(site) = site {
                 look["site"] = json!(site);
             }
+            // A solver the node has answers a check outright and asks nobody: it is the first thing to try, and the
+            // only thing to try where the check is one no person can be shown (a page drawn from script).
+            if crate::solver::configured().is_some() {
+                look["action"] = json!("solve");
+            }
             said.then("unbrowse_challenge", look)
         }
         (Outcome::Refused, _) => said,
@@ -889,8 +903,11 @@ fn unanswered_from(r: &Value, route: &store::Route, ask: &Asked, whole: Option<&
     let held_goal = std::cell::OnceCell::new();
     let holds = || *held_goal.get_or_init(|| {
         let target = if route.heard.document_records {
-            let Some(rows) = route.heard.records_at.as_deref().and_then(|place| learn::confirm::stable_list_at(data, place)) else { return false };
-            rows
+            match route.heard.records_at.as_deref().and_then(|place| learn::confirm::stable_list_at(data, place)) {
+                Some(rows) => rows,
+                None if r.get("records").and_then(Value::as_u64).is_some_and(|n| n >= 3) => data,
+                None => return false,
+            }
         } else {
             data
         };
@@ -1278,7 +1295,8 @@ pub(super) fn said_with_another_value<'a>(routes: &'a [store::Route], goal: &str
         (None, _) => true,
         _ => false,
     };
-    let mut found: Vec<(&store::Route, String, String)> = routes.iter().filter(|r| !r.write && r.fetched.is_none() && r.judged.wrong.is_empty() && same_page(r)).filter_map(|r| {
+    let page_fits = |r: &store::Route| same_page(r) || (page.is_some() && fits(r, url));
+    let mut found: Vec<(&store::Route, String, String)> = routes.iter().filter(|r| !r.write && r.fetched.is_none() && r.judged.wrong.is_empty() && page_fits(r)).filter_map(|r| {
         let what = words(&r.what);
         r.inputs.iter().filter(|i| !i.secret && !i.file).find_map(|i| {
             let own = words(i.default.as_deref()?);
@@ -1291,6 +1309,9 @@ pub(super) fn said_with_another_value<'a>(routes: &'a [store::Route], goal: &str
                 return None;
             }
             let value = asked[before.len()..asked.len() - after.len()].join(" ");
+            if page.as_ref().filter(|_| !same_page(r)).is_some_and(|u| path_inputs(r, u).get(&i.name).is_some_and(|v| !v.eq_ignore_ascii_case(&value))) {
+                return None;
+            }
             (!value.eq_ignore_ascii_case(i.default.as_deref()?)).then(|| (r, i.name.clone(), value))
         })
     }).collect();
@@ -1679,9 +1700,9 @@ pub(super) fn holds_goal(data: &Value, goal: &str) -> bool {
     let fields = read::fields(goal);
     let state = data.get("state").filter(|s| !s.is_null());
     let page = data.get("text").is_some() && data.get("title").is_some();
-    let holds = |h: read::Holding| h.has_shapes() && h.has_record_fields(goal, &fields);
+    let holds = |h: read::Holding| h.has_shapes_for(goal, &fields) && h.has_record_fields(goal, &fields);
     if page {
-        let rendered = read::page_holding(data, &fields, &[]);
+        let rendered = read::page_holding_for(data, &fields, &[], read::wants_one(goal));
         return (rendered.has_shapes() && read::has_rendered_links(data)) || holds(rendered) || state.is_some_and(|s| holds(read::holding_for_goal(s, &fields, &[], goal)));
     }
     holds(read::holding_for_goal(data, &fields, &[], goal))
@@ -2095,22 +2116,36 @@ pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &st
 /// The reply a learn's first answer makes when the walk answered (`learn::walks_answer`, `whole` as the site sent it):
 /// shaped as a call's (`run::as_a_reply`), with `records` counted on the whole answer where the route's records were
 /// seen (`run::records_where_seen`), as a call's reply carries it, so `unanswered` reads it alike.
+#[cfg(test)]
 pub(super) fn walk_served(route: &store::Route, inputs: &HashMap<String, String>, fields: &[String], whole: &crate::run::WholeAnswer, ms: u64) -> Value {
-    let mut r = crate::run::as_a_reply(route, inputs, fields, whole.clone(), ms, true);
-    if let Some(records) = crate::run::records_where_seen(route, &whole.data) {
+    walk_served_with_learned(route, inputs, fields, whole, ms).0
+}
+
+fn walk_served_with_learned(route: &store::Route, inputs: &HashMap<String, String>, fields: &[String], whole: &crate::run::WholeAnswer, ms: u64) -> (Value, Option<Vec<String>>) {
+    let (mut r, learned_fields) = crate::run::as_a_reply_with_learned(route, inputs, fields, whole.clone(), ms, true);
+    if let Some(records) = crate::run::records_for_values(route, &whole.data, inputs) {
         r["records"] = json!(records);
     }
-    r
+    (r, learned_fields)
 }
 
 /// A learn's first reply from the walk's own answer (`whole`, as the site sent it), when it answers the ask as a call's
-/// answer would (`unanswered`): the reply (`walk_served`), and the route's first answer written whole as a call's
+/// answer would (`unanswered`): the reply (`walk_served`), the default fields it chose persisted to the route so
+/// subsequent replays keep the same answer fields cold chose, and the route's first answer written whole as a call's
 /// sighting is (`sighted::called`, as `run.rs` writes one): the answer a later value's own call is held against (calls
 /// first, `confirm::by_its_call`). None, and nothing written, where it doesn't answer.
 pub(super) fn take_the_walks_answer(route: &store::Route, inputs: &HashMap<String, String>, fields: &[String], whole: &crate::run::WholeAnswer, ask: &Asked, ms: u64) -> Option<Value> {
-    let r = walk_served(route, inputs, fields, whole, ms);
+    let (r, learned_fields) = walk_served_with_learned(route, inputs, fields, whole, ms);
     if unanswered_from(&r, route, ask, Some(whole)).is_some() {
         return None;
+    }
+    if let Some(f) = learned_fields {
+        let _ = store::update_route(&route.id, |now| {
+            if !now.judged.fields && (now.fields.is_empty() || now.fields == route.fields) {
+                now.fields = f.clone();
+                now.stats.fields_rule = unbrowse_learn::fields::DEFAULTS_RULE;
+            }
+        });
     }
     learn::sighted::called(route, &HashMap::new(), Some(&whole.data), true, 0, 0);
     Some(r)

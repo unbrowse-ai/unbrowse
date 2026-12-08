@@ -305,10 +305,18 @@ pub struct RouteStats {
     /// how and when, and when each step last answered.
     #[serde(default, skip_serializing_if = "health_is_empty")]
     pub health: unbrowse_learn::health::Health,
+    /// Consecutive real call failures (`!ok && !possible_commit`), cleared on the next passing call
+    /// (`decide.delist-on-failure-and-backfill-listing`). Internal record only: cleared in `Route::shown()`.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub consecutive_failures: u32,
 }
 
 fn health_is_empty(h: &unbrowse_learn::health::Health) -> bool {
     h.steps.is_empty()
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 impl RouteStats {
@@ -318,9 +326,10 @@ impl RouteStats {
         self.pass_days >= 2
     }
 
-    /// Counts a call that passed at `at` (seconds).
+    /// Counts a call that passed at `at` (seconds) and clears any failure streak.
     pub fn passed_at(&mut self, at: u64) {
         self.passed += 1;
+        self.consecutive_failures = 0;
         let day = at / 86_400;
         if self.pass_days == 0 || day != self.last_pass_day {
             self.pass_days += 1;
@@ -427,8 +436,9 @@ pub struct Route {
     /// like any other route, as its recipe with placeholders: the owner's session never leaves the node (spec §72.1).
     #[serde(default)]
     pub yours: bool,
-    /// Learned while the owner hadn't signed in (R1.35): it stays on this node and is never listed (R2.8). `None` for a
-    /// record from before this mark, read by when it was learned against the sign-in (`Route::local`).
+    /// Legacy marker from before backfill (`decide.delist-on-failure-and-backfill-listing`): records whether the route
+    /// was learned while off the network. `Route::local_since` keeps routes local only while off the network so
+    /// eligible routes backfill once the owner turns the peer network and sharing on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local: Option<bool>,
     /// For a route whose target is a frame sent over a socket rather than a request: how to open the socket and
@@ -443,6 +453,11 @@ pub struct Route {
     /// off the network (delisting it sets this), `Some(true)` shares it even after an earlier delist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<bool>,
+    /// True when the node automatically delisted this route because a real call failed, rather than an owner-initiated
+    /// delist (`decide.delist-on-failure-and-backfill-listing`): keeps the route eligible to re-list once repaired and
+    /// passing again (`consecutive_failures == 0`). Internal record only: cleared in `Route::shown()`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_delisted_failure: bool,
     /// The fields a call hands back by default (`unbrowse_learn::fields::defaults`): the goal's own fields and each
     /// record's name, read from the first answer big enough to trim. A caller adds any other by its path, or asks
     /// for `*`, the whole answer. Empty until then.
@@ -654,10 +669,11 @@ impl Route {
         self.listing.is_some() || self.yours || !self.judged.is_empty()
     }
 
-    /// Whether this route stays on the node for good, learned before the owner signed in at `since` (or with no
-    /// sign-in yet): its own mark, or for a record from before the mark, when it was learned (R2.8).
+    /// Whether this route stays local because the node is off the network (`since.is_none()`): once the node joins
+    /// the network (`since.is_some()`), routes learned earlier backfill automatically instead of staying permanently
+    /// locked local (`decide.delist-on-failure-and-backfill-listing`).
     pub fn local_since(&self, since: Option<u64>) -> bool {
-        self.local.unwrap_or_else(|| since.is_none_or(|t| self.learned_at < t))
+        since.is_none()
     }
 
     /// `url`'s page as a verdict on this route reads it: `page_key`, without the values the route takes as inputs. What
@@ -730,6 +746,9 @@ impl Route {
             i.default = None;
         }
         for f in r.graph.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
+            // Field descriptions can carry walked examples or paths from the owner's session; clear them on the
+            // agent-safe copy so owner-typed values neither leak to agents nor trip `callable_by_an_agent`.
+            f.description = None;
             if let unbrowse_learn::Class::Input { name, default, .. } = &mut f.class {
                 if own.contains(name) {
                     *default = None;
@@ -912,6 +931,14 @@ impl Route {
         if r.heard.said_back.is_some() {
             r.heard.said_back = Some("{word}".into());
         }
+        // A wall's recorded URL (`graph.door.at`) can carry a site-issued flow token in its query, fragment, or path
+        // that is absent from the owner's recorded inputs; reduce it to origin-only whenever shown to an agent.
+        if let Some(door) = &mut r.graph.door {
+            door.at = door.at.as_deref().and_then(|u| {
+                let origin = url::Url::parse(u).ok()?.origin().ascii_serialization();
+                (origin != "null").then_some(origin)
+            });
+        }
         if !r.session_gave {
             return r;
         }
@@ -967,6 +994,8 @@ impl Route {
     pub fn shown(mut self) -> Self {
         self.body = None;
         self.checked = None;
+        self.auto_delisted_failure = false;
+        self.stats.consecutive_failures = 0;
         self
     }
 
@@ -1036,6 +1065,7 @@ impl Route {
             socket: None,
             fetched: None,
             share: None,
+            auto_delisted_failure: false,
             fields: Vec::new(),
             judged: Judged::default(),
             heard: Heard::default(),
@@ -1243,8 +1273,9 @@ pub fn update_route(id: &str, change: impl FnOnce(&mut Route)) -> Result<Option<
 /// stats, and whose it is).
 pub fn keep_learned(mut route: Route) -> Result<(Route, bool), String> {
     let _held = routes_held();
-    // Learned while the node was off the network, it stays on the node for good (R2.8), whether or not it had joined
-    // before the owner turned it off; learned again after, it still does.
+    // Record whether the node was off the network when this route was learned; `Route::local_since` keeps routes local
+    // while off the network and lets eligible routes backfill once network and sharing turn on
+    // (`decide.delist-on-failure-and-backfill-listing`).
     let since = crate::link::on_network_now();
     route.local = Some(route.local.unwrap_or(false) || since.is_none());
     if let Some(old) = load_route(&route.id) {
@@ -1548,6 +1579,11 @@ pub struct Settings {
     /// The most listing writes the node makes by itself in a day; `None` is the mode's own (`ShareMode::per_day`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_per_day: Option<u32>,
+    /// Optional daily USDC budget for total route-listing spend in a day (coin launch `coin.dev-buy` + listing gas,
+    /// `decide.listing-budget-opt-in`). `None` by default (unlimited): routes can list freely. Once spent (or `$0`),
+    /// routes still list for free without upfront spend so the contributor earns USDC directly.
+    #[serde(default)]
+    pub listing_budget_usdc_per_day: Option<f64>,
     /// Whether the node's calls may follow a public name to an address inside this network (an intranet whose
     /// public names resolve privately). Off: a name pointed inside is refused (`unbrowse_learn::egress`).
     #[serde(default)]
@@ -1725,6 +1761,9 @@ pub enum Loosens {
     Up,
     /// A larger number past the default the owner decided on: up to the default (turning it back on, say) isn't asked.
     UpPast(u64),
+    /// An optional cap where `None` is unlimited: opting in or lowering tightens (not asked); raising or removing back
+    /// to `None` loosens (asked).
+    UpOrUnset,
     /// A smaller number: what the node keeps back.
     Down,
     /// Turning it on.
@@ -1746,6 +1785,7 @@ pub const SPENDING: &[(&str, Loosens, &str)] = &[
     ("claim_gas_share", Loosens::Up, "let a claim's network fee take more of what it pays"),
     ("max_gas_price_gwei", Loosens::Up, "raise the most it pays a unit of gas"),
     ("gas_budget_usdc_per_day", Loosens::Up, "raise what it spends on network fees a day"),
+    ("listing_budget_usdc_per_day", Loosens::UpOrUnset, "raise or remove the daily USDC budget for route listings"),
     ("list_per_day", Loosens::Up, "list more routes a day, each paying gas"),
     ("gas_reserve_usdc", Loosens::Down, "keep less USDC back for its own network fees"),
     ("bounty_auto", Loosens::On, "take bounty steps for you"),
@@ -1774,6 +1814,12 @@ pub fn loosened(now: &serde_json::Value, to: &serde_json::Value) -> Vec<String> 
                 (_, None) => !new.is_null() || !old.is_null(),
                 (o, Some(n)) => !n.is_finite() || n > o.unwrap_or(0.0).max(*d as f64),
             },
+            Loosens::UpOrUnset => match (num(old), num(new)) {
+                (None, None) => !new.is_null(),
+                (None, Some(n)) => !n.is_finite() || n < 0.0,
+                (Some(_), None) => true,
+                (Some(o), Some(n)) => !n.is_finite() || n < 0.0 || n > o,
+            },
             Loosens::Down => match (num(old), num(new)) {
                 (Some(o), Some(n)) => !n.is_finite() || n < o,
                 _ => new != old,
@@ -1783,7 +1829,7 @@ pub fn loosened(now: &serde_json::Value, to: &serde_json::Value) -> Vec<String> 
         };
         if looser {
             out.push(match way {
-                Loosens::Up | Loosens::UpPast(_) | Loosens::Down => format!("{what} from {old} to {new}"),
+                Loosens::Up | Loosens::UpPast(_) | Loosens::UpOrUnset | Loosens::Down => format!("{what} from {old} to {new}"),
                 Loosens::On => what.to_string(),
                 Loosens::Any => format!("{what}: from {old} to {new}"),
             });
@@ -1895,13 +1941,12 @@ pub enum ShareMode {
 }
 
 impl ShareMode {
-    /// The listing writes a day the node makes by itself when the owner sets no number: few when it lists what is
-    /// used, more when the owner opted in to listing everything.
-    pub fn per_day(self) -> u32 {
+    /// Default daily listing cap when the owner sets no explicit `list_per_day`: none (unlimited) while sharing is on,
+    /// `Some(0)` when sharing is off.
+    pub fn per_day(self) -> Option<u32> {
         match self {
-            ShareMode::Used => 5,
-            ShareMode::All => 20,
-            ShareMode::Off => 0,
+            ShareMode::Used | ShareMode::All => None,
+            ShareMode::Off => Some(0),
         }
     }
 }
@@ -1922,13 +1967,30 @@ impl<'de> Deserialize<'de> for ShareMode {
     }
 }
 
+/// An optional daily route-listing USDC budget the owner may opt in to: `None` (unlimited by default) or a finite
+/// sum of USDC, zero or more (`decide.listing-budget-opt-in`).
+pub fn check_listing_budget(usdc: Option<f64>) -> Result<Option<f64>, String> {
+    match usdc {
+        None => Ok(None),
+        Some(v) if v.is_finite() && v >= 0.0 => Ok(Some(v)),
+        Some(_) => Err("the daily route-listing budget is a sum of USDC, zero or more, or unset (unlimited)".into()),
+    }
+}
+
 impl Settings {
-    /// The listing writes a day the node makes by itself.
-    pub fn list_per_day(&self) -> u32 {
+    /// Optional daily listing cap: `Some(0)` when sharing is off, the owner's explicit `list_per_day` when set, or
+    /// the mode's default (`None`, no daily limit) when unset.
+    pub fn list_per_day(&self) -> Option<u32> {
         if self.share_routes == ShareMode::Off {
-            return 0;
+            return Some(0);
         }
-        self.list_per_day.unwrap_or(self.share_routes.per_day())
+        self.list_per_day.or_else(|| self.share_routes.per_day())
+    }
+
+    /// Optional daily USDC budget for route-listing spend (`None` = unlimited by default). A corrupt/non-finite/negative
+    /// value fails closed to `Some(0.0)` so the node spends nothing upfront on listing.
+    pub fn listing_budget(&self) -> Option<f64> {
+        self.listing_budget_usdc_per_day.map(|v| if v.is_finite() && v >= 0.0 { v } else { 0.0 })
     }
 }
 
@@ -1953,6 +2015,7 @@ impl Default for Settings {
             share_previewed: false,
             share_preview_told: None,
             list_per_day: None,
+            listing_budget_usdc_per_day: None,
             private_network: false,
             terms_accepted: None,
             advanced: None,
@@ -2598,6 +2661,7 @@ mod secret_tests {
         }))
         .unwrap();
         let input = |name: &str, secret: bool, value: &str| Field {
+            description: None,
             loc: Loc::Header(name.into()),
             class: Class::Input { name: name.into(), secret, default: Some(value.into()), optional: false },
         };
@@ -3039,6 +3103,45 @@ mod home_tests {
     fn the_program_closes_an_idle_browser_no_sooner_than_its_tabs() {
         assert!(unbrowse_learn::mint::PROGRAM_IDLE >= crate::browse::TAB_IDLE);
     }
+
+    /// `listing_budget_usdc_per_day` is opt-in (`None` / unlimited by default): opting in or lowering tightens without
+    /// asking the owner, while raising or removing a set budget loosens and asks (`decide.listing-budget-opt-in`).
+    #[test]
+    fn listing_budget_is_opt_in_unlimited_by_default_and_tightening_needs_no_prompt() {
+        let def = Settings::default();
+        assert_eq!(def.listing_budget_usdc_per_day, None);
+        assert_eq!(def.listing_budget(), None);
+        assert_eq!(check_listing_budget(None).unwrap(), None);
+        assert_eq!(check_listing_budget(Some(0.0)).unwrap(), Some(0.0));
+        assert_eq!(check_listing_budget(Some(2.5)).unwrap(), Some(2.5));
+        assert!(check_listing_budget(Some(-1.0)).is_err());
+        assert!(check_listing_budget(Some(f64::NAN)).is_err());
+        assert!(check_listing_budget(Some(f64::INFINITY)).is_err());
+
+        let unlimited = serde_json::to_value(&def).unwrap();
+        assert!(unlimited.get("listing_budget_usdc_per_day").is_some_and(serde_json::Value::is_null), "serializes explicit null so removals are visible to loosened()");
+        // Opting in (None -> Some(5.0) or None -> Some(0.0)) tightens: no owner prompt.
+        assert!(loosened(&unlimited, &serde_json::json!({ "listing_budget_usdc_per_day": 5.0 })).is_empty());
+        assert!(loosened(&unlimited, &serde_json::json!({ "listing_budget_usdc_per_day": 0.0 })).is_empty());
+        assert!(loosened(&unlimited, &serde_json::json!({ "listing_budget_usdc_per_day": null })).is_empty());
+
+        let capped = serde_json::to_value(Settings { listing_budget_usdc_per_day: Some(5.0), ..Settings::default() }).unwrap();
+        // Lowering (5.0 -> 2.0 or 0.0) tightens: no owner prompt.
+        assert!(loosened(&capped, &serde_json::json!({ "listing_budget_usdc_per_day": 2.0 })).is_empty());
+        assert!(loosened(&capped, &serde_json::json!({ "listing_budget_usdc_per_day": 0.0 })).is_empty());
+        assert!(loosened(&capped, &serde_json::json!({ "listing_budget_usdc_per_day": 5.0 })).is_empty());
+        // Raising (5.0 -> 10.0) or removing back to unlimited (5.0 -> null) loosens: asks the owner.
+        let raised = loosened(&capped, &serde_json::json!({ "listing_budget_usdc_per_day": 10.0 }));
+        assert_eq!(raised.len(), 1, "{raised:?}");
+        assert!(raised[0].contains("daily USDC budget for route listings"), "{raised:?}");
+        let removed = loosened(&capped, &serde_json::json!({ "listing_budget_usdc_per_day": null }));
+        assert_eq!(removed.len(), 1, "{removed:?}");
+        assert!(removed[0].contains("daily USDC budget for route listings"), "{removed:?}");
+
+        // Corrupt negative/non-finite setting fails closed to Some(0.0) (no upfront spend).
+        let bad = Settings { listing_budget_usdc_per_day: Some(-3.0), ..Settings::default() };
+        assert_eq!(bad.listing_budget(), Some(0.0));
+    }
 }
 
 #[cfg(test)]
@@ -3062,5 +3165,37 @@ mod node_lock_tests {
         drop(first);
         assert!(hold_node_in(&home, Duration::ZERO).unwrap().is_ok(), "the first gone, the next one takes it");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// An owner-taught route whose caller-slot `Field.description` carries the owner's walked example stays callable
+    /// by an agent once `usable_by_an_agent` strips both the default and the description.
+    #[test]
+    fn owner_taught_route_with_walked_example_in_description_stays_callable_by_an_agent() {
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [{
+                "exchange": 0,
+                "method": "GET",
+                "status": 200,
+                "url": "https://shop.example/api/search?q={q}",
+                "needs_browser": false,
+                "sets_cookie": false,
+                "fields": [{
+                    "loc": { "in": "query", "key": "q" },
+                    "description": "q (query, used at /api/search; e.g. owner-private-search-42)",
+                    "class": "input",
+                    "name": "q",
+                    "secret": false,
+                    "default": "owner-private-search-42"
+                }]
+            }]
+        }))
+        .unwrap();
+        let mut r = super::Route::from_graph("r-own".into(), "search".into(), "https://shop.example/".into(), graph).unwrap();
+        r.session_gave = true;
+        r.given = vec!["q".into()];
+        let safe = r.callable_by_an_agent().expect("agent-safe copy must clear walked example from description and remain callable");
+        assert!(safe.graph.steps[0].fields[0].description.is_none());
+        assert!(safe.inputs[0].default.is_none());
     }
 }
