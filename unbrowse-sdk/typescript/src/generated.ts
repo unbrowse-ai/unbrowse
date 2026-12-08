@@ -148,6 +148,7 @@ export type CallResult = {
   outcome_from?: string;
   next?: Next;
   ask?: string;
+  session_refs?: string[];
   network?: {
     entry_id: string;
     content_id: string;
@@ -323,10 +324,13 @@ export type Fields = {
   whole: boolean;
   add?: string;
   copies?: string[];
+  goal_left_out?: string[];
 };
 export type FirstBuy = {
   entry: string;
   coin: string;
+  site: string | null;
+  what: string | null;
   bps: number;
   unb: number;
   coins: number;
@@ -380,6 +384,9 @@ export type HandsPage = { site: string; url: string; walk: string; width: number
 export type Holding = {
   coin: string;
   entry: string;
+  site: string | null;
+  what: string | null;
+  route_id: string | null;
   state: "trading" | "not launched";
   held: number;
   lots: CoinLot[];
@@ -669,6 +676,7 @@ export type RouteInput = {
   kind?: "text" | "file";
   optional?: boolean;
   supply?: boolean;
+  description?: string;
   options?: { value: string; label?: string }[];
 };
 export type RouteStep = { method: string; host: string; path: string };
@@ -715,6 +723,7 @@ export type Settings = {
   bounty_auto: boolean;
   keep_card_codes: boolean;
   accept_bearer: boolean;
+  listing_budget_usdc_per_day: number | null;
 };
 export type Setup = {
   steps: SetupStep[];
@@ -744,8 +753,10 @@ export type ShareStanding =
   | { why: "failed"; error: string };
 export type ShareStatus = {
   mode: ShareMode;
-  per_day: number;
+  per_day: number | null;
   listed_today: number;
+  listing_budget_usdc_per_day: number | null;
+  listing_spent_today_usdc: number;
   blocked: ShareBlocked | null;
   routes: ShareRoute[];
 };
@@ -965,7 +976,14 @@ export interface AgentPrimitives {
     result: {
       route: Record<string, unknown>;
       browser: boolean;
+      page_signed_steps?: number;
+      carried_page?: boolean;
+      page_reads?: string;
+      plain_trial?: boolean | null;
       scripts: { count: number; bytes: number };
+      door?: Record<string, unknown>;
+      flow?: Record<string, unknown>;
+      harness?: Record<string, unknown>;
       steps: Record<string, unknown>[];
       describe: string;
     };
@@ -979,7 +997,7 @@ export interface AgentPrimitives {
       why?: string;
       what?: string;
       fields?: string[];
-      /** Rewire values unbrowse_inspect shows. is: fixed (the walk's value), drop (an unneeded header), session (a header from page storage), input:<name> (the caller's input), from:<step>:<json pointer> (read each call from that step's answer), keep. Kept only if the walk and the site both answer, with word too, and word gets its own answer; else unchanged, the error says why. Alone, with verdict right; never on a write. */
+      /** Rewire values unbrowse_inspect shows. is: fixed, drop (header), session (header in page storage), clock (fresh timestamp), input:<name>, from:<step>:<pointer|text:a|b|header:h|req_header:h|req_json:p>, keep. Kept only if the walk and the site both answer, with word getting its own answer; else unchanged. Alone, verdict right; never on a write. */
       links?: {
         /** From 1, as unbrowse_inspect numbers it. */
         step: number;
@@ -1384,7 +1402,7 @@ export interface OwnerCommandTypes {
     result: LinkMessage;
   };
   link_start: {
-    args: Record<string, never>;
+    args: { mode?: string | null };
     result: LinkStart;
   };
   link_status: {
@@ -1547,6 +1565,7 @@ export interface OwnerCommandTypes {
         bounty_auto?: boolean;
         keep_card_codes?: boolean;
         accept_bearer?: boolean;
+        listing_budget_usdc_per_day?: number | null;
       };
     };
     result: Settings;
@@ -1674,6 +1693,10 @@ export interface OwnerCommandTypes {
   withdraw: {
     args: Record<string, never>;
     result: string;
+  };
+  yolo: {
+    args: { on?: boolean | null };
+    result: { on: boolean; sealed: boolean; flag: boolean; since?: number };
   };
 }
 export type OwnerArgs<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C]["args"];
@@ -2043,9 +2066,9 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"link_message">>("link_message", { owner });
   }
 
-  /** Opens the website's sign-in in the owner's browser and waits for the wallet the owner signs with there. */
-  linkStart(): Promise<LinkStart> {
-    return this.command<OwnerResult<"link_start">>("link_start");
+  /** Opens the website's sign-up or login page in the owner's browser and waits for the wallet the owner signs with there. Optional mode ('signup' or 'login') hints the page's initial framing. */
+  linkStart(mode?: string | null): Promise<LinkStart> {
+    return this.command<OwnerResult<"link_start">>("link_start", { mode });
   }
 
   /** The owner's wallet this node is linked to, if any, and whether a sign-in is being waited on. */
@@ -2351,5 +2374,10 @@ export abstract class OwnerCommands {
   /** Completes a withdrawal whose two epochs have passed, answering the transaction. */
   withdraw(): Promise<string> {
     return this.command<OwnerResult<"withdraw">>("withdraw");
+  }
+
+  /** Opt-in auto-approve mode (`--yolo`): off by default. When on (via `--yolo` at launch or the sealed `owner.yolo` record on disk), routine approvals (browser session imports, agent grants, passkey sign-ins, vault actions, and routine settings) proceed automatically and are logged in activity. Card checkouts, wallet sends/exports/restores/links, coin/chain spends, and turning `yolo` on always ask in the dialog. `on` seals or removes `owner.yolo`; null only reads current status. */
+  yolo(on?: boolean | null): Promise<{ on: boolean; sealed: boolean; flag: boolean; since?: number }> {
+    return this.command<OwnerResult<"yolo">>("yolo", { on });
   }
 }

@@ -488,6 +488,32 @@ fn share_modes_counts_and_delisting() {
     assert_eq!(sent_cmds(&sent), ["delist_all"]);
 }
 
+/// `unbrowse-node share budget` and `autolist::view()` expose the opt-in daily USDC route-listing budget
+/// (`None` / unlimited by default) and today's listing spend (`decide.listing-budget-opt-in`).
+#[test]
+fn share_cli_and_status_expose_opt_in_listing_budget() {
+    let _home = store::scratch_home("mb-share-budget");
+    assert_eq!(store::load_settings().listing_budget_usdc_per_day, None);
+    let initial = autolist::view();
+    assert_eq!(initial.listing_budget_usdc_per_day, None);
+    assert_eq!(initial.listing_spent_today_usdc, 0.0);
+    assert_eq!(share_cli(&words(&["budget"])), 0);
+
+    // Opting in to a daily USDC budget ($2.50, then $0 free-only) succeeds and persists.
+    assert_eq!(share_cli(&words(&["budget", "2.5"])), 0);
+    assert_eq!(store::load_settings().listing_budget_usdc_per_day, Some(2.5));
+    assert_eq!(autolist::view().listing_budget_usdc_per_day, Some(2.5));
+    assert_eq!(share_cli(&words(&["budget", "$0"])), 0);
+    assert_eq!(store::load_settings().listing_budget_usdc_per_day, Some(0.0));
+    assert_eq!(autolist::view().listing_budget_usdc_per_day, Some(0.0));
+
+    // Removing the budget back to unlimited works and invalid inputs are rejected.
+    assert_eq!(share_cli(&words(&["budget", "unlimited"])), 0);
+    assert_eq!(store::load_settings().listing_budget_usdc_per_day, None);
+    assert_eq!(share_cli(&words(&["budget", "-5"])), 1);
+    assert_eq!(share_cli(&words(&["budget", "not-a-number"])), 1);
+}
+
 /// A wallet that signs elsewhere is given the message to sign; what it signed is what links it.
 #[test]
 fn sign_in_with_a_wallet_gives_its_message_and_links_what_it_signed() {

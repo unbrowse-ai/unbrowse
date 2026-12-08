@@ -4,7 +4,7 @@
 #   sh .github/qa/start-node.sh <unbrowse-node> <unb> <home>
 #
 # An agent key, a login in the vault for the sign-in check, telemetry and reports on but sent to an address nothing
-# answers (the node is off the network: no QA run ever files a real issue), and a browser (the node downloads Chrome for
+# answers (discard port 9, and agent reports wait for the owner: no QA run ever files a real issue), and a browser (the node downloads Chrome for
 # Testing when the runner has none). Writes, under <home>: token (the agent key, 0600), mcp.json (`unb mcp` signing
 # with it, as a shipped setup gives it), chromium (the browser's path), node.log and node.pid. On GitHub it masks the
 # token and sets UNBROWSE_HOME, UNB, UNBROWSE_NODE, VAULT_READY and QA_CHROME for later steps. Holds no secret of the

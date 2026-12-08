@@ -302,7 +302,7 @@ fn the_walk_of_a_local_shop(base: &str) -> (Walks, String) {
     let page = seen("GET", &url, r#"<html><body><input name="q" value="lamp"><ul><li>Desk lamp model 0</li></ul></body></html>"#, true);
     let search = seen("GET", &format!("{base}/api/search?q=lamp"), &lamp_records("lamp"), false);
     let walks = Walks::default();
-    walks.0.locked().insert("w1".to_string(), Walk { url: url.clone(), trace: Trace { exchanges: vec![page, search], inputs: Vec::new() }.into(), probes: Vec::new(), recording: None, at: std::time::Instant::now(), addresses: None });
+    walks.0.locked().insert("w1".to_string(), Walk { url: url.clone(), trace: Trace { exchanges: vec![page, search], inputs: Vec::new() }.into(), probes: Vec::new(), recording: None, at: std::time::Instant::now(), addresses: None, press: None });
     (walks, url)
 }
 
@@ -378,11 +378,11 @@ fn the_walkers_session_cookie_in_a_value_is_the_callers_own_only_where_it_can_be
     }))
     .unwrap();
     graph.steps[0].fields = vec![
-        Field { loc: Loc::Query("ref".into()), class: constant(session) },
-        Field { loc: Loc::Query("lost".into()), class: constant(session) },
-        Field { loc: Loc::Header("x-ref".into()), class: constant(session) },
-        Field { loc: Loc::Header("x-written".into()), class: constant("hello%20world%201234") },
-        Field { loc: Loc::Header("x-other".into()), class: constant("unrelated value") },
+        Field { description: None, loc: Loc::Query("ref".into()), class: constant(session) },
+        Field { description: None, loc: Loc::Query("lost".into()), class: constant(session) },
+        Field { description: None, loc: Loc::Header("x-ref".into()), class: constant(session) },
+        Field { description: None, loc: Loc::Header("x-written".into()), class: constant("hello%20world%201234") },
+        Field { description: None, loc: Loc::Header("x-other".into()), class: constant("unrelated value") },
     ];
     the_walkers_cookies_in_values(&mut graph, &trace, &[]);
     let class = |loc: Loc| graph.steps[0].fields.iter().find(|f| f.loc == loc).unwrap().class.clone();

@@ -29,6 +29,17 @@ pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
             Class::CookieIn { .. } => "cookie_in",
         }
     };
+    let step_of: std::collections::HashMap<usize, usize> = route
+        .graph
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(n, s)| (s.exchange, n + 1))
+        .collect();
+    let mut minted: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut cookie_in: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut edges: Vec<Value> = Vec::new();
+    let mut opaque: Vec<Value> = Vec::new();
     let mut steps = Vec::new();
     for (n, s) in route.graph.steps.iter().enumerate() {
         let fields: Vec<Value> = s
@@ -36,11 +47,42 @@ pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
             .iter()
             .map(|f| {
                 let mut v = json!({ "loc": f.loc, "at": learn::place_of(&f.loc), "class": class(&f.class) });
+                let owner_given = kept.session_gave && matches!(&f.class, Class::Input { name, .. } if kept.given.contains(name));
+                if !owner_given {
+                    if let Some(desc) = &f.description {
+                        v["description"] = json!(desc);
+                    }
+                }
                 match &f.class {
                     Class::Input { name, secret, optional, .. } => v["input"] = json!({ "name": name, "secret": secret, "optional": optional }),
-                    Class::Minted { name } => v["name"] = json!(name),
-                    Class::Derived { origin } => v["from_exchange"] = json!(origin.exchange),
-                    Class::Script { producer } => v["producer"] = json!({ "script": producer.script, "at": producer.at }),
+                    Class::Minted { name } => {
+                        v["name"] = json!(name);
+                        minted.insert(name.clone());
+                    }
+                    Class::CookieIn { name, .. } => {
+                        v["name"] = json!(name);
+                        cookie_in.insert(name.clone());
+                    }
+                    Class::Derived { origin } => {
+                        v["from_exchange"] = json!(origin.exchange);
+                        v["origin_at"] = json!(origin.at);
+                        if let Some(&from_step) = step_of.get(&origin.exchange) {
+                            v["from_step"] = json!(from_step);
+                            edges.push(json!({
+                                "from_step": from_step,
+                                "to_step": n + 1,
+                                "at": learn::place_of(&f.loc),
+                                "origin_at": origin.at,
+                            }));
+                        }
+                    }
+                    Class::Computed => {
+                        opaque.push(json!({ "step": n + 1, "at": learn::place_of(&f.loc), "class": "computed" }));
+                    }
+                    Class::Script { producer } => {
+                        v["producer"] = json!({ "script": producer.script, "at": producer.at });
+                        opaque.push(json!({ "step": n + 1, "at": learn::place_of(&f.loc), "class": "script" }));
+                    }
                     Class::Recipe { recipe } => v["recipe"] = json!({ "algo": recipe.algo, "parts": recipe.parts.len() }),
                     Class::Generated { program, evidence } => {
                         v["evidence"] = json!(evidence);
@@ -52,9 +94,101 @@ pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
                 v
             })
             .collect();
-        steps.push(json!({ "step": n + 1, "method": s.method, "url": s.url, "needs_browser": s.needs_browser, "page_signed": s.is_page_signed(), "fields": fields, "page_producers": s.page_producers.iter().map(|p| json!({ "loc": p.loc, "at": learn::place_of(&p.loc), "producer": p.producer })).collect::<Vec<_>>() }));
+        for p in s.page_producers.iter().filter(|p| !s.fields.iter().any(|f| f.loc == p.loc)) {
+            opaque.push(json!({ "step": n + 1, "at": learn::place_of(&p.loc), "class": "page_producer" }));
+        }
+        steps.push(json!({
+            "step": n + 1,
+            "method": s.method,
+            "url": s.url,
+            "needs_browser": s.needs_browser,
+            "page_signed": s.is_page_signed(),
+            "writes": unbrowse_learn::ledger::writes(s),
+            "sets_cookie": s.sets_cookie,
+            "joins_answer": route.graph.joins_answer(s.exchange),
+            "fields": fields,
+            "page_producers": s.page_producers.iter().map(|p| json!({ "loc": p.loc, "at": learn::place_of(&p.loc), "producer": p.producer })).collect::<Vec<_>>(),
+        }));
     }
-    Ok(said_to_an_agent(&kept, json!({
+    let browser = route.graph.steps.iter().any(|s| s.needs_browser || s.is_page_signed());
+    let default_inputs: serde_json::Map<String, Value> = route
+        .inputs
+        .iter()
+        .filter(|i| !i.secret && !(kept.session_gave && kept.given.contains(&i.name)))
+        .filter_map(|i| i.default.as_ref().map(|d| (i.name.clone(), json!(d))))
+        .collect();
+    let next_action = if !opaque.is_empty() && !route.write && route.listing.is_none() && route.fetched.is_none() {
+        let suggested_links: Vec<Value> = opaque
+            .iter()
+            .filter_map(|o| {
+                let step = o.get("step")?.as_u64()?;
+                let at = o.get("at")?.as_str()?;
+                Some(json!({ "step": step, "at": at, "is": "fixed" }))
+            })
+            .take(200)
+            .collect();
+        json!({ "tool": "unbrowse_judge", "args": { "route_id": route.id, "verdict": "right", "links": suggested_links } })
+    } else {
+        json!({ "tool": "unbrowse_call", "args": { "route_id": route.id, "inputs": default_inputs } })
+    };
+    let mut harness = json!({
+        "ready": !browser,
+        "opaque": opaque,
+        "wire_ops": [
+            "keep",
+            "fixed",
+            "drop",
+            "session",
+            "clock",
+            "input:<name>",
+            "from:<step>:<json_pointer>",
+            "from:<step>:text:<before>|<after>",
+            "from:<step>:header:<name>",
+            "from:<step>:req_header:<name>",
+            "from:<step>:req_json:<pointer>"
+        ],
+        "next": next_action,
+    });
+    let door = route.graph.door.as_ref().map(|d| {
+        let door_url = d.at.clone().unwrap_or_else(|| {
+            url::Url::parse(&route.root)
+                .ok()
+                .map(|u| u.origin().ascii_serialization())
+                .filter(|o| o != "null")
+                .unwrap_or_else(|| route.root.split(['?', '#']).next().unwrap_or_default().to_string())
+        });
+        harness["door_action"] = json!({ "tool": "unbrowse_challenge", "args": { "action": "solve", "url": door_url } });
+        json!({
+            "kind": d.kind,
+            "statuses": d.statuses,
+            "credential": d.credential,
+            "ttl": d.ttl,
+            "earn": d.earn,
+            "at": d.at,
+            "press": d.press,
+        })
+    });
+    let flow = json!({
+        "vault_session_prefix": format!("vault:session:{}:", route.site),
+        "minted": minted.into_iter().collect::<Vec<_>>(),
+        "cookie_in": cookie_in.into_iter().collect::<Vec<_>>(),
+        "edges": edges,
+    });
+    let inputs: Vec<Value> = route
+        .inputs
+        .iter()
+        .map(|i| {
+            let owners = kept.session_gave && kept.given.contains(&i.name);
+            let mut v = json!({ "name": i.name, "kind": i.kind(), "secret": i.secret, "optional": i.optional });
+            if !owners {
+                if let Some(desc) = input_description(&route.graph, &i.name) {
+                    v["description"] = json!(desc);
+                }
+            }
+            v
+        })
+        .collect();
+    let mut reply = json!({
         "route": {
             "id": route.id,
             "site": route.site,
@@ -62,17 +196,23 @@ pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
             "method": route.method,
             "path": route.path,
             "steps": route.steps,
-            "inputs": route.inputs.iter().map(|i| json!({ "name": i.name, "kind": i.kind(), "secret": i.secret, "optional": i.optional })).collect::<Vec<_>>(),
+            "inputs": inputs,
         },
-        "browser": route.graph.steps.iter().any(|s| s.needs_browser || s.is_page_signed()),
+        "browser": browser,
         "page_signed_steps": route.graph.steps.iter().filter(|s| s.is_page_signed()).count(),
         "carried_page": unbrowse_learn::replay::page_is_carried(&route.graph),
         "page_reads": unbrowse_learn::replay::page_reads(&route.graph),
         "plain_trial": route.plain_trial,
         "scripts": { "count": route.graph.scripts.len(), "bytes": route.graph.scripts.iter().map(|s| s.body.len()).sum::<usize>() },
+        "flow": flow,
+        "harness": harness,
         "steps": steps,
         "describe": route.graph.describe(),
-    })))
+    });
+    if let Some(d) = door {
+        reply["door"] = d;
+    }
+    Ok(said_to_an_agent(&kept, reply))
 }
 
 /// The longest a caller waits for the node's second look at a site before its own ask goes ahead.
@@ -645,7 +785,7 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     // or the owner is asked, with nothing sent.
     pages_over_no_secret(&route, &inputs)?;
     let keys = node.key().map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
-    let keep = crate::vault_keep(Ok(keys as &dyn unbrowse_core::KeyStore)).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+    let keep = std::sync::Arc::new(crate::vault_keep(Ok(keys as &dyn unbrowse_core::KeyStore)).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?);
     let cards = vault::cards_in(&route, &inputs);
     if !cards.is_empty() {
         vault::check_cards(&route, &inputs, store::load_settings().keep_card_codes).map_err(|e| (StatusCode::FORBIDDEN, e))?;
@@ -657,27 +797,54 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     crate::browse::know_vault(&unbrowse_learn::identity::site_of(&route.site), keys).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     let inputs = vault::fill_inputs(&keep, keys, &route, &inputs, !cards.is_empty(), store::load_settings().keep_card_codes)
         .map_err(|e| (StatusCode::FORBIDDEN, e))?;
+    let claimed_sent = inputs.claimed_sent.clone();
     let who = a.name.clone();
     let started = run::CallEvent::start(&route, &a.name, Some(a.index));
     node.events.tell("call", &started);
     let frames = heal_frames(node, &id);
+    let jar_host = unbrowse_learn::client::jar_name(&route.graph).unwrap_or_else(|| route.site.clone());
     let run = route.clone();
     let opener = node.clone();
     // A call that heals by walking its page again ends that walk on its ask's stop flag.
     let stop = super::mcp::ask_stop();
     // An ask that said `browser: never` holds every call it makes to that, on the thread the call runs on.
     let shut = browser_shut();
-    let r = tokio::task::spawn_blocking(move || unbrowse_learn::mint::stops_with(stop, || run::with_the_browser_shut(shut, || run::call_watched(run, &inputs, &who, Some(frames), &fields, Some(opener)))))
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
-        .and_then(|r| r.map_err(|e| (StatusCode::BAD_REQUEST, e)));
-    let r = match r {
-        Ok(r) => r,
-        Err(e) => {
+    let keep_task = keep.clone();
+    let claimed_task = claimed_sent.clone();
+    // Run `unclaim_sent` inside the blocking task so an async client disconnect cancelling the `.await` still
+    // releases the session write claim whenever the call finishes without committing (e.g. an active checkout hold).
+    let joined = tokio::task::spawn_blocking(move || {
+        let res = unbrowse_learn::mint::stops_with(stop, || run::with_the_browser_shut(shut, || run::call_watched(run, &inputs, &who, Some(frames), &fields, Some(opener))));
+        if !matches!(&res, Ok(r) if r.ok || r.possible_commit) {
+            vault::unclaim_sent(&keep_task, &claimed_task);
+        }
+        res
+    })
+    .await;
+    let r = match joined {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
             node.events.tell("call", &started.failed());
-            return Err(e);
+            return Err((StatusCode::BAD_REQUEST, e));
+        }
+        Err(e) => {
+            if e.is_cancelled() {
+                vault::unclaim_sent(&keep, &claimed_sent);
+            }
+            node.events.tell("call", &started.failed());
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
         }
     };
+    let mut session_refs: Vec<String> = Vec::new();
+    if r.ok && route.fetched.is_none() {
+        for (name, val) in &r.issued_cookies {
+            if let Ok(reference) = vault::remember_session(&keep, &route.site, &jar_host, name, val) {
+                if !session_refs.contains(&reference) {
+                    session_refs.push(reference);
+                }
+            }
+        }
+    }
     // A request the rule refused was never sent, so the call was never made: no line, passed or failed, and the body
     // is set aside so the entry is skipped (R2.28). The place the fetch took under the cap is given back.
     if let (Some(why), Some(f)) = (&r.refused, &route.fetched) {
@@ -704,6 +871,9 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
             report_failed_stake(node, a, &f.entry_id);
         }
     }
+    // Own live listed route failed a real call or drifted: automatically delist in the background
+    // (`decide.delist-on-failure-and-backfill-listing`).
+    crate::autolist::spawn_delist_failed(node, &route, &r);
     let mut paid = None;
     let mut note = None;
     let mut unbilled = None;
@@ -757,6 +927,9 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     node.events.tell("call", &started.end(&r, paid));
     node.events.emit("activity", ());
     let mut out = json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "paid_usdc": paid, "paid_unb": paid, "possible_commit": r.possible_commit, "retry": r.retry, "truncated": r.truncated, "fields": r.fields, "browser": r.browser });
+    if !session_refs.is_empty() {
+        out["session_refs"] = json!(session_refs);
+    }
     if let Some(more) = &r.more {
         out["more"] = json!(more);
     }

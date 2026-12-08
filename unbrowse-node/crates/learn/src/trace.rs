@@ -246,6 +246,9 @@ impl Exchange {
         if let Some(padded) = self.padded_json() {
             return serde_json::from_str(padded).ok();
         }
+        if let Some(feed) = self.script_data_json() {
+            return Some(feed);
+        }
         guarded_json(body)
             .or_else(|| event_stream_json(body))
             .or_else(|| encoded_json(body))
@@ -288,10 +291,13 @@ impl Exchange {
                 return vec![v];
             }
         }
+        if let Some(feed) = self.script_data_json() {
+            return vec![feed];
+        }
         if let Some(v) = event_stream_json(body) {
             return vec![v];
         }
-        json_blobs(body).map(|(_, value)| value).collect()
+        json_blobs(body).map(|(_, value, _)| value).collect()
     }
 
     pub fn request_header(&self, name: &str) -> Option<&str> {
@@ -336,6 +342,102 @@ impl Exchange {
         // What's inside must be JSON whole: a script that calls the same name and goes on is code.
         (inner.trim_start().starts_with(['{', '[']) && serde_json::from_str::<serde::de::IgnoredAny>(inner).is_ok()).then_some(inner)
     }
+
+    /// Strict-JSON data payloads delivered inside a query-parameterised script feed — e.g.
+    /// `loader.load('d', [{...}, {...}])` — when the callback name is fixed in the site's script rather than passed
+    /// in the query string (`padded_json`). Kept only when the extracted JSON payloads carry at least one list of
+    /// record objects and account for at least a quarter of the response bytes, so ordinary static JS bundles stay
+    /// assets (5 Dec 2026 benchmark rerun, T06, UNB-384).
+    pub(crate) fn script_data_json(&self) -> Option<serde_json::Value> {
+        self.url.query()?;
+        let body = self.response_body.as_deref()?;
+        let trimmed = body.trim_start();
+        if trimmed.len() < 64 || trimmed.starts_with(['{', '[', '<']) {
+            return None;
+        }
+        let is_script = self.resource_type.as_deref() == Some("Script")
+            || self.response_mime.to_ascii_lowercase().contains("javascript")
+            || self.response_mime.to_ascii_lowercase().contains("ecmascript");
+        if !is_script {
+            return None;
+        }
+        let mut out = serde_json::Map::new();
+        let mut json_bytes = 0usize;
+        let mut has_records = false;
+        let mut pos = 0usize;
+        let bytes = body.as_bytes();
+        while pos < bytes.len() {
+            let Some(rel) = body[pos..].find('(') else { break };
+            let open = pos + rel;
+            // Must look like a function call (`ident(`), not an expression grouping after a keyword/operator.
+            let before = body[..open].trim_end();
+            let caller_ok = before.as_bytes().last().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$');
+            if !caller_ok {
+                pos = open + 1;
+                continue;
+            }
+            let after_open = body[open + 1..].trim_start();
+            let after_open_offset = body.len() - after_open.len();
+            // Optional leading string tag argument: `load('d', [...])` or `load("news", {...})`.
+            let (tag, arg_offset) = if let Some(q) = after_open.as_bytes().first().copied().filter(|&b| b == b'\'' || b == b'"') {
+                if let Some(end_q) = after_open[1..].find(q as char).filter(|&n| n > 0 && n <= 64) {
+                    let candidate_tag = &after_open[1..1 + end_q];
+                    let rest = after_open[2 + end_q..].trim_start();
+                    if let Some(after_comma) = rest.strip_prefix(',') {
+                        let next = after_comma.trim_start();
+                        let next_off = body.len() - next.len();
+                        (Some(candidate_tag.to_string()), next_off)
+                    } else {
+                        (None, after_open_offset)
+                    }
+                } else {
+                    (None, after_open_offset)
+                }
+            } else {
+                (None, after_open_offset)
+            };
+            let slice = &body[arg_offset..];
+            if slice.starts_with(['[', '{']) {
+                let mut stream = serde_json::Deserializer::from_str(slice).into_iter::<serde_json::Value>();
+                if let Some(Ok(v)) = stream.next() {
+                    let consumed = stream.byte_offset();
+                    if consumed >= 64 && contains_record_list(&v, 0) {
+                        json_bytes += consumed;
+                        has_records = true;
+                        let key = tag.unwrap_or_else(|| format!("items_{}", out.len()));
+                        let replace = out.get(&key).is_none_or(|prev| prev.to_string().len() < consumed);
+                        if replace {
+                            out.insert(key, v);
+                        }
+                    }
+                    pos = arg_offset + consumed.max(1);
+                    continue;
+                }
+            }
+            pos = open + 1;
+        }
+        if !has_records || json_bytes * 4 < body.len() {
+            return None;
+        }
+        Some(serde_json::Value::Object(out))
+    }
+}
+
+fn contains_record_list(v: &serde_json::Value, depth: usize) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    match v {
+        serde_json::Value::Array(items) => {
+            items.iter().filter(|x| x.as_object().is_some_and(|o| o.len() >= 2)).count() >= 2
+                || items.iter().take(4).any(|x| contains_record_list(x, depth + 1))
+        }
+        serde_json::Value::Object(map) => map.values().any(|x| contains_record_list(x, depth + 1)),
+        _ => false,
+    }
+}
+
+impl Exchange {
 
     /// Whether the body answers with nothing but what the request sent: every value in it was in the request's own
     /// body (an event the page reports, played back to it). The server made none of them, so none of them is a
@@ -425,7 +527,7 @@ impl Exchange {
     /// Asset bodies carry incidental text, so they are not value origins; a `Document`
     /// (the page itself) and API responses (`XHR`/`Fetch`) are not assets.
     pub fn is_asset(&self) -> bool {
-        if self.padded_json().is_some() {
+        if self.padded_json().is_some() || self.script_data_json().is_some() {
             return false;
         }
         if let Some(rt) = &self.resource_type {
@@ -451,7 +553,7 @@ impl Exchange {
 
     /// Whether this exchange is code or style the page loaded: a script or a stylesheet.
     pub fn is_static_code(&self) -> bool {
-        if self.padded_json().is_some() {
+        if self.padded_json().is_some() || self.script_data_json().is_some() {
             return false;
         }
         if let Some(rt) = &self.resource_type {
@@ -617,23 +719,313 @@ pub fn guarded_json(body: &str) -> Option<serde_json::Value> {
 }
 
 pub fn embedded_json_like(body: &str, like: Option<&serde_json::Value>) -> Option<String> {
-    pick_json_blob(body, like).map(|(text, _)| text.to_string())
+    pick_json_blob(body, like).map(|(text, value, unpacked)| {
+        if unpacked {
+            serde_json::to_string(&value).unwrap_or_else(|_| text.to_string())
+        } else {
+            text.to_string()
+        }
+    })
 }
 
 pub(crate) fn embedded_json_value_like(body: &str, like: Option<&serde_json::Value>) -> Option<serde_json::Value> {
-    pick_json_blob(body, like).map(|(_, value)| value)
+    pick_json_blob(body, like).map(|(_, value, _)| value)
 }
 
-fn pick_json_blob<'a>(body: &'a str, like: Option<&serde_json::Value>) -> Option<(&'a str, serde_json::Value)> {
+fn pick_json_blob<'a>(body: &'a str, like: Option<&serde_json::Value>) -> Option<(&'a str, serde_json::Value, bool)> {
     let like = like.and_then(serde_json::Value::as_object);
-    json_blobs(body).max_by_key(|(text, value)| {
+    json_blobs(body).max_by_key(|(text, value, _)| {
         let shared = like.zip(value.as_object()).map_or(0, |(wanted, held)| wanted.keys().filter(|key| held.contains_key(*key)).count());
         (shared, text.len())
     })
 }
 
+/// Unpacks a flat-reference state table (devalue format: an array where object fields and list items hold integer
+/// indices into the same array, optionally behind reactive/set/map wrappers) into standard nested JSON.
+/// Ordinary JSON arrays of objects with numeric fields return `None` and stay untouched.
+fn unpack_devalue(value: &serde_json::Value) -> Option<serde_json::Value> {
+    let table = value.as_array()?;
+    if table.len() < 3 {
+        return None;
+    }
+    let len = table.len() as i64;
+    let is_ref = |v: &serde_json::Value| v.as_i64().is_some_and(|i| (-6..len).contains(&i));
+    let is_wrapper_tag = |tag: &str| matches!(tag, "ShallowReactive" | "Reactive" | "Ref" | "ShallowRef" | "NuxtError");
+    let is_known_tag = |tag: &str| {
+        is_wrapper_tag(tag) || matches!(tag, "EmptyRef" | "EmptyShallowRef" | "Set" | "Map" | "Date" | "URL" | "BigInt" | "RegExp")
+    };
+    let unwrap_tag = |entry: &serde_json::Value| -> Option<usize> {
+        let arr = entry.as_array()?;
+        let tag = arr.first()?.as_str()?;
+        if is_wrapper_tag(tag) && arr.len() == 2 {
+            arr[1].as_u64().map(|n| n as usize).filter(|&i| i < table.len())
+        } else {
+            None
+        }
+    };
+    let (root_idx, root_tagged) = match &table[0] {
+        serde_json::Value::Object(_) => (0usize, false),
+        serde_json::Value::Array(_) => (unwrap_tag(&table[0])?, true),
+        _ => return None,
+    };
+    if !root_tagged && table.len() < 4 {
+        return None;
+    }
+    let root_obj = table.get(root_idx)?.as_object()?;
+    let min_root_fields = if root_tagged { 1 } else { 2 };
+    if root_obj.len() < min_root_fields || !root_obj.values().all(is_ref) {
+        return None;
+    }
+    let positive_refs: Vec<usize> = root_obj
+        .values()
+        .filter_map(|v| v.as_i64().filter(|&i| i >= 0).map(|i| i as usize))
+        .filter(|&i| i < table.len())
+        .collect();
+    if positive_refs.len() < min_root_fields {
+        return None;
+    }
+    let mut has_format_tag = root_tagged;
+    // Every container in a devalue flat table holds only integer slot refs (or a known devalue tag tuple).
+    // Require at least one explicit devalue format tag so ordinary inline JSON arrays (even mixed arrays of
+    // objects and scalars whose numeric fields happen to be in-bounds indices) are never misinterpreted.
+    for (idx, entry) in table.iter().enumerate() {
+        match entry {
+            serde_json::Value::Object(m) => {
+                if !m.values().all(is_ref) {
+                    return None;
+                }
+            }
+            serde_json::Value::Array(a) => {
+                if let Some(tag) = a.first().and_then(serde_json::Value::as_str).filter(|t| is_known_tag(t)) {
+                    let valid_tag = match tag {
+                        "ShallowReactive" | "Reactive" | "Ref" | "ShallowRef" | "NuxtError" => a.len() == 2 && a[1].as_i64().is_some_and(|n| (0..len).contains(&n)),
+                        "EmptyRef" | "EmptyShallowRef" => a.len() <= 2,
+                        "Set" => a[1..].iter().all(is_ref),
+                        "Map" => a.len() % 2 == 1 && a[1..].iter().all(is_ref),
+                        "Date" | "URL" | "BigInt" | "RegExp" => a.len() == 2 && (a[1].is_string() || is_ref(&a[1])),
+                        _ => false,
+                    };
+                    if !valid_tag {
+                        return None;
+                    }
+                    has_format_tag = true;
+                } else if !a.iter().all(is_ref) {
+                    return None;
+                }
+            }
+            _ => {
+                if idx == root_idx {
+                    return None;
+                }
+            }
+        }
+    }
+    if !has_format_tag {
+        return None;
+    }
+    let has_nested_ref_container = positive_refs.iter().any(|&i| {
+        let target = unwrap_tag(&table[i]).map_or(&table[i], |inner| &table[inner]);
+        match target {
+            serde_json::Value::Object(m) => (root_tagged || !m.is_empty()) && m.values().all(is_ref),
+            serde_json::Value::Array(a) => (root_tagged || !a.is_empty()) && a.iter().all(is_ref),
+            _ => false,
+        }
+    });
+    let has_primitive_slot = table.iter().enumerate().any(|(i, v)| i != root_idx && (v.is_string() || v.is_boolean()));
+    if !has_nested_ref_container || (!root_tagged && !has_primitive_slot) {
+        return None;
+    }
+
+    struct Budget {
+        nodes: usize,
+        bytes: usize,
+        exceeded: bool,
+    }
+    impl Budget {
+        fn charge(&mut self, bytes: usize) -> bool {
+            if self.exceeded || self.nodes == 0 || bytes > self.bytes {
+                self.exceeded = true;
+                return false;
+            }
+            self.nodes -= 1;
+            self.bytes -= bytes;
+            true
+        }
+        fn charge_value(&mut self, v: &serde_json::Value) -> bool {
+            match v {
+                serde_json::Value::String(s) => self.charge(s.len().saturating_add(16)),
+                serde_json::Value::Array(items) => {
+                    if !self.charge(24) {
+                        return false;
+                    }
+                    items.iter().all(|item| self.charge_value(item))
+                }
+                serde_json::Value::Object(map) => {
+                    if !self.charge(32) {
+                        return false;
+                    }
+                    map.iter().all(|(k, val)| self.charge(k.len().saturating_add(16)) && self.charge_value(val))
+                }
+                _ => self.charge(16),
+            }
+        }
+    }
+
+    fn resolve(
+        table: &[serde_json::Value],
+        idx: i64,
+        depth: usize,
+        budget: &mut Budget,
+        visiting: &mut std::collections::HashSet<usize>,
+        seen: &mut std::collections::HashSet<usize>,
+    ) -> serde_json::Value {
+        const MAX_DEPTH: usize = 64;
+        if budget.exceeded || !budget.charge(32) {
+            return serde_json::Value::Null;
+        }
+        if idx < 0 {
+            return serde_json::Value::Null;
+        }
+        if depth >= MAX_DEPTH {
+            budget.exceeded = true;
+            return serde_json::Value::Null;
+        }
+        let i = idx as usize;
+        let Some(entry) = table.get(i) else { return serde_json::Value::Null };
+        if !visiting.insert(i) {
+            return serde_json::Value::Null;
+        }
+        seen.insert(i);
+        let len = table.len() as i64;
+        let is_ref = |v: &serde_json::Value| v.as_i64().is_some_and(|n| (-6..len).contains(&n));
+        let out = match entry {
+            serde_json::Value::Object(map) => {
+                let mut m = serde_json::Map::with_capacity(map.len().min(64));
+                for (k, v) in map {
+                    if !budget.charge(k.len().saturating_add(16)) {
+                        break;
+                    }
+                    let resolved = match v.as_i64().filter(|&n| (-6..len).contains(&n)) {
+                        Some(child) => resolve(table, child, depth + 1, budget, visiting, seen),
+                        None => {
+                            if !budget.charge_value(v) {
+                                break;
+                            }
+                            v.clone()
+                        }
+                    };
+                    if budget.exceeded {
+                        break;
+                    }
+                    m.insert(k.clone(), resolved);
+                }
+                serde_json::Value::Object(m)
+            }
+            serde_json::Value::Array(items) => {
+                if let Some(tag) = items.first().and_then(serde_json::Value::as_str).filter(|t| !t.is_empty() && t.len() <= 32 && t.bytes().all(|b| b.is_ascii_alphabetic())) {
+                    match tag {
+                        "ShallowReactive" | "Reactive" | "Ref" | "ShallowRef" | "NuxtError" if items.len() == 2 => {
+                            items[1].as_i64().map_or(serde_json::Value::Null, |n| resolve(table, n, depth + 1, budget, visiting, seen))
+                        }
+                        "EmptyRef" | "EmptyShallowRef" => serde_json::Value::Null,
+                        "Set" => {
+                            let mut out = Vec::new();
+                            for item in &items[1..] {
+                                if let Some(n) = item.as_i64() {
+                                    let v = resolve(table, n, depth + 1, budget, visiting, seen);
+                                    if budget.exceeded {
+                                        break;
+                                    }
+                                    out.push(v);
+                                }
+                            }
+                            serde_json::Value::Array(out)
+                        }
+                        "Map" => {
+                            let mut pairs = Vec::new();
+                            for c in items[1..].as_chunks::<2>().0 {
+                                let (Some(k), Some(v)) = (c[0].as_i64(), c[1].as_i64()) else { continue };
+                                let rk = resolve(table, k, depth + 1, budget, visiting, seen);
+                                let rv = resolve(table, v, depth + 1, budget, visiting, seen);
+                                if budget.exceeded {
+                                    break;
+                                }
+                                pairs.push((rk, rv));
+                            }
+                            if pairs.iter().all(|(k, _)| k.is_string()) {
+                                let mut m = serde_json::Map::with_capacity(pairs.len());
+                                for (k, v) in pairs {
+                                    if let serde_json::Value::String(ks) = k {
+                                        m.insert(ks, v);
+                                    }
+                                }
+                                serde_json::Value::Object(m)
+                            } else {
+                                serde_json::Value::Array(pairs.into_iter().map(|(k, v)| serde_json::Value::Array(vec![k, v])).collect())
+                            }
+                        }
+                        "Date" | "URL" | "BigInt" | "RegExp" if items.len() == 2 => {
+                            if let Some(n) = items[1].as_i64().filter(|&n| n >= 0) {
+                                resolve(table, n, depth + 1, budget, visiting, seen)
+                            } else if budget.charge_value(&items[1]) {
+                                items[1].clone()
+                            } else {
+                                serde_json::Value::Null
+                            }
+                        }
+                        _ => {
+                            if budget.charge_value(entry) {
+                                serde_json::Value::Array(items.clone())
+                            } else {
+                                serde_json::Value::Null
+                            }
+                        }
+                    }
+                } else if items.iter().all(is_ref) {
+                    let mut out = Vec::new();
+                    for item in items {
+                        if let Some(n) = item.as_i64() {
+                            let v = resolve(table, n, depth + 1, budget, visiting, seen);
+                            if budget.exceeded {
+                                break;
+                            }
+                            out.push(v);
+                        }
+                    }
+                    serde_json::Value::Array(out)
+                } else if budget.charge_value(entry) {
+                    serde_json::Value::Array(items.clone())
+                } else {
+                    serde_json::Value::Null
+                }
+            }
+            other => {
+                if budget.charge_value(other) {
+                    other.clone()
+                } else {
+                    serde_json::Value::Null
+                }
+            }
+        };
+        visiting.remove(&i);
+        out
+    }
+
+    let mut budget = Budget { nodes: 100_000, bytes: 8 * 1024 * 1024, exceeded: false };
+    let mut visiting = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::new();
+    if root_tagged {
+        seen.insert(0);
+    }
+    let resolved = resolve(table, root_idx as i64, 0, &mut budget, &mut visiting, &mut seen);
+    if budget.exceeded {
+        return None;
+    }
+    Some(resolved)
+}
+
 /// Each script on the page whose tag says it holds JSON, and that parses, in the page's order.
-fn json_blobs(body: &str) -> impl Iterator<Item = (&str, serde_json::Value)> {
+fn json_blobs(body: &str) -> impl Iterator<Item = (&str, serde_json::Value, bool)> {
     let mut from = 0;
     std::iter::from_fn(move || loop {
         let start = body[from..].find("<script")?;
@@ -647,7 +1039,11 @@ fn json_blobs(body: &str) -> impl Iterator<Item = (&str, serde_json::Value)> {
         let candidate = &body[content_start..content_start + rel_end];
         from = content_start + rel_end;
         if let Some(value) = json.then(|| serde_json::from_str(candidate).ok()).flatten() {
-            return Some((candidate, value));
+            let (value, unpacked) = match unpack_devalue(&value) {
+                Some(v) => (v, true),
+                None => (value, false),
+            };
+            return Some((candidate, value, unpacked));
         }
     })
 }
@@ -2066,5 +2462,140 @@ mod tests {
         assert!(kept.contains(state), "the page's state, past the cut");
         assert!(!kept.contains("painted"), "markup past the cut stays in the walk");
         assert!(kept.len() < 512 * 1024 + 192 * 1024, "{}", kept.len());
+    }
+
+    /// 5 Dec 2026 benchmark rerun (T06, UNB-384): a query-parameterised Script response that hands a strict JSON list
+    /// of records to a loader call (`App.pageLayout.load('d', [{...}])`) is a data feed, not a static JS bundle; an
+    /// ordinary static script bundle without a query or with mostly code remains an asset.
+    #[test]
+    fn a_query_script_feed_carrying_json_records_is_read_as_data_not_an_asset() {
+        let feed_body = r#"window.execDeep = function() {App.deep.adUnitIndex = '10';if (App.pageLayout) App.pageLayout.load('d',[{"a":"Plan your hawker food journey in Singapore.","t":"Best Hawker Centres in Singapore","u":"https://example.org/hawker-centres/"},{"a":"Maxwell Food Centre guide.","t":"Maxwell Food Centre Singapore","u":"https://example.org/maxwell/"},{"a":"Tiong Bahru Market stalls.","t":"Tiong Bahru Market Guide","u":"https://example.org/tiong-bahru/"}]);App.deep.emit("load:completed");};"#;
+        let feed = Exchange {
+            method: "GET".into(),
+            url: "https://links.search.example/d.js?q=singapore+hawker+centre&vqd=4-123456".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![("content-type".into(), "application/x-javascript; charset=utf-8".into())],
+            response_body: Some(feed_body.into()),
+            response_mime: "application/x-javascript".into(),
+            resource_type: Some("Script".into()),
+            main_frame: Some(false),
+        };
+        assert!(!feed.is_asset(), "a query script feed carrying JSON records is data, not a static asset");
+        assert!(!feed.is_static_code(), "a query script feed carrying JSON records is not static code");
+        let parsed = feed.own_json().expect("script feed JSON should be extracted by own_json");
+        let rows = parsed["d"].as_array().expect("tagged loader array 'd' should be preserved");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["t"], "Best Hawker Centres in Singapore");
+        assert_eq!(rows[0]["u"], "https://example.org/hawker-centres/");
+
+        // Negative check: a static webpack bundle with mostly JS code and a tiny incidental array stays an asset.
+        let bundle_body = format!(
+            "function init(){{var x=1;{}foo.register('cfg',[{{\"k\":\"a\",\"v\":1}},{{\"k\":\"b\",\"v\":2}},{{\"k\":\"c\",\"v\":3}}]);}}",
+            "var a=Math.random();".repeat(200)
+        );
+        let bundle = Exchange {
+            method: "GET".into(),
+            url: "https://search.example/dist/app.1234abcd.js?v=1".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![("content-type".into(), "application/javascript".into())],
+            response_body: Some(bundle_body),
+            response_mime: "application/javascript".into(),
+            resource_type: Some("Script".into()),
+            main_frame: Some(false),
+        };
+        assert!(bundle.is_asset(), "a static JS bundle that is mostly code must stay an asset");
+        assert!(bundle.own_json().is_none(), "a static JS bundle must not parse as own_json");
+    }
+
+    /// A page whose embedded JSON state is a flat reference table (devalue format: an array where object fields and
+    /// list items hold integer indices into the table, optionally behind reactive/set/map wrappers) unpacks into
+    /// standard nested JSON through the shared embedded-JSON reader, resolving shared strings and guarding cycles.
+    /// Ordinary JSON arrays of objects with numeric fields stay untouched.
+    #[test]
+    fn a_devalue_embedded_state_table_is_unpacked_and_normal_arrays_stay_untouched() {
+        let html = r#"<html><head><title>Dining</title></head><body><div id="app"></div><script type="application/json" id="__STATE__">[["ShallowReactive",1],{"data":2,"serverRendered":11},{"region_27_en":3},{"items":4,"city":10},[5,8],{"id":6,"title":7,"discount":9,"city":10},101,"Kan Sushi Omakase",{"id":12,"title":13,"discount":9,"city":10},"-50%","Singapore",true,102,"Element Grill"]</script></body></html>"#;
+        let unpacked = super::embedded_json_value_like(html, None).expect("embedded JSON parses");
+        let items = unpacked["data"]["region_27_en"]["items"].as_array().expect("unpacked items array");
+        assert_eq!(items.len(), 2, "unpacked list has both records: {unpacked}");
+        assert_eq!(items[0]["title"], "Kan Sushi Omakase");
+        assert_eq!(items[0]["discount"], "-50%");
+        assert_eq!(items[0]["city"], "Singapore");
+        assert_eq!(items[1]["title"], "Element Grill");
+        assert_eq!(items[1]["discount"], "-50%", "shared index resolves on every reference");
+        assert_eq!(items[1]["city"], "Singapore");
+        assert_eq!(unpacked["serverRendered"], true);
+        // embedded_json_like returns the same unpacked JSON text as embedded_json_value_like.
+        let as_text = super::embedded_json_like(html, None).expect("embedded_json_like returns text");
+        let reparsed: serde_json::Value = serde_json::from_str(&as_text).expect("valid JSON");
+        assert_eq!(reparsed, unpacked);
+
+        // Normal JSON array of records with numeric fields stays untouched.
+        let normal_html = r#"<html><body><script type="application/json">[{"id":1,"count":2},{"id":2,"count":3},{"id":3,"count":4},{"id":4,"count":5}]</script></body></html>"#;
+        let normal = super::embedded_json_value_like(normal_html, None).expect("normal array parses");
+        assert_eq!(normal.as_array().map(Vec::len), Some(4), "ordinary array stays an array: {normal}");
+        assert_eq!(normal[0]["count"], 2);
+
+        // Mixed array whose numeric fields happen to be valid indices into trailing scalars also stays untouched.
+        let mixed_html = r#"<html><body><script type="application/json">[{"id":1,"count":2},{"id":2,"count":3},7,"label"]</script></body></html>"#;
+        let mixed = super::embedded_json_value_like(mixed_html, None).expect("mixed array parses");
+        assert_eq!(mixed.as_array().map(Vec::len), Some(4), "mixed array with valid index numbers must stay an array: {mixed}");
+        assert_eq!(mixed[0]["id"], 1);
+        assert_eq!(mixed[3], "label");
+
+        // Distinct-schema ordinary inline JSON array with two strings and reachable indices also stays untouched.
+        let distinct_html = r#"<html><body><script type="application/json">[{"count":1,"offset":2},{"page":3,"total":4},"products","USD",12]</script></body></html>"#;
+        let distinct = super::embedded_json_value_like(distinct_html, None).expect("distinct-schema array parses");
+        assert_eq!(distinct.as_array().map(Vec::len), Some(5), "untagged array without devalue marker stays an array: {distinct}");
+        assert_eq!(distinct[0]["count"], 1);
+        assert_eq!(distinct[2], "products");
+
+        // A devalue expansion bomb repeating one large string many times must abort under the byte budget instead of
+        // expanding into tens of megabytes in memory.
+        let big = "A".repeat(64 * 1024);
+        let refs: Vec<serde_json::Value> = vec![serde_json::json!(3); 500];
+        let bomb = serde_json::json!([["ShallowReactive", 1], { "items": 2 }, refs, big]);
+        assert!(super::unpack_devalue(&bomb).is_none(), "devalue byte budget must reject repeated large-string expansion bombs");
+
+        // A tagged devalue table whose root object has a single field (`{"items": 2}`) must still unpack.
+        let one_field_html = r#"<html><body><script type="application/json">[["ShallowReactive",1],{"items":2},[3],"lamp"]</script></body></html>"#;
+        let one_field = super::embedded_json_value_like(one_field_html, None).expect("one-field tagged devalue unpacks");
+        assert_eq!(one_field, serde_json::json!({ "items": ["lamp"] }), "tagged one-field devalue object must unpack: {one_field}");
+
+        // A tagged devalue table representing an empty results list (`items: []`) must still unpack to an object so
+        // empty-result pages preserve the learned object shape instead of falling back to the raw array table.
+        let empty_list_html = r#"<html><body><script type="application/json">[["ShallowReactive",1],{"items":2,"title":3},[],"Results"]</script></body></html>"#;
+        let empty_list = super::embedded_json_value_like(empty_list_html, None).expect("empty-list tagged devalue unpacks");
+        assert_eq!(empty_list, serde_json::json!({ "items": [], "title": "Results" }), "empty results list in tagged devalue must unpack: {empty_list}");
+        let empty_only_html = r#"<html><body><script type="application/json">[["ShallowReactive",1],{"items":2},[]]</script></body></html>"#;
+        let empty_only = super::embedded_json_value_like(empty_only_html, None).expect("single empty-list tagged devalue unpacks");
+        assert_eq!(empty_only, serde_json::json!({ "items": [] }), "single empty-list tagged devalue must unpack: {empty_only}");
+
+        // A valid 18-level tagged devalue chain decodes completely without replacing deep values with `null`, and an
+        // over-deep chain exceeding `MAX_DEPTH` marks the budget exceeded and returns `None` instead of truncating.
+        let mk_chain = |levels: usize| -> serde_json::Value {
+            let mut entries = vec![serde_json::json!(["ShallowReactive", 1])];
+            for k in 1..=levels {
+                entries.push(serde_json::json!({ "next": k + 1 }));
+            }
+            entries.push(serde_json::json!("leaf-value"));
+            serde_json::Value::Array(entries)
+        };
+        let deep_ok = super::unpack_devalue(&mk_chain(18)).expect("18-level tagged devalue decodes without truncation");
+        let mut cursor = &deep_ok;
+        for _ in 0..18 {
+            cursor = &cursor["next"];
+        }
+        assert_eq!(cursor, "leaf-value", "deep leaf must not be replaced by null");
+        assert!(super::unpack_devalue(&mk_chain(70)).is_none(), "over-deep devalue chain must return None instead of silently truncating to null");
+
+        // Repeating a large array of negative null sentinels (`-1`) many times must also charge the budget and abort.
+        let nulls: Vec<serde_json::Value> = vec![serde_json::json!(-1); 1000];
+        let outer: Vec<serde_json::Value> = vec![serde_json::json!(3); 200];
+        let sentinel_bomb = serde_json::json!([["ShallowReactive", 1], { "items": 2, "label": 4 }, outer, nulls, "ok"]);
+        assert!(super::unpack_devalue(&sentinel_bomb).is_none(), "repeated negative-sentinel arrays must be bounded by budget");
     }
 }

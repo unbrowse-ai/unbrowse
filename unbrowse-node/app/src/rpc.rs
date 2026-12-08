@@ -1914,7 +1914,19 @@ pub(crate) mod tests {
         // The network's file names a Settlement where there is none yet.
         let net = &crate::arc::ARC_TESTNET;
         let mut file = chain::network_file(net).unwrap();
-        file.deployment = Some(chain::Deployment { settlement: alloy::primitives::Address::repeat_byte(0x5e), chain_id: net.chain_id, ..Default::default() });
+        file.deployment = Some(chain::Deployment {
+            settlement: alloy::primitives::Address::repeat_byte(0x5e),
+            coins: chain::Coins {
+                route_coins: alloy::primitives::Address::repeat_byte(0x51),
+                route_coin_implementation: alloy::primitives::Address::repeat_byte(0x52),
+                coin_stakes: alloy::primitives::Address::repeat_byte(0x53),
+                coin_fetch: alloy::primitives::Address::repeat_byte(0x54),
+                coin_bounties: alloy::primitives::Address::repeat_byte(0x55),
+                ..Default::default()
+            },
+            chain_id: net.chain_id,
+            ..Default::default()
+        });
         store::write_json(&chain::home_network_file(net), &unbrowse_files::NETWORK, &file).unwrap();
 
         cut.set(false);

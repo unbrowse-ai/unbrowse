@@ -98,8 +98,8 @@ security-framework = "3"
 webauthn-authenticator-rs = { version = "=0.6.2", default-features = false, features = ["ctap2", "usb", "cable"] }
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
-# The console, read with echo off for the owner passphrase (`tty`).
-windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation"] }
+# The console, read with echo off for the owner passphrase (`tty`), and user PATH updates in HKCU\Environment (`install`).
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_Registry", "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 [target.'cfg(unix)'.dependencies]
 # The terminal, read with echo off for the owner passphrase (`tty`).
 libc = "0.2"

@@ -1,0 +1,25 @@
+{
+  "claim": "All 177 Batch 5 CI, release-gate, and workflow-security tests pass",
+  "test": [
+    ".contracts/regressions/nov27_ci_release_regressions.sh"
+  ],
+  "inputs": [
+    ".github/scripts/checks_green.py",
+    ".github/scripts/coverage-base.sh",
+    ".github/workflows/release.yml",
+    ".github/workflows/promotion-gate.yml",
+    ".github/workflows/coverage.yml",
+    ".github/qa/test_passed_on_pr.py"
+  ],
+  "role": "source",
+  "against": "15edb823",
+  "verifier_inputs": [
+    ".contracts/regressions/nov27_ci_release_regressions.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-05T13:25:56.422736+00:00",
+    "by": "control",
+    "control": "python3 -c 'p=\".github/scripts/checks_green.py\"; s=open(p).read(); old=\"    s.add_argument(\\\"--branch\\\")\\n\"; assert old in s; open(p,\"w\").write(s.replace(old,\"\",1))'",
+    "exit": 1
+  }
+}

@@ -53,12 +53,16 @@ test("a version npm holds in any package is spent, and the metadata's own number
 
 /** The script as CI runs it, against a registry answering 404 for what `has` leaves out. */
 async function run(has, versions = [], ...args) {
+  let distTags = {};
+  if (args[0] && typeof args[0] === "object" && !Array.isArray(args[0])) {
+    distTags = args.shift();
+  }
   const asked = [];
   const server = createServer((req, res) => {
     const name = decodeURIComponent(req.url.slice(1));
     asked.push(name);
     res.statusCode = has(name) ? 200 : 404;
-    res.end(JSON.stringify({ versions: Object.fromEntries(versions.map((v) => [v, {}])) }));
+    res.end(JSON.stringify({ "dist-tags": distTags, versions: Object.fromEntries(versions.map((v) => [v, {}])) }));
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const output = join(mkdtempSync(join(tmpdir(), "preflight-")), "output");
@@ -101,4 +105,19 @@ test("the release asks before its first build, and only when it has something to
   const asks = release.indexOf("node .github/scripts/npm-preflight.mjs");
   assert.ok(asks > 0 && asks < release.indexOf("\n  programs:\n"), "it runs in the version job");
   assert.match(release.slice(release.lastIndexOf("- name:", asks), asks), /if: steps\.next\.outputs\.version != ''/, "it asks about the version the ref gave");
+});
+
+test("staging version behind or equal to npm latest is refused so dist-tag staging never falls below latest", async () => {
+  // 4 Dec 2026 fresh-install benchmark (UNB-374): unbrowse@staging was 13.2.0-staging.193, older than latest 13.22.0.
+  const stale = await run(() => true, ["13.22.0"], { latest: "13.22.0" }, "13.2.0-staging.193");
+  assert.equal(stale.code, 1, stale.out);
+  assert.match(stale.out, /::error::staging version 13\.2\.0-staging\.193 is not above npm latest \(13\.22\.0\)/);
+  assert.equal(existsSync(stale.output), false);
+
+  const sameMinor = await run(() => true, ["13.22.0"], { latest: "13.22.0" }, "13.22.0-staging.1");
+  assert.equal(sameMinor.code, 1, sameMinor.out);
+
+  const newer = await run(() => true, ["13.22.0"], { latest: "13.22.0" }, "13.23.0-staging.1");
+  assert.equal(newer.code, 0, newer.out);
+  assert.equal(readFileSync(newer.output, "utf8"), "version=13.23.0-staging.1\n");
 });

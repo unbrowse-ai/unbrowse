@@ -83,10 +83,41 @@ pub async fn entry(chain: &Chain, route_id: &str) -> Result<Option<EntryView>, S
 }
 
 /// Puts an entry of this wallet's back in the live set after it delisted it or left (`relistEntry`, R2.16).
+/// Persists a pending listing write with `needs_delist: true` (`note_pending_relist`) BEFORE broadcast so a crash
+/// either before OR after receipt confirmation never drops the `delete_route` / `mend_listings` guard: if `mend_listings`
+/// settles a landed tx on restart and corrective delist fails (e.g. out of gas), `needs_delist` stays persisted until
+/// confirmed off-chain or the caller saves `live = true`.
 pub async fn relist_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: FixedBytes<32>, what: &str) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
-    let tx = send!(LeanSettlement::new(d.settlement, &p).relistEntry(entry), "relisting the entry");
+    let s = LeanSettlement::new(d.settlement, &p);
+    let call = s.relistEntry(entry);
+    let receipt = {
+        use alloy::providers::WalletProvider as _;
+        let _writing = crate::rpc::write_turn().await;
+        let payer = call.provider.default_signer_address();
+        let wallet = call.provider.wallet().clone();
+        let pinned = call.provider.wallet().chain();
+        crate::rpc::send_write_notifying(&call, payer, &wallet, pinned, "relisting the entry", move |s, n, tx, raw| {
+            note_pending_relist(entry, s, n, tx, raw)
+        })
+        .await
+    };
+    let tx = match receipt {
+        Ok(r) => {
+            clear_pending_shows(&[entry]);
+            if !r.status() {
+                let _ = clear_pending_delist(entry);
+                return Err("relisting the entry was reverted".into());
+            }
+            // `note_pending_relist` set `needs_delist = true` before broadcast, so `clear_pending_shows` cleared only
+            // the tx fields and preserved `needs_delist = true` until the caller persists `live = true` (or delists).
+            format!("{:#x}", r.transaction_hash)
+        }
+        // Once `on_signed` persisted `PendingShow` (with `needs_delist: true`) before broadcast, keep it on any error
+        // so `settle_pending_show`, `mend_listings`, and `delete_route` respect it across restarts.
+        Err(e) => return Err(e),
+    };
     log(&format!("Relisted {what}"), "list", None, &tx, None);
     Ok(tx)
 }
@@ -154,9 +185,33 @@ pub fn entry_call(chain: &Chain, entry: FixedBytes<32>, back: bool) -> Result<(A
 }
 
 pub async fn delist_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: FixedBytes<32>, what: &str) -> Result<String, String> {
+    delist_entry_notifying(chain, keys, entry, what, || Ok(())).await
+}
+
+/// Like `delist_entry`, invoking `on_signed` right after signing and before `send_raw_transaction`.
+/// Because a lost RPC HTTP response during `send_raw_transaction` returns `not_sent` (`!rpc::unsettled`) even after
+/// the RPC accepted the signed bytes, persisting automatic-withdrawal intent in `on_signed` guarantees pre-sign errors
+/// never set the flag while any post-sign error preserves it (`decide.delist-on-failure-and-backfill-listing`).
+pub async fn delist_entry_notifying<F>(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: FixedBytes<32>, what: &str, on_signed: F) -> Result<String, String>
+where
+    F: FnOnce() -> Result<(), String>,
+{
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
-    let tx = send!(LeanSettlement::new(d.settlement, &p).delistEntry(entry), "delisting the entry");
+    let s = LeanSettlement::new(d.settlement, &p);
+    let call = s.delistEntry(entry);
+    let receipt = {
+        use alloy::providers::WalletProvider as _;
+        let _writing = crate::rpc::write_turn().await;
+        let payer = call.provider.default_signer_address();
+        let wallet = call.provider.wallet().clone();
+        let pinned = call.provider.wallet().chain();
+        crate::rpc::send_write_notifying(&call, payer, &wallet, pinned, "delisting the entry", move |_, _, _, _| on_signed()).await
+    }?;
+    if !receipt.status() {
+        return Err("delisting the entry was reverted".into());
+    }
+    let tx = format!("{:#x}", receipt.transaction_hash);
     log(&format!("Delisted {what}"), "list", None, &tx, Some("Its coin stays: it trades and its stake earns from any call still paid on it".into()));
     Ok(tx)
 }
@@ -178,9 +233,15 @@ pub fn domain_hash(domain: &str) -> FixedBytes<32> {
 }
 
 
-/// A broadcast `Listings.show` write persisted (with its signed raw bytes for idempotent rebroadcast) before broadcast
-/// so a timeout or crash never lets `delist_route` treat an unmined entry as absent and never leaves a pre-broadcast
-/// crash stuck on a quiet node.
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// A broadcast `Listings.show` or `relistEntry` write persisted (with its signed raw bytes for idempotent rebroadcast)
+/// before broadcast so a timeout or crash never lets `delist_route`, `mend_listings`, or `delete_route` treat an
+/// unmined live entry as absent and never leaves a pre-broadcast crash stuck on a quiet node. Also carries an optional
+/// `needs_delist` guard when a route stays `live: false` locally after a confirmed or unsettled `relistEntry` whose
+/// corrective `delistEntry` has not yet landed on chain (`decide.delist-on-failure-and-backfill-listing`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingShow {
     pub entry: String,
@@ -194,6 +255,27 @@ pub struct PendingShow {
     /// Other transactions signed by this node at the same `(signer, nonce)`: once one is proven final, `tx` can never land.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub others: Vec<String>,
+    /// True when the local route is `live: false` while a confirmed or unsettled `relistEntry` still needs on-chain
+    /// withdrawal (or caller local-state persistence): blocks `delete_route` and wakes `mend_listings` without waiting
+    /// for `MEND_EVERY`, even across restarts.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub needs_delist: bool,
+    /// True when `needs_delist` guards an aborted first-time publish (`prev_listing == None`) whose route had not opted
+    /// out: once `mend_listings` confirms withdrawal on chain, the route returns to `listing = None` instead of looking
+    /// manually delisted (`Waiting::OptedOut`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub restore_unlisted: bool,
+    /// True when an unsettled `relistEntry` was started automatically (`list_route_auto` or inline failure restore) and
+    /// tentatively marked `live: true` before confirmation: if global sharing is turned off or the host is excluded
+    /// before it settles, `mend_listings` must withdraw the late relist instead of accepting it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_relist: bool,
+}
+
+impl PendingShow {
+    fn has_tx(&self) -> bool {
+        !self.tx.is_empty()
+    }
 }
 
 static PENDING_SHOW_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -211,6 +293,21 @@ fn save_pending_shows(all: &[PendingShow]) -> Result<(), String> {
 }
 
 fn note_pending_shows(entries: &[FixedBytes<32>], signer: Address, nonce: u64, tx: FixedBytes<32>, raw: &[u8]) -> Result<(), String> {
+    note_pending_writes(entries, signer, nonce, tx, raw, false)
+}
+
+fn note_pending_relist(entry: FixedBytes<32>, signer: Address, nonce: u64, tx: FixedBytes<32>, raw: &[u8]) -> Result<(), String> {
+    note_pending_writes(&[entry], signer, nonce, tx, raw, true)
+}
+
+fn note_pending_writes(
+    entries: &[FixedBytes<32>],
+    signer: Address,
+    nonce: u64,
+    tx: FixedBytes<32>,
+    raw: &[u8],
+    needs_delist: bool,
+) -> Result<(), String> {
     let _g = PENDING_SHOW_LOCK.lock().map_err(|_| "pending show lock poisoned".to_string())?;
     let mut all = load_pending_shows()?;
     let signer_hex = format!("{signer:#x}");
@@ -219,8 +316,23 @@ fn note_pending_shows(entries: &[FixedBytes<32>], signer: Address, nonce: u64, t
     let now = store::now();
     for &entry in entries {
         let entry_hex = format!("{entry:#x}");
+        let (prev_delist, prev_restore, prev_auto) = all
+            .iter()
+            .filter(|p| p.entry.eq_ignore_ascii_case(&entry_hex))
+            .fold((false, false, false), |(d, r, a), p| (d || p.needs_delist, r || p.restore_unlisted, a || p.auto_relist));
         all.retain(|p| !p.entry.eq_ignore_ascii_case(&entry_hex));
-        all.push(PendingShow { entry: entry_hex, signer: signer_hex.clone(), nonce, tx: tx_hex.clone(), at: now, raw: raw_hex.clone(), others: Vec::new() });
+        all.push(PendingShow {
+            entry: entry_hex,
+            signer: signer_hex.clone(),
+            nonce,
+            tx: tx_hex.clone(),
+            at: now,
+            raw: raw_hex.clone(),
+            others: Vec::new(),
+            needs_delist: needs_delist || prev_delist,
+            restore_unlisted: prev_restore,
+            auto_relist: prev_auto,
+        });
     }
     save_pending_shows(&all)
 }
@@ -237,7 +349,7 @@ pub fn stuck_pending_show(signer: Address, nonce: u64, now: u64, after: u64) -> 
     load_pending_shows()
         .ok()?
         .into_iter()
-        .find(|p| p.signer.eq_ignore_ascii_case(&signer_hex) && p.nonce == nonce && now.saturating_sub(p.at) >= after)
+        .find(|p| p.has_tx() && p.signer.eq_ignore_ascii_case(&signer_hex) && p.nonce == nonce && now.saturating_sub(p.at) >= after)
         .and_then(|p| p.tx.parse().ok())
 }
 
@@ -252,7 +364,7 @@ pub fn note_pending_show_nonce(signer: Address, nonce: u64, tx: FixedBytes<32>) 
     let signer_hex = format!("{signer:#x}");
     let tx_hex = format!("{tx:#x}");
     let mut changed = false;
-    for p in all.iter_mut().filter(|p| p.signer.eq_ignore_ascii_case(&signer_hex) && p.nonce == nonce && !p.tx.eq_ignore_ascii_case(&tx_hex)) {
+    for p in all.iter_mut().filter(|p| p.has_tx() && p.signer.eq_ignore_ascii_case(&signer_hex) && p.nonce == nonce && !p.tx.eq_ignore_ascii_case(&tx_hex)) {
         if !p.others.iter().any(|o| o.eq_ignore_ascii_case(&tx_hex)) {
             p.others.push(tx_hex.clone());
             changed = true;
@@ -267,14 +379,184 @@ pub fn note_pending_show_nonce(signer: Address, nonce: u64, tx: FixedBytes<32>) 
 fn clear_pending_shows(entries: &[FixedBytes<32>]) {
     let Ok(_g) = PENDING_SHOW_LOCK.lock() else { return };
     let Ok(mut all) = load_pending_shows() else { return };
-    let before = all.len();
-    for &entry in entries {
-        let entry_hex = format!("{entry:#x}");
-        all.retain(|p| !p.entry.eq_ignore_ascii_case(&entry_hex));
-    }
-    if all.len() != before {
+    let mut changed = false;
+    all.retain_mut(|p| {
+        let hit = entries.iter().any(|e| p.entry.eq_ignore_ascii_case(&format!("{e:#x}")));
+        if !hit {
+            return true;
+        }
+        if p.needs_delist {
+            if p.has_tx() || !p.signer.is_empty() || p.nonce != 0 || !p.raw.is_empty() || !p.others.is_empty() {
+                p.signer.clear();
+                p.nonce = 0;
+                p.tx.clear();
+                p.raw.clear();
+                p.others.clear();
+                changed = true;
+            }
+            true
+        } else {
+            changed = true;
+            false
+        }
+    });
+    if changed {
         let _ = save_pending_shows(&all);
     }
+}
+
+/// Whether `entry` has an unsettled `Listings.show` or `relistEntry` write persisted on disk. Fails closed if the
+/// pending-writes file exists and cannot be read so `delete_route` never orphans an unsettled on-chain write.
+pub fn has_pending_show(entry: FixedBytes<32>) -> bool {
+    if !pending_shows_path().exists() {
+        return false;
+    }
+    let Ok(_g) = PENDING_SHOW_LOCK.lock() else { return true };
+    let entry_hex = format!("{entry:#x}");
+    load_pending_shows().map_or(true, |all| all.iter().any(|p| p.entry.eq_ignore_ascii_case(&entry_hex) && p.has_tx()))
+}
+
+/// Persists a pending chain-delist guard for `entry` in `listing-shows.json` so `delete_route` refuses to orphan a
+/// live on-chain entry whose local route stayed `live: false`, and `mend_listings` withdraws it without waiting for
+/// `MEND_EVERY`, even across restarts (`decide.delist-on-failure-and-backfill-listing`).
+pub fn note_pending_delist(entry: FixedBytes<32>) -> Result<(), String> {
+    note_pending_delist_mode(entry, false, None)
+}
+
+/// Like `note_pending_delist`, also recording that the route was previously unlisted (`prev_listing == None`) so
+/// `mend_listings` restores `listing = None` instead of leaving an aborted first publish looking manually opted out.
+pub fn note_pending_delist_unlisted(entry: FixedBytes<32>) -> Result<(), String> {
+    note_pending_delist_mode(entry, true, None)
+}
+
+/// Persists a guard for an unsettled automatic `relistEntry` (`list_route_auto` or inline failure restore) whose local
+/// marker was tentatively set `live: true` while waiting for confirmation, so `mend_listings` re-checks global sharing
+/// and opt-out eligibility before accepting the late relist (`decide.delist-on-failure-and-backfill-listing`).
+pub fn note_pending_auto_relist(entry: FixedBytes<32>, restore_unlisted: bool) -> Result<(), String> {
+    note_pending_delist_mode(entry, restore_unlisted, Some(true))
+}
+
+/// Persists a guard for an explicit manual publish or unsettled `relistEntry` (`list_route`), clearing any stale
+/// `auto_relist` flag left by an earlier aborted automatic attempt on `entry` so late confirmation honours the
+/// owner's explicit relist even when `route.share == Some(false)` (`decide.delist-on-failure-and-backfill-listing`).
+pub fn note_pending_manual_relist(entry: FixedBytes<32>, restore_unlisted: bool) -> Result<(), String> {
+    note_pending_delist_mode(entry, restore_unlisted, Some(false))
+}
+
+/// Whether `entry` carries an unsettled automatic-relist guard (`note_pending_auto_relist`).
+pub fn is_pending_auto_relist(entry: FixedBytes<32>) -> bool {
+    if !pending_shows_path().exists() {
+        return false;
+    }
+    let Ok(_g) = PENDING_SHOW_LOCK.lock() else { return true };
+    let entry_hex = format!("{entry:#x}");
+    load_pending_shows().map_or(true, |all| {
+        all.iter().any(|p| p.entry.eq_ignore_ascii_case(&entry_hex) && p.needs_delist && p.auto_relist)
+    })
+}
+
+fn note_pending_delist_mode(entry: FixedBytes<32>, restore_unlisted: bool, auto_relist: Option<bool>) -> Result<(), String> {
+    let _g = PENDING_SHOW_LOCK.lock().map_err(|_| "pending show lock poisoned".to_string())?;
+    let mut all = load_pending_shows()?;
+    let entry_hex = format!("{entry:#x}");
+    if let Some(p) = all.iter_mut().find(|p| p.entry.eq_ignore_ascii_case(&entry_hex)) {
+        let next_auto = auto_relist.unwrap_or(p.auto_relist);
+        if p.needs_delist && (!restore_unlisted || p.restore_unlisted) && p.auto_relist == next_auto {
+            return Ok(());
+        }
+        p.needs_delist = true;
+        if restore_unlisted {
+            p.restore_unlisted = true;
+        }
+        p.auto_relist = next_auto;
+    } else {
+        all.push(PendingShow {
+            entry: entry_hex,
+            signer: String::new(),
+            nonce: 0,
+            tx: String::new(),
+            at: store::now(),
+            raw: String::new(),
+            others: Vec::new(),
+            needs_delist: true,
+            restore_unlisted,
+            auto_relist: auto_relist.unwrap_or(false),
+        });
+    }
+    save_pending_shows(&all)
+}
+
+/// Clears a pending chain-delist guard for `entry` once verified off-chain or intentionally live again.
+/// Returns `true` if the cleared guard carried `restore_unlisted` (aborted first-time publish).
+pub fn clear_pending_delist(entry: FixedBytes<32>) -> bool {
+    if !pending_shows_path().exists() {
+        return false;
+    }
+    let Ok(_g) = PENDING_SHOW_LOCK.lock() else { return false };
+    let Ok(mut all) = load_pending_shows() else { return false };
+    let entry_hex = format!("{entry:#x}");
+    let mut changed = false;
+    let mut was_restore_unlisted = false;
+    all.retain_mut(|p| {
+        if !p.entry.eq_ignore_ascii_case(&entry_hex) {
+            return true;
+        }
+        if p.restore_unlisted {
+            was_restore_unlisted = true;
+        }
+        if p.has_tx() {
+            if p.needs_delist || p.restore_unlisted || p.auto_relist {
+                p.needs_delist = false;
+                p.restore_unlisted = false;
+                p.auto_relist = false;
+                changed = true;
+            }
+            true
+        } else {
+            changed = true;
+            false
+        }
+    });
+    if changed {
+        let _ = save_pending_shows(&all);
+    }
+    was_restore_unlisted
+}
+
+/// All entry IDs currently carrying an unresolved chain-delist guard on disk (so `mend_listings` can also reconcile
+/// superseded or orphaned entries no longer referenced by any route's current `listing.entry_id`).
+pub fn pending_delist_entries() -> Vec<FixedBytes<32>> {
+    if !pending_shows_path().exists() {
+        return Vec::new();
+    }
+    let Ok(_g) = PENDING_SHOW_LOCK.lock() else { return Vec::new() };
+    load_pending_shows()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.needs_delist)
+        .filter_map(|p| p.entry.parse().ok())
+        .collect()
+}
+
+/// Whether `entry` has an unresolved chain-delist guard persisted on disk. Fails closed if the pending-writes file
+/// exists and cannot be read so `delete_route` never orphans a live on-chain entry.
+pub fn has_pending_delist(entry: FixedBytes<32>) -> bool {
+    if !pending_shows_path().exists() {
+        return false;
+    }
+    let Ok(_g) = PENDING_SHOW_LOCK.lock() else { return true };
+    let entry_hex = format!("{entry:#x}");
+    load_pending_shows().map_or(true, |all| all.iter().any(|p| p.entry.eq_ignore_ascii_case(&entry_hex) && p.needs_delist))
+}
+
+/// Whether any entry has an unresolved chain-delist guard persisted on disk (allowing `mend_listings` to reconcile it
+/// without waiting for `MEND_EVERY`).
+pub fn any_pending_delists() -> bool {
+    if !pending_shows_path().exists() {
+        return false;
+    }
+    let Ok(_g) = PENDING_SHOW_LOCK.lock() else { return true };
+    load_pending_shows().map_or(true, |all| all.iter().any(|p| p.needs_delist))
 }
 
 /// Settles any broadcast `Listings.show` transaction for `entry` using the same block-proof rules as `inflight::settle`:
@@ -285,7 +567,7 @@ pub async fn settle_pending_show(chain: &Chain, entry: FixedBytes<32>) -> Result
     let entry_hex = format!("{entry:#x}");
     let pending = {
         let _g = PENDING_SHOW_LOCK.lock().map_err(|_| "pending show lock poisoned".to_string())?;
-        load_pending_shows()?.into_iter().find(|p| p.entry.eq_ignore_ascii_case(&entry_hex))
+        load_pending_shows()?.into_iter().find(|p| p.entry.eq_ignore_ascii_case(&entry_hex) && p.has_tx())
     };
     let Some(ps) = pending else { return Ok(()) };
     if chain.deployed().is_err() {
@@ -347,7 +629,7 @@ pub async fn settle_pending_show(chain: &Chain, entry: FixedBytes<32>) -> Result
 /// Looks up a pending `Listings.show` record by its `chain_kept_release` key (`"listing-show <entry_hex>"`).
 pub fn pending_show_by_key(key: &str) -> Option<PendingShow> {
     let entry_hex = key.strip_prefix("listing-show ")?;
-    load_pending_shows().ok()?.into_iter().find(|p| p.entry.eq_ignore_ascii_case(entry_hex))
+    load_pending_shows().ok()?.into_iter().find(|p| p.entry.eq_ignore_ascii_case(entry_hex) && p.has_tx())
 }
 
 /// Releases a pending `Listings.show` record on the owner's explicit `chain_kept_release` confirmation.
@@ -490,6 +772,11 @@ pub(crate) fn note_pending_show_for_test(entry: FixedBytes<32>, signer: Address,
 }
 
 #[cfg(test)]
+pub(crate) fn note_pending_relist_for_test(entry: FixedBytes<32>, signer: Address, nonce: u64, tx: FixedBytes<32>) {
+    note_pending_relist(entry, signer, nonce, tx, &[0x02, 0xab]).unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -502,11 +789,13 @@ mod tests {
         let tx = FixedBytes::repeat_byte(0xef);
         let other = FixedBytes::repeat_byte(0x12);
         assert!(settle_pending_show(&chain, entry).await.is_ok());
+        assert!(!has_pending_show(entry));
         // No pending shows file yet: noting a nonce or checking stuck shows is a no-op.
         note_pending_show_nonce(signer, 3, other).unwrap();
         assert_eq!(stuck_pending_show(signer, 3, store::now() + 1000, 60), None);
         note_pending_shows(&[entry], signer, 3, tx, &[0x02, 0xab]).unwrap();
         assert!(pending_shows_path().exists());
+        assert!(has_pending_show(entry));
         let recorded_at = load_pending_shows().unwrap()[0].at;
         assert_eq!(stuck_pending_show(signer, 3, recorded_at + 10, 60), None, "fresh pending show is not stuck yet");
         assert_eq!(stuck_pending_show(signer, 3, recorded_at + 60, 60), Some(tx), "aged pending show at mined nonce is picked up by rpc::unstick");
@@ -527,5 +816,65 @@ mod tests {
         assert!(release_pending_show_by_key(&release_key).unwrap().is_some(), "owner release clears pending show");
         assert!(release_pending_show_by_key(&release_key).is_err(), "releasing absent show errors");
         assert!(settle_pending_show(&chain, entry).await.is_ok(), "released show allows delist");
+        assert!(!has_pending_show(entry));
+        assert!(!has_pending_delist(entry));
+        assert!(!any_pending_delists());
+
+        // Pending chain-delist guard works standalone AND survives settlement of a co-existing PendingShow tx.
+        note_pending_shows(&[entry], signer, 5, tx, &[0x02, 0xab]).unwrap();
+        note_pending_delist(entry).unwrap();
+        assert!(has_pending_show(entry));
+        assert!(has_pending_delist(entry));
+        assert!(any_pending_delists());
+        // Settling/clearing the PendingShow tx preserves `needs_delist` until explicitly cleared after delist.
+        clear_pending_shows(&[entry]);
+        assert!(!has_pending_show(entry));
+        assert!(has_pending_delist(entry));
+        assert!(any_pending_delists());
+        assert!(pending_show_by_key(&release_key).is_none(), "needs_delist-only guard is not a stuck show tx");
+        assert!(settle_pending_show(&chain, entry).await.is_ok(), "needs_delist-only guard does not block settle_pending_show");
+        clear_pending_delist(entry);
+        assert!(!has_pending_delist(entry));
+        assert!(!any_pending_delists());
+
+        // Standalone pending delist (after a confirmed relist whose corrective delist failed).
+        note_pending_delist(entry).unwrap();
+        assert!(has_pending_delist(entry));
+        assert!(!has_pending_show(entry));
+        assert!(any_pending_delists());
+        assert_eq!(pending_delist_entries(), vec![entry]);
+        assert!(!clear_pending_delist(entry));
+        assert!(!has_pending_delist(entry));
+        assert!(!any_pending_delists());
+        assert!(pending_delist_entries().is_empty());
+
+        // `note_pending_relist` sets `needs_delist = true` BEFORE broadcast so even a crash before receipt (where
+        // `settle_pending_show` runs `clear_pending_shows` on restart) preserves `needs_delist = true` until cleared.
+        note_pending_relist(entry, signer, 6, tx, &[0x02, 0xab]).unwrap();
+        assert!(has_pending_show(entry));
+        assert!(has_pending_delist(entry));
+        clear_pending_shows(&[entry]);
+        assert!(!has_pending_show(entry));
+        assert!(has_pending_delist(entry));
+        assert!(!clear_pending_delist(entry));
+        note_pending_delist_unlisted(entry).unwrap();
+        assert!(has_pending_delist(entry));
+        assert!(!is_pending_auto_relist(entry));
+        assert!(clear_pending_delist(entry), "restore_unlisted flag returned when cleared");
+        assert!(!has_pending_delist(entry));
+        // `note_pending_auto_relist` survives PendingShow tx settlement so `mend_listings` still re-checks sharing
+        // eligibility before accepting a late automatic relist, and clears cleanly once reconciled.
+        note_pending_relist(entry, signer, 7, tx, &[0x02, 0xab]).unwrap();
+        note_pending_auto_relist(entry, true).unwrap();
+        assert!(has_pending_show(entry));
+        assert!(has_pending_delist(entry));
+        assert!(is_pending_auto_relist(entry));
+        clear_pending_shows(&[entry]);
+        assert!(!has_pending_show(entry));
+        assert!(has_pending_delist(entry));
+        assert!(is_pending_auto_relist(entry));
+        assert!(clear_pending_delist(entry), "auto_relist preserves restore_unlisted");
+        assert!(!has_pending_delist(entry));
+        assert!(!is_pending_auto_relist(entry));
     }
 }

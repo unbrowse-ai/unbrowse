@@ -443,11 +443,31 @@ class Gh:
         return json.loads(out.stdout) if out.stdout.strip().startswith(("{", "[")) else out.stdout
 
     def pages(self, path):
-        return [item for page in self.api(path, "--paginate", "--slurp") for item in page]
+        # Ubuntu 24.04 apt ships gh 2.45 (pre-`--slurp`), so parse concatenated paginated JSON pages directly.
+        out = subprocess.run(["gh", "api", path, "--paginate"], capture_output=True, text=True, env=self.env)
+        if out.returncode != 0:
+            raise RuntimeError(f"gh api {path}: {out.stderr.strip()[:300]}")
+        return _decode_pages(out.stdout)
 
     def post(self, path, payload):
         return subprocess.run(["gh", "api", "-X", "POST", path, "--input", "-"], input=json.dumps(payload),
                               capture_output=True, text=True, env=self.env)
+
+
+def _decode_pages(text):
+    dec = json.JSONDecoder()
+    idx, n, items = 0, len(text), []
+    while idx < n:
+        while idx < n and text[idx].isspace():
+            idx += 1
+        if idx >= n:
+            break
+        page, idx = dec.raw_decode(text, idx)
+        if isinstance(page, list):
+            items.extend(page)
+        else:
+            items.append(page)
+    return items
 
 
 def _human(user):

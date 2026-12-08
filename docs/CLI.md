@@ -274,7 +274,8 @@ Automatic sharing ([SHARING.md §4](SHARING.md#4-automatic-sharing)).
 | `share` \| `share status` | The mode, today's listings against the cap, what stops listing now, and each route's standing (`shared`, `not yet: used on 1 of 3 days, 2 of 5 runs`, `kept off by you` and so on). From the running node, or from the files when it isn't running |
 | `share used` \| `share all` \| `share off` | Sets the mode; at once. `off` delists nothing |
 | `share route <id> on\|off` | Shares one route (even before it has earned it) or keeps it off the network from now on; what is listed stays listed until delisted (R2.14a) |
-| `share per-day <n>` | The most routes the node lists by itself in a day |
+| `share per-day <n\|none>` | Sets an optional daily listing cap, or `none` / `unlimited` for no daily cap (the default) |
+| `share budget [<dollars>\|none]` | Shows or sets an opt-in daily USDC budget for route-listing spend (coin dev-buy + listing gas; `none` / `unlimited` by default, `decide.listing-budget-opt-in`). With `$0` or once spent, routes still list for free without upfront spend |
 | `share delist` | **Running node.** Delists every route this node lists, each kept off until shared again |
 
 ### sign-in
@@ -345,10 +346,11 @@ password is the window's alone.
 
 | Command | What it does |
 |---|---|
+| `unbrowse --version`, `-V` | Prints the CLI version without needing a running node or an agent token |
 | `unbrowse app` | Opens the window, which starts the node when none is running |
 | `unbrowse start` | `unbrowse-node`: runs the node without the window. It serves agents at once and stays off the peer network, saying so, until `unbrowse terms accept` |
-| `unbrowse install [--skill] [--commands] [--dry-run]` | What the app puts in place on its first start after the terms are accepted: the skill in the skills folder of every agent found here, `unb`, `unbrowse-node` and `unbrowse` linked into `~/.local/bin`, and one guarded line for that folder in the file the owner's shell reads at login, when it doesn't name it already. `--dry-run` writes nothing and says what it would do; `--skill` or `--commands` does one half (`install.rs`) |
-| `unbrowse agent`, `chain`, `bounty`, `coin`, `max-fetch`, `network`, `passkey`, `reports`, `restart`, `session`, `share`, `sign-in`, `telemetry`, `terms`, `update`, `vault`, `wallet` … | `unbrowse-node <the same>` (`NODE_COMMANDS`); in the app's install, `unbrowse` is `unb` under that name and passes any word that isn't its own to the node |
+| `unbrowse install [--skill] [--commands] [--dry-run]` | What the app puts in place on its first start after the terms are accepted: the skill in the skills folder of every agent found here, `unb`, `unbrowse-node` and `unbrowse` on your PATH (linked into `~/.local/bin` with one guarded login-shell line on Unix, or `unbrowse.exe` placed beside `unb.exe` and the install folder added to `HKCU\Environment\Path` on Windows). `--dry-run` writes nothing and says what it would do; `--skill` or `--commands` does one half (`install.rs`) |
+| `unbrowse agent`, `chain`, `bounty`, `coin`, `login`, `max-fetch`, `network`, `onboard`, `passkey`, `reports`, `restart`, `session`, `share`, `sign-in`, `sign-up`, `telemetry`, `terms`, `update`, `vault`, `wallet` … | `unbrowse-node <the same>` (`NODE_COMMANDS`); in the app's install, `unbrowse` is `unb` under that name and passes any word that isn't its own to the node |
 | `unbrowse skill [dir]` | Puts the agent skill in `dir` (default: every agent's skills folder found here). A global npm install does it by itself when Claude Code is there, and so does the app's first start. What was there, unless it is a copy we wrote, unchanged, is moved aside to `unbrowse-kept/<name>.before-unbrowse-<time>` beside the skills folder, never deleted ([the skill](reference/the-skill.md)) |
 | `unbrowse where` | Where the programs are (`UNBROWSE_BIN`, the app, the platform package, or `PATH`) |
 | `unbrowse <anything else>` | `unb <the same>` (§4) |
@@ -357,10 +359,10 @@ password is the window's alone.
 
 ## 4. `unb`, the agents' shell client
 
-`unb` talks to the node's agent API with an agent's token: `UNBROWSE_AGENT_TOKEN`, and `UNBROWSE_NODE` for the node
+`unb` talks to the node's agent API with an agent's token: `UNBROWSE_AGENT_TOKEN` when set, otherwise the granted token for the node's first agent (`~/.unbrowse/bridges/first`, written by `unbrowse connect` / `unb grant`), and `UNBROWSE_NODE` for the node
 (default `http://127.0.0.1:7788`). Before it sends the token, it asks the node to prove it is the node the token is for
 (`GET /v1/node/proof`), so a process that took the port never sees the token. It prints the node's JSON reply, and
-exits 1 when the reply has an `error`.
+exits 1 when the reply has an `error`. `--version` / `-V` and `<command> --help` need no token.
 
 `install`, `skill`, `where`, `app` and `start` are the exceptions: they touch the node's files or its own start and
 need no token, so a person can run them before any agent key exists. The app's install links this program as both `unb`
@@ -369,7 +371,7 @@ one of the commands below) is passed to `unbrowse-node`, so `unbrowse vault …`
 
 | Command | Sends |
 |---|---|
-| `unb do <goal words…> [--url <page>] [name=value …]` | `POST /v1/do` |
+| `unb do <goal words…> [--url <page>] [name=value …] [--browser auto\|if_present\|never] [--wait <seconds>] [--ask <id>]` | `POST /v1/do`. Waits and polls `how: "working"` replies up to 120 s by default (`--wait` up to 300 s); if still running, prints `unbrowse do --ask <id>` to collect the answer (`--browser never` skips browser launch/fetch) |
 | `unb search [words]` | `GET /v1/routes?q=` |
 | `unb call <route id> [name=value …]` | `POST /v1/routes/{id}/call` |
 | `unb browse <command…> [--site <site>] [--goal <words>]` | `POST /v1/browse` |
@@ -379,11 +381,11 @@ one of the commands below) is passed to `unbrowse-node`, so `unbrowse vault …`
 | `unb whoami` | `GET /v1/whoami` |
 | `unb judge <route id> <right\|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,…>] [--writes\|--reads]` | `POST /v1/routes/{id}/judge` (`--writes`: calling it changes the site, so it is held as a write, R1.25; `--reads` takes that back) |
 | `unb report <kind> <summary…> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]` | `POST /v1/report` |
-| `unb connect [agent index] [--dry-run] [--yes]` | Starts the node if it isn't running, checks agent `index` (default: the key the node made itself) is live on it, and registers it with Claude Code as `unb mcp --agent <index\|first>`, so no command line or config holds its token. First it shows what an older Unbrowse left on the machine (Claude Code user and local scope, the old plugin, Codex, Cursor, VS Code, Gemini, Zed, the old sign-in files), each as hosted, your node or not ours, with a key shown by its last 4 characters only. It backs the old entries up to `~/.unbrowse/migration/<UTC time>/` (private; it holds their keys), checks the new entry answers `initialize` and `tools/list`, adds it as `unbrowse-next`, removes each old entry by name and scope, then renames it `unbrowse`. An entry that isn't Unbrowse's is never touched. A failed check changes nothing. Without a terminal it only shows the plan unless `--yes`; `--dry-run` only shows it |
+| `unb connect [agent index] [--dry-run] [--yes]` | Starts the node if it isn't running, checks agent `index` (default: the key the node made itself) is live on it, prompts for terms on a terminal (or prints `unbrowse terms accept` with `--yes`, never accepting silently), starts the background browser fetch when missing and auto-fetch is on, and registers the agent with Claude Code as `unb mcp --agent <index\|first>`, so no command line or config holds its token. First it shows what an older Unbrowse left on the machine (Claude Code user and local scope, the old plugin, Codex, Cursor, VS Code, Gemini, Zed, the old sign-in files), each as hosted, your node or not ours, with a key shown by its last 4 characters only. It backs the old entries up to `~/.unbrowse/migration/<UTC time>/` (private; it holds their keys), checks the new entry answers `initialize` and `tools/list`, adds it as `unbrowse-next`, removes each old entry by name and scope, then renames it `unbrowse`. An entry that isn't Unbrowse's is never touched. A failed check changes nothing. Without a terminal it exits non-zero naming `unbrowse connect --yes`; `--dry-run` shows the plan and exits 0 |
 | `unb connect --client <client\|all>` | Writes the node's first agent into each client named (again, or a comma list; `all` for every one found here) as `unb mcp --agent first` with `UNBROWSE_NODE`, never a token: Claude Code through `claude mcp add` when `claude` is on the PATH, else in `~/.claude.json`; the others in their own config files, in the shape each reads. Clients: `claude-code`, `claude-desktop`, `cursor`, `codex`, `vscode`, `windsurf`, `devin`, `gemini-cli`, `antigravity`, `qwen-code`, `copilot-cli`, `factory-droid`, `kiro`, `warp`, `amp`, `opencode`, `kilo-code`, `augment`, `junie`, `cline`, `roo-code`, `lm-studio`, `hermes`, `openclaw`; only an installed one is written ([where each keeps it](guides/connect-your-agent.md#agents-the-app-connects)). Each entry is checked (`initialize`, `tools/list`) before anything is written; every file is backed up beside itself (`.before-unbrowse-<time>`, private) and recorded under `~/.unbrowse/connect/`. An `unbrowse` entry that isn't Unbrowse's is left alone. The window's Connect screen does the same (`agent_connect`) |
 | `unb connect --undo --client <…>` | Puts back what the window's Connect or `connect --client` last changed: the whole file while nothing else changed it since, else only the `unbrowse` entry |
 | `unb connect --undo [<time>] [--purge]` | Puts back what connect replaced (the newest backup, or the one named) and removes the node's entry; `--purge` then deletes the backup |
-| `unb install [--skill] [--commands] [--dry-run]` | The app's first-start install, from a shell, with no node running: the skill into every agent's skills folder found here, `unb`, `unbrowse-node` and `unbrowse` linked into `~/.local/bin`, and the PATH line when the owner's shell file doesn't name that folder already. Prints what it did (or, `--dry-run`, would do) as JSON and in words. A program running from a disk image or a translocated copy puts no commands on the PATH and says to open the app from Applications first |
+| `unb install [--skill] [--commands] [--dry-run]` | The app's first-start install, from a shell, with no node running: the skill into every agent's skills folder found here, `unb`, `unbrowse-node` and `unbrowse` on your PATH (`~/.local/bin` plus login-shell line on Unix; `unbrowse.exe` beside `unb.exe` plus `HKCU\Environment\Path` on Windows). Prints what it did (or, `--dry-run`, would do) as JSON and in words. A program running from a disk image or a translocated copy puts no commands on the PATH and says to open the app from Applications first |
 | `unb skill [dir]` | The skill alone: into `dir`, else every agent's skills folder found here. What is there that Unbrowse didn't write is kept beside it, never deleted |
 | `unb where` | Where the programs run from, and which of them are there |
 | `unb app` | The window, which starts the node when none is running |
@@ -487,7 +489,7 @@ dialog, or on a node with no screen waits on the owner passphrase (`confirm`).
 | `link_status` | | The linked owner, and whether a sign-in is waited on |
 | `link_message` | `{owner}` | The message the owner's own wallet signs to sign in, and the nonce the node drew |
 | `link_wallet` | `{owner, nonce, signature}` | Signs the owner in with what their wallet signed |
-| `link_start` | | Opens the `/link` page in the owner's browser, to link a wallet (optional) ([ONBOARDING.md §2](ONBOARDING.md#2-linking-a-wallet-optional)) |
+| `link_start` | `{mode?}` | Opens the `/link` page in the owner's browser (`mode`: optional `"signup"` or `"login"`), to create or link an Unbrowse account (optional) ([ONBOARDING.md §2](ONBOARDING.md#2-linking-a-wallet-optional)) |
 | `unlink` | | Forgets the owner's signature. The wallet's grants to this node's keys stay on the chain until they run out or the wallet revokes them: only the wallet can |
 | `money` | | The Money screen: `balance`, `available_to_spend`, `needed_to_start` (the smallest top-up that starts the node: registration, deposit floor and network fees, less what it holds), `add_funds_url` (`{site}/fund/#node=…&chain=…&min=…&nonce=…`), `payments` (`test`, `open`, `not_open`, `offline`, `starting`), `parts`, each agent's `daily_limit`, `spent_today` and `pays_from`, `earnings` (`available`: the route shares ready to take, in USDC) and `first_buys`. Every sum a decimal string |
 | `add_funds` | | Opens the page that adds funds in the owner's browser; answers `url` and `opened` |
@@ -610,7 +612,8 @@ setting where both exist.
 | Variable | What it does |
 |---|---|
 | `UNBROWSE_HOME` | Where the node keeps everything, instead of `~/.unbrowse`. A dev build (or a Linux node keeping its key in a file) in any other folder makes a root key of its own; only `~/.unbrowse` takes over the Keychain's |
-| `UNBROWSE_ROOT_KEY_FILE` | `1` has a release build in a folder of its own (`UNBROWSE_HOME`) keep its root key in `<home>/root.key`, readable by its user alone, instead of the system's keystore. Unset, a release build's key is in the keystore, under an account of that folder's own (never the one `~/.unbrowse` uses), unless `<home>/root.key` is already there, which is always the key; a dev build's is always a file |
+| `UNBROWSE_ROOT_KEY_FILE` | `1` has a release build in a folder of its own (`UNBROWSE_HOME`) keep its root key in its built-in `age`-encrypted `<home>/keystore.age`, readable by its user alone, instead of the system's keystore. Unset, a release build's key is in the keystore, under an account of that folder's own (never the one `~/.unbrowse` uses), unless `<home>/keystore.age` (or legacy `<home>/root.key`, migrated automatically) is already there; a dev build's is always `devnet/root.key` |
+| `UNBROWSE_KEYSTORE_PASSPHRASE` | Optional passphrase for the built-in `age`-encrypted fallback keystore (`<home>/keystore.age`): encrypts it with `age::scrypt` and keeps no unlock file (`.keystore.id`) on disk |
 | `UNBROWSE_DOOR_PASS` | `1` lets the node run a refusal page's own scripts in its sandbox to earn the cookie a browser would, on a walk and on a call. Off by default: the page is a site's code, and the sandbox it runs in is not an isolate |
 | `UNBROWSE_CHAIN` | The chain, over the `chain` setting: `devnet`, `arc-testnet`, `arc-mainnet` |
 | `UNBROWSE_RPC` | A live network's RPC, instead of the one `app/src/arc.rs` names |

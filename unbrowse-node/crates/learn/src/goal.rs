@@ -103,13 +103,61 @@ pub fn wants_one(goal: &str) -> bool {
     // for never saying it. The head word is the first that isn't an article or a verb of asking; the endings that look
     // plural and are not (`status`, `analysis`, `gas`, `chaos`) and a number's pieces are left out.
     let lead = ["the", "a", "an", "me", "please", "get", "read", "give", "fetch", "retrieve", "check", "look", "for"];
+    let modifiers = [
+        "top", "best", "latest", "recent", "breaking", "trending", "popular", "featured", "new", "hot", "upcoming",
+        "current", "main", "today", "daily", "live", "published",
+    ];
+    let preps = ["of", "in", "for", "from", "on", "at", "about", "with", "without", "by", "to", "and", "or", "plus"];
     let plural = |w: &str| {
         w.chars().count() >= 4
             && w.ends_with('s')
             && !["ss", "us", "is", "as", "os"].iter().any(|e| w.ends_with(e))
             && w.chars().any(|c| c.is_alphabetic())
     };
-    let head = words.iter().find(|w| !lead.contains(&w.as_str()));
+    let start = words.iter().position(|w| !lead.contains(&w.as_str()));
+    let head = start.and_then(|i| {
+        let rest = &words[i..];
+        let first = &rest[0];
+        if modifiers.contains(&first.as_str()) || !first.chars().any(|c| c.is_alphabetic()) {
+            let mut end = rest.iter().position(|w| preps.contains(&w.as_str())).unwrap_or(rest.len());
+            // Trim a trailing demonstrative time phrase only on a bare un-articled ranking head whose `with` tail asks
+            // strictly for plural fields (`top posts this week with titles and scores`), leaving single-item requests
+            // (`get the top 10 hotels this week in Paris; return the winner's price and amenities`, `get best odds this
+            // week for my bet; return the single highest price`, `get the latest total assets this year with its
+            // reporting date`) unchanged.
+            let has_article = words[..i].iter().any(|w| matches!(w.as_str(), "the" | "a" | "an"));
+            let non_plural_s = |w: &str| {
+                matches!(
+                    w,
+                    "lens" | "series" | "species" | "news" | "means" | "odds" | "corps" | "headquarters" | "crossroads" | "summons"
+                )
+            };
+            if end == 4
+                && !has_article
+                && !goal.contains([';', ':', '\'', '\u{2019}'])
+                && matches!(first.as_str(), "top" | "trending" | "popular" | "featured" | "hot")
+                && !non_plural_s(&rest[1])
+                && matches!(rest[2].as_str(), "this" | "that")
+                && matches!(rest[3].as_str(), "day" | "week" | "month" | "year")
+                && rest.get(end).is_some_and(|w| w == "with")
+            {
+                let mut saw_field = false;
+                let all_plural = rest[end + 1..]
+                    .iter()
+                    .filter(|w| !matches!(w.as_str(), "and" | "or" | "plus" | "their"))
+                    .all(|w| {
+                        saw_field = true;
+                        plural(w) && !non_plural_s(w)
+                    });
+                if saw_field && all_plural {
+                    end -= 2;
+                }
+            }
+            rest[..end].iter().rev().find(|w| w.chars().any(|c| c.is_alphabetic()))
+        } else {
+            Some(first)
+        }
+    });
     !words.iter().any(|w| lists.contains(&w.as_str()) && !(w == "show" && shows_one_release)) && !head.is_some_and(|w| plural(w))
 }
 
@@ -161,12 +209,33 @@ pub struct Holding {
     pub records: usize,
     /// The same records supplied a plain field and the shaped fields.
     linked_records: bool,
+    /// Most records carry an identifier key (`id`, `slug`, `code`), allowing client-constructed detail links.
+    pub identifies_records: bool,
 }
 
 impl Holding {
     /// Every field with a shape of its own is there: a goal that asks for prices is not answered without prices.
     pub fn has_shapes(&self) -> bool {
         self.shaped == self.shaped_asked
+    }
+
+    /// Whether a list of structured records satisfies a goal whose only missing shaped field is `Shape::Link`:
+    /// server-rendered pages often embed full listing records (names, prices, IDs) in JSON state while constructing
+    /// detail anchors client-side from each record's ID (5 Dec 2026 benchmark rerun, T11, UNB-386). Never relaxes
+    /// goals that ask only for links, single-item goals, or goals that explicitly ask for each record's link.
+    pub fn answers_without_client_links(&self, goal: &str, fields: &[Field]) -> bool {
+        !wants_one(goal)
+            && !linked_records_required(goal, fields)
+            && self.records >= 3
+            && self.identifies_records
+            && self.shaped_asked >= 2
+            && self.shaped + 1 == self.shaped_asked
+            && fields.iter().any(|f| f.shape == Shape::Link && !self.covered.contains(&f.word))
+    }
+
+    /// Every shaped field the goal asks for, or identified multi-record items missing only client-built links.
+    pub fn has_shapes_for(&self, goal: &str, fields: &[Field]) -> bool {
+        self.has_shapes() || self.answers_without_client_links(goal, fields)
     }
 
     pub fn has_record_fields(&self, goal: &str, fields: &[Field]) -> bool {
@@ -208,16 +277,16 @@ fn plural(n: usize, what: &str) -> String {
 /// What a JSON answer holds of `fields`: the best of its lists of records (an array of objects, an object of
 /// objects keyed by id, or the answer itself as one record). `asked` is what the caller asked for (the search).
 pub fn holding(answer: &Value, fields: &[Field], asked: &[String]) -> Holding {
-    holding_ranked(answer, fields, asked, false, true)
+    holding_ranked(answer, fields, asked, None, false, true)
 }
 
 pub fn holding_for_goal(answer: &Value, fields: &[Field], asked: &[String], goal: &str) -> Holding {
-    holding_ranked(answer, fields, asked, linked_records_required(goal, fields), true)
+    holding_ranked(answer, fields, asked, Some(goal), linked_records_required(goal, fields), true)
 }
 
 /// What a record list holds, including a one-item list. Wrapper fields cannot stand for the list.
 pub fn list_holding_for_goal(answer: &Value, fields: &[Field], asked: &[String], goal: &str) -> Holding {
-    holding_ranked(answer, fields, asked, linked_records_required(goal, fields), false)
+    holding_ranked(answer, fields, asked, Some(goal), linked_records_required(goal, fields), false)
 }
 
 /// Embedded records can carry prices and names while the same document renders their links in its markup.
@@ -301,11 +370,15 @@ fn record_labels(record: &Value, depth: usize, labels: &mut Vec<String>) {
     }
 }
 
-fn holding_ranked(answer: &Value, fields: &[Field], asked: &[String], prefer_records: bool, allow_whole_record: bool) -> Holding {
+fn holding_ranked(answer: &Value, fields: &[Field], asked: &[String], goal: Option<&str>, prefer_records: bool, allow_whole_record: bool) -> Holding {
     let asked = asked_words(asked);
     let mut sets: Vec<Vec<&Value>> = Vec::new();
     lists(answer, 0, prefer_records || !allow_whole_record, &mut sets);
-    let ranked = |h: &Holding| (prefer_records && h.has_shapes() && h.has_linked_records(), rank(h));
+    let ranked = |h: &Holding| (
+        prefer_records && h.has_shapes() && h.has_linked_records(),
+        goal.is_some_and(|g| h.has_shapes_for(g, fields)),
+        rank(h),
+    );
     let mut best = sets.iter().map(|records| held(records, fields, &asked, RECORD_DEPTH)).max_by_key(ranked);
     // The answer as one record is read near its top only: a field is the answer's when it sits a few keys in, and a
     // config of thousands of settings names every word somewhere deep inside it.
@@ -329,33 +402,65 @@ pub fn thing_of(page: &str) -> Option<String> {
 /// never those of a list of other records inside it. A title's rating is its `ratingsSummary`; the ratings of its
 /// featured reviews, listed under it, are theirs. Nothing when no record names the thing.
 pub fn thing_holding(answer: &Value, fields: &[Field], thing: &str) -> Holding {
-    fn naming<'a>(v: &'a Value, thing: &str, depth: usize, out: &mut Vec<&'a Value>) {
-        if depth > 16 || out.len() >= 16 {
+    const MAX_CONTAINERS: usize = 32_768;
+    fn naming(v: &Value, fields: &[Field], thing: &str, depth: usize, visited: &mut usize, best: &mut Option<Holding>) {
+        if depth > 16 || *visited >= MAX_CONTAINERS {
             return;
         }
         match v {
             Value::Object(map) => {
+                *visited += 1;
                 if map.values().any(|x| x.as_str().is_some_and(|s| s.eq_ignore_ascii_case(thing))) {
-                    out.push(v);
+                    let h = held_one(v, fields, &[]);
+                    if best.as_ref().is_none_or(|b| rank(&h) > rank(b)) {
+                        *best = Some(h);
+                    }
                 }
-                map.values().for_each(|x| naming(x, thing, depth + 1, out));
+                map.values().for_each(|x| naming(x, fields, thing, depth + 1, visited, best));
             }
-            Value::Array(items) => items.iter().for_each(|x| naming(x, thing, depth + 1, out)),
+            Value::Array(items) => {
+                *visited += 1;
+                items.iter().for_each(|x| naming(x, fields, thing, depth + 1, visited, best));
+            }
             _ => {}
         }
     }
-    let mut named = Vec::new();
+    let mut best = None;
+    let mut visited = 0;
     if thing.chars().count() >= 3 {
-        naming(answer, thing, 0, &mut named);
+        naming(answer, fields, thing, 0, &mut visited, &mut best);
     }
-    named.into_iter().map(|r| held_one(r, fields, &[])).max_by_key(rank).unwrap_or_else(|| empty(fields))
+    best.unwrap_or_else(|| empty(fields))
 }
 
 /// What a page holds of `fields`, read as the replay reads it (`page::read`: `{title, state, text, links}`): its
 /// embedded state as JSON records, or what it renders, by how many times it shows each shaped field. A rendered
 /// field without a shape can't be told from its text, so a page counts as holding the goal by its shapes alone.
 pub fn page_holding(page: &Value, fields: &[Field], asked: &[String]) -> Holding {
-    let from_state = page.get("state").filter(|s| !s.is_null()).map(|s| holding(s, fields, asked));
+    page_holding_for(page, fields, asked, false)
+}
+
+/// Whether a line containing a money amount is a shipping or order threshold banner ("Free shipping on orders over $50")
+/// rather than the item's own price.
+fn is_shipping_threshold(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    let mentions_shipping = lower.contains("shipping") || lower.contains("delivery");
+    let mentions_threshold = lower.contains("over ") || lower.contains("above ") || lower.contains("minimum") || lower.contains("orders ") || lower.contains("free ");
+    mentions_shipping && mentions_threshold
+}
+
+/// What a page holds of `fields` for a goal that asks for one thing (`one`, [`wants_one`]) or for a list. A list is
+/// shown [`FEWEST`] times before a page holds it; one thing's date or price is shown once. An article's page shows its
+/// one date in its dateline, never five times (4 Dec 2026 fresh-install benchmark, T24).
+pub fn page_holding_for(page: &Value, fields: &[Field], asked: &[String], one: bool) -> Holding {
+    // For a list goal, a page's inline script state counts only when it actually holds a list of records: a single
+    // bootstrap config object (preload scripts, feature flags) is not a list of search results (5 Dec 2026 benchmark
+    // rerun, T06, UNB-384).
+    let from_state = page
+        .get("state")
+        .filter(|s| !s.is_null())
+        .map(|s| if one { holding(s, fields, asked) } else { holding_ranked(s, fields, asked, None, false, false) })
+        .filter(|h| one || h.records >= 2);
     let text = page.get("text").and_then(|t| t.as_str()).unwrap_or_default();
     // Read for a look as written: a price's currency code is in capitals (`SGD 331`), and lowered it is a word.
     let written: Vec<&str> = text.lines().collect();
@@ -365,13 +470,13 @@ pub fn page_holding(page: &Value, fields: &[Field], asked: &[String]) -> Holding
     let mut rendered = empty(fields);
     for f in fields {
         let shown = match f.shape {
-            Shape::Money => written.iter().filter(|l| money(l)).count(),
+            Shape::Money => written.iter().filter(|l| money(l) && !(one && is_shipping_threshold(l))).count(),
             Shape::Date => written.iter().filter(|l| date(l)).count(),
             Shape::Link => links,
             Shape::ReleaseVersion => usize::from(page_shows_release(page["title"].as_str().unwrap_or_default(), text)),
             Shape::Plain => 0,
         };
-        let needed = if f.shape == Shape::ReleaseVersion { 1 } else { FEWEST };
+        let needed = if f.shape == Shape::ReleaseVersion || one && matches!(f.shape, Shape::Money | Shape::Date) { 1 } else { FEWEST };
         if shown >= needed {
             rendered.covered.push(f.word.clone());
             rendered.shaped += 1;
@@ -483,6 +588,7 @@ fn held_reads(reads: &[Read], fields: &[Field], asked: &[String]) -> Holding {
         fields.iter().any(|f| f.shape == Shape::Plain && r.carries(f, includes_images))
             && fields.iter().filter(|f| f.shape != Shape::Plain).all(|f| r.carries(f, includes_images))
     }).count());
+    h.identifies_records = reads.len() >= 3 && half(reads.iter().filter(|r| r.identifier).count());
     h
 }
 
@@ -499,6 +605,7 @@ struct Read {
     image_link: bool,
     date: bool,
     release_version: bool,
+    identifier: bool,
     /// Whether lists of records inside it are read too: a record's own parts are, an answer read as one record's
     /// lists are not.
     lists: bool,
@@ -526,6 +633,8 @@ impl Read {
                     let image = image || words.iter().any(|w| image_word(w));
                     if !x.is_boolean() && !x.is_null() {
                         self.release_version |= x.as_str().is_some_and(|value| release_field(&words, value));
+                        self.identifier |= words.iter().any(|w| matches!(w.as_str(), "id" | "slug" | "code"))
+                            && (x.is_number() || x.as_str().is_some_and(|s| !s.trim().is_empty()));
                         self.keys.push((words, amount(x)));
                     }
                     self.walk(x, depth + 1, most, image);
@@ -587,14 +696,37 @@ fn image_word(word: &str) -> bool {
 /// A page can show its release in its heading, a version label tied to the document, or a supported tag row.
 fn page_shows_release(title: &str, text: &str) -> bool {
     let name = title.split_whitespace().next().unwrap_or_default();
+    let is_release = |version: &str| {
+        let version = version.trim().trim_end_matches('.');
+        release_parts(version).is_some_and(|parts| version.starts_with(['v', 'V']) || !dotted_day(parts))
+    };
     let heading = |line: &str| {
         line.trim().split_once(char::is_whitespace).is_some_and(|(subject, version)| {
-            let version = version.trim();
-            subject.eq_ignore_ascii_case(name)
-                && release_parts(version).is_some_and(|parts| version.starts_with(['v', 'V']) || !dotted_day(parts))
+            subject.eq_ignore_ascii_case(name) && is_release(version)
         })
     };
-    if heading(title) || text.lines().find(|line| !line.trim().is_empty()).is_some_and(|line| heading(line) || labelled_release(line)) {
+    let non_empty: Vec<&str> = text.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    if heading(title)
+        || non_empty.first().is_some_and(|line| heading(line) || labelled_release(line))
+        || non_empty.windows(2).any(|pair| {
+            let (first, next) = (pair[0], pair[1]);
+            // npm sets the release at the head of the next line followed by metadata separators:
+            // `react`, then `19.3.1 • Public • Published` (4 Dec 2026 fresh-install benchmark, T16).
+            // Prose sentences like `3.11.2 is the minimum Python version.` are not the package's release.
+            let leads = || {
+                first.eq_ignore_ascii_case(name)
+                    && next.split_whitespace().next().is_some_and(|tok| {
+                        is_release(tok)
+                            && next
+                                .trim_start()
+                                .strip_prefix(tok)
+                                .map(str::trim_start)
+                                .is_none_or(|rest| rest.is_empty() || rest.starts_with(['•', '·', '|', '—', '–', '-', '/', ',', '(']))
+                    })
+            };
+            (first.eq_ignore_ascii_case(name) || is_release_label(first)) && is_release(next) || leads()
+        })
+    {
         return true;
     }
     // A rendered tag list may put its comma separators on separate lines.
@@ -626,11 +758,17 @@ fn tag_heading(line: &str, name: &str) -> Option<bool> {
         || rest.strip_prefix(" for ").is_some_and(|subject| subject.eq_ignore_ascii_case(name)))
 }
 
+fn is_release_label(label: &str) -> bool {
+    matches!(
+        label.trim().trim_end_matches(':').trim().to_ascii_lowercase().as_str(),
+        "latest version" | "latest release" | "latest tag" | "current version" | "current release" | "current tag"
+    )
+}
+
 fn labelled_release(line: &str) -> bool {
     let line = line.trim();
     let Some((label, value)) = line.split_once(':').or_else(|| line.rsplit_once(char::is_whitespace)) else { return false };
-    matches!(label.trim().to_ascii_lowercase().as_str(), "latest version" | "latest release" | "latest tag" | "current version" | "current release" | "current tag")
-        && release_version_token(value.trim().trim_end_matches('.'))
+    is_release_label(label) && release_version_token(value.trim().trim_end_matches('.'))
 }
 
 fn release_version_token(value: &str) -> bool {
@@ -765,10 +903,15 @@ pub fn money(s: &str) -> bool {
     false
 }
 
-/// Whether a string is an address: absolute, or a path on the site.
+/// Whether a string is an address: absolute, or a path on the site (excluding static script/style/font assets).
 pub fn link(s: &str) -> bool {
     let s = s.trim();
     if s.contains(char::is_whitespace) {
+        return false;
+    }
+    let path = s.split(['?', '#']).next().unwrap_or(s);
+    let asset_ext = path.rsplit('/').next().and_then(|seg| seg.rsplit_once('.')).map(|(_, ext)| ext.to_ascii_lowercase());
+    if asset_ext.as_deref().is_some_and(|e| matches!(e, "js" | "mjs" | "cjs" | "css" | "map" | "woff" | "woff2" | "ttf" | "eot" | "otf" | "wasm" | "ico")) {
         return false;
     }
     if let Some(relative) = s.strip_prefix("//") {
@@ -1075,6 +1218,54 @@ mod tests {
         assert!(!wants_one("show all published versions of widget"));
         assert!(!wants_one("show the latest tags for images"));
         assert!(!wants_one("show me the product listings"));
+        assert!(!wants_one("get top news headlines"));
+        assert!(!wants_one("get top news headlines and links"));
+        assert!(!wants_one("get top 10 movies of 2026"));
+        assert!(!wants_one("get latest tech stories in Asia"));
+        assert!(!wants_one("top posts this week with titles and scores"));
+        assert!(wants_one("get the latest published version of react"));
+        assert!(wants_one("get the latest version and release notes"));
+        assert!(wants_one("get repository stars"));
+        assert!(wants_one("get current bitcoin price"));
+        assert!(wants_one("get the latest graphics driver version"));
+        assert!(wants_one("get the current benefits year with its start date"));
+        assert!(wants_one("get the latest total assets this year with its reporting date"));
+        assert!(wants_one("get the best lens today with its price"));
+        assert!(wants_one("get the best lens this week with its price"));
+        assert!(wants_one("get the best lens this week"));
+        assert!(wants_one("get best lens this week"));
+        assert!(!wants_one("get lens reviews"));
+        assert!(wants_one("get a popular series this year with a link"));
+        assert!(wants_one("get the popular series this year with a link"));
+        assert!(wants_one("get the top 2026 series this year"));
+        assert!(wants_one("get top 2026 series this year"));
+        assert!(wants_one("get top 1 series this year"));
+        assert!(wants_one("get top #1 series this year"));
+        assert!(wants_one("get the top #2 series this year with title and link"));
+        assert!(wants_one("get the top #2 posts this year with title and link"));
+        assert!(wants_one("get the top # 2 posts this year"));
+        assert!(wants_one("get the best 3 series this year"));
+        assert!(wants_one("get top 1 posts this week"));
+        assert!(wants_one("get top one series this year"));
+        assert!(wants_one("get top 1st series this year"));
+        assert!(wants_one("get best series this year"));
+        assert!(wants_one("get best news this week"));
+        assert!(wants_one("get best price before taxes this week"));
+        assert!(wants_one("get best deal after discounts this week"));
+        assert!(wants_one("get best posts this week with its title"));
+        assert!(wants_one("Get best odds this week for my bet; return the single highest price"));
+        assert!(wants_one("Get the top 10 hotels this week in Paris; return the winner's price and amenities"));
+        assert!(wants_one("Get best rates this week for my mortgage; return the single lowest rate"));
+        assert!(wants_one("Get best deals this week for my phone"));
+        assert!(wants_one("Get top movies this year; return the winner"));
+        assert!(wants_one("Get the top 10 posts this week in rust: the winner"));
+        assert!(wants_one("Get the top 10 posts this week in rust; give me the winner"));
+        assert!(wants_one("get a top 10 series this year"));
+        assert!(wants_one("get the top post this week"));
+        assert!(!wants_one("get 5 now-playing movies"));
+        assert!(!wants_one("get current exchange rates"));
+        assert!(!wants_one("top posts this week with titles and scores"));
+        assert!(!wants_one("trending projects this month with their stars and links"));
     }
 
     #[test]
@@ -1148,6 +1339,21 @@ mod tests {
         let no_cost = serde_json::json!({"itineraryList": (0..6).map(|n| serde_json::json!({"flightNo": format!("CA9{n}"), "seats": 9 - n, "feet": 38000})).collect::<Vec<_>>()});
         assert!(!holding(&no_cost, &goal, &[]).has_shapes(), "a count and a height are no fare");
         assert!(names_a_cost("prices") && names_a_cost("fare") && !names_a_cost("feet") && !names_a_cost("priceless"));
+    }
+
+    /// An article shows its one date once, in its dateline; a goal for one thing holds it there, while a list still
+    /// needs its dates shown many times (4 Dec 2026 fresh-install benchmark, T24).
+    #[test]
+    fn a_one_thing_goal_holds_a_date_its_page_shows_once() {
+        let ask = fields("article headline, author, date and body text");
+        let page = serde_json::json!({"title": "A story", "text": "A story headline\nBy Jo Writer\nThu 4 December 2026 10.00 GMT\nThe story's first paragraph.", "links": []});
+        assert!(page_holding_for(&page, &ask, &[], true).has_shapes(), "one article, one date");
+        assert!(!page_holding(&page, &ask, &[]).has_shapes(), "a list needs its dates shown many times");
+        let shipping_only = serde_json::json!({"title": "Widget", "text": "Widget\nFree shipping on orders over $50\nOut of stock", "links": []});
+        assert!(
+            !page_holding_for(&shipping_only, &fields("get the current price of this product"), &[], true).has_shapes(),
+            "a shipping threshold line must not pass as the product's price"
+        );
     }
 
     /// A page's text that writes its prices with a currency code (`SGD 331`) holds prices: the code is read in the
@@ -1243,5 +1449,125 @@ mod tests {
         assert_eq!(h.covered, ["description", "stars", "forks", "default", "branch"]);
         assert_eq!(h.records, 1);
         assert!(!h.echoes);
+    }
+
+    /// Regression for Steve's RC2 Windows report (4 Dec 2026, UNB-376): the npm `react` package page stopped learning
+    /// for "latest published version" because the rendered page puts the package name and release version on adjacent
+    /// lines (`react\n19.3.1\n•\nPublic\n• Published`) rather than on one line.
+    #[test]
+    fn npm_react_multiline_version_heading_holds_latest_published_version() {
+        let goal = fields("latest published version of the react npm package");
+        let page = json!({
+            "title": "react - npm",
+            "state": null,
+            "text": "react\n19.3.1\n•\nPublic\n• Published\n2 months ago\nReadme\nReact is a JavaScript library.",
+            "links": []
+        });
+        let h = page_holding(&page, &goal, &["react".to_string()]);
+        assert!(h.has_shapes(), "multiline subject + release version must satisfy ReleaseVersion: {h:?}");
+
+        // Generalizes to another site that splits a version label and its release number across lines.
+        let other_goal = fields("latest published version of widget");
+        let other = json!({
+            "title": "widget — packages",
+            "state": null,
+            "text": "Overview\nLatest version\n2.4.0\nMIT License",
+            "links": []
+        });
+        let h_other = page_holding(&other, &other_goal, &["widget".to_string()]);
+        assert!(h_other.has_shapes(), "multiline release label + version must satisfy ReleaseVersion: {h_other:?}");
+
+        // Negative checks: a dotted date on the next line or prose with no release version must still fail.
+        let date_page = json!({
+            "title": "bulletin - daily",
+            "state": null,
+            "text": "bulletin\n2026.12.04\nMorning edition",
+            "links": []
+        });
+        assert!(!page_holding(&date_page, &fields("latest published version of bulletin"), &[]).has_shapes());
+
+        // npm's own page as it reads: the release leads the line under the name (4 Dec 2026 fresh-install benchmark, T16).
+        let npm = json!({"title": "react - npm", "state": null, "text": "react\n19.3.1 • Public • Published 2 months ago\nReadme", "links": []});
+        assert!(page_holding(&npm, &goal, &["react".to_string()]).has_shapes(), "the release leads the next line");
+        let dated = json!({"title": "bulletin - daily", "state": null, "text": "bulletin\n2026.12.04 • Morning edition", "links": []});
+        assert!(!page_holding(&dated, &fields("latest published version of bulletin"), &[]).has_shapes(), "a dotted date leading the line is no release");
+        let dep_ver = json!({"title": "Widget - Registry", "state": null, "text": "Widget\n3.11.2 is the minimum Python version.\nNo releases yet.", "links": []});
+        assert!(
+            !page_holding(&dep_ver, &fields("latest published version of Widget"), &["Widget".to_string()]).has_shapes(),
+            "a dependency requirement sentence must not pass as the published release"
+        );
+
+        let no_ver = json!({
+            "title": "react - npm",
+            "state": null,
+            "text": "react\nPublic\nReadme\nReact is a JavaScript library.",
+            "links": []
+        });
+        assert!(!page_holding(&no_ver, &goal, &["react".to_string()]).has_shapes());
+    }
+
+    /// 5 Dec 2026 benchmark rerun (T06, UNB-384): a pre-JS search shell carrying only one homepage link and a
+    /// bootstrap preload manifest of static `.js` asset paths must never satisfy a list goal asking for titles and links.
+    #[test]
+    fn a_pre_js_search_shell_with_only_asset_scripts_and_one_link_never_answers_a_list_goal() {
+        let html = r#"<!DOCTYPE html><html><head><title>singapore hawker centre at Search</title>
+<script>window.__preloadData__={"ads":{"legacy":["/dist/wpl.auto-ads.js","/dist/wpl.map.js"],"css":["/dist/s.css"]},"cfg":{"region":"sg"}};</script>
+</head><body><a href="/">Search</a><div id="z"></div></body></html>"#;
+        let base = url::Url::parse("https://search.example/?q=singapore+hawker+centre").unwrap();
+        let page = crate::page::read(html, &base);
+        let goal = fields("search results for singapore hawker centre with titles and links");
+        let h = page_holding(&page, &goal, &["singapore hawker centre".to_string()]);
+        assert!(!link("/dist/wpl.auto-ads.js"), "a script bundle path is not a content link");
+        assert!(!h.has_shapes(), "a 1-link pre-JS shell with only asset paths in its bootstrap must not satisfy a links list goal: {h:?}");
+    }
+
+    /// 5 Dec 2026 benchmark rerun (T11, UNB-386): when a search state holds both a small list that echoes the city
+    /// query (e.g. price-filter chips without record IDs) and the actual stays list whose titles use local ward names
+    /// (so fewer than half repeat the city word), `holding_for_goal` must still pick the identified stays list that
+    /// satisfies `has_shapes_for`.
+    #[test]
+    fn identified_records_with_prices_beat_echoing_non_record_lists_when_links_are_client_built() {
+        let state = json!({
+            "filters": [
+                {"label": "Osaka under $50", "value": "$50 SGD"},
+                {"label": "Osaka under $100", "value": "$100 SGD"},
+                {"label": "Osaka under $200", "value": "$200 SGD"}
+            ],
+            "stays": [
+                {"id": "stay-1", "title": "Rental unit in Naniwa Ward", "price": "$48 SGD"},
+                {"id": "stay-2", "title": "Flat in Osaka", "price": "$59 SGD"},
+                {"id": "stay-3", "title": "Serviced apartment in Nishinari Ward", "price": "$40 SGD"},
+                {"id": "stay-4", "title": "Studio in Chuo Ward", "price": "$62 SGD"},
+                {"id": "stay-5", "title": "Guest room in Kita Ward", "price": "$55 SGD"}
+            ]
+        });
+        let goal_text = "search stays in Osaka with listing names, prices and links";
+        let f = fields(goal_text);
+        let h = holding_for_goal(&state, &f, &["Osaka".to_string(), "homes".to_string()], goal_text);
+        assert!(h.identifies_records, "must pick the identified stays list over the echoing filter chips: {h:?}");
+        assert!(h.has_shapes_for(goal_text, &f), "must satisfy has_shapes_for even when <50% of stays repeat 'Osaka': {h:?}");
+        assert_eq!(h.records, 5);
+    }
+
+    /// `thing_holding` must not stop after the first 16 DFS matches when earlier keys in BTreeMap order repeat the
+    /// subject's name on unrelated tree entries before the record holding the asked metric (`stargazerCount`).
+    #[test]
+    fn thing_holding_reaches_subject_record_past_sixteen_earlier_mentions() {
+        let earlier: Vec<Value> = (0..20)
+            .map(|i| json!({ "name": "core", "path": format!("packages/pkg-{i}"), "contentType": "directory" }))
+            .collect();
+        let state = json!({
+            "payload": {
+                "codeViewRepoRoute": { "tree": { "items": earlier } },
+                "sidebarAbout": { "repoName": "core", "stargazerCount": 55308, "forksCount": 9312 }
+            }
+        });
+        let f = fields("get repository stars count");
+        let h = thing_holding(&state, &f, "core");
+        assert!(
+            h.covered.iter().any(|w| w == "stars"),
+            "must reach sidebarAbout past 20 earlier 'core' objects; covered={:?}",
+            h.covered
+        );
     }
 }

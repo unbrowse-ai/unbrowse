@@ -194,7 +194,7 @@ class RegisterTest(unittest.TestCase):
             self.assertEqual(list(ctx.tools), SERVED)
             r = json.loads(ctx.tools["unbrowse_do"]["handler"]({"goal": "x"}))
         self.assertEqual(r["code"], "unavailable")
-        self.assertIn("subdirectory=unbrowse-sdk/python", r["error"])
+        self.assertIn("pip install unbrowse-py", r["error"])
 
 
 class ToolsTest(unittest.TestCase):

@@ -313,16 +313,17 @@
   {
    "id": "report-wrong-data-scrubbed",
    "surface": "mcp",
-   "promise": "An agent reports a problem; the report is scrubbed and nothing leaves until the owner sends it, and a node off the network sends nothing.",
+   "promise": "An agent reports a problem; the report is scrubbed and waits for the owner to send it, even when the node is off the peer network.",
    "source": [
     "README.md: unbrowse_report waits for you",
-    "UNB-230"
+    "UNB-230",
+    "UNB-366"
    ],
    "steps": [
     "unbrowse_report wrong_data with an email and a token in it",
     "the same report again"
    ],
-   "expected": "report off, why says the node is off the network; scrubbed names email and query; contents hold no email, auth or page number.",
+   "expected": "report waiting_for_owner, why says the report waits for the owner to read and send it; scrubbed names email and query; contents hold no email, auth or page number.",
    "picture": "the reply drawn"
   },
   {

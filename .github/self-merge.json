@@ -3,6 +3,52 @@
   "required_sections": [
     "Scorecard"
   ],
+  "fresh_scope_groups": {
+    "node": [
+      "unbrowse-node/**"
+    ],
+    "browser": [
+      "unbrowse-browser/**",
+      "unbrowse-node/crates/browser/**"
+    ],
+    "window": [
+      "unbrowse-node/window/**",
+      "unbrowse-node/app/icons/**"
+    ],
+    "settlement": [
+      "unbrowse-settlement/**"
+    ],
+    "sdk-typescript": [
+      "unbrowse-sdk/typescript/**",
+      "unbrowse-node/agent-api.json",
+      "integrations/openclaw/**",
+      "integrations/elizaos/**"
+    ],
+    "sdk-python": [
+      "unbrowse-sdk/python/**",
+      "unbrowse-node/agent-api.json",
+      "integrations/hermes/**"
+    ],
+    "skills": [
+      "skills/**",
+      "unbrowse-node/agent-api.json"
+    ],
+    "telemetry": [
+      "unbrowse-telemetry/**"
+    ],
+    "rpc": [
+      "unbrowse-rpc/**"
+    ],
+    "dashboard": [
+      "unbrowse-dashboard/**"
+    ],
+    "scripts": [
+      "scripts/**"
+    ],
+    "test-banks": [
+      "test-banks/**"
+    ]
+  },
   "goals": [
     {
       "name": "first_reply_s",

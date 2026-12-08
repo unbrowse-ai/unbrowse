@@ -13,7 +13,7 @@ runs=$1 nodes=$2 port=$3
 shift 3
 mkdir -p "$GATE"
 case "$SCOPE" in
-  slice) set -- "$@" --slice test-banks/gate/slice.json; per=6 ;;
+  slice) set -- "$@" --slice test-banks/gate/slice.json; per=4 ;;
   top1k) set -- "$@" --bank test-banks/popular-sites/top-1000.json --shard "$SHARD" ${SITES:+--first "$SITES"}; per=12 ;;
   *) per=12 ;;
 esac

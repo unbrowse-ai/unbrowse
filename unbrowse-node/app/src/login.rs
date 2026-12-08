@@ -37,10 +37,14 @@ impl<F: Fn(&str, Value, Duration) -> Result<Value, String>> Owner for F {
     }
 }
 
-/// How the owner signs in.
+/// How the owner signs in or signs up.
 pub enum Way {
-    /// On the website, with email or Google.
+    /// On the website, with email or Google (default framing).
     Website,
+    /// On the website, framed for signing up (creating a new account).
+    SignUp,
+    /// On the website, framed for logging in (existing account).
+    Login,
     /// With a wallet of the owner's own that signs elsewhere: the message it signs, and nothing linked yet.
     Message { owner: String },
     /// What that wallet signed of the message, under the nonce the node drew.
@@ -97,7 +101,9 @@ impl Default for Waits {
 /// out is the node's own reason, and nothing is linked.
 pub fn sign_in(node: &dyn Owner, way: Way, waits: &Waits, say: &mut dyn FnMut(Step)) -> Result<Done, String> {
     match way {
-        Way::Website => website(node, waits, say),
+        Way::Website => website(node, None, waits, say),
+        Way::SignUp => website(node, Some(crate::link::AuthMode::SignUp), waits, say),
+        Way::Login => website(node, Some(crate::link::AuthMode::Login), waits, say),
         Way::Message { owner } => {
             let (owner, message, nonce) = drawn(node, &owner, waits)?;
             Ok(Done::ToSign { owner, message, nonce })
@@ -116,10 +122,14 @@ pub fn sign_in(node: &dyn Owner, way: Way, waits: &Waits, say: &mut dyn FnMut(St
     }
 }
 
-/// The website's sign-in: the page opened (or its address said), then the node asked until the owner has signed there,
-/// the node says why not, or the wait runs out.
-fn website(node: &dyn Owner, waits: &Waits, say: &mut dyn FnMut(Step)) -> Result<Done, String> {
-    let started = node.call("link_start", json!({}), waits.call)?;
+/// The website's sign-up / login: the page opened (or its address said), then the node asked until the owner has
+/// signed there, the node says why not, or the wait runs out.
+fn website(node: &dyn Owner, mode: Option<crate::link::AuthMode>, waits: &Waits, say: &mut dyn FnMut(Step)) -> Result<Done, String> {
+    let args = match mode {
+        Some(m) => json!({ "mode": m.as_str() }),
+        None => json!({}),
+    };
+    let started = node.call("link_start", args, waits.call)?;
     say(Step::Page { url: text(&started, "url")?, opened: started["opened"] == true });
     say(Step::Waiting);
     let since = Instant::now();
@@ -341,6 +351,25 @@ mod tests {
         let done = sign_in(&node, Way::Website, &waits, &mut |s| said.borrow_mut().push(s)).unwrap();
         assert_eq!(done, Done::Linked { owner: "0xnew".into() });
         assert_eq!(*said.borrow(), [Step::Page { url: "https://unbrowse.ai/link?n=1".into(), opened: false }, Step::Waiting]);
+    }
+
+    #[test]
+    fn signup_and_login_ways_forward_mode_to_link_start() {
+        for (way, expected) in [(Way::SignUp, "signup"), (Way::Login, "login")] {
+            let seen_args = RefCell::new(Vec::new());
+            let call = |cmd: &str, args: Value, _wait: Duration| -> Result<Value, String> {
+                seen_args.borrow_mut().push((cmd.to_string(), args));
+                match cmd {
+                    "link_start" => Ok(json!({ "url": format!("https://unbrowse.ai/link/#mode={expected}"), "opened": false })),
+                    "link_status" => Ok(json!({ "owner": "0xabc", "waiting": false, "error": null })),
+                    _ => Err("unexpected".into()),
+                }
+            };
+            let waits = Waits { page: Duration::from_secs(60), ..quick() };
+            let done = sign_in(&call, way, &waits, &mut |_| {}).unwrap();
+            assert_eq!(done, Done::Linked { owner: "0xabc".into() });
+            assert_eq!(seen_args.borrow()[0], ("link_start".into(), json!({ "mode": expected })));
+        }
     }
 
     #[test]

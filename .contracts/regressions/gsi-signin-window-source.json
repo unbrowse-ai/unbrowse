@@ -1,0 +1,22 @@
+{
+  "claim": "The node's browser fork starts Chrome with FedCM off in its one --disable-blink-features switch, and follows a window a cross-site frame opened (Google's sign-in button) through the frame to the page and the session that holds it",
+  "test": [
+    "sh",
+    ".contracts/regressions/verify_gsi_signin_window.sh"
+  ],
+  "inputs": [
+    "unbrowse-browser/cli/src/native/unbrowse/tab.rs",
+    "unbrowse-browser/cli/src/native/unbrowse/launch.rs",
+    "unbrowse-browser/cli/src/native/cdp/chrome.rs"
+  ],
+  "role": "source",
+  "against": "8e7ba700",
+  "verifier_inputs": [
+    ".contracts/regressions/verify_gsi_signin_window.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-04T02:28:59.950096+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

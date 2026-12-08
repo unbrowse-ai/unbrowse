@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Opens a pull request into staging that reverts one commit, and starts CI on it. It merges nothing: a person merges the
+# Opens a pull request into staging that reverts one commit, without starting CI on it. It merges nothing: a person merges the
 # revert, or fixes forward and closes it. staging-revert.yml (a merge that turned staging red) and pr-closed.yml (a merge
 # made with checks not green, UNB-248) both open theirs here, on one branch per commit, so the two never open two.
 #
@@ -27,9 +27,8 @@ git checkout -q --detach FETCH_HEAD
 mainline=()
 [ "$parents" -gt 1 ] && mainline=(-m 1)
 git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-  revert --no-edit "${mainline[@]}" "$sha" > /dev/null
+  revert --no-edit ${mainline[@]+"${mainline[@]}"} "$sha" > /dev/null
 git -c http.extraheader="$auth" push -q origin "HEAD:refs/heads/$branch"
-# A pull request the workflow token opens starts no workflow by itself: CI is started by hand.
+# Revert pull requests run no CI (test_revert_ci_skip.py).
 url=$(gh pr create --repo "$REPO" --base staging --head "$branch" --title "$title" --body "$body")
-gh workflow run ci.yml --repo "$REPO" --ref "$branch" >&2 || echo "CI did not start on $branch; start it by hand" >&2
 echo "$url"

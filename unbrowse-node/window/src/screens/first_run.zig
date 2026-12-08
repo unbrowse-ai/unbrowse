@@ -52,7 +52,7 @@ pub fn body(a: *App, c: *ui.Context) void {
         defer r.end();
         if (ui.checkbox(c, "Share what my Unbrowse learns with other Unbrowse users", &share)) a.keep_off = !share;
     }
-    look.small(c, if (share) "You can turn sharing off at any time in Settings." else "Everything stays on this computer, and your AI apps work just the same.");
+    look.small(c, if (share) "You can turn sharing off at any time in Settings." else "Your routes stay on this computer, and your AI apps work just the same.");
     if (a.err.len > 0) look.failText(c, a.err.get());
     {
         const r = ui.div(c).row().wFull().gap(12).itemsCenter();

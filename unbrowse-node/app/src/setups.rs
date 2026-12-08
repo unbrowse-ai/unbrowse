@@ -384,7 +384,8 @@ fn natively(s: &Setup, host: &str, site: &str, who: &str, keys: Option<&dyn unbr
         .with_egress(unbrowse_learn::egress::Egress::Own)
         .with_excluded(store::load_settings().excluded)
         .with_session_store(store::jars_dir())
-        .with_held_inputs(filled.held.clone(), host);
+        .with_held_inputs(filled.held.clone(), host)
+        .with_held_scopes(filled.held_scopes.clone());
     let (answer, ledger) = typed_at_rest(site, s.kind, || client.call_with_ledger(&filled.values));
     let sent = ledger.retry(writes) != unbrowse_learn::Retry::AsIs;
     let came_to = match (&answer, sent) {

@@ -10,6 +10,12 @@
 //! createTask / getTaskResult protocol it speaks (anti-captcha / capsolver / 2captcha-compatible). No vendor is
 //! named in the engine. Absent config means no solver source, so a wall the node cannot clear another way is an
 //! honest failure, never a user prompt — the owner is never asked to solve it.
+//!
+//! A challenge page draws its widget from its own script and keeps the token at the widget's callback: its check is
+//! read by loading the page again with a script in front of the page's own (`HOOK_JS`), which captures what the widget
+//! was told (its key, `cData`, `chlPageData`, the callback), and the token is handed to that callback (`HAND_JS`). The
+//! solution's `userAgent` is not applied: the browser that shows the page keeps its own, which is what the page's
+//! challenge was issued to, and a solver's answer that expected another is refused by the site, honestly.
 
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -21,10 +27,34 @@ pub(crate) struct Solver {
     key: String,
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SOLVER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` on this test thread with `configured()` reading `pair` instead of process env or disk, so parallel tests
+/// never race on `UNBROWSE_CAPTCHA_SOLVER`. Restores the previous override on drop.
+#[cfg(test)]
+pub(crate) fn with_test_solver<R>(pair: &str, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<String>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SOLVER.with(|cell| *cell.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = TEST_SOLVER.with(|cell| cell.borrow_mut().replace(pair.to_string()));
+    let _reset = Reset(prev);
+    f()
+}
+
 /// The solver the node uses: the owner's own (`owners`), else, for a node whose owner signed in on unbrowse.ai,
 /// Unbrowse's gateway (`gateway::solver_url`). `None` when neither: the solver source is then unavailable, and the
 /// clearance flow moves on without it.
 pub(crate) fn configured() -> Option<Solver> {
+    #[cfg(test)]
+    if let Some(pair) = TEST_SOLVER.with(|cell| cell.borrow().clone()) {
+        return from_pair(&pair);
+    }
     chosen(owners(), crate::gateway::solver_url())
 }
 
@@ -50,6 +80,12 @@ fn owners() -> Option<Solver> {
 }
 
 fn config_dir() -> Option<PathBuf> {
+    // A test's node has a home of its own: a solver configured for the owner's own node must not be opened by a test
+    // that only means to check what the node writes.
+    #[cfg(test)]
+    if crate::store::has_scratch_home() {
+        return Some(crate::store::home().join("config"));
+    }
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
@@ -93,6 +129,10 @@ pub(crate) struct Check {
     pub kind: Kind,
     /// The page's own action for it (`data-action`), when it names one.
     pub action: Option<String>,
+    /// What a challenge page tells its widget beyond the key (`cData` and `chlPageData` on the render call): a solver
+    /// that does not open the page itself needs them to answer the challenge the page shows.
+    pub data: Option<String>,
+    pub pagedata: Option<String>,
     /// A check that shows no box and answers when the page asks it (`size=invisible` in its frame's address).
     pub invisible: bool,
 }
@@ -110,14 +150,27 @@ pub(crate) enum Kind {
 /// with the protocol, never in the engine.
 const FIELDS: &[(&str, bool)] = &[("g-recaptcha-response", false), ("cf-turnstile-response", true)];
 
-/// What `FIND_JS` saw in one document: its address, the public key on a widget's container (`data-sitekey`) or in a
-/// widget frame's address (`k` or `sitekey`), the response fields it holds, the frame's own address facts, and the
+/// What `FIND_JS` saw in one document: its address, what the widget was told when the page drew it (the hook's
+/// capture, `HOOK_JS`), the public key on a widget's container (`data-sitekey`) or in a widget frame's address (`k` or
+/// `sitekey`), the response fields it holds, the widget's code it loaded, the frame's own address facts, and the
 /// page's action.
-const FIND_JS: &str = "JSON.stringify((()=>{const o={url:location.href,key:null,action:null,fields:[],enterprise:false,invisible:false};const el=document.querySelector('[data-sitekey]');if(el){o.key=el.getAttribute('data-sitekey');o.action=el.getAttribute('data-action');}for(const f of document.querySelectorAll('iframe[src]')){let u;try{u=new URL(f.src,location.href)}catch(e){continue}const k=u.searchParams.get('k')||u.searchParams.get('sitekey');if(!k)continue;if(!o.key)o.key=k;if(/enterprise/i.test(u.pathname))o.enterprise=true;if(u.searchParams.get('size')==='invisible')o.invisible=true;}for(const s of document.querySelectorAll('script[src]')){if(/enterprise/i.test(s.src))o.enterprise=true;}o.fields=[...new Set([...document.querySelectorAll('textarea,input')].map(e=>e.name||e.id||'').filter(n=>/-response$/i.test(n)))];return o})())";
+const FIND_JS: &str = "JSON.stringify((()=>{const o={url:location.href,key:null,action:null,data:null,pagedata:null,fields:[],enterprise:false,invisible:false,turnstile:false,recaptcha:false};const h=window.__ub_check;if(h&&h.key){o.key=h.key;o.action=h.action||null;o.data=h.data||null;o.pagedata=h.pagedata||null}const el=document.querySelector('[data-sitekey]');if(el&&!o.key){o.key=el.getAttribute('data-sitekey');o.action=el.getAttribute('data-action');}for(const f of document.querySelectorAll('iframe[src]')){let u;try{u=new URL(f.src,location.href)}catch(e){continue}const k=u.searchParams.get('k')||u.searchParams.get('sitekey');if(!k)continue;if(!o.key)o.key=k;if(/enterprise/i.test(u.pathname))o.enterprise=true;if(u.searchParams.get('size')==='invisible')o.invisible=true;}for(const s of document.querySelectorAll('script[src]')){if(/enterprise/i.test(s.src))o.enterprise=true;if(/turnstile/i.test(s.src))o.turnstile=true;if(/recaptcha/i.test(s.src))o.recaptcha=true;}o.fields=[...new Set([...document.querySelectorAll('textarea,input')].map(e=>e.name||e.id||'').filter(n=>/-response$/i.test(n)))];return o})())";
+
+/// The script a page runs before its own, so the widget's render call is read as the page makes it: what the widget
+/// is told (its key, its action, the challenge page's `cData` and `chlPageData`, its callback) is kept on the page,
+/// and `FIND_JS` reads it there. A challenge page draws its widget from script and holds no field to hand a token to;
+/// this is the only place its parameters can be read from. General: it wraps whatever `render` the widget's object
+/// has, whatever object that is.
+const HOOK_JS: &str = "(()=>{const keep=(o)=>{try{window.__ub_check={url:location.href,key:(o&&o.sitekey)||null,action:(o&&o.action)||null,data:(o&&o.cData)||null,pagedata:(o&&o.chlPageData)||null};window.__ub_callback=(o&&typeof o.callback==='function')?o.callback:(window.__ub_callback||null)}catch(e){}};const wrap=(t)=>{if(!t||t.__ubWrapped)return t;try{const r=t.render;t.render=function(el,o){keep(o);return r.call(t,el,o)};t.__ubWrapped=true}catch(e){}return t};try{if(window.turnstile)wrap(window.turnstile);let v=window.turnstile;Object.defineProperty(window,'turnstile',{configurable:true,get(){return v},set(n){v=wrap(n)}})}catch(e){}return true})()";
 
 /// The script that reads a document for a check (`check_of` reads its answer).
 pub(crate) fn find_js() -> &'static str {
     FIND_JS
+}
+
+/// The script that reads a page's widget render (`HOOK_JS`), to be run before the page's own scripts.
+pub(crate) fn hook_js() -> &'static str {
+    HOOK_JS
 }
 
 /// The check one document holds, from what `FIND_JS` saw there: a public key, and a response field of a widget the
@@ -127,14 +180,26 @@ pub(crate) fn check_of(found: &Value) -> Option<Check> {
     let page_url = found.get("url").and_then(Value::as_str).filter(|u| u.starts_with("http"))?;
     let fields: Vec<String> = found.get("fields").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_ascii_lowercase).collect();
     let is = |k: &str| found.get(k).and_then(Value::as_bool).unwrap_or(false);
-    let turnstile = FIELDS.iter().find(|(f, _)| fields.iter().any(|g| g == f)).map(|(_, t)| *t)?;
-    let kind = match (turnstile, is("enterprise")) {
-        (true, _) => Kind::Turnstile,
-        (false, true) => Kind::RecaptchaV2Enterprise,
-        (false, false) => Kind::RecaptchaV2,
+    // The kind is read from the field a widget puts in the page where there is one, and from the widget's code the page
+    // loaded where there is none (a challenge page draws its widget from script and keeps the token to itself).
+    let field = FIELDS.iter().find(|(f, _)| fields.iter().any(|g| g == f)).map(|(_, t)| *t);
+    let widget = match (is("turnstile"), is("enterprise"), is("recaptcha")) {
+        (true, _, _) => Some(Kind::Turnstile),
+        (false, true, _) => Some(Kind::RecaptchaV2Enterprise),
+        (false, false, true) => Some(Kind::RecaptchaV2),
+        (false, false, false) => None,
     };
-    let action = found.get("action").and_then(Value::as_str).map(str::trim).filter(|a| !a.is_empty()).map(String::from);
-    Some(Check { page_url: page_url.to_string(), key: key.to_string(), kind, action, invisible: is("invisible") })
+    let kind = match (field, widget) {
+        (Some(true), _) => Kind::Turnstile,
+        (Some(false), Some(Kind::RecaptchaV2Enterprise)) => Kind::RecaptchaV2Enterprise,
+        (Some(false), _) => Kind::RecaptchaV2,
+        // No field in the page: the widget's own code it loaded says which check it is (a challenge page keeps the
+        // token to itself). A key with neither a field nor the widget's code is no check the solver can answer.
+        (None, Some(kind)) => kind,
+        (None, None) => return None,
+    };
+    let text = |k: &str| found.get(k).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()).map(String::from);
+    Some(Check { page_url: page_url.to_string(), key: key.to_string(), kind, action: text("action"), data: text("data"), pagedata: text("pagedata"), invisible: is("invisible") })
 }
 
 /// The check a page's markup holds, read without running it: its public key, on the widget's container
@@ -158,7 +223,9 @@ pub(crate) fn check_in_html(html: &str, at: &url::Url) -> Option<Check> {
         return None;
     };
     let action = regex::Regex::new(r#"data-action\s*=\s*["']([^"']{1,64})["']"#).ok()?.captures(html).map(|c| c[1].to_string());
-    Some(Check { page_url: at.to_string(), key, kind, action, invisible: lower.contains("size=invisible") || lower.contains("data-size=\"invisible\"") })
+    // A challenge page's `cData` and `chlPageData` are given to the widget's render call, which markup read without
+    // running it does not see: the node's browser reads them where it can (`FIND_JS` and the hook).
+    Some(Check { page_url: at.to_string(), key, kind, action, data: None, pagedata: None, invisible: lower.contains("size=invisible") || lower.contains("data-size=\"invisible\"") })
 }
 
 /// The frames a page's markup holds on its own site, in order: where a check drawn in a frame is read next.
@@ -187,6 +254,15 @@ impl Check {
         if let Some(a) = &self.action {
             task[if self.kind == Kind::Turnstile { "action" } else { "pageAction" }] = json!(a);
         }
+        // A challenge page's widget is asked with the page's own values: a solver that doesn't open the page needs them.
+        if self.kind == Kind::Turnstile {
+            if let Some(d) = &self.data {
+                task["data"] = json!(d);
+            }
+            if let Some(p) = &self.pagedata {
+                task["pagedata"] = json!(p);
+            }
+        }
         task
     }
 }
@@ -195,24 +271,22 @@ impl Check {
 /// over as the widget does: into every response field, then to the callback the page gave the widget, by the name on
 /// its container (`data-callback`) or as the widget keeps it in its own configuration (a page-wide object holding a
 /// `callback`); with no callback, the field's own form is submitted. It answers what it did.
-pub(crate) const HAND_JS: &str = "(function(tok){const fs=[...document.querySelectorAll('textarea,input')].filter(e=>/-response$/i.test(e.name||e.id||''));for(const e of fs){e.value=tok;if(e.tagName==='TEXTAREA')e.textContent=tok;}let called=0;const named=n=>{if(typeof n==='string'&&typeof window[n]==='function'){try{window[n](tok);called++}catch(e){}return true}return false};for(const el of document.querySelectorAll('[data-callback]'))named(el.getAttribute('data-callback'));if(!called){const seen=new Set();const walk=(o,d)=>{if(!o||typeof o!=='object'||d>6||seen.has(o)||o===window||(typeof Node!=='undefined'&&o instanceof Node))return;seen.add(o);let ks;try{ks=Object.keys(o)}catch(e){return}for(const k of ks){let v;try{v=o[k]}catch(e){continue}if(k==='callback'){if(typeof v==='function'){try{v(tok);called++}catch(e){}}else named(v)}else if(v&&typeof v==='object')walk(v,d+1)}};for(const k of Object.getOwnPropertyNames(window)){if(!/^_{2,}/.test(k))continue;let v;try{v=window[k]}catch(e){continue}walk(v,0)}}let submitted=false;if(!called&&fs[0]&&fs[0].form){const f=fs[0].form;try{f.requestSubmit?f.requestSubmit():f.submit();submitted=true}catch(e){}}return JSON.stringify({filled:fs.length,called:called,submitted:submitted})})";
+pub(crate) const HAND_JS: &str = "(function(tok){const fs=[...document.querySelectorAll('textarea,input')].filter(e=>/-response$/i.test(e.name||e.id||''));for(const e of fs){e.value=tok;if(e.tagName==='TEXTAREA')e.textContent=tok;}let called=0;if(typeof window.__ub_callback==='function'){try{window.__ub_callback(tok);called++}catch(e){}}const named=n=>{if(typeof n==='string'&&typeof window[n]==='function'){try{window[n](tok);called++}catch(e){}return true}return false};for(const el of document.querySelectorAll('[data-callback]'))named(el.getAttribute('data-callback'));if(!called){const seen=new Set();const walk=(o,d)=>{if(!o||typeof o!=='object'||d>6||seen.has(o)||o===window||(typeof Node!=='undefined'&&o instanceof Node))return;seen.add(o);let ks;try{ks=Object.keys(o)}catch(e){return}for(const k of ks){let v;try{v=o[k]}catch(e){continue}if(k==='callback'){if(typeof v==='function'){try{v(tok);called++}catch(e){}}else named(v)}else if(v&&typeof v==='object')walk(v,d+1)}};for(const k of Object.getOwnPropertyNames(window)){if(!/^_{2,}/.test(k))continue;let v;try{v=window[k]}catch(e){continue}walk(v,0)}}let submitted=false;if(!called&&fs[0]&&fs[0].form){const f=fs[0].form;try{f.requestSubmit?f.requestSubmit():f.submit();submitted=true}catch(e){}}return JSON.stringify({filled:fs.length,called:called,submitted:submitted})})";
 
 /// What `HAND_JS` did, said in a line; an error when it reached no field, since a token handed to nothing is no pass.
 pub(crate) fn handed(said: &Value) -> Result<String, String> {
     let n = |k: &str| said.get(k).and_then(Value::as_u64).unwrap_or(0);
     let submitted = said.get("submitted").and_then(Value::as_bool).unwrap_or(false);
-    if n("filled") == 0 {
-        return Err("the token had no field to go in: the check is drawn somewhere the node doesn't read".into());
+    if n("filled") == 0 && n("called") == 0 {
+        return Err("the token went nowhere: the page has no field for it and no callback the node could call".into());
     }
-    Ok(format!(
-        "a token from the solver went into {} field(s){}",
-        n("filled"),
-        match (n("called"), submitted) {
-            (0, true) => ", and its form was submitted".to_string(),
-            (0, false) => ", with no callback or form to hand it on: the page may still need its own button".to_string(),
-            (c, _) => format!(", and the page's callback was called ({c})"),
-        }
-    ))
+    Ok(match (n("filled"), n("called"), submitted) {
+        // A challenge page keeps the token to itself: the widget's own callback is the hand-over.
+        (0, c, _) => format!("a token from the solver was handed to the page's own callback ({c})"),
+        (f, 0, true) => format!("a token from the solver went into {f} field(s), and its form was submitted"),
+        (f, 0, false) => format!("a token from the solver went into {f} field(s), with no callback or form to hand it on: the page may still need its own button"),
+        (f, c, _) => format!("a token from the solver went into {f} field(s), and the page's callback was called ({c})"),
+    })
 }
 
 /// What one getTaskResult answer says: the token is ready, the task is still working, or it failed.
@@ -363,6 +437,19 @@ mod tests {
         let ts = check_of(&seen(json!(["cf-turnstile-response"]), false, true, json!("signup"))).unwrap();
         assert_eq!(ts.kind, Kind::Turnstile);
         assert_eq!(ts.task(), json!({ "type": "TurnstileTaskProxyless", "websiteURL": "https://guard.shop.example/punish?x=1", "websiteKey": "6LeKEY", "action": "signup" }));
+        // A challenge page draws its widget from its own script and keeps the token to its callback: what the page
+        // told the widget (the hook's capture) is the check, and the task carries those values for a solver that opens
+        // no page of its own.
+        let drawn = check_of(&json!({ "url": "https://guard.example/verify?x=1", "key": "0x4AAAKEY", "action": "managed", "data": "80001aa1", "pagedata": "3gAFo2l", "fields": [], "turnstile": true })).unwrap();
+        assert_eq!((drawn.kind, drawn.page_url.as_str(), drawn.data.as_deref(), drawn.pagedata.as_deref()), (Kind::Turnstile, "https://guard.example/verify?x=1", Some("80001aa1"), Some("3gAFo2l")));
+        assert_eq!(
+            drawn.task(),
+            json!({ "type": "TurnstileTaskProxyless", "websiteURL": "https://guard.example/verify?x=1", "websiteKey": "0x4AAAKEY", "action": "managed", "data": "80001aa1", "pagedata": "3gAFo2l" }),
+            "a challenge page's own values go to the solver with the check"
+        );
+        let drawn_v2 = check_of(&json!({ "url": "https://guard.example/verify?x=2", "key": "6LeDRAWN", "fields": [], "recaptcha": true })).unwrap();
+        assert_eq!(drawn_v2.kind, Kind::RecaptchaV2);
+        assert_eq!(drawn_v2.task()["type"], "RecaptchaV2TaskProxyless");
         // No key, no field the solver answers, a field of a widget it has no task for, or no web address: no check.
         assert!(check_of(&json!({ "url": "https://a.example/", "key": null, "fields": ["g-recaptcha-response"] })).is_none());
         assert!(check_of(&seen(json!([]), false, false, Value::Null)).is_none());
@@ -376,7 +463,9 @@ mod tests {
         assert!(handed(&json!({ "filled": 1, "called": 2, "submitted": false })).unwrap().contains("callback was called (2)"));
         assert!(handed(&json!({ "filled": 2, "called": 0, "submitted": true })).unwrap().contains("form was submitted"));
         assert!(handed(&json!({ "filled": 1, "called": 0, "submitted": false })).unwrap().contains("its own button"));
-        assert!(handed(&json!({ "filled": 0, "called": 1 })).is_err());
+        // A challenge page keeps the token to itself: the widget's own callback is the hand-over, and no field is.
+        assert!(handed(&json!({ "filled": 0, "called": 1 })).unwrap().contains("own callback"));
+        assert!(handed(&json!({ "filled": 0, "called": 0 })).is_err(), "a token that went nowhere is no pass");
         assert!(handed(&Value::Null).is_err());
     }
 

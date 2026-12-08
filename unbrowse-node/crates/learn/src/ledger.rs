@@ -36,6 +36,26 @@ pub fn writes_as(step: &Step, foreign: bool) -> bool {
     Call::of(step, foreign).writes()
 }
 
+/// Whether a walked exchange changes state on the site, judged by the same [`Call::writes`] rule.
+pub fn writes_exchange(ex: &crate::trace::Exchange) -> bool {
+    let body: Vec<(crate::slots::Loc, std::borrow::Cow<'_, str>)> = crate::slots::slots(ex)
+        .into_iter()
+        .filter(|s| matches!(s.loc, crate::slots::Loc::Json(_) | crate::slots::Loc::Form(_) | crate::slots::Loc::Part(_, _)))
+        .map(|s| (s.loc, std::borrow::Cow::Owned(s.value)))
+        .collect();
+    Call {
+        method: &ex.method,
+        address: ex.url.as_str(),
+        status: ex.status,
+        foreign: false,
+        on_load: false,
+        sets_cookie: !ex.set_cookies().is_empty(),
+        body,
+        query: Vec::new(),
+    }
+    .writes()
+}
+
 /// A step as the rule of writes reads it: what a graph's step holds and a step learned by example holds too, so
 /// both are asked of one rule ([`Call::writes`]).
 #[derive(Clone, Debug)]
@@ -621,10 +641,10 @@ mod tests {
         assert!(writes(&elsewhere(serde_json::json!({ "query": "lamp" }))), "a search box's word is no document");
         // The text kept in a field beside a template that blanks it is the route's own text all the same.
         let mut beside = elsewhere(serde_json::json!({ "operationName": null, "variables": { "query": null }, "query": null }));
-        beside.fields.push(crate::graph::Field { loc: crate::slots::Loc::Json("/query".into()), class: crate::graph::Class::Unconfirmed { value: "fragment A on B { id }\nquery SEARCH { search { ...A } }".into() } });
+        beside.fields.push(crate::graph::Field { description: None, loc: crate::slots::Loc::Json("/query".into()), class: crate::graph::Class::Unconfirmed { value: "fragment A on B { id }\nquery SEARCH { search { ...A } }".into() } });
         assert!(!writes(&beside));
         let mut buys = elsewhere(serde_json::json!({ "query": null }));
-        buys.fields.push(crate::graph::Field { loc: crate::slots::Loc::Json("/query".into()), class: crate::graph::Class::Unconfirmed { value: "mutation Buy { buy { id } }".into() } });
+        buys.fields.push(crate::graph::Field { description: None, loc: crate::slots::Loc::Json("/query".into()), class: crate::graph::Class::Unconfirmed { value: "mutation Buy { buy { id } }".into() } });
         assert!(writes(&buys));
         assert!(writes(&step(0, "POST", "https://shop.example/graphql", false)), "no body proves nothing");
         assert!(!writes(&with(serde_json::json!({ "query": "{ items { id } }" }))), "the query shorthand");

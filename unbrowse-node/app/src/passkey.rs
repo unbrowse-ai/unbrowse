@@ -835,7 +835,7 @@ pub fn on_browse(site: &str, keys: &dyn KeyStore) {
 
 /// Whether the vault holds a login for `site`.
 fn has_login(site: &str) -> bool {
-    crate::vault::list().into_iter().any(|l| crate::vault::Ref { site: l.site, account: l.account, new: false, code: false }.fits(site))
+    crate::vault::list().into_iter().any(|l| crate::vault::Ref { site: l.site, account: l.account, new: false, code: false, session: false }.fits(site))
 }
 
 /// Whose sign-in a page just saw: the owner's own act on it, or a vault login an agent filled.
@@ -1395,9 +1395,20 @@ impl Watcher<'_> {
             let refuse = |message: String| ToPage::Refused(Refusal { name: "NotAllowedError", message });
             let node = NODE.get().cloned();
             if let Some(n) = &node {
+                if crate::owner_dialog::is_yolo_active(n.key().ok().map(|k| k as &dyn KeyStore)) {
+                    note(
+                        &dir,
+                        "Auto (--yolo)",
+                        &site,
+                        "Auto-approved sign-in with a kept passkey",
+                        Some("auto-approved (--yolo)".into()),
+                    );
+                    let _ = tx.send((page, id, ToPage::Approved));
+                    return;
+                }
                 let events = n.events.clone();
                 let away = crate::hands::away_there() && crate::owner_dialog::remote_answers(n.key().ok().map(|k| k as &dyn KeyStore)).on;
-                if let Err(e) = crate::hands::reach_owner(move || events.watchers() + usize::from(away), crate::hands::open_window, crate::hands::WINDOW_WAIT).await {
+                if let Err(e) = crate::hands::reach_owner_with(move || events.watchers() + usize::from(away), crate::hands::open_window_watching, crate::hands::WINDOW_WAIT).await {
                     note(&dir, "Node", &site, "Couldn't ask you to approve a sign-in with a kept passkey", Some(e.clone()));
                     let _ = tx.send((page, id, refuse(e)));
                     return;

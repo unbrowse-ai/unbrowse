@@ -37,7 +37,7 @@ jobs:
   # job. A fork's pull request is never placed on a local runner. .github/scripts/place_jobs.py
   place:
     name: Where the agent jobs run
-    runs-on: boat-small
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     timeout-minutes: 5
     permissions:
       actions: read
@@ -56,12 +56,13 @@ jobs:
           RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
           MAC_POOL: ${{ vars.MAC_RUNNER }}
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
+          FALLBACK_LINUX: ${{ github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_MEDIUM || '' }}
         run: python3 -I .github/scripts/place_jobs.py polish=linux
 
   # A staging push hands the spec change to a dispatch of the drafting workflow.
   hand-over:
     if: github.event_name == 'push'
-    runs-on: boat-small
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     permissions:
       actions: write # to dispatch this workflow
     steps:
@@ -184,7 +185,7 @@ jobs:
   propose:
     needs: polish
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/staging'
-    runs-on: boat-small
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     permissions:
       contents: write # to push the pull request's branch
       pull-requests: write # to open the pull request

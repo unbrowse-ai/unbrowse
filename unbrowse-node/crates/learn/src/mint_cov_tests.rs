@@ -157,3 +157,27 @@ fn an_upload_is_not_sent_from_a_page_and_a_garbled_fetch_answer_is_an_error() {
     assert!(err.to_string().contains("fetch result"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A session cookie the site set on a path below the page (eatigo's `FunNowGoSession`, `Path=/v2/eatigo`, while the
+/// walk stands on `/en/...`) is still the session's: the browser is asked for every cookie it holds, not only those
+/// the page in front of it would send, so the jar keeps the sign-in rather than judge it gone (4 December 2026: a
+/// route learned on a signed-in page answered 401, its jar holding no session).
+#[test]
+fn a_session_cookie_set_on_a_path_below_the_page_stays_the_sessions() {
+    let dir = a_dir("deeper-path");
+    // As Chrome answers: `Network.getCookies` with no URL gives the page's cookies; asked for all, it gives every one.
+    let page_only = r#"{"data":{"cookies":[{"name":"lang","value":"en","domain":"shop.example","path":"/","httpOnly":false}]}}"#;
+    let every = r#"{"data":{"cookies":[{"name":"lang","value":"en","domain":"shop.example","path":"/","httpOnly":false},{"name":"sid","value":"owners","domain":"shop.example","path":"/v2/api","httpOnly":true}]}}"#;
+    let (program, log) = scripted(&dir, &[("cookies get --all", every), ("cookies get", page_only)]);
+    let ab = |args: &[&str]| -> Result<String, MintError> {
+        let out = std::process::Command::new(&program).args(args).output().map_err(|e| MintError::Browser(e.to_string()))?;
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let mut session = MintedSession::default();
+    session.cookies.insert("sid".into(), "owners".into());
+    take_browsers(&mut session, &ask_cookies(&ab).expect("the browser answered"), "shop.example").unwrap();
+    assert_eq!(session.cookies.get("sid").map(String::as_str), Some("owners"), "the signed-in session is kept: {:?}", session.cookies);
+    assert_eq!(session.cookies.get("lang").map(String::as_str), Some("en"));
+    assert!(std::fs::read_to_string(&log).unwrap().contains("cookies get --all"), "every cookie is asked for");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -134,7 +134,11 @@ jobs:
             echo "Publishing npm + signed updates for $version from published release $FROM_RELEASE (tag $tag_sha)"
             exit 0
           fi
-          version=$(sh .github/scripts/release-version.sh "$REF" "$RUN")
+          npm_latest=""
+          if [ "$REF" = refs/heads/staging ]; then
+            npm_latest=$(python3 -I -c 'import json, urllib.request; req = urllib.request.Request("https://registry.npmjs.org/unbrowse", headers={"Accept": "application/vnd.npm.install-v1+json"}); print(json.loads(urllib.request.urlopen(req, timeout=15).read().decode()).get("dist-tags", {}).get("latest", ""))' 2>/dev/null || true)
+          fi
+          version=$(NPM_LATEST="$npm_latest" sh .github/scripts/release-version.sh "$REF" "$RUN")
           case $REF in
             refs/tags/*) channel=production npm_tag=latest ;;
             refs/heads/release/*) channel=preproduction npm_tag=next ;;
@@ -158,17 +162,21 @@ jobs:
         run: |
           status=0
           set -- --repo "$GITHUB_REPOSITORY" --sha "$SHA" --event push --skip-run "$GITHUB_RUN_ID" --wait 3600
-          # Release candidates (preproduction) require CI, Coverage, and Promotion gate green on this release branch;
-          # multi-hour live-site promotion benchmarks (Gate bank, Gate 1k) gate promotion to main (`production`), not RC builds.
-          if [ "$CHANNEL" = preproduction ]; then
+          # Staging and release-candidate builds require CI and Coverage green on this branch; Promotion gate runs on
+          # pull requests into main (not on push since #1193), and multi-hour live-site promotion benchmarks (Gate bank,
+          # Gate 1k) gate promotion to main (`production`), not staging or RC builds (UNB-374).
+          if [ "$CHANNEL" = preproduction ] || [ "$CHANNEL" = staging ]; then
             set -- "$@" --branch "${REF#refs/heads/}" \
-              --require-workflow "CI" --require-workflow "Coverage" --require-workflow "Promotion gate" \
+              --require-workflow "CI" --require-workflow "Coverage" \
               --ignore-workflow "Gate 1k" --ignore-workflow "Gate bank"
+            if [ "$CHANNEL" = staging ] && [ "$GITHUB_REPOSITORY" = unbrowse-ai/unbrowse-core ]; then
+              set -- "$@" --require-workflow "QA"
+            fi
           fi
           # Re-publishing npm + signed updates from an already-built GitHub Release still requires CI green on the
           # release commit, while ignoring earlier failed Release runs on that tag.
           if [ -n "$FROM_RELEASE" ]; then
-            set -- "$@" --ignore-workflow "Release"
+            set -- "$@" --require-workflow "CI" --ignore-workflow "Release"
           fi
           python3 -I .github/scripts/checks_green.py sha "$@" || status=$?
           if [ "$status" != 0 ]; then
@@ -1056,10 +1064,10 @@ jobs:
           needs it. The versioned copy of every file is below, with its SHA-256.
 
           **\`unbrowse\`**, the app, the node, the agent skill and the client in one package:
-          \`npm install -g unbrowse\` (or \`pip install unbrowse-$VERSION-py3-none-<your machine>.whl\` from below), then
+          \`npm install -g unbrowse\` (or \`pip install unbrowse-py\` / \`pip install unbrowse_py-$VERSION-py3-none-<your machine>.whl\` from below), then
           \`unbrowse app\` opens the window and \`unbrowse start\` runs the node without it. npm fetches the programs for
           the machine it installs on: macOS (Apple silicon), Linux (x64 and arm64, glibc 2.35 or later) and
-          Windows (x64). \`unbrowse-$VERSION-py3-none-any.whl\` is the client alone, for any other machine. No install
+          Windows (x64). \`unbrowse_py-$VERSION-py3-none-any.whl\` is the client alone, for any other machine. No install
           brings a browser or downloads Chrome: the node runs without one, and fetches its browser program
           (\`@unbrowse/browser-<machine>\`, checked against this release's signature) and, when there's no Chromium,
           Chrome for Testing the first time a goal needs them. \`unbrowse browser install\` fetches them now, and

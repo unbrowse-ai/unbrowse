@@ -57,16 +57,34 @@ fn nonce() -> String {
     hex::encode(n)
 }
 
-/// The one client every signed request goes through: it follows no redirect.
+/// Bounds idle loopback sockets held by long-lived `unb mcp` processes against the local node.
+const POOL_MAX_IDLE: usize = 2;
+const POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The one client every signed request goes through: it follows no redirect, and bounds its idle socket pool so
+/// many concurrent agent sessions don't pin open file descriptors on the node.
 fn client() -> &'static reqwest::blocking::Client {
     static C: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
-    C.get_or_init(|| reqwest::blocking::Client::builder().redirect(reqwest::redirect::Policy::none()).build().expect("client"))
+    C.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(POOL_MAX_IDLE)
+            .pool_idle_timeout(Some(POOL_IDLE_TIMEOUT))
+            .build()
+            .expect("client")
+    })
 }
 
 /// A client for the node's unsigned routes (its proof, its health): it follows no redirect either.
 #[allow(dead_code)]
 pub fn plain(timeout: std::time::Duration) -> reqwest::blocking::Client {
-    reqwest::blocking::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(timeout).build().expect("client")
+    reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .pool_max_idle_per_host(POOL_MAX_IDLE)
+        .pool_idle_timeout(Some(POOL_IDLE_TIMEOUT))
+        .build()
+        .expect("client")
 }
 
 fn now() -> u64 {

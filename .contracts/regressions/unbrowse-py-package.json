@@ -1,0 +1,21 @@
+{
+  "claim": "Python SDK distribution is named unbrowse-py while preserving import unbrowse, unbrowse/unb commands, and artifact manifest verification",
+  "test": [
+    "python3",
+    ".contracts/regressions/unbrowse_py_package.py"
+  ],
+  "inputs": [
+    "unbrowse-sdk/python/pyproject.toml",
+    "unbrowse-sdk/python/README.md",
+    ".github/scripts/sign-artifact-manifest.mjs",
+    ".github/workflows/publish-pypi.yml"
+  ],
+  "verifier_inputs": [
+    ".contracts/regressions/unbrowse_py_package.py"
+  ],
+  "qualified": {
+    "at": "2026-12-07T12:06:41.497692+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

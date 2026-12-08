@@ -408,6 +408,180 @@ pub fn set_remote_answers(keys: &dyn KeyStore, on: bool, who: &str) -> Result<Re
     Ok(now)
 }
 
+// ---- opt-in auto-approve (--yolo) ----
+
+/// The label the persistent yolo-mode seal is made under, so a seal for any other record never passes for it.
+const YOLO_SEAL: &str = "yolo-mode";
+
+/// Process-scoped `--yolo` launch flag set only when starting the node (`unbrowse-node --yolo` / `unbrowse start --yolo`).
+#[cfg(not(test))]
+static YOLO_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_YOLO_FLAG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Sets the in-process `--yolo` launch flag. Off by default.
+pub fn set_yolo_flag(on: bool) {
+    #[cfg(not(test))]
+    YOLO_FLAG.store(on, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(test)]
+    TEST_YOLO_FLAG.with(|f| f.set(on));
+}
+
+/// Whether this node process was started with `--yolo`.
+pub fn yolo_flag() -> bool {
+    #[cfg(not(test))]
+    {
+        YOLO_FLAG.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(test)]
+    {
+        TEST_YOLO_FLAG.with(|f| f.get())
+    }
+}
+
+/// Opt-in `--yolo` auto-approve status: off by default.
+/// When active, routine approvals (browser session imports, agent grants/management, passkey sign-ins,
+/// vault operations, and routine settings changes) proceed automatically and are logged in activity.
+/// Card checkout approvals, wallet exports/sends/restores/links, coin/chain/bounty spends, and turning
+/// persistent `yolo` on always ask the owner.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct YoloStatus {
+    pub on: bool,
+    pub sealed: bool,
+    pub flag: bool,
+    /// When the owner sealed persistent `yolo` mode on disk, if `sealed` is true.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
+}
+
+/// Where persistent opt-in `--yolo` is kept: sealed under the node's root key so hand-editing never turns it on.
+pub fn yolo_file() -> std::path::PathBuf {
+    store::home().join("owner.yolo")
+}
+
+/// Timestamp of a valid root-key-sealed `owner.yolo` record, or `None` when absent, unreadable, or unsealed.
+pub fn yolo_sealed(keys: Option<&dyn KeyStore>) -> Option<u64> {
+    let keys = keys?;
+    let text = std::fs::read_to_string(yolo_file()).ok()?;
+    let r = serde_json::from_str::<ApproverRecord>(&text).ok()?;
+    let root = RootKey::load(keys).ok()?;
+    if r.approver == "on" && unbrowse_core::owner_pass::sealed_text(&root, YOLO_SEAL, &format!("on {}", r.since), &r.mac) {
+        Some(r.since)
+    } else {
+        None
+    }
+}
+
+/// Current opt-in `--yolo` status combining the process launch flag and sealed `owner.yolo`.
+pub fn yolo_status(keys: Option<&dyn KeyStore>) -> YoloStatus {
+    let flag = yolo_flag();
+    let since = yolo_sealed(keys);
+    let sealed = since.is_some();
+    YoloStatus { on: flag || sealed, sealed, flag, since }
+}
+
+/// Whether opt-in `--yolo` auto-approve is currently active via launch flag or valid sealed record.
+pub fn is_yolo_active(keys: Option<&dyn KeyStore>) -> bool {
+    yolo_flag() || yolo_sealed(keys).is_some()
+}
+
+/// Seals persistent `--yolo` on (on the owner's one-time yes in the dialog) or removes the record (asks nothing).
+pub fn set_yolo_sealed(keys: &dyn KeyStore, on: bool, who: &str) -> Result<YoloStatus, String> {
+    let path = yolo_file();
+    if on {
+        let since = store::now();
+        let root = RootKey::load(keys).map_err(|e| e.to_string())?;
+        let mac = unbrowse_core::owner_pass::seal_text(&root, YOLO_SEAL, &format!("on {since}"));
+        let text = serde_json::to_string(&ApproverRecord { approver: "on".into(), since, mac }).map_err(|e| e.to_string())?;
+        unbrowse_files::private::write(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+    } else {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    let now = yolo_status(Some(keys));
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: who.into(),
+        site: String::new(),
+        what: if on {
+            "Enabled auto-approve (--yolo) for routine prompts; card checkouts and wallet sends/exports still ask".into()
+        } else if now.flag {
+            "Disabled persistent auto-approve (--yolo); --yolo launch flag stays active until node restarts".into()
+        } else {
+            "Disabled auto-approve (--yolo); routine prompts wait on the dialog again".into()
+        },
+        kind: "key".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
+    Ok(now)
+}
+
+/// Logs a routine prompt that proceeded without opening a dialog because opt-in `--yolo` is active.
+pub fn log_yolo_auto_approve(kind: &str, site: &str, what: &str) {
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: "Auto (--yolo)".into(),
+        site: site.into(),
+        what: what.into(),
+        kind: kind.into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: Some("auto-approved (--yolo)".into()),
+    });
+}
+
+/// Prints a visible stderr notice and writes an activity record when the daemon starts with `--yolo`.
+pub fn announce_yolo(via: &str) {
+    let msg = format!(
+        "yolo: ON ({via}) — routine approvals (sessions, agent grants, passkeys, vault, settings) auto-approve and log to activity; card checkouts and wallet sends/exports still ask"
+    );
+    eprintln!("unbrowse-node: {msg}");
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: "You".into(),
+        site: "This node".into(),
+        what: msg,
+        kind: "key".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: Some(format!("yolo:{via}")),
+    });
+}
+
+/// Like [`ask`], but auto-approves (with an activity log entry) when opt-in `--yolo` is active.
+/// Only call this for routine approvals — keep card checkouts and wallet/coin/chain actions on [`ask`].
+pub async fn ask_or_yolo(keys: Option<&(dyn KeyStore + Send + Sync)>, kind: &str, site: &str, what: &str, question: String) -> Result<(), String> {
+    if is_yolo_active(keys.map(|k| k as &dyn KeyStore)) {
+        log_yolo_auto_approve(kind, site, what);
+        return Ok(());
+    }
+    ask(keys, question).await
+}
+
+/// Like [`ask_blocking`], but auto-approves for shell commands only when a valid root-key-sealed `owner.yolo`
+/// record exists (a shell caller cannot pass `--yolo` to skip prompts).
+pub fn ask_blocking_or_yolo(keys: &dyn KeyStore, kind: &str, site: &str, what: &str, question: &str) -> Result<(), String> {
+    if yolo_sealed(Some(keys)).is_some() {
+        log_yolo_auto_approve(kind, site, what);
+        return Ok(());
+    }
+    ask_blocking(keys, question)
+}
+
 // ---- the owner passphrase ----
 
 /// Where the owner passphrase's sealed hash is kept: beside the owner's token, readable by the owner's user only.

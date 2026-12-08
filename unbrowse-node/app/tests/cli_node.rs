@@ -16,9 +16,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// The node built for this run. The test binary may be reused across checkout directories.
+/// The node built for this run. Canonicalized so `/proc/<pid>/exe` matches when `target/` is a symlink.
 fn node_program() -> String {
-    std::env::var("CARGO_BIN_EXE_unbrowse-node").expect("Cargo supplies the node executable")
+    let raw = std::env::var("CARGO_BIN_EXE_unbrowse-node").expect("Cargo supplies the node executable");
+    std::fs::canonicalize(&raw).map(|p| p.to_string_lossy().into_owned()).unwrap_or(raw)
 }
 
 /// The line the node prints once it holds its port (and again each time a restart starts it over).
@@ -369,9 +370,9 @@ fn run(home: &Path, args: &[&str]) -> Ran {
 }
 
 /// Every word a shell can give the node as a command.
-const COMMAND_WORDS: [&str; 31] = [
+const COMMAND_WORDS: [&str; 34] = [
     "agent new", "agent token", "agent cap", "money", "earnings", "nodes", "browser", "vault", "terms", "checkout", "network", "remote", "coin", "max-fetch", "chain", "bounty",
-    "domain", "passkey", "session", "wallet", "share", "sign-in", "onboard", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "--help",
+    "domain", "passkey", "session", "wallet", "share", "sign-in", "sign-up", "login", "onboard", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "yolo", "--help",
 ];
 
 /// C02 (the node's part): `unbrowse-node --help`, `-h` and `help` say how to run the node and name every command the node
@@ -400,7 +401,7 @@ fn help_names_every_command_the_node_runs_and_starts_no_node() {
     for word in ["--help", "-h", "help"] {
         let r = run(&home, &[word]);
         assert_eq!(r.code, Some(0), "{word}: {}", r.err);
-        assert!(r.out.starts_with("usage: unbrowse-node [--from <tag>]  run the node"), "{word}: {}", r.out);
+        assert!(r.out.starts_with("usage: unbrowse-node [--from <tag>] [--yolo]  run the node"), "{word}: {}", r.out);
         for c in COMMAND_WORDS {
             assert!(r.out.contains(c), "`{word}` doesn't name the command {c:?}: {}", r.out);
         }
@@ -419,7 +420,7 @@ fn an_unknown_command_exits_2_with_the_usage_and_starts_no_node() {
         let r = run(&home, word);
         assert_eq!(r.code, Some(2), "{word:?}: {}{}", r.out, r.err);
         assert!(r.err.starts_with(&format!("unbrowse-node: no command {:?}\n", word[0])), "{}", r.err);
-        assert!(r.err.contains("usage: unbrowse-node [--from <tag>]") && r.err.contains("agent new, agent token"), "{}", r.err);
+        assert!(r.err.contains("usage: unbrowse-node [--from <tag>] [--yolo]") && r.err.contains("agent new, agent token"), "{}", r.err);
         assert!(r.out.is_empty(), "{}", r.out);
     }
     assert!(nodes_of(&home).is_empty());
@@ -530,11 +531,12 @@ fn the_network_command_says_where_the_peer_network_stands_and_sets_it() {
 fn the_share_command_sets_which_routes_the_node_lists() {
     let home = home("share");
     assert!(run(&home, &["share"]).out.starts_with("used: the node lists the routes your agents keep using"));
-    assert!(run(&home, &["share", "all"]).out.starts_with("all: the node lists every route it learns once it has run successfully, at most 20 a day"));
+    assert_eq!(run(&home, &["share", "all"]).out, "all: the node lists every route it learns once it has run successfully\n");
     assert!(run(&home, &["share", "status"]).out.starts_with("all: the node lists every route the node learns"));
     assert!(run(&home, &["share", "used"]).out.starts_with("used: the node lists a route once your agents keep using it"));
     assert!(run(&home, &["share", "off"]).out.starts_with("off: the node lists nothing by itself; what is listed stays listed"));
     assert_eq!(run(&home, &["share", "per-day", "5"]).out, "from now the node lists at most 5 routes a day by itself\n");
+    assert_eq!(run(&home, &["share", "per-day", "none"]).out, "from now the node has no daily listing limit\n");
     let r = run(&home, &["share", "per-day", "x"]);
     assert_eq!((r.code, r.err.as_str()), (Some(1), "the most routes listed a day is a whole number, zero or more\n"));
     let r = run(&home, &["share", "route", "x", "on"]);
@@ -1124,7 +1126,7 @@ fn the_chain_commands_say_when_the_chain_is_not_up_and_check_their_arguments_fir
     assert_eq!((r.code, r.err.as_str()), (Some(2), "usage: unbrowse-node agent bearer [on | off]\n"));
     let r = ask(&node, &["sign-in", "bogus"]);
     assert_eq!(r.code, Some(1));
-    assert!(r.err.contains("usage: unbrowse-node sign-in [--wallet <address>"), "{}", r.err);
+    assert!(r.err.contains("usage: unbrowse-node sign-in|sign-up|login ["), "{}", r.err);
     let r = ask(&node, &["passphrase"]);
     assert_eq!(r.code, Some(1));
     assert!(r.err.contains("this needs a terminal to type the owner passphrase on"), "{}", r.err);
@@ -1360,12 +1362,12 @@ fn a_new_owner_onboards_from_a_clean_home_on_one_terminal_with_no_window() {
     assert!(before.out.contains("node: not running") && before.out.contains("signed in: no") && before.out.contains("not acknowledged"), "{}", before.out);
 
     let mut on = OnTerminal::start(&home, port, &["onboard"]);
-    let shown = on.wait_for("Signing in needs one");
+    let shown = on.wait_for("Set an owner passphrase now? [y/N]");
     let node = Started(shown.split("(pid ").nth(1).and_then(|t| t.split(|c: char| !c.is_ascii_digit()).next()).and_then(|p| p.parse().ok()));
     assert!(node.0.is_some() && shown.contains("1/6 node: started"), "{shown}");
     assert!(answers(port), "the node it started answers on its port");
+    on.type_line("y");
     let shown = on.wait_for("to allow it, or press Enter");
-    assert!(shown.contains("Signing in needs one"), "with no screen the passphrase is asked for, said why: {shown}");
     let code = shown.rsplit("Type ").next().and_then(|t| t.split_whitespace().next()).unwrap().to_string();
     on.type_line(&code);
     on.wait_for("A new owner passphrase");
@@ -1383,11 +1385,11 @@ fn a_new_owner_onboards_from_a_clean_home_on_one_terminal_with_no_window() {
     on.type_line("accept");
     on.wait_for("3/6 terms 2026-11-01: acknowledged; the node joins the peer network");
 
-    on.wait_for("Type 1, 2 or 3");
-    on.type_line("4");
-    on.wait_for("that isn't 1, 2 or 3");
-    on.wait_for_times("Type 1, 2 or 3", 2);
-    on.type_line("2");
+    on.wait_for("Choose 1-5, or press Enter to skip");
+    on.type_line("9");
+    on.wait_for("that isn't 1, 2, 3, 4, 5 or skip");
+    on.wait_for_times("Choose 1-5, or press Enter to skip", 2);
+    on.type_line("3");
     on.wait_for("The key file's path");
     // Made now, with the node up: a node starting tightens what is in its home.
     let loose = home.join("loose.key");
@@ -1409,7 +1411,7 @@ fn a_new_owner_onboards_from_a_clean_home_on_one_terminal_with_no_window() {
     assert_eq!(code, Some(0), "{shown}");
     assert!(shown.contains("done: this node is set up"), "{shown}");
     assert!(shown.contains("5/6 agent apps: ") && shown.contains("6/6 web address: off"), "the apps and the web address, asked nothing with no flag: {shown}");
-    let wallet = shown.lines().find_map(|l| l.trim().strip_prefix("4/6 signed in as ")).unwrap_or_else(|| panic!("{shown}")).to_string();
+    let wallet = shown.lines().find_map(|l| l.trim().strip_prefix("4/6 account: signed in as ")).unwrap_or_else(|| panic!("{shown}")).to_string();
     assert!(wallet.starts_with("0x") && wallet.len() == 42, "{shown}");
     assert!(!shown.contains(KEY), "the key is never said");
 
@@ -1422,9 +1424,536 @@ fn a_new_owner_onboards_from_a_clean_home_on_one_terminal_with_no_window() {
     let (code, shown) = on.ended();
     assert_eq!(code, Some(0), "{shown}");
     assert!(!shown.contains("Type "), "nothing is asked: {shown}");
-    for done in ["1/6 node: running", "2/6 owner passphrase: set already", "3/6 terms 2026-11-01: acknowledged already", format!("4/6 signed in already as {wallet}").as_str()] {
+    for done in ["1/6 node: running", "2/6 owner passphrase: set already", "3/6 terms 2026-11-01: acknowledged already", format!("4/6 account: signed in already as {wallet}").as_str()] {
         assert!(shown.contains(done), "{done}: {shown}");
     }
     drop(node);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// 4 Dec 2026 fresh-install benchmark (UNB-372), Fix A item 1:
+/// `--version` and `<cmd> --help` work without any agent token, and CLI subcommands (`whoami`, `search`, `do`,
+/// `call`, `browse`, `open`, `judge`, `report`) fall back to the granted first agent token (`bridges/first`)
+/// without requiring `UNBROWSE_AGENT_TOKEN`.
+#[test]
+fn first_run_cli_subcommands_read_granted_token_and_version_and_help_work_without_token() {
+    let home = home("first-run-item1");
+    let port = free_port();
+
+    // `--version` and `-V` need no token and no running node.
+    for flag in ["--version", "-V"] {
+        let r = unb(&home, port, None, &[flag], "");
+        assert_eq!(r.code, Some(0), "unb {flag} failed: {}{}", r.out, r.err);
+        assert!(r.out.contains(env!("CARGO_PKG_VERSION")), "unb {flag} output: {}", r.out);
+        let nr = run(&home, &[flag]);
+        assert_eq!(nr.code, Some(0), "unbrowse-node {flag} failed: {}{}", nr.out, nr.err);
+        assert!(nr.out.contains(env!("CARGO_PKG_VERSION")), "unbrowse-node {flag} output: {}", nr.out);
+    }
+
+    // `unb do --help` and sibling subcommands print help and exit 0 without any token.
+    for args in [
+        &["--help"][..],
+        &["-h"],
+        &["do", "--help"],
+        &["do", "-h"],
+        &["whoami", "--help"],
+        &["search", "--help"],
+        &["call", "--help"],
+        &["browse", "--help"],
+        &["open", "--help"],
+        &["judge", "--help"],
+        &["report", "--help"],
+    ] {
+        let r = unb(&home, port, None, args, "");
+        assert_eq!(r.code, Some(0), "unb {args:?} failed: {}{}", r.out, r.err);
+        assert!(r.out.contains("usage:"), "unb {args:?} stdout: {}", r.out);
+        assert!(!r.err.contains("UNBROWSE_AGENT_TOKEN"), "unb {args:?} stderr: {}", r.err);
+    }
+
+    // Start a real node and grant the first agent key (`bridges/first` + `bridges/agent-0.token`).
+    let node = Running::start(&home, &[], &[]);
+    let _ = token_of(&node);
+    assert!(home.join("bridges/first").exists(), "agent token grant should write bridges/first");
+
+    // With UNBROWSE_AGENT_TOKEN unset, CLI subcommands find the granted first agent token automatically.
+    let who = unb(&home, node.port, None, &["whoami"], "");
+    assert_eq!(who.code, Some(0), "unb whoami without env token: {}{}", who.out, who.err);
+    let who_json: serde_json::Value = serde_json::from_str(&who.out).unwrap_or_else(|e| panic!("{e}: {}", who.out));
+    assert!(who_json["address"].as_str().is_some_and(|a| a.starts_with("0x")), "{who_json}");
+
+    let search = unb(&home, node.port, None, &["search"], "");
+    assert_eq!(search.code, Some(0), "unb search without env token: {}{}", search.out, search.err);
+    let search_json: serde_json::Value = serde_json::from_str(&search.out).unwrap();
+    assert!(search_json["routes"].is_array(), "{search_json}");
+
+    // Even with a granted token present, `unb do --help` still prints help and never sends `--help` as a goal.
+    let do_help = unb(&home, node.port, None, &["do", "--help"], "");
+    assert_eq!(do_help.code, Some(0), "{}{}", do_help.out, do_help.err);
+    assert!(do_help.out.contains("usage: unb do"), "{}", do_help.out);
+
+    // Every other CLI subcommand reaches the node with the granted token (never exits 2 for missing token).
+    for args in [
+        &["do", "check"][..],
+        &["call", "missing-route"],
+        &["browse", "get", "url"],
+        &["open", "not-a-link"],
+        &["judge", "missing-route", "right"],
+        &["report", "bogus", "summary"],
+    ] {
+        let r = unb(&home, node.port, None, args, "");
+        assert_ne!(r.code, Some(2), "unb {args:?} asked for token instead of using granted token: {}{}", r.out, r.err);
+        assert!(!r.err.contains("UNBROWSE_AGENT_TOKEN"), "unb {args:?}: {}", r.err);
+    }
+
+    node.stop();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Writes an executable stub script in `dir/name` for CLI tests.
+fn write_stub(dir: &Path, name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir).unwrap();
+    let p = dir.join(name);
+    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    p
+}
+
+/// 4 Dec 2026 fresh-install benchmark (UNB-372), Fix A item 2:
+/// `unbrowse connect --yes` never silently accepts terms and prints one plain line naming `unbrowse terms accept`;
+/// interactive `unbrowse connect` on a TTY asks for the terms in the terminal.
+#[test]
+fn first_run_connect_asks_terms_on_tty_and_never_accepts_silently_with_yes() {
+    let home = home("first-run-item2");
+    let node = Running::start(&home, &[], &[]);
+    let _ = token_of(&node);
+    let tools = home.join("tools");
+    let fake_claude = write_stub(&tools, "claude", "exit 0");
+
+    // Part A: `connect --yes` (non-TTY) must NOT accept terms silently and MUST print `unbrowse terms accept`.
+    let o = Command::new(std::env::var_os("CARGO_BIN_EXE_unb").expect("unb bin"))
+        .args(["connect", "--yes"])
+        .env("UNBROWSE_HOME", &home)
+        .env("HOME", &home)
+        .env("PATH", &tools)
+        .env("UNBROWSE_CLAUDE", &fake_claude)
+        .env("UNBROWSE_NODE", format!("http://127.0.0.1:{}", node.port))
+        .env_remove("UNBROWSE_PORT")
+        .env_remove("CODEX_HOME")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let combined = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert_eq!(o.status.code(), Some(0), "connect --yes failed: {combined}");
+    assert!(combined.contains("unbrowse terms accept"), "connect --yes must name `unbrowse terms accept`: {combined}");
+    let terms_after_yes = ask(&node, &["terms"]);
+    assert!(terms_after_yes.out.contains("not acknowledged yet"), "--yes must not silently accept terms: {}", terms_after_yes.out);
+
+    // Part B: interactive `connect` on a TTY prompts for the terms in the terminal and records acceptance.
+    let unb_exe = std::env::var("CARGO_BIN_EXE_unb").expect("unb bin");
+    let line = format!("PATH='{}' {unb_exe} connect", tools.display());
+    let mut child = Command::new("script")
+        .args(["-q", "-e", "-c", &line, "/dev/null"])
+        .env("UNBROWSE_HOME", &home)
+        .env("HOME", &home)
+        .env("UNBROWSE_CLAUDE", &fake_claude)
+        .env("UNBROWSE_NODE", format!("http://127.0.0.1:{}", node.port))
+        .env_remove("UNBROWSE_PORT")
+        .env_remove("CODEX_HOME")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("script runs");
+    let shown = Arc::new(Mutex::new(String::new()));
+    let (into, mut pipe) = (shown.clone(), child.stdout.take().unwrap());
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = pipe.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            into.lock().unwrap().push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    });
+    let mut typed = child.stdin.take().unwrap();
+    let until = Instant::now() + Duration::from_secs(30);
+    let mut saw_prompt = false;
+    while Instant::now() < until {
+        let now = shown.lock().unwrap().clone();
+        if now.to_ascii_lowercase().contains("accept") && now.contains("terms") {
+            saw_prompt = true;
+            break;
+        }
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(saw_prompt, "TTY connect never prompted for terms: {}", shown.lock().unwrap());
+    typed.write_all(b"accept\r").unwrap();
+    typed.flush().unwrap();
+    let wait_end = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(Instant::now() < wait_end, "TTY connect hung after typing accept: {}", shown.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(0), "TTY connect failed: {}", shown.lock().unwrap());
+    let terms_after_tty = ask(&node, &["terms"]);
+    assert!(terms_after_tty.out.contains("\nacknowledged\n"), "TTY connect should have accepted terms: {}", terms_after_tty.out);
+
+    node.stop();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// 4 Dec 2026 fresh-install benchmark (UNB-372), Fix A item 3:
+/// Non-TTY `unbrowse connect` exits non-zero with the one command to run (`unbrowse connect --yes`),
+/// instead of exiting 0 with nothing changed.
+#[test]
+fn first_run_non_tty_connect_exits_nonzero_with_command_instead_of_exit_0() {
+    let home = home("first-run-item3");
+    let tools = home.join("tools");
+    // A discovered client (cursor) makes `changes == true`, matching the benchmark where connect showed the plan.
+    let _ = write_stub(&tools, "cursor", "exit 0");
+
+    let o = Command::new(std::env::var_os("CARGO_BIN_EXE_unb").expect("unb bin"))
+        .args(["connect"])
+        .env("UNBROWSE_HOME", &home)
+        .env("HOME", &home)
+        .env("PATH", &tools)
+        .env("UNBROWSE_NODE", format!("http://127.0.0.1:{}", free_port()))
+        .env_remove("UNBROWSE_PORT")
+        .env_remove("CODEX_HOME")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let combined = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert!(!o.status.success(), "non-TTY connect must exit non-zero when nothing changed: {combined}");
+    assert!(combined.contains("unbrowse connect --yes"), "must name `unbrowse connect --yes`: {combined}");
+    assert!(combined.contains("unbrowse terms accept"), "non-TTY path must also name `unbrowse terms accept`: {combined}");
+    assert!(!home.join(".cursor/mcp.json").exists(), "nothing should be written on refusal");
+
+    // `--dry-run` still exits 0.
+    let dry = Command::new(std::env::var_os("CARGO_BIN_EXE_unb").expect("unb bin"))
+        .args(["connect", "--dry-run"])
+        .env("UNBROWSE_HOME", &home)
+        .env("HOME", &home)
+        .env("PATH", &tools)
+        .env("UNBROWSE_NODE", format!("http://127.0.0.1:{}", free_port()))
+        .env_remove("UNBROWSE_PORT")
+        .env_remove("CODEX_HOME")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(dry.status.code(), Some(0), "dry-run must still exit 0: {}", String::from_utf8_lossy(&dry.stderr));
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// 4 Dec 2026 fresh-install benchmark (UNB-372), Fix A item 4:
+/// `unbrowse onboard` never blocks on `/dev/tty` when stdin is not a terminal (even inside a controlling TTY),
+/// skips the passphrase prompt with a line on how to set it later, and `onboard --help` exits 0.
+#[test]
+fn first_run_onboard_skips_passphrase_without_blocking_when_stdin_is_not_tty_and_help_works() {
+    let home = home("first-run-item4");
+    for flag in ["--help", "-h", "help"] {
+        let r = run(&home, &["onboard", flag]);
+        assert_eq!(r.code, Some(0), "onboard {flag} should exit 0: {}{}", r.out, r.err);
+        assert!(r.out.contains("usage: unbrowse-node onboard"), "onboard {flag} stdout: {}", r.out);
+    }
+
+    // Run `unbrowse-node onboard --accept-terms < /dev/null` INSIDE a real controlling PTY (`script`) so `/dev/tty`
+    // is openable while stdin is NOT a terminal — exact reproduction of the benchmark hang.
+    let node = Running::start(&home, &[], &[]);
+    let program = node_program();
+    let line = format!("{program} onboard --accept-terms < /dev/null");
+    let cmd = command(&home, node.port, &[]);
+    let mut child = Command::new("script")
+        .args(["-q", "-e", "-c", &line, "/dev/null"])
+        .envs(cmd.get_envs().filter_map(|(k, v)| v.map(|v| (k.to_owned(), v.to_owned()))))
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("script runs");
+    let until = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if Instant::now() >= until {
+            let _ = child.kill();
+            let o = child.wait_with_output().unwrap();
+            panic!(
+                "onboard < /dev/null hung on /dev/tty: {}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let o = child.wait_with_output().unwrap();
+    let combined = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert_eq!(status.code(), Some(0), "onboard --accept-terms < /dev/null failed: {combined}");
+    assert!(!combined.contains("Set an owner passphrase now?"), "must not prompt for passphrase when stdin is not a TTY: {combined}");
+    assert!(combined.contains("2/6 owner passphrase: not set") && combined.contains("passphrase"), "must print how to set passphrase later: {combined}");
+
+    // Without `--accept-terms` on a fresh home (terms not yet accepted), non-TTY onboard also never hangs and names `unbrowse terms accept`.
+    let home2 = home_no_terms("first-run-item4-noterms");
+    let node2 = Running::start(&home2, &[], &[]);
+    let line2 = format!("{program} onboard < /dev/null");
+    let cmd2 = command(&home2, node2.port, &[]);
+    let mut child2 = Command::new("script")
+        .args(["-q", "-e", "-c", &line2, "/dev/null"])
+        .envs(cmd2.get_envs().filter_map(|(k, v)| v.map(|v| (k.to_owned(), v.to_owned()))))
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("script runs");
+    let until2 = Instant::now() + Duration::from_secs(20);
+    let status2 = loop {
+        if let Some(st) = child2.try_wait().unwrap() {
+            break st;
+        }
+        if Instant::now() >= until2 {
+            let _ = child2.kill();
+            let o = child2.wait_with_output().unwrap();
+            panic!("onboard < /dev/null hung without --accept-terms: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let o2 = child2.wait_with_output().unwrap();
+    let combined2 = format!("{}{}", String::from_utf8_lossy(&o2.stdout), String::from_utf8_lossy(&o2.stderr));
+    assert!(!status2.success(), "must fail without --accept-terms when non-TTY: {combined2}");
+    assert!(combined2.contains("unbrowse terms accept"), "non-TTY onboard must name `unbrowse terms accept`: {combined2}");
+
+    node2.stop();
+    node.stop();
+    let _ = std::fs::remove_dir_all(&home2);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+fn home_no_terms(name: &str) -> PathBuf {
+    home(name)
+}
+
+/// Starts a minimal signed loopback node for testing `unb do` slow-ask (`how: "working"`) polling and collection.
+fn fake_signed_node(
+    token: &'static str,
+    requests: usize,
+    reply_fn: impl Fn(usize, &str, &serde_json::Value) -> String + Send + 'static,
+) -> (u16, std::thread::JoinHandle<Vec<serde_json::Value>>) {
+    use unbrowse_core::signed;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let mut bodies = Vec::new();
+        let mut do_calls = 0usize;
+        for _ in 0..requests {
+            let (conn, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(conn.try_clone().unwrap());
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            let target = line.split(' ').nth(1).unwrap_or("").to_string();
+            let (mut headers, mut len) = (std::collections::HashMap::new(), 0usize);
+            loop {
+                let mut h = String::new();
+                r.read_line(&mut h).unwrap();
+                let Some((k, v)) = h.trim_end().split_once(':') else { break };
+                let (k, v) = (k.trim().to_ascii_lowercase(), v.trim().to_string());
+                if k == "content-length" {
+                    len = v.parse().unwrap_or(0);
+                }
+                headers.insert(k, v);
+            }
+            let mut raw = vec![0u8; len];
+            if len > 0 {
+                r.read_exact(&mut raw).unwrap();
+            }
+            let mut conn = conn;
+            if target.starts_with("/v1/node/proof") {
+                let q = url::Url::parse(&format!("http://x{target}")).unwrap();
+                let challenge = hex::decode(q.query_pairs().find(|(k, _)| k == "challenge").unwrap().1.as_ref()).unwrap();
+                let body = serde_json::json!({ "agents": [hex::encode(unbrowse_core::node_proof(token, port, &challenge))] }).to_string();
+                write!(conn, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+                continue;
+            }
+            let parsed: serde_json::Value = serde_json::from_slice(&raw).unwrap_or(serde_json::Value::Null);
+            bodies.push(parsed.clone());
+            do_calls += 1;
+            let body = reply_fn(do_calls, &target, &parsed);
+            let nonce = headers.get(signed::NONCE).map(String::as_str).unwrap_or("");
+            let mac = hex::encode(signed::reply_mac(token, 200, &signed::body_hash(body.as_bytes()), nonce));
+            write!(
+                conn,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n{}: {mac}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                signed::REPLY,
+                body.len()
+            )
+            .unwrap();
+        }
+        bodies
+    });
+    (port, handle)
+}
+
+/// 4 Dec 2026 fresh-install benchmark (UNB-372), Fix A item 5:
+/// When `/v1/do` replies `how: "working"`, the CLI waits and polls up to its limit (120 s default, matching
+/// `LIVE_WALL`, configurable via `--wait`), returns the final answer if it lands, and otherwise prints how to
+/// collect the ask id (`unbrowse do --ask <id>`), which itself collects the answer.
+#[test]
+fn first_run_slow_do_waits_for_working_ask_and_prints_collect_command_on_timeout() {
+    const TOK: &str = "unb_000000000000000000000000000000000000000000000005";
+    let home = home("first-run-item5");
+
+    // Part A: first call returns `how: "working"`, second call collects `ask_slow1` and returns the real answer.
+    let (port, srv) = fake_signed_node(TOK, 3, |call, _, _| {
+        if call == 1 {
+            serde_json::json!({ "how": "working", "ask": "ask_slow1", "phase": "walk", "outcome": "still_working" }).to_string()
+        } else {
+            serde_json::json!({ "how": "learned", "ask": "ask_slow1", "result": { "ok": true, "data": { "price": "$12" } } }).to_string()
+        }
+    });
+    let r = unb(&home, port, Some(TOK), &["do", "check", "price", "--url", "https://shop.example"], "");
+    assert_eq!(r.code, Some(0), "{}{}", r.out, r.err);
+    let out: serde_json::Value = serde_json::from_str(&r.out).unwrap_or_else(|e| panic!("{e}: {}", r.out));
+    assert_eq!(out["how"], "learned", "CLI should wait and poll past how=working: {out}");
+    assert_eq!(out["result"]["data"]["price"], "$12");
+    let bodies = srv.join().unwrap();
+    assert_eq!(bodies.len(), 2, "initial do + one collect poll: {bodies:?}");
+    assert_eq!(bodies[0]["wait_ms"], 120_000, "default CLI wait is 120s (matching LIVE_WALL): {:?}", bodies[0]);
+    assert_eq!(bodies[1]["ask"], "ask_slow1", "poll sends ask id: {:?}", bodies[1]);
+
+    // Part B: when the ask stays `how: "working"` past `--wait 1`, CLI returns the JSON and prints how to collect it.
+    let (port2, srv2) = fake_signed_node(TOK, 2, |_, _, _| {
+        std::thread::sleep(Duration::from_millis(1100));
+        serde_json::json!({ "how": "working", "ask": "ask_slow2", "phase": "walk", "outcome": "still_working" }).to_string()
+    });
+    let r2 = unb(&home, port2, Some(TOK), &["do", "slow", "site", "--url", "https://slow.example", "--wait", "1"], "");
+    assert_eq!(r2.code, Some(0), "{}{}", r2.out, r2.err);
+    let out2: serde_json::Value = serde_json::from_str(&r2.out).unwrap_or_else(|e| panic!("{e}: {}", r2.out));
+    assert_eq!(out2["how"], "working");
+    assert_eq!(out2["ask"], "ask_slow2");
+    assert!(r2.err.contains("unbrowse do --ask ask_slow2"), "stderr must print how to collect ask id: {}", r2.err);
+    let _ = srv2.join().unwrap();
+
+    // Part C: `unb do --ask ask_slow2` collects the answer.
+    let (port3, srv3) = fake_signed_node(TOK, 2, |_, _, body| {
+        assert_eq!(body["ask"], "ask_slow2");
+        serde_json::json!({ "how": "called", "ask": "ask_slow2", "result": { "ok": true, "data": { "done": true } } }).to_string()
+    });
+    let r3 = unb(&home, port3, Some(TOK), &["do", "--ask", "ask_slow2"], "");
+    assert_eq!(r3.code, Some(0), "{}{}", r3.out, r3.err);
+    let out3: serde_json::Value = serde_json::from_str(&r3.out).unwrap();
+    assert_eq!(out3["how"], "called");
+    let _ = srv3.join().unwrap();
+
+    // Part D: `unb do ... --browser never` sends `browser: "never"` without leaking flags into `goal`.
+    let (port4, srv4) = fake_signed_node(TOK, 2, |_, _, body| {
+        assert_eq!(body["goal"], "get fixture title", "browser flag must not leak into goal: {body}");
+        assert_eq!(body["url"], "http://127.0.0.1:9/");
+        assert_eq!(body["browser"], "never");
+        serde_json::json!({ "code": "browser_missing", "declined": true, "outcome": "browser_declined", "error": "browser: never declined" }).to_string()
+    });
+    let r4 = unb(&home, port4, Some(TOK), &["do", "get fixture title", "--url", "http://127.0.0.1:9/", "--browser", "never"], "");
+    assert_eq!(r4.code, Some(1), "error reply exits 1 with structured JSON: {}{}", r4.out, r4.err);
+    let out4: serde_json::Value = serde_json::from_str(&r4.out).unwrap_or_else(|e| panic!("{e}: {}", r4.out));
+    assert_eq!(out4["outcome"], "browser_declined");
+    let _ = srv4.join().unwrap();
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// 4 Dec 2026 fresh-install benchmark (UNB-372), Fix A item 6:
+/// When the browser is missing and auto-fetch is on, `unbrowse connect --yes` kicks off the node's background
+/// browser download and reports it in one plain line without blocking.
+#[test]
+fn first_run_connect_yes_starts_background_browser_fetch_and_reports_in_one_line() {
+    let home = home("first-run-item6");
+    let no_browser = home.join("no-browser");
+    let no_browser_str = no_browser.to_string_lossy().to_string();
+    let node = Running::start(&home, &[], &[("UNBROWSE_SYSTEM_BROWSERS", "0"), ("UNBROWSE_BROWSER", &no_browser_str)]);
+    let _ = token_of(&node);
+    let tools = home.join("tools");
+    let fake_claude = write_stub(&tools, "claude", "exit 0");
+
+    // Ensure browser is actually missing in this test environment (no system browsers, nonexistent program).
+    let st = Command::new(node_program())
+        .args(["browser", "--json"])
+        .env("UNBROWSE_HOME", &home)
+        .env("HOME", &home)
+        .env("UNBROWSE_SYSTEM_BROWSERS", "0")
+        .env("UNBROWSE_BROWSER", home.join("no-browser"))
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
+    assert_eq!(v["state"], "missing", "precondition: browser should be missing: {v}");
+
+    // First, with `browser fetch off`, connect --yes must not start fetching the browser.
+    let _ = ask(&node, &["browser", "fetch", "off"]);
+    let o_off = Command::new(std::env::var_os("CARGO_BIN_EXE_unb").expect("unb bin"))
+        .args(["connect", "--yes"])
+        .env("UNBROWSE_HOME", &home)
+        .env("HOME", &home)
+        .env("PATH", &tools)
+        .env("UNBROWSE_CLAUDE", &fake_claude)
+        .env("UNBROWSE_NODE", format!("http://127.0.0.1:{}", node.port))
+        .env("UNBROWSE_SYSTEM_BROWSERS", "0")
+        .env("UNBROWSE_BROWSER", &no_browser)
+        .env_remove("UNBROWSE_PORT")
+        .env_remove("CODEX_HOME")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let combined_off = format!("{}{}", String::from_utf8_lossy(&o_off.stdout), String::from_utf8_lossy(&o_off.stderr));
+    assert_eq!(o_off.status.code(), Some(0), "{combined_off}");
+    assert!(!combined_off.contains("Fetching the browser in the background"), "fetch off must not fetch: {combined_off}");
+    let who_off = unb(&home, node.port, None, &["whoami"], "");
+    let who_off_json: serde_json::Value = serde_json::from_str(&who_off.out).unwrap();
+    assert_eq!(who_off_json["browser"], "missing", "fetch off must leave browser missing: {who_off_json}");
+
+    // Now with `browser fetch on`, connect --yes starts the background download and reports it in one line.
+    let _ = ask(&node, &["browser", "fetch", "on"]);
+    let o = Command::new(std::env::var_os("CARGO_BIN_EXE_unb").expect("unb bin"))
+        .args(["connect", "--yes"])
+        .env("UNBROWSE_HOME", &home)
+        .env("HOME", &home)
+        .env("PATH", &tools)
+        .env("UNBROWSE_CLAUDE", &fake_claude)
+        .env("UNBROWSE_NODE", format!("http://127.0.0.1:{}", node.port))
+        .env("UNBROWSE_SYSTEM_BROWSERS", "0")
+        .env("UNBROWSE_BROWSER", &no_browser)
+        .env_remove("UNBROWSE_PORT")
+        .env_remove("CODEX_HOME")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let combined = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert_eq!(o.status.code(), Some(0), "connect --yes failed: {combined}");
+    assert!(
+        combined.contains("Fetching the browser in the background"),
+        "connect --yes must report background browser fetch in one line: {combined}"
+    );
+    // The node sets `state = "installing"` synchronously before spawning the background fetch thread,
+    // and logs `browser: ...` once the thread finishes (or fails offline). Either proves the fetch started.
+    let who_on = unb(&home, node.port, None, &["whoami"], "");
+    let who_on_json: serde_json::Value = serde_json::from_str(&who_on.out).unwrap();
+    let started = who_on_json["browser"] == "installing"
+        || who_on_json["browser"] == "present"
+        || node.said().iter().any(|l| l.contains("browser:"));
+    assert!(started, "node should have started background browser download (whoami={who_on_json}, log={:#?})", node.said());
+
+    node.stop();
     let _ = std::fs::remove_dir_all(&home);
 }

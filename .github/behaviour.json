@@ -60,6 +60,10 @@
   "api::tests::a_page_whose_plain_request_the_site_fails_is_said_as_the_site_said_it",
   "api::tests::two_agents_asking_for_one_page_in_batches_at_once_each_get_their_own_walk",
   "api::tests::a_route_another_node_listed_signs_in_only_as_this_nodes_own_owner",
-  "api::tests::a_reply_with_no_answer_to_cut_is_held_to_the_ceiling_too"
+  "api::tests::a_reply_with_no_answer_to_cut_is_held_to_the_ceiling_too",
+  "api::tests::a_single_item_goal_accepts_a_rendered_page_with_one_dateline",
+  "api::tests::structured_non_link_replies_keep_their_fields_over_embedded_markup",
+  "api::tests::a_multi_schema_page_route_returns_records_when_recorded_path_is_absent",
+  "api::tests::said_with_another_value_reuses_a_path_input_route_for_a_new_entity"
  ]
 }
