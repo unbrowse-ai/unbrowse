@@ -758,14 +758,18 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         // kept with the choices a site asks again (`own_asks::Ask::Setups`).
         client = client.with_plain_sign_in(if own && !crate::learn::own_asks::held(crate::learn::own_asks::Ask::Setups) { crate::setups::signing_in_plainly(site.clone(), root_host.clone(), who.to_string(), node.clone(), signed.clone(), spent) } else { None });
         // What the node can do against a wall that the client can't (`clearance`): for its own routes only.
-        if browser_setups {
+        let clearers = wall_clearers(own, browser_shut());
+        if clearers.owners_session {
             client = client.with_clearer(unbrowse_learn::refusal::Source::OwnerSession, crate::clearance::owners_session(root_host.clone(), who.to_string(), node.clone()));
-            // A check the node has met and passed before is passed again by its solver and the request that redeemed
-            // the token then, with no browser (`redeem`); one it has no such request for is met by the solver in the
-            // node's own browser. Either serves the agent's own request, as a choice made again does (`setups`), so
-            // neither waits on the heals the node holds: a call that fails at the wall opens the browser for the ask
-            // anyway.
-            client = client.with_clearer(unbrowse_learn::refusal::Source::Solver, crate::redeem::clearer(root_host.clone(), true));
+        }
+        // A check the node has met and passed before is passed again by its solver and the request that redeemed
+        // the token then, with no browser (`redeem`); one it has no such request for is met by the solver in the
+        // node's own browser. Either serves the agent's own request, as a choice made again does (`setups`), so
+        // neither waits on the heals the node holds: a call that fails at the wall opens the browser for the ask
+        // anyway. The solver's redemption runs over plain transport, so an ask that said `browser: never` loses
+        // only its fallback in the node's browser, never the ask of our servers (`wall_clearers`).
+        if let Some(may_open_browser) = clearers.solver {
+            client = client.with_clearer(unbrowse_learn::refusal::Source::Solver, crate::redeem::clearer(root_host.clone(), may_open_browser));
         }
         // A choice the route's calls depend on that the jar has lost is made again first: a store picked on the page asks
         // nothing back, so nothing later would show it had gone. A write's own steps are left as they were learned.
@@ -1436,6 +1440,21 @@ pub fn with_the_browser_shut<T>(shut: bool, f: impl FnOnce() -> T) -> T {
 
 fn browser_shut() -> bool {
     BROWSER_SHUT.with(|s| s.get())
+}
+
+/// What a call registers against a wall for the ask it runs under: the owner's browser session only where a
+/// browser may open for the ask, and the node's solver — with the node's browser as its fallback only where one
+/// may open. That the solver is registered at all is `own`: clearance is the node's own routes' (`clearance`).
+fn wall_clearers(own: bool, browser_shut: bool) -> WallClearers {
+    WallClearers { owners_session: own && !browser_shut, solver: own.then_some(!browser_shut) }
+}
+
+/// Which wall clearers [`wall_clearers`] registers, and whether the solver may fall back to the node's browser.
+#[derive(Debug, PartialEq)]
+struct WallClearers {
+    owners_session: bool,
+    /// `None` when the solver isn't registered (a route this node didn't learn); `Some(may_open_browser)` when it is.
+    solver: Option<bool>,
 }
 
 /// The browser a route's call may open, as the program it runs: none on a node with no Chromium (the route is called as
@@ -2371,6 +2390,32 @@ mod tests {
         let (inner, outer_after) = super::with_the_browser_shut(true, || (super::with_the_browser_shut(false, super::browser_shut), super::browser_shut()));
         assert_eq!((inner, outer_after, super::browser_shut()), (false, true, false), "each scope restores what was");
         crate::browsers::for_this_test(None);
+    }
+
+    /// Lewis, 7 Dec 2026: "on all surfaces where it needs to solve a captcha it should be wired to our servers".
+    /// A call that meets a wall asks the node's solver on every route the node learned itself, whatever the ask
+    /// said about the browser: `browser: never` takes the solver's fallback in the node's browser away, never the
+    /// solver itself — its redemption path runs over plain transport. The owner's browser session still needs a
+    /// browser to open, so it stays where one may open.
+    #[test]
+    fn the_solver_is_asked_on_an_own_route_whether_or_not_the_ask_may_open_a_browser() {
+        assert_eq!(
+            super::wall_clearers(true, true),
+            super::WallClearers { owners_session: false, solver: Some(false) },
+            "browser: never: no owner's session (nothing may open one), but the solver is still asked, without its browser fallback"
+        );
+        assert_eq!(
+            super::wall_clearers(true, false),
+            super::WallClearers { owners_session: true, solver: Some(true) },
+            "a normal ask: both, and the solver may fall back to the node's browser"
+        );
+        for shut in [false, true] {
+            assert_eq!(
+                super::wall_clearers(false, shut),
+                super::WallClearers { owners_session: false, solver: None },
+                "a route this node didn't learn: clearance is not its own, whatever the ask said"
+            );
+        }
     }
 
     #[test]
