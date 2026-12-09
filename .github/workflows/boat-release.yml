@@ -306,19 +306,37 @@ jobs:
           # ever get a shipped release. A plain version is the production release it is named after.
           tag=latest
           case "$VERSION" in *-*) tag=next ;; esac
-          for tgz in ./dist/unbrowse-*-"$VERSION".tgz "./dist/unbrowse-$VERSION.tgz"; do
+          # The machine packages and the CLI are what `npm install unbrowse` needs: a failure to publish any of them
+          # stops the run before the CLI's tag moves, so `next` never points at a half install. The browser add-on
+          # packages are not in the CLI's dependency tree — the node fetches its browser from the signed updates
+          # metadata, which this run does not touch — so npm refusing one (the token not being that package's
+          # maintainer, or org settings) is a warning, not a stop: the release's machines fall back to the browser
+          # the metadata names.
+          missing=""
+          for tgz in ./dist/unbrowse-*-"$VERSION".tgz; do
             meta=$(tar -xzOf "$tgz" package/package.json)
             name=$(printf %s "$meta" | node -p 'JSON.parse(require("fs").readFileSync(0)).name')
             if npm view "$name@$VERSION" version >/dev/null 2>&1; then
               echo "$name@$VERSION already on npm"
               continue
             fi
-            npm publish "$tgz" --access public --tag "$tag"
+            if ! npm publish "$tgz" --access public --tag "$tag"; then
+              case "$name" in
+                */browser-*) echo "::warning::$name@$VERSION did not publish (npm refused it). The browser add-on comes from the updates metadata, which names the version it carries." ;;
+                *) echo "::error::$name@$VERSION did not publish (npm refused it: the token, its maintainer, or org settings)"; missing=1 ;;
+              esac
+            fi
           done
+          if [ -n "$missing" ]; then rm -f "$npmrc"; exit 1; fi
+          if npm view "unbrowse@$VERSION" version >/dev/null 2>&1; then
+            echo "unbrowse@$VERSION already on npm"
+          else
+            npm publish "./dist/unbrowse-$VERSION.tgz" --access public --tag "$tag"
+          fi
           for tgz in ./dist/unbrowse-*-"$VERSION".tgz "./dist/unbrowse-$VERSION.tgz"; do
             meta=$(tar -xzOf "$tgz" package/package.json)
             name=$(printf %s "$meta" | node -p 'JSON.parse(require("fs").readFileSync(0)).name')
-            npm dist-tag add "$name@$VERSION" next
+            npm view "$name@$VERSION" version >/dev/null 2>&1 && npm dist-tag add "$name@$VERSION" next
           done
           rm -f "$npmrc"
           npm view unbrowse dist-tags
