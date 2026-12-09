@@ -1,0 +1,126 @@
+# Notarizes rc3's Mac app and disk image with the release environment's Apple secrets, so the website's download
+# (unbrowse-landing's MAC_TAG) can point at a dmg that opens like any app: the release's own zip and dmg are
+# Developer-ID-signed but un-notarized (this machine that built them has no Apple credentials). The app is
+# notarized and stapled first — the copy inside the disk image must already carry its ticket — then the image is
+# rebuilt around it, signed with the same certificate, notarized, stapled, and put back on the release with the
+# checksums recomputed. Same order of operations as .github/scripts/package-macos.sh, minus the build: the bytes
+# come from the release this workflow's version names.
+name: Notarize an rc's Mac release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version without v prefix (e.g. 13.23.0-rc.3)
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  notarize:
+    name: Notarize and staple (macos)
+    runs-on: macos-15
+    environment: release
+    timeout-minutes: 75
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+      APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+      APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+      MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+      MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+    steps:
+      - name: Download the release's Mac artifacts
+        run: |
+          mkdir -p work
+          cd work
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --dir . \
+            --pattern "Unbrowse-$VERSION-macos-arm64.zip" --pattern "Unbrowse-$VERSION-macos-arm64.dmg"
+          ls -la
+      - name: Notarize and staple the app
+        run: |
+          set -eu
+          cd work
+          ditto -x -k "Unbrowse-$VERSION-macos-arm64.zip" .
+          test -d Unbrowse.app
+          ditto -c -k --keepParent Unbrowse.app app-notary.zip
+          key=$RUNNER_TEMP/AuthKey.p8
+          (umask 077; printf '%s' "$APPLE_API_KEY" | base64 --decode > "$key" 2>/dev/null || printf '%s\n' "$APPLE_API_KEY" > "$key")
+          grep -q "BEGIN PRIVATE KEY" "$key" || { echo "::error::APPLE_API_KEY is neither a .p8 nor base64 of one"; exit 1; }
+          xcrun notarytool submit app-notary.zip --key "$key" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" --wait --output-format json > app-notary.json
+          grep -q '"status" *: *"Accepted"' app-notary.json || { id=$(sed -n 's/.*"id" *: *"\([^"]*\)".*/\1/p' app-notary.json | head -n 1); xcrun notarytool log "$id" --key "$key" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" || true; echo "::error::Apple didn't accept the app"; exit 1; }
+          xcrun stapler staple Unbrowse.app
+          xcrun stapler validate Unbrowse.app
+          spctl --assess --type execute --verbose Unbrowse.app
+          rm -f "$key"
+      - name: Rebuild the disk image around the notarized app
+        run: |
+          set -eu
+          cd work
+          rm -f "Unbrowse-$VERSION-macos-arm64.dmg"
+          volume=$RUNNER_TEMP/volume
+          mkdir -p "$volume"
+          ditto Unbrowse.app "$volume/Unbrowse.app"
+          ln -s /Applications "$volume/Applications"
+          made=""
+          for try in 1 2 3; do
+            hdiutil create -volname Unbrowse -srcfolder "$volume" -fs HFS+ -format UDZO -ov "Unbrowse-$VERSION-macos-arm64.dmg" && { made=1; break; }
+            echo "hdiutil create failed (try $try)"; sleep 5
+          done
+          [ -n "$made" ] || { echo "::error::no disk image"; exit 1; }
+          hdiutil verify "Unbrowse-$VERSION-macos-arm64.dmg"
+      - name: Sign the disk image with the release certificate
+        run: |
+          set -eu
+          if [ -z "${MACOS_CERTIFICATE:-}" ]; then
+            echo "::warning::MACOS_CERTIFICATE isn't set: the image goes up unsigned (the app inside carries the ticket)"
+            exit 0
+          fi
+          keychain=$RUNNER_TEMP/signing.keychain-db
+          pass=$(openssl rand -hex 16)
+          security create-keychain -p "$pass" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$pass" "$keychain"
+          p12=$RUNNER_TEMP/developer-id.p12
+          (umask 077; printf '%s' "$MACOS_CERTIFICATE" | base64 --decode > "$p12")
+          security import "$p12" -k "$keychain" -P "${MACOS_CERTIFICATE_PASSWORD:-}" -T /usr/bin/codesign
+          rm -f "$p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$pass" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          identity=$(security find-identity -v -p codesigning "$keychain" | grep -o '"Developer ID Application: [^"]*"' | head -n 1 | tr -d '"')
+          test -n "$identity"
+          codesign --force --timestamp --sign "$identity" "work/Unbrowse-$VERSION-macos-arm64.dmg"
+          codesign --verify --verbose "work/Unbrowse-$VERSION-macos-arm64.dmg"
+          security delete-keychain "$keychain" || true
+      - name: Notarize and staple the disk image
+        run: |
+          set -eu
+          cd work
+          key=$RUNNER_TEMP/AuthKey.p8
+          (umask 077; printf '%s' "$APPLE_API_KEY" | base64 --decode > "$key" 2>/dev/null || printf '%s\n' "$APPLE_API_KEY" > "$key")
+          xcrun notarytool submit "Unbrowse-$VERSION-macos-arm64.dmg" --key "$key" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" --wait --output-format json > dmg-notary.json
+          grep -q '"status" *: *"Accepted"' dmg-notary.json || { id=$(sed -n 's/.*"id" *: *"\([^"]*\)".*/\1/p' dmg-notary.json | head -n 1); xcrun notarytool log "$id" --key "$key" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" || true; echo "::error::Apple didn't accept the image"; exit 1; }
+          rm -f "$key"
+          xcrun stapler staple "Unbrowse-$VERSION-macos-arm64.dmg"
+          xcrun stapler validate "Unbrowse-$VERSION-macos-arm64.dmg"
+          spctl --assess --type open --context context:primary-signature --verbose "Unbrowse-$VERSION-macos-arm64.dmg"
+      - name: Put the notarized artifacts back on the release, checksums and all
+        run: |
+          set -eu
+          cd work
+          ditto -c -k --keepParent Unbrowse.app "Unbrowse-$VERSION-macos-arm64.zip"
+          cp "Unbrowse-$VERSION-macos-arm64.dmg" Unbrowse-macos-arm64.dmg
+          gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber \
+            "Unbrowse-$VERSION-macos-arm64.dmg" \
+            Unbrowse-macos-arm64.dmg \
+            "Unbrowse-$VERSION-macos-arm64.zip"
+          mkdir -p sums && cd sums
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --dir . --skip-existing
+          rm -f SHA256SUMS
+          shasum -a 256 -- * > SHA256SUMS
+          gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber SHA256SUMS
+          cat SHA256SUMS
