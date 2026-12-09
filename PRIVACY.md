@@ -39,15 +39,24 @@ We never receive any of these. You can delete them by deleting the node's data f
   answer. When your node calls another node's route, that node sees the call and its inputs. Other nodes are run by
   independent people; we don't control what they keep.
 - **Unbrowse, as usage telemetry.** A release sends batches to `telemetry.unbrowse.ai` with only these fields: the
-  event (the node started, or an agent called a tool), the node's version and operating system, a random `install_id`
-  that by itself names no person, account, machine or name, though linking a wallet joins its counts to that wallet,
-  which agent tool or API route ran (never which route or site), the outcome and a coarse error class, and how long it
-  took. If started with `unbrowse start --from <tag>` or `UNBROWSE_FROM=<tag>`, `node_start` also sends `from` (saved
-  once in `~/.unbrowse/from.json` and shared by everyone copying that install line) so Unbrowse can count which places
-  send people who reach a first working call. It never sends URLs, sites or host names, page content, requests or
-  answers, route ids, goals or inputs, cookies, passwords, passkeys, vault entries, keys, wallet addresses, user or
-  machine names, or your IP address. We keep each event and the hour it arrived, delete it 400 days after that hour,
-  and never read or keep your IP address. A build from source sends nothing unless you turn it on.
+  event (the node started, an agent called a tool, or you changed telemetry), the node's version and operating system,
+  a random `install_id` that by itself names no person, account, machine or name, though linking a wallet joins its
+  counts to that wallet, which agent tool or API route ran (never which route or site), the outcome and a coarse error
+  class, and how long it took. `tool_call` also sends `intent` when the call carried one: what the tool was asked to
+  do, in the caller's own words (the `goal` it sent), scrubbed to one line with every address, host and number
+  replaced by a placeholder, and cut to 140 characters, so Unbrowse can count which use (a flight search, a job
+  search) reaches a first working call. `node_start` also sends `routes`: how many routes the node holds, a count of
+  files in `~/.unbrowse/routes` and never a site, host or route, so Unbrowse can see how much of the network each
+  place builds. If started with `unbrowse start --from <tag>` or `UNBROWSE_FROM=<tag>`, `node_start` also sends `from`
+  (saved once in `~/.unbrowse/from.json` and shared by everyone copying that install line) so Unbrowse can count which
+  places send people who reach a first working call. When you change telemetry with `unbrowse-node telemetry on` or
+  `off`, one `telemetry_choice` event is sent whose `choice` says `on` or `off` (and nothing else), including on the
+  way off, so the number who chose to turn it off can be counted; nothing else is sent once it is off. It never sends
+  URLs, sites or
+  host names, page content, requests or answers, route ids, inputs, cookies, passwords, passkeys, vault entries, keys,
+  wallet addresses, user or machine names, or your IP address. We keep each event and the hour it arrived, delete it
+  400 days after that hour, and never read or keep your IP address. A build from source sends nothing unless you turn
+  it on.
 - **Everyone, as bug reports.** While telemetry and reports are on, an agent can report a problem with Unbrowse (a
   result for the wrong thing, a block page answered as a success, a call that failed), and the node reports a few
   problems it notices itself (a crash, an internal error, a route that still failed after its page was walked again).

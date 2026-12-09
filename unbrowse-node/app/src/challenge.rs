@@ -87,6 +87,12 @@ pub fn batch(who: &str, site: &str, session: &str, steps: Vec<Act>) -> Result<Va
     })
 }
 
+/// The page's accessibility snapshot as text, or `None` when the browser won't say. Read **outside** the site's turn
+/// (`browse::run` takes the turn itself), so it never waits on a turn the caller already holds.
+fn snapshot_text(session: &str, at: &str) -> Option<String> {
+    crate::browse::act(&["snapshot".to_string(), "-i".to_string()], (!at.is_empty()).then_some(at), "the node", session).ok()
+}
+
 fn show(who: &str, site: &str, session: &str, url: &str, act: Option<Act>, quick: bool) -> Result<Value, String> {
     let site = if !url.trim().is_empty() {
         // The page to meet is opened in the session's own tab, as the agent would have opened it.
@@ -97,9 +103,13 @@ fn show(who: &str, site: &str, session: &str, url: &str, act: Option<Act>, quick
     } else {
         crate::browse::last_site(session).ok_or("no page is open: give url, or open one with unbrowse_browse")?
     };
+    // A widget in a closed shadow root (a Turnstile, a reCAPTCHA mounted that way) is in no light-DOM document the
+    // page's own read sees, but the accessibility snapshot does. Read before the turn below (`browse::run` takes the
+    // turn itself), so a check it names can settle `asks` when the page's own read says the page asks nobody.
+    let snapshot = snapshot_text(session, &site);
     // The step, and the picture after it, are one turn of the site's browser: no card fill or agent command comes
     // between them, and the gates are read inside it, so a hold begun while it waited is seen.
-    crate::browse::in_the_sites_turn(&site.clone(), format!("a challenge step for {who}"), || shown(who, &site, session, act, quick))
+    crate::browse::in_the_sites_turn(&site.clone(), format!("a challenge step for {who}"), || shown(who, &site, session, act, quick, snapshot.as_deref()))
 }
 
 /// The browse commands a challenge call amounts to, for the one page policy (`browse::page_policy`) to judge: its step
@@ -117,7 +127,7 @@ fn what_it_does(act: Option<&Act>, quick: bool) -> Vec<Vec<String>> {
     all
 }
 
-fn shown(_who: &str, site: &str, session: &str, act: Option<Act>, quick: bool) -> Result<Value, String> {
+fn shown(_who: &str, site: &str, session: &str, act: Option<Act>, quick: bool, snapshot: Option<&str>) -> Result<Value, String> {
     let site = site.to_string();
     // The step, the picture and the words read back each cross the same page policy `unbrowse_browse` does, before
     // anything reaches the page: the tab, the owner's hand-off, the pause, the exclusions, the card hold, and the secret
@@ -157,7 +167,16 @@ fn shown(_who: &str, site: &str, session: &str, act: Option<Act>, quick: bool) -
         // later, so the page is given that moment before it is read.
         page.settle(500);
     }
-    let state = page.state()?;
+    let mut state = page.state()?;
+    // A widget drawn inside a closed shadow root (a Turnstile, a reCAPTCHA mounted that way) is in no light-DOM
+    // document, so the page's own read misses it while its box is plainly on screen: its frame and box live in a frame
+    // the page's own session never reads. The accessibility snapshot is the one view that pierces it, so a check it
+    // names makes the page ask. Only when the page's own read says it asks nobody, so a page that asks is not re-read.
+    if !state.asks_a_person {
+        if let Some(snapshot) = snapshot {
+            state.asks_a_person = unbrowse_learn::challenge::snapshot_shows_a_check(snapshot);
+        }
+    }
     // A picture only of a page the node judges to be asking for a person: the tool is for meeting a challenge, not a
     // camera on any page. A page that doesn't ask is answered with its words alone.
     let shot = if state.asks_a_person {
@@ -579,7 +598,12 @@ impl Page for CdpPage {
             text.push('\n');
             text.push_str(&f.text);
         }
-        Ok(State { url: self.url.clone(), title: self.title.clone(), text: text.chars().take(4000).collect(), asks_a_person: page_asks(&top, &frames) })
+        let asks = page_asks(&top, &frames);
+        // A widget drawn inside a closed shadow root (a Turnstile, a reCAPTCHA mounted that way) is in no light-DOM
+        // document, so this read misses it while its box is plainly on screen: its frame and box live in a frame the
+        // page's own session never reads. The one view that pierces it is the accessibility snapshot, which `shown`
+        // reads and settles `asks` from (a page that asks still, whatever the light DOM says).
+        Ok(State { url: self.url.clone(), title: self.title.clone(), text: text.chars().take(4000).collect(), asks_a_person: asks })
     }
 
     fn settle(&mut self, ms: u64) {

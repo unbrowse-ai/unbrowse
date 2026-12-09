@@ -52,6 +52,11 @@ on:
         description: Publish npm & signed updates from an already-published GitHub Release tag (e.g. v13.22.0) without rebuilding binaries
         type: string
         default: ""
+      # Names the rc of a release/X.Y candidate explicitly (rc_n=3 releases X.Y.0-rc.3); blank keeps the run's number.
+      rc_n:
+        description: Explicit rc number for a release/X.Y candidate (blank means the run number)
+        type: string
+        default: ""
 
 # One release at a time, each reading the tags the last one made.
 concurrency:
@@ -123,6 +128,7 @@ jobs:
         env:
           REF: ${{ github.event_name == 'workflow_run' && format('refs/heads/{0}', github.event.workflow_run.head_branch) || github.ref }}
           RUN: ${{ github.run_number }}
+          RC_N: ${{ inputs.rc_n }}
           FROM_RELEASE: ${{ inputs.from_release }}
         run: |
           if [ -n "$FROM_RELEASE" ]; then

@@ -1266,6 +1266,46 @@ test "an agent's ask for a login opens the vault's own form, never the agent's c
     try std.testing.expectEqualStrings("hands_give_back {\"site\":\"ticketing.example\",\"done\":false}", a.store.lastLog());
 }
 
+test "a wait_otp ask opens an auto-focused OTP input field that immediately injects and wipes the code" {
+    var t: ui.Tester = undefined;
+    const a = try liveApp(1180, 860, &t);
+    defer freeApp(a);
+    defer t.deinit();
+    var arena = scratch();
+    defer arena.deinit();
+    const s = arena.allocator();
+    a.now = 1000;
+    const ask = "{\"id\":\"ask-otp-1\",\"site\":\"stripe.com\",\"why\":\"Stripe 2FA\",\"agent\":\"Claude Code\",\"asked_at\":990,\"expires_at\":1290,\"otp\":{\"target\":\"@e5\",\"field\":\"@e5\",\"submit\":true}}";
+    a.store.put(.hands, "{\"browsers\":[{\"site\":\"stripe.com\",\"url\":\"https://dashboard.stripe.com/login\",\"held\":false,\"walk\":\"hands:stripe.com\"}],\"asks\":[" ++ ask ++ "],\"watching\":null}");
+    a.event("hands", "{\"kind\":\"ask\",\"site\":\"stripe.com\",\"ask\":" ++ ask ++ "}", s);
+    t.settle(1);
+    // An explicit OTP ask jumps straight to Browser with the OTP input focused.
+    try std.testing.expect(a.screen == .hands);
+    try std.testing.expect(t.hasText("Claude Code is waiting for a one-time code on stripe.com"));
+    try std.testing.expect(t.containsText("target @e5"));
+    // Typing the OTP and pressing Enter injects immediately and wipes the buffer.
+    t.typeText("461691");
+    t.key(.enter);
+    t.settle(0.5);
+    try std.testing.expectEqualStrings("hands_answer {\"site\":\"stripe.com\",\"ask\":\"ask-otp-1\",\"text\":\"461691\",\"submit\":true,\"via\":\"window\"}", a.store.lastLog());
+    try std.testing.expectEqualStrings("", a.hands_otp.text());
+
+    // A second OTP ask with submit=false respects submit:false when clicked via Inject OTP, and Can't do it declines.
+    const ask2 = "{\"id\":\"ask-otp-2\",\"site\":\"stripe.com\",\"why\":\"SMS code\",\"agent\":\"Claude Code\",\"asked_at\":1001,\"expires_at\":1301,\"otp\":{\"submit\":false}}";
+    a.store.put(.hands, "{\"browsers\":[{\"site\":\"stripe.com\",\"url\":\"https://dashboard.stripe.com/login\",\"held\":false,\"walk\":\"hands:stripe.com\"}],\"asks\":[" ++ ask2 ++ "],\"watching\":\"stripe.com\"}");
+    t.settle(0.5);
+    t.typeText("998877");
+    t.settle(0.2);
+    try t.clickText("Inject OTP");
+    t.settle(0.5);
+    try std.testing.expectEqualStrings("hands_answer {\"site\":\"stripe.com\",\"ask\":\"ask-otp-2\",\"text\":\"998877\",\"submit\":false,\"via\":\"window\"}", a.store.lastLog());
+    try std.testing.expectEqualStrings("", a.hands_otp.text());
+
+    try t.clickText("Can't do it");
+    t.settle(0.5);
+    try std.testing.expectEqualStrings("hands_give_back {\"site\":\"stripe.com\",\"done\":false,\"ask\":\"ask-otp-2\"}", a.store.lastLog());
+}
+
 test "Browser with no browser open says how one opens" {
     var t: ui.Tester = undefined;
     const a = try liveApp(1180, 860, &t);
@@ -1869,7 +1909,7 @@ test "a payment ask shows the card and the site it goes to, and Approve answers 
     try std.testing.expect(t.containsText("Check the amount on the page below"));
     try t.clickText("Approve payment");
     t.settle(0.5);
-    try std.testing.expectEqualStrings("hands_give_back {\"site\":\"shop.example\",\"done\":true}", a.store.lastLog());
+    try std.testing.expectEqualStrings("hands_give_back {\"site\":\"shop.example\",\"done\":true,\"ask\":\"ask-2\"}", a.store.lastLog());
 }
 
 test "a route call's payment has no page: the ask shows what the call sends, and no picture is asked for" {
@@ -1894,7 +1934,37 @@ test "a route call's payment has no page: the ask shows what the call sends, and
     try std.testing.expect(!t.hasText("Waiting for the page's picture."));
     try t.clickText("Decline");
     t.settle(0.5);
-    try std.testing.expectEqualStrings("hands_give_back {\"site\":\"shop.example\",\"done\":false}", a.store.lastLog());
+    try std.testing.expectEqualStrings("hands_give_back {\"site\":\"shop.example\",\"done\":false,\"ask\":\"ask-3\"}", a.store.lastLog());
+}
+
+test "a long page URL clips without hiding Give back, and wheel over the picture still scrolls the page" {
+    var t: ui.Tester = undefined;
+    const a = try liveApp(960, 620, &t);
+    defer freeApp(a);
+    defer t.deinit();
+    var arena = scratch();
+    defer arena.deinit();
+    const s = arena.allocator();
+    a.now = 1000;
+    const seg = "permissions=write&scope=checkout_sessions&";
+    const long_url = "https://dashboard.example.test/apikeys/create?" ++ seg ++ seg ++ seg ++ seg ++ seg ++ seg ++ seg ++ seg ++ seg ++ seg;
+    const ask = "{\"id\":\"ask-login\",\"site\":\"example.test\",\"why\":\"add login\",\"agent\":\"Claude Code\",\"asked_at\":990,\"expires_at\":1290,\"login\":{\"site\":\"example.test\",\"account\":\"me@example.test\"}}";
+    a.store.put(.hands, try std.fmt.allocPrint(s, "{{\"browsers\":[{{\"site\":\"example.test\",\"url\":\"{s}\",\"held\":true,\"walk\":\"hands:example.test\"}}],\"asks\":[{s}],\"watching\":\"example.test\"}}", .{ long_url, ask }));
+    a.go(.hands);
+    t.settle(1);
+    const d = try @import("picture.zig").decode(std.testing.allocator, @import("picture.zig").test_frame);
+    a.hands_pic.put("hands:example.test", 1, false, d.bgra, d.w, d.h);
+    t.settle(1);
+    const r = pictureRect(&t) orelse return error.NoPicture;
+    t.click(r.x + r.w * 0.5, r.y + r.h * 0.5);
+    t.settle(0.1);
+    t.scroll(r.x + r.w * 0.5, r.y + r.h * 0.5, -30);
+    try std.testing.expect(std.mem.indexOf(u8, a.store.lastLog(), "\"kind\":\"scroll\"") != null);
+    const give_back = t.findText("Give back") orelse return error.MissingGiveBack;
+    try std.testing.expect(give_back.x + give_back.w <= 960);
+    try t.clickText("Give back");
+    t.settle(0.2);
+    try std.testing.expectEqualStrings("hands_give_back {\"site\":\"example.test\",\"done\":true}", a.store.lastLog());
 }
 
 test "a node with no linked wallet says it is on the network with its own, and offers linking one as optional" {

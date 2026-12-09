@@ -1,0 +1,8 @@
+{
+  "claim": "A page that draws a person check inside a closed shadow root (a Turnstile, a reCAPTCHA the site mounts that way) is read as asking for a person, so the challenge tool offers it and the node can solve it, even though no light-DOM document holds the widget.",
+  "check": "cargo test --manifest-path unbrowse-node/Cargo.toml -p unbrowse-learn --lib challenge::tests::a_widget_in_a_closed_shadow_root_asks_for_a_person_as_the_tree_shows_it",
+  "input": [
+    "unbrowse-node/crates/learn/src/challenge.rs",
+    "unbrowse-node/app/src/challenge.rs"
+  ]
+}

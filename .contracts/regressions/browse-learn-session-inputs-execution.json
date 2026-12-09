@@ -1,0 +1,29 @@
+{
+  "claim": "Real built unbrowse-node driven via unb mcp preserves unbrowse_logins vault refs, binds quoted and snake_case spaced route inputs, spares walked phrases inside caller input, leaves Asia/Singapore unmasked, and still vault-masks real session cookies",
+  "test": [
+    "bash",
+    ".contracts/regressions/check_browse_learn_session_inputs_exec.sh"
+  ],
+  "requires": [
+    "browse-learn-session-inputs-source"
+  ],
+  "uses_evidence_from": [
+    "browse-learn-session-inputs-source"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/api.rs",
+    "unbrowse-node/app/src/api/goal.rs",
+    "unbrowse-node/app/src/session_held.rs",
+    "unbrowse-node/app/src/api/call.rs"
+  ],
+  "role": "execution",
+  "against": "65f9afb2",
+  "verifier_inputs": [
+    ".contracts/regressions/check_browse_learn_session_inputs_exec.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-08T08:15:13.404714+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

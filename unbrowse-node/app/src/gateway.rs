@@ -75,6 +75,23 @@ pub fn url_held(network: &str) -> Option<String> {
     (held.0 == network).then(|| format!("{base}/{network}/{}", held.1))
 }
 
+/// The network a Clef pass is signed for. The chain pass is a different network, and the gateway rejects it here
+/// (`unbrowse-rpc/src/clef.js`, `decide.rpc-clef-browse`).
+pub const CLEF_SCOPE: &str = "clef";
+
+/// The member Clef address (`{base}/clef/{pass}/v1/systemone`). Signed for [`CLEF_SCOPE`], and it does not replace the
+/// chain pass [`hold`] keeps. `None` when the gateway is off or has refused this node.
+pub fn clef_systemone(keys: &(dyn unbrowse_core::KeyStore + Sync)) -> Result<Option<String>, String> {
+    if refused().is_some() {
+        return Ok(None);
+    }
+    let Some(base) = base() else {
+        return Ok(None);
+    };
+    let pass = sign(keys, CLEF_SCOPE, crate::store::now() + PASS_LIFE_S)?;
+    Ok(Some(format!("{base}/{CLEF_SCOPE}/{pass}/v1/systemone")))
+}
+
 /// The gateway's captcha solver for the running node (`<base>/<network>/<pass>`, to which the solver protocol's
 /// `createTask` and `getTaskResult` are joined), unless the gateway is off, the node holds no pass, or the gateway has
 /// refused it. The gateway puts Unbrowse's own key in, for members only (`unbrowse-rpc/src/captcha.js`).
@@ -251,6 +268,32 @@ mod tests {
         assert_eq!(scrub_with(other, Some(base), None), other);
         assert_eq!(scrub_with(&format!("{base}/ is down"), Some(base), None), format!("{base}/ is down"));
         assert_eq!(scrub_with("nothing to hide", Some(base), Some(pass)), "nothing to hide");
+    }
+
+    /// A Clef address is a pass signed for `clef`, beside the chain pass, and a log of it keeps the pass out.
+    #[test]
+    fn a_clef_member_pass_is_signed_for_clef_and_leaves_the_chain_pass() {
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        forget_refusal();
+        hold(&keys, "arc-testnet").unwrap();
+        let chain = url_held("arc-testnet");
+        let url = clef_systemone(&keys).unwrap().expect("the gateway is on");
+        let base = base().unwrap();
+        let prefix = format!("{base}/clef/");
+        assert!(url.starts_with(&prefix) && url.ends_with("/v1/systemone"), "a clef address is /clef/<pass>/v1/systemone");
+        let pass = &url[prefix.len()..url.len() - "/v1/systemone".len()];
+        let parts: Vec<&str> = pass.split('.').collect();
+        assert_eq!(parts.len(), 3, "a pass is address, expiry, signature");
+        let expiry: u64 = parts[1].parse().unwrap();
+        let me = crate::chain::owner_signer(&keys).unwrap().address();
+        let signer = crate::link::signer_of(&pass_message(CLEF_SCOPE, expiry), parts[2]).unwrap();
+        assert_eq!(signer, me, "a clef pass recovers for network clef, not the chain");
+        assert_ne!(crate::link::signer_of(&pass_message("arc-mainnet", expiry), parts[2]).ok(), Some(me), "a clef pass recovers for network clef, not the chain");
+        assert_eq!(url_held("arc-testnet"), chain, "signing a clef pass leaves the chain pass held");
+        let logged = scrub_with(&format!("asked {url}"), Some(&base), None);
+        assert!(!logged.contains(parts[2]), "a clef address logged its pass");
+        assert_eq!(shown(&url), format!("{base}/clef/<pass>"));
     }
 
     #[test]

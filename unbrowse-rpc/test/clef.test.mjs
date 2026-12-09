@@ -16,7 +16,7 @@ const hooks = registerHooks({
 const { default: worker } = await import("../src/worker.js");
 hooks.deregister();
 
-test("Clef Flash uses the existing signed member gate and the Workers AI binding", async () => {
+test("A member reaches the Clef model it names: clef is @cf/cloudflare/clef, clef-flash is @cf/cloudflare/clef-flash", async () => {
   const account = privateKeyToAccount(generatePrivateKey());
   const expiry = Math.floor(Date.now() / 1000) + 600;
   const passFor = async (scope) => {
@@ -25,12 +25,13 @@ test("Clef Flash uses the existing signed member gate and the Workers AI binding
   };
   const pass = await passFor("clef");
   const calls = [];
-  const reply = { model: "clef-flash", answers: { action: { type: "choice", choice: "DONE" } } };
+  const reply = { model: "clef", answers: { action: { type: "choice", choice: "DONE" } } };
   const input = {
-    model: "clef-flash",
+    model: "clef",
     state: { goal: "Find books" },
-    questions: { action: { type: "choice", criteria: { DONE: "Results visible" } } },
+    questions: { action: { type: "choice", criteria: { DONE: "Results visible", CLICK: "Open a result" } } },
   };
+  const { model: _asked, ...asked } = input;
   let member = false;
   let limited = false;
   const env = {
@@ -62,13 +63,19 @@ test("Clef Flash uses the existing signed member gate and the Workers AI binding
   limited = false;
   assert.equal((await ask(memberPass, "x".repeat(512 * 1024 + 1))).status, 413);
   assert.equal((await ask(memberPass, JSON.stringify({ ...input, model: "other" }))).status, 400);
-  assert.deepEqual(calls, []);
+  assert.equal((await ask(memberPass, JSON.stringify({ ...input, questions: {} }))).status, 400);
+  assert.equal((await ask(memberPass, "{bad json")).status, 400);
 
+  const flash = await ask(memberPass, JSON.stringify({ ...input, model: "clef-flash" }));
+  assert.equal(flash.status, 200, "a member asking for clef-flash is served");
+  assert.deepEqual(calls, [["@cf/cloudflare/clef-flash", asked]]);
+
+  calls.length = 0;
   const response = await ask(memberPass, JSON.stringify(input));
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("cache-control"), "no-store");
   assert.deepEqual(await response.json(), reply);
-  assert.deepEqual(calls, [["@cf/cloudflare/clef-flash", input]]);
+  assert.deepEqual(calls, [["@cf/cloudflare/clef", asked]]);
 
   for (const name of ["wrangler.jsonc", "wrangler.staging.jsonc"]) {
     const config = readFileSync(new URL(`../${name}`, import.meta.url), "utf8");
@@ -76,5 +83,58 @@ test("Clef Flash uses the existing signed member gate and the Workers AI binding
     assert.equal(parsed.ai?.binding, "AI");
     assert.equal(parsed.observability.enabled, false);
   }
-  console.log("ZIG_ENGINE_RPC_OK signed members reach the Clef Flash Workers AI binding");
+  console.log("ZIG_ENGINE_RPC_OK signed members reach @cf/cloudflare/clef and @cf/cloudflare/clef-flash");
+});
+
+async function memberAsk(ai) {
+  const account = privateKeyToAccount(generatePrivateKey());
+  const expiry = Math.floor(Date.now() / 1000) + 600;
+  const signature = await account.signMessage({ message: passMessage("clef", expiry) });
+  const pass = `${account.address}.${expiry}.${signature}`;
+  const env = {
+    MEMBERS: { idFromName: (name) => name, get: () => ({ has: async () => true }) },
+    AI: { run: ai },
+  };
+  return (body) => worker.fetch(
+    new Request(`https://rpc.example/clef/${pass}/v1/systemone`, { method: "POST", body: JSON.stringify(body) }), env,
+  );
+}
+
+test("a choice with one answer is answered by the gateway and never sent to the model, which refuses it", async () => {
+  // jev asks for a type target on a page with no text box: its only answer is none_of_the_above. Workers AI refuses a
+  // choice with fewer than two criteria (422, "Dictionary should have at least 2 items"), and the whole decision failed.
+  const calls = [];
+  const ask = await memberAsk(async (model, input) => {
+    calls.push([model, input]);
+    return { model: "clef", answers: { click_target: { type: "choice", choice: "e1", probabilities: { none_of_the_above: 0.1, e1: 0.9 }, confidence: 0.9 } }, usage: { input_tokens: 9, output_tokens: 0 } };
+  });
+  const click = { type: "choice", instructions: "Choose the target.", criteria: { none_of_the_above: "No target.", e1: "link/Learn more" } };
+  const only = { type: "choice", instructions: "Choose the target.", criteria: { none_of_the_above: "No target." } };
+  const res = await ask({ model: "clef", state: { goal: "g" }, questions: { click_target: click, type_target: only } });
+  assert.equal(res.status, 200);
+  assert.deepEqual(calls, [["@cf/cloudflare/clef", { state: { goal: "g" }, questions: { click_target: click } }]], "the one-answer choice never reaches the model");
+  const body = await res.json();
+  assert.equal(body.answers.click_target.choice, "e1");
+  assert.deepEqual(body.answers.type_target, { type: "choice", choice: "none_of_the_above", probabilities: { none_of_the_above: 1 }, confidence: 1 });
+
+  calls.length = 0;
+  const all = await ask({ model: "clef", state: { goal: "g" }, questions: { type_target: only } });
+  assert.equal(all.status, 200, "a decision whose every choice has one answer is answered without the model");
+  assert.deepEqual(calls, []);
+  assert.equal((await all.json()).answers.type_target.choice, "none_of_the_above");
+
+  const none = await ask({ model: "clef", state: { goal: "g" }, questions: { t: { type: "choice", instructions: "x", criteria: {} } } });
+  assert.equal(none.status, 400, "a choice with no answer at all is the caller's mistake");
+  assert.deepEqual(calls, []);
+});
+
+test("a model that refuses the decision says why, not only that Clef did not answer", async () => {
+  const ask = await memberAsk(async () => {
+    throw new Error("AiError: AiError: Request body failed validation: questions.x.choice.criteria: Dictionary should have at least 2 items");
+  });
+  const res = await ask({ model: "clef", state: "s", questions: { x: { type: "choice", instructions: "x", criteria: { a: "a", b: "b" } } } });
+  assert.equal(res.status, 502);
+  const { error } = await res.json();
+  assert.match(error, /^Clef did not answer: /);
+  assert.match(error, /failed validation/);
 });

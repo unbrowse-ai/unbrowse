@@ -1,6 +1,9 @@
 // The deployed gateway's gate: node unbrowse-rpc/gate.mjs <base url>. Prints RPC_GATE_OK when the Worker at that address
 // answers, refuses a membership without a Privy token, refuses a well-signed pass from a node that isn't a member, and
-// refuses a pass for one network on another. It needs no secret and joins no one, so it runs against production too.
+// refuses a pass for one network on another. It also answers a captcha task the way a node's solver reads it: in the
+// solver's own shape, with `errorId`, never a plain 404 — a Worker without the relay (`{"error":"not found"}`) leaves
+// every member node's solve failing with "no taskId in the answer". It needs no secret and joins no one, so it runs
+// against production too.
 
 import { secp256k1 } from "@noble/curves/secp256k1";
 import { keccak_256 } from "@noble/hashes/sha3";
@@ -44,6 +47,21 @@ check(crossed.status === 401, `a testnet pass on mainnet is refused (${crossed.s
 
 const nowhere = await post(`/arc-elsewhere/${pass("arc-testnet")}`, call);
 check(nowhere.status === 404, `a network the gateway doesn't serve is refused (${nowhere.status})`);
+
+// The captcha relay, asked the way a node's solver asks it: a non-member's well-formed pass is refused before the
+// task is read, in the solver's own shape. A Worker built before the relay has no such route and answers a plain
+// 404 {"error":"not found"}, which the node reads as a solve reply with no taskId — every member's solve then
+// fails with "createTask: no taskId in the answer" (rpc.unbrowse.ai, 7 Dec 2026). ERROR_NO_SOLVER (no SOLVER_KEY)
+// fails here too: a gateway that cannot spend on a solve is as broken as one with no route.
+const create = await post(`/arc-testnet/${pass("arc-testnet")}/createTask`, {
+  clientKey: "gate",
+  task: { type: "RecaptchaV2TaskProxyless", websiteURL: "https://example.com/", websiteKey: "6LeXw" },
+});
+const createBody = await create.json().catch(() => ({}));
+check(
+  createBody.errorId === 1 && createBody.errorCode === "ERROR_NOT_A_MEMBER",
+  `a captcha task is answered in the solver's own shape, refused for a non-member (${create.status} ${createBody.errorCode ?? JSON.stringify(createBody).slice(0, 60)})`
+);
 
 if (fails.length) {
   console.log(`${fails.length} check(s) failed`);

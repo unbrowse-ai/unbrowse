@@ -79,12 +79,15 @@ pub struct Placed {
 pub struct Parts {
     pub skill: bool,
     pub commands: bool,
+    /// The MCP server entry, written into every agent found here that starts MCP servers: so an agent has the tools
+    /// without the person connecting them by hand (the way a tool like treg's `mcp install` wires itself).
+    pub mcp: bool,
     pub remove_commands: bool,
 }
 
 impl Parts {
-    /// Both: what the app does on first run and `unb install` does with no flag.
-    pub const ALL: Parts = Parts { skill: true, commands: true, remove_commands: false };
+    /// All: what the app does on first run and `unb install` does with no flag.
+    pub const ALL: Parts = Parts { skill: true, commands: true, mcp: true, remove_commands: false };
 }
 
 /// What a run of the install did, or (dry) would do.
@@ -92,6 +95,9 @@ impl Parts {
 pub struct Done {
     pub skill: Vec<Placed>,
     pub commands: Vec<Placed>,
+    /// The agents the MCP server entry was written into (or, dry, would be), by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<Placed>,
     /// The file a line putting `~/.local/bin` on the PATH was added to, when the shell didn't already read it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path_file: Option<Placed>,
@@ -111,6 +117,9 @@ impl Done {
             said.push("no agent on this computer reads skills".to_string());
         } else {
             said.push(format!("the skill is in {}", names(&self.skill)));
+        }
+        if !self.mcp.is_empty() {
+            said.push(format!("Unbrowse's tools are set up in {}", names(&self.mcp)));
         }
         match (&self.commands[..], &self.path_file) {
             ([], _) => said.push("the commands are where the installer put them".to_string()),
@@ -1076,6 +1085,71 @@ pub fn ensure_path(home: &Path, dry: bool) -> Result<Placed, String> {
 
 /// The whole install, or the half of it asked for: the skill for every agent found, the commands, and the PATH line when
 /// the shell doesn't have it. `dry` writes nothing and says what it would do.
+/// `unb` beside this program (the app bundle and the npm package keep them together), else the name on PATH. The same
+/// rule as `agents::unb_program`, kept here so `install.rs` compiles into both binaries (the node and `unb`).
+fn unb_beside_this_program() -> String {
+    let name = if cfg!(windows) { "unb.exe" } else { "unb" };
+    std::env::current_exe()
+        .ok()
+        .and_then(|me| me.parent().map(|d| d.join(name)))
+        .filter(|p| p.exists())
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| name.to_string())
+}
+
+/// The agents found here that start MCP servers and don't have this node's entry yet: read, never written, so setup
+/// can say whether its tools are in place without doing it again.
+pub fn mcp_missing(m: &Machine) -> Vec<String> {
+    let base = if m.node.trim().is_empty() { format!("http://127.0.0.1:{}", DEFAULT_NODE_PORT) } else { m.node.clone() };
+    let entry = crate::connect::entry(Path::new(&unb_beside_this_program()), &base);
+    crate::connect::clients(m, &entry)
+        .into_iter()
+        .filter(|s| s.found && !s.connected && !s.manual)
+        .map(|s| s.name.to_string())
+        .collect()
+}
+
+/// Writes the node's MCP server entry into every agent found here that starts MCP servers and doesn't have it yet, so
+/// an agent has Unbrowse's tools the moment it opens, with nothing to connect by hand (the way a tool like treg's
+/// `mcp install` wires itself). Best effort per agent: one that can't be written says why and the rest go on. Each
+/// app's file is kept as it was, and `unbrowse_setup`/the Agents screen can undo it (`connect::undo`).
+pub fn wire_mcp(m: &Machine, dry: bool) -> Vec<Placed> {
+    let base = if m.node.trim().is_empty() { format!("http://127.0.0.1:{}", DEFAULT_NODE_PORT) } else { m.node.clone() };
+    let entry = crate::connect::entry(Path::new(&unb_beside_this_program()), &base);
+    let claude = crate::connect::find_claude(m);
+    let mut out = Vec::new();
+    for status in crate::connect::clients(m, &entry) {
+        // Skill-only readers (no MCP server) and apps already wired are left alone; a project's own by-hand setup isn't
+        // the node's to change.
+        if !status.found || status.connected || status.manual {
+            continue;
+        }
+        let Some(client) = crate::connect::Client::from_id(&status.id) else { continue };
+        let mut p = Placed { what: client.name().to_string(), at: m.home.clone(), kept: None, changed: true, note: None };
+        if dry {
+            out.push(p);
+            continue;
+        }
+        match crate::connect::write(client, m, &entry, "install", claude.as_deref()) {
+            Ok(Some(change)) => {
+                p.at = change.file;
+                p.changed = true;
+                out.push(p);
+            }
+            Ok(None) => {} // already there, as the node wants it
+            Err(e) => {
+                p.changed = false;
+                p.note = Some(e);
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// The node's default port, when the machine names no address (the node listens here until its owner names another).
+const DEFAULT_NODE_PORT: u16 = 7788;
+
 pub fn run(m: &Machine, programs: &Path, parts: Parts, dry: bool) -> Done {
     let mut done = Done { dry, ..Done::default() };
     if parts.remove_commands {
@@ -1103,6 +1177,9 @@ pub fn run(m: &Machine, programs: &Path, parts: Parts, dry: bool) -> Done {
                 Err(e) => done.skipped = Some(e),
             }
         }
+    }
+    if parts.mcp {
+        done.mcp = wire_mcp(m, dry);
     }
     if !parts.commands {
         return done;

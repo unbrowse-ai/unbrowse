@@ -1,0 +1,23 @@
+{
+  "claim": "unbrowse-node discovers multi-profile Chromium and OS default HTTPS WebKit cookie stores, picks richer HttpOnly sessions over stale tracking cookies, normalizes vault lookups with aliases, supports opt-in sealed --auto-sync, --auto-login, and --auto-register flags, and aligns unbrowse_walk sign-in retry with unbrowse_do.",
+  "test": [
+    "bash",
+    ".contracts/regressions/check_auto_sync_and_auth.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/browsers.rs",
+    "unbrowse-node/app/src/import.rs",
+    "unbrowse-node/app/src/import/other.rs",
+    "unbrowse-node/app/src/vault.rs",
+    "unbrowse-node/app/src/owner_dialog.rs",
+    "unbrowse-node/app/src/commands.rs",
+    "unbrowse-node/app/src/main.rs",
+    "unbrowse-node/app/src/api/browse.rs",
+    "unbrowse-node/app/src/api/goal.rs"
+  ],
+  "qualified": {
+    "at": "2026-12-08T06:05:08.004637+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

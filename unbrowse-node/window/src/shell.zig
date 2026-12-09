@@ -73,7 +73,9 @@ pub fn view(a: *App, c: *ui.Context) void {
         topbar(a, c);
         const sheet = ui.div(c).column().grow().wFull().minW(0).bg(c.theme.surface).border(x.frame).rounded(10).clip();
         defer sheet.end();
-        // Activity scrolls its own list, and Browser's wheel goes to the page it shows; the rest scroll the page.
+        // Activity scrolls its own list, and Browser's wheel goes to the page it shows (nanoui's `applyScroll`
+        // consumes wheel events for any `.scrollY()` ancestor before `wants_wheel`, so `screens/hands.zig` scrolls
+        // only its sibling ask cards above the picture).
         if (a.screen == .activity or a.screen == .hands) {
             const page = ui.div(c).column().sizeFull().px(28).pt(24).gap(18);
             defer page.end();
@@ -231,7 +233,14 @@ fn topbar(a: *App, c: *ui.Context) void {
     if (a.screen != .hands) {
         const asks = a.asks();
         if (asks.len > 0) {
-            if (look.primary(c, c.print("{s} needs you on {s}", .{ asks[0].agent, asks[0].site }), .{})) a.show(asks[0].site);
+            const label = if (asks[0].otp != null)
+                c.print("{s} needs OTP on {s}", .{ asks[0].agent, asks[0].site })
+            else
+                c.print("{s} needs you on {s}", .{ asks[0].agent, asks[0].site });
+            if (look.primary(c, label, .{})) {
+                if (asks[0].otp != null) a.prepareOtpInput(asks[0].id);
+                a.show(asks[0].site);
+            }
         } else if (a.holding()) |site| {
             if (look.secondary(c, c.print("You have {s}'s page", .{site}), .{})) a.show(site);
         }

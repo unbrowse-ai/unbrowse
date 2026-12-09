@@ -240,6 +240,20 @@ export class Browser {
     return this.runWaiting(args, (Math.min(opts.timeoutS ?? 300, 1800) + 30) * 1000);
   }
 
+  /**
+   * Wait for the owner to enter a one-time code (OTP/2FA) and immediately inject it into the page.
+   * The Unbrowse app shows a focused OTP input field; submitting injects the code into `target` (e.g. `@e5`)
+   * or the page's detected code field and wakes this call without ever exposing the code to the agent.
+   */
+  waitOtp(why = "", opts: { target?: string; timeoutS?: number; submit?: boolean } = {}): Promise<BrowseReply> {
+    const args = ["wait_otp"];
+    if (opts.target) args.push(opts.target);
+    if (why) args.push(why);
+    if (opts.timeoutS !== undefined) args.push("--timeout", String(opts.timeoutS));
+    if (opts.submit === false) args.push("--no-submit");
+    return this.runWaiting(args, (Math.min(opts.timeoutS ?? 300, 1800) + 30) * 1000);
+  }
+
   /** Close the site's browser. The node learns the flow first, while the browser still holds its session. */
   close(): Promise<BrowseReply> {
     return this.run("close");

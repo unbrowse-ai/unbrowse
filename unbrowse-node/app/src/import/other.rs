@@ -25,12 +25,43 @@ pub struct Store {
 pub enum Kind {
     Firefox,
     Safari,
+    /// macOS `HTTPStorages/<bundle>/httpstorages.sqlite` (not a `.binarycookies` archive): reported honestly.
+    WebKitHttpStorageSqlite,
 }
 
 /// The stores of the non-Chromium browsers in the home folder `home`: every Firefox profile's (macOS, Linux, the Snap
 /// and Flatpak homes), then Safari's.
+#[cfg(test)]
 pub fn stores(home: &Path) -> Vec<Store> {
+    stores_with_default(home, None)
+}
+
+/// Like `stores`, also inspecting standard macOS WebKit cookie paths for the OS default HTTPS browser bundle id
+/// (read generically from LaunchServices — never a hardcoded vendor list) and placing it first when present.
+pub fn stores_with_default(home: &Path, default_bundle: Option<&str>) -> Vec<Store> {
     let mut out = Vec::new();
+    if let Some(bundle) = default_bundle.map(str::trim).filter(|b| !b.is_empty() && *b != "com.apple.Safari" && !b.contains("..") && b.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))) {
+        let binary_candidates = [
+            format!("Library/Cookies/{bundle}.binarycookies"),
+            format!("Library/HTTPStorages/{bundle}/{bundle}.binarycookies"),
+            format!("Library/Containers/{bundle}/Data/Library/Cookies/Cookies.binarycookies"),
+        ];
+        let mut found_binary = false;
+        for rel in binary_candidates {
+            let path = home.join(rel);
+            if path.exists() || std::fs::metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) {
+                out.push(Store { name: format!("Default browser ({bundle})"), kind: Kind::Safari, path });
+                found_binary = true;
+                break;
+            }
+        }
+        if !found_binary {
+            let sqlite_path = home.join(format!("Library/HTTPStorages/{bundle}/httpstorages.sqlite"));
+            if sqlite_path.exists() {
+                out.push(Store { name: format!("Default browser ({bundle})"), kind: Kind::WebKitHttpStorageSqlite, path: sqlite_path });
+            }
+        }
+    }
     let firefox_roots = [
         "Library/Application Support/Firefox/Profiles",
         ".mozilla/firefox",
@@ -65,6 +96,9 @@ pub fn read(store: &Store, host: &str, work: &Path) -> Result<Vec<Cookie>, Strin
             let bytes = std::fs::read(&store.path).map_err(|e| safari_refused(&e))?;
             Ok(binarycookies(&bytes)?.into_iter().filter(|c| super::sent_to(&c.domain, host)).collect())
         }
+        Kind::WebKitHttpStorageSqlite => Err(
+            "this macOS WebKit browser keeps its HTTP storage in SQLite rather than a readable .binarycookies file: export cookies to a file (`unbrowse-node session import <host> --from <file>`) or sign in once in Unbrowse".into(),
+        ),
     }
 }
 
@@ -379,6 +413,33 @@ pub mod tests {
         assert_eq!(c.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["sid"]);
         let refused = safari_refused(&std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         assert!(refused.contains("Full Disk Access") && refused.contains("another browser"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn discovers_default_webkit_browser_cookie_store() {
+        let home = crate::store::scratch_home("default-webkit");
+        let dir = home.join("Library/HTTPStorages/com.example.web");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("com.example.web.binarycookies"),
+            safari_file(&[(".example.com", "sid", "/", "s-9", 5, 2_000_000_000.0)]),
+        )
+        .unwrap();
+        let found = stores_with_default(&home, Some("com.example.web"));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "Default browser (com.example.web)");
+        let c = read(&found[0], "app.example.com", &home.join("work")).unwrap();
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].value, "s-9");
+
+        // Falls back to honest error when only httpstorages.sqlite exists (never fake success).
+        std::fs::remove_file(dir.join("com.example.web.binarycookies")).unwrap();
+        std::fs::write(dir.join("httpstorages.sqlite"), b"sqlite").unwrap();
+        let found_sql = stores_with_default(&home, Some("com.example.web"));
+        assert_eq!(found_sql[0].kind, Kind::WebKitHttpStorageSqlite);
+        let err = read(&found_sql[0], "app.example.com", &home.join("work")).unwrap_err();
+        assert!(err.contains("session import"), "{err}");
         let _ = std::fs::remove_dir_all(&home);
     }
 }

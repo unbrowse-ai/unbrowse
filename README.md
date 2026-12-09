@@ -188,15 +188,18 @@ UNBROWSE_TELEMETRY=0             # environment override: off regardless of the f
 
 | Field | What it is |
 |---|---|
-| `event` | `node_start` (the node started), `tool_call` (an agent called a tool), `route_failed` (a route the node keeps ran and failed), or `fetch_failed` (a paid fetch of another node's route failed) |
+| `event` | `node_start` (the node started), `tool_call` (an agent called a tool), `route_failed` (a route the node keeps ran and failed), `fetch_failed` (a paid fetch of another node's route failed), or `telemetry_choice` (you turned telemetry on or off) |
 | `version`, `os` | the node's version, and `macos`, `linux`, or `windows` |
 | `install_id` | a random id drawn once per install. By itself it names no person, account, or machine; if you link a wallet, the node's signed events to the site carry it too. |
 | `tool` | which agent tool or API route: `unbrowse_do`, `unbrowse_call`, `/v1/routes/{id}/call`, ... (never which route) |
 | `outcome`, `error_class` | `ok`, `failed`, or `error`, and a coarse failure class from a fixed list (`http`, `door`, `shape_mismatch`, `no_body`, ...) |
 | `duration_ms` | how long the call took |
 | `from` | on `node_start` only: the source tag the node was first started with (`unbrowse start --from <tag>` or `UNBROWSE_FROM`), kept once in `~/.unbrowse/from.json` |
+| `intent` | on `tool_call` only: what the caller asked the tool to do, in its own words (the `goal` it sent), scrubbed to plain one-line text with every address, host and number replaced, and cut to 140 characters. Sent when the call carried one. |
+| `routes` | on `node_start` only: how many routes the node held when it started, a count of the files in `~/.unbrowse/routes` (never a site, host or route) |
+| `choice` | on `telemetry_choice` only: `on` or `off`, sent once each time you change telemetry with `unbrowse-node telemetry on\|off`, one event also sent as it is turned off, so the number who chose off can be counted. It says only which way you chose, and nothing else is sent once telemetry is off. |
 
-**Never sent:** URLs, sites or host names, page content, requests or answers, route ids, goals or inputs, cookies, passwords, passkeys, vault entries, keys, wallet addresses, user or machine names, or your IP address.
+**Never sent:** URLs, sites or host names, page content, requests or answers, route ids, inputs, cookies, passwords, passkeys, vault entries, keys, wallet addresses, user or machine names, or your IP address. A call's `goal` is sent only as the scrubbed, cut `intent` above; a route count is a number, never the route.
 
 **Your linked wallet:** If you link an optional wallet, the node sends `unbrowse.ai` three signed events while telemetry is on: `node_started`, `owner_linked`, and `owner_unlinked`. Each carries the node's address, your wallet, `install_id`, and (for `unbrowse.ai` sign-ins) your browser's visitor id (`ub_vid`, kept in `~/.unbrowse/owner.json`). `ub_vid` requires consent in the EU, EEA, UK, and Switzerland, has one-click opt-out elsewhere, and skips Global Privacy Control browsers. Turning telemetry off stops these events, and opting out at `unbrowse.ai/privacy` deletes joined data.
 

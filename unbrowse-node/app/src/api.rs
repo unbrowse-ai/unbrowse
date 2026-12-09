@@ -204,13 +204,42 @@ pub(crate) fn said_to_an_agent(r: &store::Route, v: Value) -> Value {
     said_to_an_agent_who_sent(r, v, &[])
 }
 
+/// Whether `theirs` already carries `value`: verbatim, or (for bounded caller inputs) as a case-insensitive
+/// whole-word phrase so asking for `"Little Green Cafe"` does not mask `"Green Cafe"` into a placeholder.
+fn caller_supplied(theirs: &[&str], value: &str) -> bool {
+    if theirs.contains(&value) {
+        return true;
+    }
+    let needle = value.trim().to_lowercase();
+    if needle.chars().count() < 2 {
+        return false;
+    }
+    let is_word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    theirs.iter().any(|t| {
+        if t.len() > 256 {
+            return false;
+        }
+        let hay = t.to_lowercase();
+        let mut from = 0;
+        while let Some(rel) = hay[from..].find(&needle) {
+            let start = from + rel;
+            let end = start + needle.len();
+            if !is_word(hay[..start].chars().next_back()) && !is_word(hay[end..].chars().next()) {
+                return true;
+            }
+            from = start + needle.chars().next().map_or(1, char::len_utf8);
+        }
+        false
+    })
+}
+
 /// [`said_to_an_agent`] for the answer to an agent's own call: a value the agent sent itself (`theirs`) is its own
 /// word, and is said back as the site said it.
 pub(crate) fn said_to_an_agent_who_sent(r: &store::Route, mut v: Value, theirs: &[&str]) -> Value {
     let own: Vec<(String, String)> = r
         .owners_own()
         .into_iter()
-        .filter(|(_, d)| !unbrowse_learn::slots::bound_by_key(d) && !theirs.contains(&d.as_str()))
+        .filter(|(_, d)| !unbrowse_learn::slots::bound_by_key(d) && !caller_supplied(theirs, d))
         .collect();
     if own.is_empty() {
         return v;
@@ -451,7 +480,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/browse",
         renamed: &[],
-        description: "The node's browser by hand, only for unbrowse_do's how: browse; not to read a page it answered (called, learned) or one of that kind (unbrowse_do with its url calls the route). Use no other browser: every step is learned (named by goal), unasked. A call sending what you typed becomes a route when it lands; a page only read, when you leave. Replies list learned; opening with a goal a route does gives route_for_goal: call that, don't click. Your session's tab is yours alone; a popup, sign-in or 3-D Secure window it opens takes your commands until it closes; idle 30 min, it closes. Each site's browser (site; default the last used) keeps its logins. Password box: fill <ref> vault:<site>:<account> to sign in (fills the account name, submits: click nothing), vault:new:<site>:<account> to sign up, vault:ask:<site>:<account> for an account the vault lacks (see unbrowse_logins). A person check: try yourself first with unbrowse_challenge. Owner needed (a two-step code, a check unbrowse_challenge couldn't pass): ask_owner <what you need> shows it in their window; waits 5 min (--timeout <seconds>, max 1800), replying within wait_ms or still_working (collect with unbrowse_do ask); owner: done|declined|no_answer, then it's yours, signed in; you never see what they type. unbrowse_whoami's owner says if ask_owner can reach them (off: refused at once; tell the user what you need). A click that changed nothing, or a landing on a sign-in, gives needs_owner: true, next: ask_owner, never done: ask, don't click again. Not done either: outcome gone (error status, site not reached), challenge (a person check; next: unbrowse_challenge). An eval's own requests (fetch, XHR) are never learned; only click, fill and press teach. To pay: fill the checkout's other fields, then the card: fill <ref> vault:card:<label>:number|expiry|name (:cvv only if unbrowse_logins lists it); the first card fill on a page waits for the owner's yes; you never see the card. Then ask_owner \"submit the payment\": the owner checks the order and pays. Until they finish or dismiss it, every site takes only get url, get title and close, no route runs, and closing the tab doesn't end it. A card form's frame fields get snapshot refs. do: one command, its words; one a call: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, frame <ref|selector>|main (the page), wait, back, reload, eval [--timeout <ms>] <js> (30 s, max 300 s), screenshot, ask_owner, close (your tab).",
+        description: "The node's browser by hand, only for unbrowse_do's how: browse; not to read a page it answered (called, learned) or one of that kind (unbrowse_do with its url calls the route). Use no other browser: every step is learned (named by goal), unasked. A call sending what you typed becomes a route when it lands; a page only read, when you leave. Replies list learned; opening with a goal a route does gives route_for_goal: call that, don't click. Your session's tab is yours alone; a popup, sign-in or 3-D Secure window it opens takes your commands until it closes; idle 30 min, it closes. Each site's browser (site; default the last used) keeps its logins. Password box: fill <ref> vault:<site>:<account> to sign in (fills the account name, submits: click nothing), vault:new:<site>:<account> to sign up, vault:ask:<site>:<account> for an account the vault lacks (see unbrowse_logins). One-time code (OTP/2FA) without a vault TOTP key: wait_otp [<ref>] [<why>] [--timeout <seconds>] [--no-submit] or fill <ref> vault:otp opens an immediate OTP input field in the owner's window and injects the code straight into the page (never shown to you). A person check: try yourself first with unbrowse_challenge. Owner needed (a sign-in, a check unbrowse_challenge couldn't pass): ask_owner <what you need> shows it in their window; waits 5 min (--timeout <seconds>, max 1800), replying within wait_ms or still_working (collect with unbrowse_do ask); owner: done|declined|no_answer, then it's yours, signed in; you never see what they type. unbrowse_whoami's owner says if ask_owner/wait_otp can reach them (off: refused at once; tell the user what you need). A click that changed nothing, or a landing on a sign-in, gives needs_owner: true, next: ask_owner, never done: ask, don't click again. Not done either: outcome gone (error status, site not reached), challenge (a person check; next: unbrowse_challenge). An eval's own requests (fetch, XHR) are never learned; only click, fill and press teach. To pay: fill the checkout's other fields, then the card: fill <ref> vault:card:<label>:number|expiry|name (:cvv only if unbrowse_logins lists it); the first card fill on a page waits for the owner's yes; you never see the card. Then ask_owner \"submit the payment\": the owner checks the order and pays. Until they finish or dismiss it, every site takes only get url, get title and close, no route runs, and closing the tab doesn't end it. A card form's frame fields get snapshot refs. do: one command, its words; one a call: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, frame <ref|selector>|main (the page), wait, back, reload, eval [--timeout <ms>] <js> (30 s, max 300 s), screenshot, wait_otp, ask_owner, close (your tab).",
         schema: || json!({
             "type": "object",
             "properties": {
@@ -459,7 +488,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 "site": { "type": "string" },
                 "goal": { "type": "string" },
                 "session": { "type": "string", "description": "One tab each; MCP uses your client's. Name one to keep pages apart (over HTTP, from other agents on your key). The SDKs send one per client." },
-                "wait_ms": { "type": "integer", "description": "ask_owner: ms before still_working; 45000 unsaid." }
+                "wait_ms": { "type": "integer", "description": "ask_owner/wait_otp: ms before still_working; 45000 unsaid." }
             },
             "required": ["do"]
         }),
@@ -473,12 +502,14 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                     .and_then(|d| d.as_array())
                     .map(|d| d.iter().map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).collect())
                     .unwrap_or_default();
-                let asks_the_owner = steps.first().is_some_and(|s| s == "ask_owner");
+                let asks_the_owner = steps.first().is_some_and(|s| matches!(s.as_str(), "ask_owner" | "wait_otp"))
+                    || browse::otp_fill(&steps).is_some();
                 // An ask of the owner waits minutes for a person, past the minute an MCP client waits: answered within
                 // the caller's wait (`asks::answer_within`), still working with its ask, which unbrowse_do collects.
                 if asks_the_owner {
                     let (n, a2, site, goal, session) = (node.clone(), a.clone(), text_arg(&args, "site"), text_arg(&args, "goal"), text_arg(&args, "session"));
-                    let key = format!("ask_owner|{site}|{session}");
+                    let verb = if steps.first().map(String::as_str) == Some("ask_owner") { "ask_owner" } else { "wait_otp" };
+                    let key = format!("{verb}|{site}|{session}");
                     return asks::answer_within(&a.name, key, asks::wait_of(&args), move || async move {
                         do_browse(&n, &a2, steps, site, goal, &session).await.map_err(|f| owner_unreached(true, f))
                     })
@@ -706,7 +737,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         run: |node, a, _| {
             plainly(async move {
                 let browser = tokio::task::spawn_blocking(crate::browsers::state).await.unwrap_or("missing");
-                let owner = crate::hands::owner_reach(node.events.watchers(), crate::browsers::headless_only());
+                let owner = crate::hands::owner_reach_of(node);
                 Ok(json!({ "agent": a.name, "address": a.address, "node": node.info.name, "browser": browser, "browser_fetch": crate::browsers::fetch_allowed(), "call_browser": true, "owner": owner }))
             })
         },
@@ -795,6 +826,18 @@ fn missing_arg(p: &Primitive, args: &Value) -> Option<String> {
     required.iter().filter_map(Value::as_str).find(|k| matches!(args.get(*k), None | Some(Value::Null)) || args.get(*k).and_then(Value::as_str) == Some("")).map(String::from)
 }
 
+/// The use case a call was made with, in the caller's own words: the `intent` it named, else the `goal` it asked with,
+/// scrubbed to plain one-line text (`report::text_for_telemetry`) and kept only in a use case's shape
+/// (`telemetry::is_intent`). `None` when it named neither, or what it named is not a use case (an address alone, or text
+/// that is only an address): a call with no goal still counts, it just carries no use case.
+fn intent_of(args: &Value) -> Option<String> {
+    args.get("intent")
+        .or_else(|| args.get("goal"))
+        .and_then(Value::as_str)
+        .and_then(|s| report::text_for_telemetry(s, telemetry::INTENT_MAX))
+        .filter(|s| telemetry::is_intent(s))
+}
+
 /// Runs a primitive for an agent, whichever surface asked, and counts it under `counted_as` when telemetry knows that
 /// name (an MCP tool, or an HTTP route template).
 async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args: Value, counted_as: &str) -> Result<Value, Failed> {
@@ -829,9 +872,12 @@ async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args:
     if let Some(id) = args.get("ask").and_then(Value::as_str) {
         words.extend(asks::words_of(&a.name, id.trim()));
     }
-    let r = unsaid_session(node, r, &words).await;
+    // `unbrowse_logins` emits only the vault's own opaque `vault:<site>:<account>` references and card labels/last4
+    // (never passwords, TOTP codes, card numbers, or site traffic). Masking it rewrote account names matching a
+    // cookie on another site (e.g. the owner's email) into unusable `vault:<site>:vault:session:...` strings.
+    let r = if p.tool == "unbrowse_logins" { r } else { unsaid_session(node, r, &words).await };
     if let Some(t) = telemetry::tool(counted_as) {
-        telemetry::tool_call(t, started.elapsed(), &r);
+        telemetry::tool_call(t, started.elapsed(), &r, intent_of(&args).as_deref());
     }
     // What the agent's next report is probably about; and the node's own error, which it reports itself.
     if p.tool != "unbrowse_report" {

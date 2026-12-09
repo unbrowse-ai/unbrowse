@@ -1,0 +1,34 @@
+{
+  "claim": "unbrowse-node exposes CLI hands commands, stops passive frames from extending HELD forever, clips long URLs in window/src/screens/hands.zig, skips OS GUI dialogs under UNBROWSE_HEADLESS, honors remote_answers in owner_reach and vault:ask, honors --yolo in unbrowse_setup, backs off proxy accept errors, caches CDP URLs across transient WouldBlock, and supports UNBROWSE_TAB_IDLE_SECS",
+  "test": [
+    "bash",
+    ".contracts/regressions/check_pure_cli_handoff.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/hands.rs",
+    "unbrowse-node/app/src/owner_dialog.rs",
+    "unbrowse-node/app/src/setup.rs",
+    "unbrowse-node/app/src/api.rs",
+    "unbrowse-node/app/src/api/browse.rs",
+    "unbrowse-node/app/src/api/goal.rs",
+    "unbrowse-node/app/src/browse.rs",
+    "unbrowse-node/app/src/main.rs",
+    "unbrowse-node/app/tests/cli_node.rs",
+    "unbrowse-node/crates/learn/src/proxy.rs",
+    "unbrowse-node/window/src/screens/hands.zig",
+    "unbrowse-node/window/src/hands.zig",
+    "unbrowse-node/window/src/shell.zig",
+    "unbrowse-node/window/src/app.zig",
+    "unbrowse-sdk/typescript/src/cli.ts",
+    "unbrowse-sdk/python/src/unbrowse/cli.py"
+  ],
+  "role": "behavioral",
+  "verifier_inputs": [
+    ".contracts/regressions/check_pure_cli_handoff.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-08T05:42:33.637960+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

@@ -63,6 +63,10 @@ pub struct Ask {
     /// form for it, and the ask is answered once the vault holds it ([`login_added`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub login: Option<Login>,
+    /// A one-time code the owner is asked to inject (`wait_otp` or `fill <ref> vault:otp`): the window shows an
+    /// immediate OTP input field whose submit injects the code directly into the page (`hands_answer`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub otp: Option<Otp>,
     /// The tab of the session asking (`browse::tab_of`), when the ask is about a page: the one the owner's window
     /// shows while the ask waits, whichever session's command acted on the site last. The node's own.
     #[serde(skip)]
@@ -98,6 +102,20 @@ pub struct Pay {
 pub struct Login {
     pub site: String,
     pub account: String,
+}
+
+/// A one-time code (OTP / 2FA) an agent asked the owner to inject (`wait_otp` or `fill <ref> vault:otp`):
+/// the window shows an immediate OTP input field that injects directly into the target field (or the page's detected code field).
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Otp {
+    /// Snapshot ref (`@e5`) of the target OTP input field when named by the agent; omitted to auto-detect on the page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Label/name of the OTP input field on the page, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// Whether Enter should be pressed after injecting the code (default true).
+    pub submit: bool,
 }
 
 /// How an ask ended.
@@ -184,6 +202,52 @@ pub fn payment_asked(site: &str, id: &str) -> Option<Pay> {
     ASKS.locked().iter().find_map(|(a, _)| a.pay.clone().filter(|_| a.site == site && a.id == id))
 }
 
+/// Whether `id` at `site` is a waiting OTP ask (`wait_otp` / `fill <ref> vault:otp`).
+pub fn otp_waiting(site: &str, id: &str) -> bool {
+    ASKS.locked().iter().any(|(a, _)| a.site == site && a.id == id && a.otp.is_some())
+}
+
+/// Whether `id` at `site` wants Enter pressed after OTP injection (defaults to `true` for generic asks).
+pub fn otp_submit(site: &str, id: &str) -> bool {
+    ASKS.locked().iter().find_map(|(a, _)| (a.site == site && a.id == id).then(|| a.otp.as_ref().map(|o| o.submit).unwrap_or(true))).unwrap_or(true)
+}
+
+/// Whether `s` looks like a snapshot element ref (`@e5` or `e5`).
+fn parse_otp_ref(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    let rest = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    let digits = rest.strip_prefix('e')?;
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(|| format!("@e{digits}"))
+}
+
+/// `["wait_otp", [@ref], [what…], "--timeout", seconds, "--no-submit"]`: optional target field ref, reason, wait, and submit flag.
+pub fn parse_wait_otp(args: &[String]) -> Result<(Option<String>, String, Duration, bool), String> {
+    let mut target: Option<String> = None;
+    let mut words = Vec::new();
+    let mut wait = ASK_WAIT;
+    let mut submit = true;
+    let mut it = args.iter().skip(1);
+    while let Some(a) = it.next() {
+        if a == "--timeout" {
+            let s = it.next().ok_or("--timeout takes seconds, e.g. --timeout 300")?;
+            wait = s.parse::<f64>().ok().filter(|s| s.is_finite() && *s > 0.0).ok_or("--timeout takes seconds, e.g. --timeout 300")? as u64;
+        } else if a == "--no-submit" {
+            submit = false;
+        } else if target.is_none() && words.is_empty() {
+            if let Some(r) = parse_otp_ref(a) {
+                target = Some(r);
+            } else {
+                words.push(a.as_str());
+            }
+        } else {
+            words.push(a.as_str());
+        }
+    }
+    let why = words.join(" ").trim().to_string();
+    let why = if why.is_empty() { "enter the one-time code".to_string() } else { why.chars().take(300).collect() };
+    Ok((target, why, Duration::from_secs(wait.clamp(ASK_LEAST, ASK_MOST)), submit))
+}
+
 /// `["ask_owner", what…, "--timeout", seconds]`: what the agent needs and how long it waits.
 pub fn parse_ask(args: &[String]) -> Result<(String, Duration), String> {
     let mut words = Vec::new();
@@ -208,14 +272,21 @@ pub fn parse_ask(args: &[String]) -> Result<(String, Duration), String> {
 /// `tab` is the asking session's tab of the site's browser, the page the window shows them. `told` hears the ask once
 /// it is waiting.
 pub async fn ask(site: &str, tab: Option<&str>, why: &str, agent: &str, wait: Duration, pay: Option<Pay>, told: impl FnOnce(&Ask)) -> Answer {
-    waits_on_owner(site, tab, why, agent, wait, pay, None, false, told).await.unwrap_or(Answer::NoAnswer)
+    waits_on_owner(site, tab, why, agent, wait, pay, None, None, false, told).await.unwrap_or(Answer::NoAnswer)
 }
 
 /// Waits for the owner to add `login` to the vault, up to `wait`: the window shows them its Add login form with the site
 /// and account filled in, and the ask is answered when the vault holds it ([`login_added`]) or they say they can't.
 /// `None` when `site`'s page already waits on the owner.
 pub async fn ask_login(site: &str, tab: Option<&str>, why: &str, agent: &str, wait: Duration, login: Login, told: impl FnOnce(&Ask)) -> Option<Answer> {
-    waits_on_owner(site, tab, why, agent, wait, None, Some(login), true, told).await
+    waits_on_owner(site, tab, why, agent, wait, None, Some(login), None, true, told).await
+}
+
+/// Waits for the owner to inject a one-time code (`otp`), up to `wait`: the window shows an immediate OTP input field
+/// whose submit injects the code directly into the page (`answer_code`) and wakes this wait with `Answer::Done`.
+/// `None` when `site`'s page already waits on the owner.
+pub async fn ask_otp(site: &str, tab: Option<&str>, why: &str, agent: &str, wait: Duration, otp: Otp, told: impl FnOnce(&Ask)) -> Option<Answer> {
+    waits_on_owner(site, tab, why, agent, wait, None, None, Some(otp), true, told).await
 }
 
 /// Answers, as done, every ask waiting on the owner to add `account` on `site` to the vault: they just did. Returns how
@@ -233,15 +304,15 @@ pub fn login_added(site: &str, account: &str) -> usize {
 /// [`ask`], unless `site`'s page is already waiting on the owner: read and joined under one lock, since reaching the
 /// owner takes a while and two asks checked before it would both go on. `None` when it was.
 pub async fn ask_alone(site: &str, tab: Option<&str>, why: &str, agent: &str, wait: Duration, told: impl FnOnce(&Ask)) -> Option<Answer> {
-    waits_on_owner(site, tab, why, agent, wait, None, None, true, told).await
+    waits_on_owner(site, tab, why, agent, wait, None, None, None, true, told).await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn waits_on_owner(site: &str, tab: Option<&str>, why: &str, agent: &str, wait: Duration, pay: Option<Pay>, login: Option<Login>, alone: bool, told: impl FnOnce(&Ask)) -> Option<Answer> {
+async fn waits_on_owner(site: &str, tab: Option<&str>, why: &str, agent: &str, wait: Duration, pay: Option<Pay>, login: Option<Login>, otp: Option<Otp>, alone: bool, told: impl FnOnce(&Ask)) -> Option<Answer> {
     let (tx, rx) = oneshot::channel();
     let now = store::now();
     let n = ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let a = Ask { id: format!("ask-{now}-{n}"), site: site.to_string(), why: why.to_string(), agent: agent.to_string(), asked_at: now, expires_at: now + wait.as_secs(), pay, login, tab: tab.map(String::from) };
+    let a = Ask { id: format!("ask-{now}-{n}"), site: site.to_string(), why: why.to_string(), agent: agent.to_string(), asked_at: now, expires_at: now + wait.as_secs(), pay, login, otp, tab: tab.map(String::from) };
     {
         let mut asks = ASKS.locked();
         if alone && asks.iter().any(|(x, _)| x.site == site) {
@@ -324,15 +395,25 @@ pub async fn reach_owner_with(
     ))
 }
 
-/// Whether an ask can reach the owner, as an agent is told before it asks (`unbrowse_whoami`): a window of theirs is
-/// `watching`; none is, and the node opens one at the ask (`can_open`); or the owner keeps windows off this node
-/// (`off`), where [`reach_owner`] refuses every ask at once. Said up front so an agent doesn't find out by asking.
+/// Whether an ask can reach the owner, as an agent is told before it asks (`unbrowse_whoami`): a window of theirs (or
+/// an active remote responder with `remote_answers` on) is `watching`; none is, and the node opens a window at the ask
+/// (`can_open`); or the owner keeps windows off this node (`off`), where [`reach_owner`] refuses every ask at once.
 pub fn owner_reach(watchers: usize, windows_off: bool) -> &'static str {
     match (watchers > 0, windows_off) {
         (true, _) => "watching",
         (false, false) => "can_open",
         (false, true) => "off",
     }
+}
+
+/// Whether an away/CLI responder is enabled and recently heartbeated on `node`.
+pub fn away_active(node: &crate::Node) -> bool {
+    away_there() && crate::owner_dialog::remote_answers(node.key().ok().map(|k| k as &dyn unbrowse_core::KeyStore)).on
+}
+
+/// One reader for whether `ask_owner` / `vault:ask:` can reach the owner on `node`.
+pub fn owner_reach_of(node: &crate::Node) -> &'static str {
+    owner_reach(node.events.watchers() + usize::from(away_active(node)), crate::browsers::headless_only())
 }
 
 /// Resolves `name` beside `beside_dir` or on `path_env`, failing before spawning any wrapper (such as `systemd-run`).
@@ -735,10 +816,10 @@ pub fn walk_of(site: &str) -> String {
 }
 
 /// The latest picture of `walk` (`hands:<site>`).
+/// Passive frame fetches do NOT refresh `HELD`: otherwise an open Browser screen showing a blinking cursor or
+/// animation would keep the page locked away from agents indefinitely even after the owner stops interacting.
 pub fn frame(walk: &str) -> Option<Vec<u8>> {
-    let site = walk.strip_prefix("hands:")?;
-    // A window fetching pictures is a window that is there.
-    touch_held(site);
+    let _site = walk.strip_prefix("hands:")?;
     FRAMES.get(walk)
 }
 
@@ -870,6 +951,7 @@ enum Stopped {
 async fn pictures(w: Watch, mut stop_rx: oneshot::Receiver<()>, events: Events) {
     let mut rx = w.client.subscribe_raw();
     let mut tick = tokio::time::interval(Duration::from_millis(EVERY_MS));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut held_frame: Option<screencast::Frame> = None;
     let walk = walk_of(&w.site);
     let why = loop {
@@ -910,7 +992,10 @@ async fn pictures(w: Watch, mut stop_rx: oneshot::Receiver<()>, events: Events) 
                     }
                 }
                 Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    continue;
+                }
                 Err(_) => break Stopped::Closed,
             },
         }
@@ -1222,14 +1307,22 @@ pub const CODE_MOST: usize = 64;
 
 /// Finds the page's field for a code and puts the focus in it: one marked `one-time-code`, else one named for a code
 /// (otp, 2fa, verification, passcode, pin, token), else a numeric one, else the field that has the focus. Through
-/// same-site frames. Answers which it found, never what it holds.
+/// same-site frames and open shadow roots. Answers which it found, never what it holds.
 pub const CODE_FIELD_JS: &str = r#"(() => {
-  const docs = [document];
-  for (const f of document.querySelectorAll("iframe,frame")) { try { if (f.contentDocument) docs.push(f.contentDocument); } catch (_) {} }
+  const roots = [document];
+  const collect = (r, out) => {
+    for (const el of r.querySelectorAll("*")) {
+      if (el.tagName === "INPUT") out.push(el);
+      if (el.shadowRoot) collect(el.shadowRoot, out);
+      if (el.tagName === "IFRAME" || el.tagName === "FRAME") { try { if (el.contentDocument) collect(el.contentDocument, out); } catch (_) {} }
+    }
+  };
+  const all = [];
+  for (const r of roots) collect(r, all);
   const seen = (e) => { const r = e.getBoundingClientRect(); const st = e.ownerDocument.defaultView.getComputedStyle(e); return r.width > 0 && r.height > 0 && st.visibility !== "hidden" && st.display !== "none"; };
   const skip = /^(hidden|checkbox|radio|submit|button|file|image|reset|range|color|email|search|url|date|time|password)$/i;
-  const fields = docs.flatMap((d) => [...d.querySelectorAll("input")]).filter((e) => !e.disabled && !e.readOnly && !skip.test(e.type || "") && seen(e));
-  const words = (e) => [e.name, e.id, e.placeholder, e.getAttribute("aria-label"), e.className].join(" ").toLowerCase();
+  const fields = all.filter((e) => !e.disabled && !e.readOnly && !skip.test(e.type || "") && seen(e));
+  const words = (e) => [e.name, e.id, e.placeholder, e.getAttribute("aria-label"), e.getAttribute("data-testid"), e.className].join(" ").toLowerCase();
   const score = (e) => {
     if (String(e.autocomplete || "").toLowerCase() === "one-time-code") return 3;
     if (/otp|totp|2fa|mfa|one.?time|verif|passcode|security.?code|sms.?code|\bcode\b|\bpin\b|token/.test(words(e))) return 2;
@@ -1238,11 +1331,32 @@ pub const CODE_FIELD_JS: &str = r#"(() => {
   };
   let best = null, top = 0;
   for (const e of fields) { const n = score(e); if (n > top) { top = n; best = e; } }
-  if (!best) { const a = document.activeElement; if (a && fields.includes(a)) best = a; }
+  if (!best) {
+    let a = document.activeElement;
+    while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+    if (a && fields.includes(a)) best = a;
+  }
   if (!best) return { found: false, fields: fields.length };
   best.focus();
   if (best.select) best.select();
-  return { found: true, field: String(best.name || best.id || best.placeholder || best.type || "field").slice(0, 40), boxes: fields.filter((e) => e.maxLength === 1).length };
+  return { found: true, field: String(best.name || best.id || best.placeholder || best.getAttribute("aria-label") || best.type || "field").slice(0, 40), boxes: fields.filter((e) => e.maxLength === 1).length };
+})()"#;
+
+/// Inspects the currently focused editable field (through open shadow roots and same-site iframes) after an explicit
+/// target ref was focused for `wait_otp`. Never returns the field's value.
+pub const ACTIVE_CODE_FIELD_JS: &str = r#"(() => {
+  let a = document.activeElement;
+  for (let i = 0; i < 8 && a; i++) {
+    if (a.shadowRoot && a.shadowRoot.activeElement) { a = a.shadowRoot.activeElement; continue; }
+    if ((a.tagName === "IFRAME" || a.tagName === "FRAME")) { try { if (a.contentDocument && a.contentDocument.activeElement) { a = a.contentDocument.activeElement; continue; } } catch (_) {} }
+    break;
+  }
+  if (!a || (a.tagName !== "INPUT" && a.tagName !== "TEXTAREA" && !a.isContentEditable)) return { found: false };
+  if (a.disabled || a.readOnly) return { found: false };
+  if (a.select) try { a.select(); } catch (_) {}
+  const root = a.getRootNode ? a.getRootNode() : document;
+  const boxes = root && root.querySelectorAll ? [...root.querySelectorAll("input")].filter((e) => !e.disabled && !e.readOnly && e.maxLength === 1).length : 0;
+  return { found: true, field: String(a.name || a.id || a.placeholder || a.getAttribute("aria-label") || a.type || "field").slice(0, 40), boxes };
 })()"#;
 
 /// Whether a code from another device may be typed: printable, one line, up to [`CODE_MOST`] characters.
@@ -1251,11 +1365,11 @@ pub fn code_ok(code: &str) -> bool {
     !code.is_empty() && code.chars().count() <= CODE_MOST && !code.chars().any(char::is_control)
 }
 
-/// Answers the ask `id` waiting at `site` with a code the owner sent from another device: typed into the page's code
-/// field as the owner's own typing (`input`), said as [typed by the owner] in anything the browser returns to an agent
-/// and kept out of the walk record before anything can send it, Enter pressed when `submit`, and the page given back
-/// with done, which tells the asking agent the owner did it, and nothing of what they typed. Refused, with nothing
-/// typed, when the ask no longer waits, is a card payment, or the page has no field for a code.
+/// Answers the ask `id` waiting at `site` with a code the owner sent (from the window's OTP field, CLI, or another
+/// device): focuses the ask's target ref when named (else detects the page's code field), types the code as the
+/// owner's own typing (`input`), says it as [typed by the owner] in anything the browser returns to an agent and keeps
+/// it out of the walk record before anything can send it, presses Enter when `submit`, and gives the page back with
+/// done. Refused, with nothing typed, when the ask no longer waits, is a card payment, or the page has no code field.
 pub async fn answer_code(site: &str, id: &str, code: &str, submit: bool, via: &str, events: &Events) -> Result<Value, String> {
     if !code_ok(code) {
         return Err(format!("a code is 1 to {CODE_MOST} printable characters on one line: nothing was typed"));
@@ -1274,11 +1388,26 @@ pub async fn answer_code(site: &str, id: &str, code: &str, submit: bool, via: &s
             current(site).ok_or("the page went away: nothing was typed")?
         }
     };
-    let asked = w.client.send_command("Runtime.evaluate", Some(json!({ "expression": CODE_FIELD_JS, "returnByValue": true })), Some(&w.session));
-    let found = match tokio::time::timeout(Duration::from_secs(5), asked).await {
-        Ok(Ok(v)) => v.pointer("/result/value").cloned().unwrap_or(Value::Null),
-        _ => return Err(format!("{site}'s page didn't answer: nothing was typed")),
-    };
+    let mut found = Value::Null;
+    if let Some(target) = ask.otp.as_ref().and_then(|o| o.target.clone()) {
+        let (s2, tab2, t2) = (site.to_string(), ask.tab.clone(), target);
+        if tokio::task::spawn_blocking(move || crate::browse::focus_for_owner(&s2, tab2.as_deref(), &t2)).await.ok().and_then(Result::ok).is_some() {
+            let active = w.client.send_command("Runtime.evaluate", Some(json!({ "expression": ACTIVE_CODE_FIELD_JS, "returnByValue": true })), Some(&w.session));
+            if let Ok(Ok(v)) = tokio::time::timeout(Duration::from_secs(5), active).await {
+                let val = v.pointer("/result/value").cloned().unwrap_or(Value::Null);
+                if val["found"] == true {
+                    found = val;
+                }
+            }
+        }
+    }
+    if found["found"] != true {
+        let asked = w.client.send_command("Runtime.evaluate", Some(json!({ "expression": CODE_FIELD_JS, "returnByValue": true })), Some(&w.session));
+        found = match tokio::time::timeout(Duration::from_secs(5), asked).await {
+            Ok(Ok(v)) => v.pointer("/result/value").cloned().unwrap_or(Value::Null),
+            _ => return Err(format!("{site}'s page didn't answer: nothing was typed")),
+        };
+    }
     if found["found"] != true {
         return Err(format!("{site}'s page has no field for a code that the node could find: nothing was typed. The owner can type it in the node's window"));
     }
@@ -1440,6 +1569,26 @@ mod tests {
         HELD.locked().retain(|(s, _)| s != "still.example");
     }
 
+    /// Passive screencast frame fetches (`frame`) must NOT refresh a quiet `HELD` lock; only active owner input/watch
+    /// extends it, so an unattended window with page animations never locks out agents forever.
+    #[test]
+    fn passive_frame_does_not_keep_a_quiet_hold_alive() {
+        let _home = store::scratch_home("held-frame-passive");
+        let long_ago = Instant::now().checked_sub(HELD_QUIET + Duration::from_secs(1)).expect("clock");
+        HELD.locked().push(("animated.example".to_string(), long_ago));
+        let _ = frame("hands:animated.example");
+        assert!(!held("animated.example"), "passive frame fetch must not keep a quiet hold alive");
+    }
+
+    /// A headless node with an active remote/CLI responder (`away_there` + `remote_answers` on) reports `watching`
+    /// rather than `off`.
+    #[test]
+    fn owner_reach_counts_an_active_remote_responder() {
+        assert_eq!(owner_reach(usize::from(true), true), "watching");
+        assert_eq!(owner_reach(0, true), "off");
+        assert_eq!(owner_reach(0, false), "can_open");
+    }
+
     /// The picture stopping before the give-back (the window's screen closed) used to skip the secrets' clean-up, and a
     /// later submit put what was typed into the walk record. With no line to read the field, what was typed is taken for
     /// a secret at the give-back.
@@ -1456,7 +1605,7 @@ mod tests {
 
     fn asked(site: &str, card: Option<&str>) -> Ask {
         let pay = card.map(|c| Pay { card: c.into(), merchant: site.into(), route: None, inputs: Vec::new(), over: None, amount: None });
-        Ask { id: "a".into(), site: site.into(), why: "".into(), agent: "a".into(), asked_at: 0, expires_at: 0, pay, login: None, tab: None }
+        Ask { id: "a".into(), site: site.into(), why: "".into(), agent: "a".into(), asked_at: 0, expires_at: 0, pay, login: None, otp: None, tab: None }
     }
 
     /// The owner's plain give-back of a page with a payment still waiting on it approved nothing, and the log says what
@@ -1570,7 +1719,7 @@ mod tests {
         assert_eq!(waiting.await.unwrap(), Some(Answer::Done));
         assert!(!asks().iter().any(|x| x.id == a.id));
         // A plain ask says nothing of a login.
-        let plain = Ask { id: "p".into(), site: "s.example".into(), why: "sign in".into(), agent: "x".into(), asked_at: 0, expires_at: 1, pay: None, login: None, tab: None };
+        let plain = Ask { id: "p".into(), site: "s.example".into(), why: "sign in".into(), agent: "x".into(), asked_at: 0, expires_at: 1, pay: None, login: None, otp: None, tab: None };
         assert!(serde_json::to_value(&plain).unwrap().get("login").is_none());
     }
 
@@ -1760,7 +1909,7 @@ mod tests {
         assert!(payment_waiting("pay.example").is_some(), "not approved by the token alone, nor by a yes to another payment");
         give_back_approving("pay.example", Answer::Done, Some(&pay), &events).await.unwrap();
         assert_eq!(waiting.await.unwrap(), Answer::Done);
-        let plain = Ask { id: "a".into(), site: "s.example".into(), why: "sign in".into(), agent: "x".into(), asked_at: 0, expires_at: 1, pay: None, login: None, tab: None };
+        let plain = Ask { id: "a".into(), site: "s.example".into(), why: "sign in".into(), agent: "x".into(), asked_at: 0, expires_at: 1, pay: None, login: None, otp: None, tab: None };
         assert!(serde_json::to_value(plain).unwrap().get("pay").is_none());
     }
 
@@ -2135,6 +2284,24 @@ mod tests {
         for words in ["Email", "Search", "Company", "experience", "Phone"] {
             assert!(!is_secret_field("text", "", words), "{words}");
         }
+    }
+
+    #[test]
+    fn parse_wait_otp_handles_optional_ref_reason_timeout_and_no_submit() {
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let (target, why, wait, submit) = parse_wait_otp(&s(&["wait_otp"])).unwrap();
+        assert_eq!((target, why.as_str(), wait, submit), (None, "enter the one-time code", Duration::from_secs(ASK_WAIT), true));
+
+        let (target, why, wait, submit) = parse_wait_otp(&s(&["wait_otp", "@e5", "Stripe", "2FA", "--timeout", "120", "--no-submit"])).unwrap();
+        assert_eq!((target.as_deref(), why.as_str(), wait, submit), (Some("@e5"), "Stripe 2FA", Duration::from_secs(120), false));
+
+        let (target, why, wait, submit) = parse_wait_otp(&s(&["wait_otp", "e12", "SMS code"])).unwrap();
+        assert_eq!((target.as_deref(), why.as_str(), wait, submit), (Some("@e12"), "SMS code", Duration::from_secs(ASK_WAIT), true));
+
+        let (target, why, _, submit) = parse_wait_otp(&s(&["wait_otp", "enter", "the", "code"])).unwrap();
+        assert_eq!((target, why.as_str(), submit), (None, "enter the code", true));
+
+        assert!(parse_wait_otp(&s(&["wait_otp", "--timeout", "bad"])).is_err());
     }
 }
 

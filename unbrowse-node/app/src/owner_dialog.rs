@@ -572,6 +572,188 @@ pub async fn ask_or_yolo(keys: Option<&(dyn KeyStore + Send + Sync)>, kind: &str
     ask(keys, question).await
 }
 
+// ---- opt-in autonomous cookie sync & auth modes (all off by default) ----
+
+const AUTO_SYNC_SEAL: &str = "auto-sync-mode";
+const AUTO_LOGIN_SEAL: &str = "auto-login-mode";
+const AUTO_REGISTER_SEAL: &str = "auto-register-mode";
+
+#[cfg(not(test))]
+static AUTO_SYNC_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(not(test))]
+static AUTO_LOGIN_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(not(test))]
+static AUTO_REGISTER_FLAG: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_AUTO_SYNC_FLAG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_AUTO_LOGIN_FLAG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_AUTO_REGISTER_FLAG: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn validate_email_arg(raw: &str) -> Result<String, String> {
+    let email = raw.trim();
+    let Some((local, domain)) = email.split_once('@') else {
+        return Err(format!("not an email address: {raw}"));
+    };
+    if local.is_empty() || domain.is_empty() || !domain.contains('.') || email.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("not an email address: {raw}"));
+    }
+    Ok(email.to_string())
+}
+
+fn seal_toggle_read(keys: Option<&dyn KeyStore>, file: &std::path::Path, seal: &str) -> Option<(String, u64)> {
+    let keys = keys?;
+    let text = std::fs::read_to_string(file).ok()?;
+    let r = serde_json::from_str::<ApproverRecord>(&text).ok()?;
+    let root = RootKey::load(keys).ok()?;
+    unbrowse_core::owner_pass::sealed_text(&root, seal, &format!("{} {}", r.approver, r.since), &r.mac)
+        .then_some((r.approver, r.since))
+}
+
+fn seal_toggle_write(keys: &dyn KeyStore, file: &std::path::Path, seal: &str, value: Option<&str>) -> Result<(), String> {
+    match value {
+        Some(v) => {
+            let since = store::now();
+            let root = RootKey::load(keys).map_err(|e| e.to_string())?;
+            let mac = unbrowse_core::owner_pass::seal_text(&root, seal, &format!("{v} {since}"));
+            let text = serde_json::to_string(&ApproverRecord { approver: v.into(), since, mac }).map_err(|e| e.to_string())?;
+            unbrowse_files::private::write(file, text.as_bytes()).map_err(|e| format!("{}: {e}", file.display()))
+        }
+        None => match std::fs::remove_file(file) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("{}: {e}", file.display())),
+        },
+    }
+}
+
+pub fn auto_sync_file() -> std::path::PathBuf { store::home().join("owner.auto-sync") }
+pub fn auto_login_file() -> std::path::PathBuf { store::home().join("owner.auto-login") }
+pub fn auto_register_file() -> std::path::PathBuf { store::home().join("owner.auto-register") }
+
+pub fn set_auto_sync_flag(on: bool) {
+    #[cfg(not(test))]
+    AUTO_SYNC_FLAG.store(on, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(test)]
+    TEST_AUTO_SYNC_FLAG.with(|f| f.set(on));
+}
+
+pub fn auto_sync_flag() -> bool {
+    #[cfg(not(test))]
+    { AUTO_SYNC_FLAG.load(std::sync::atomic::Ordering::SeqCst) }
+    #[cfg(test)]
+    { TEST_AUTO_SYNC_FLAG.with(|f| f.get()) }
+}
+
+pub fn auto_sync_status(keys: Option<&dyn KeyStore>) -> YoloStatus {
+    let flag = auto_sync_flag();
+    let since = seal_toggle_read(keys, &auto_sync_file(), AUTO_SYNC_SEAL).filter(|(v, _)| v == "on").map(|(_, s)| s);
+    YoloStatus { on: flag || since.is_some(), sealed: since.is_some(), flag, since }
+}
+
+pub fn is_auto_sync_active(keys: Option<&dyn KeyStore>) -> bool { auto_sync_status(keys).on }
+
+pub fn set_auto_sync_sealed(keys: &dyn KeyStore, on: bool, who: &str) -> Result<YoloStatus, String> {
+    seal_toggle_write(keys, &auto_sync_file(), AUTO_SYNC_SEAL, on.then_some("on"))?;
+    let now = auto_sync_status(Some(keys));
+    store::log_activity(&store::Activity {
+        at: store::now(), who: who.into(), site: String::new(),
+        what: if on { "Enabled persistent browser cookie auto-sync (--auto-sync)".into() } else { "Disabled persistent browser cookie auto-sync (--auto-sync)".into() },
+        kind: "vault".into(), result: "done".into(), ms: None, unb: None, tx: None, note: None,
+    });
+    Ok(now)
+}
+
+pub fn set_auto_login_flag(on: bool) {
+    #[cfg(not(test))]
+    AUTO_LOGIN_FLAG.store(on, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(test)]
+    TEST_AUTO_LOGIN_FLAG.with(|f| f.set(on));
+}
+
+pub fn auto_login_flag() -> bool {
+    #[cfg(not(test))]
+    { AUTO_LOGIN_FLAG.load(std::sync::atomic::Ordering::SeqCst) }
+    #[cfg(test)]
+    { TEST_AUTO_LOGIN_FLAG.with(|f| f.get()) }
+}
+
+pub fn auto_login_status(keys: Option<&dyn KeyStore>) -> YoloStatus {
+    let flag = auto_login_flag();
+    let since = seal_toggle_read(keys, &auto_login_file(), AUTO_LOGIN_SEAL).filter(|(v, _)| v == "on").map(|(_, s)| s);
+    YoloStatus { on: flag || since.is_some(), sealed: since.is_some(), flag, since }
+}
+
+pub fn is_auto_login_active(keys: Option<&dyn KeyStore>) -> bool { auto_login_status(keys).on }
+
+pub fn set_auto_login_sealed(keys: &dyn KeyStore, on: bool, who: &str) -> Result<YoloStatus, String> {
+    seal_toggle_write(keys, &auto_login_file(), AUTO_LOGIN_SEAL, on.then_some("on"))?;
+    let now = auto_login_status(Some(keys));
+    store::log_activity(&store::Activity {
+        at: store::now(), who: who.into(), site: String::new(),
+        what: if on { "Enabled persistent vault auto-login (--auto-login) for unambiguous site logins".into() } else { "Disabled persistent vault auto-login (--auto-login)".into() },
+        kind: "vault".into(), result: "done".into(), ms: None, unb: None, tx: None, note: None,
+    });
+    Ok(now)
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct AutoRegisterStatus {
+    pub on: bool,
+    pub sealed: bool,
+    pub flag: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
+}
+
+pub fn set_auto_register_flag(email: Option<String>) -> Result<(), String> {
+    let clean = email.as_deref().map(validate_email_arg).transpose()?;
+    #[cfg(not(test))]
+    { *AUTO_REGISTER_FLAG.lock().unwrap_or_else(|e| e.into_inner()) = clean; }
+    #[cfg(test)]
+    { TEST_AUTO_REGISTER_FLAG.with(|f| *f.borrow_mut() = clean); }
+    Ok(())
+}
+
+pub fn auto_register_flag() -> Option<String> {
+    #[cfg(not(test))]
+    { AUTO_REGISTER_FLAG.lock().unwrap_or_else(|e| e.into_inner()).clone() }
+    #[cfg(test)]
+    { TEST_AUTO_REGISTER_FLAG.with(|f| f.borrow().clone()) }
+}
+
+pub fn auto_register_status(keys: Option<&dyn KeyStore>) -> AutoRegisterStatus {
+    let flag_email = auto_register_flag();
+    let sealed_rec = seal_toggle_read(keys, &auto_register_file(), AUTO_REGISTER_SEAL);
+    let since = sealed_rec.as_ref().map(|(_, s)| *s);
+    let sealed_email = sealed_rec.map(|(v, _)| v);
+    let flag = flag_email.is_some();
+    let sealed = sealed_email.is_some();
+    let email = flag_email.or(sealed_email);
+    AutoRegisterStatus { on: email.is_some(), sealed, flag, email, since }
+}
+
+pub fn auto_register_email(keys: Option<&dyn KeyStore>) -> Option<String> { auto_register_status(keys).email }
+
+pub fn set_auto_register_sealed(keys: &dyn KeyStore, email: Option<&str>, who: &str) -> Result<AutoRegisterStatus, String> {
+    let clean = email.map(validate_email_arg).transpose()?;
+    seal_toggle_write(keys, &auto_register_file(), AUTO_REGISTER_SEAL, clean.as_deref())?;
+    let now = auto_register_status(Some(keys));
+    store::log_activity(&store::Activity {
+        at: store::now(), who: who.into(), site: String::new(),
+        what: match &clean {
+            Some(e) => format!("Enabled persistent auto-register (--auto-register {e}) with vault:new: derived passwords"),
+            None => "Disabled persistent auto-register (--auto-register)".into(),
+        },
+        kind: "vault".into(), result: "done".into(), ms: None, unb: None, tx: None, note: None,
+    });
+    Ok(now)
+}
+
 /// Like [`ask_blocking`], but auto-approves for shell commands only when a valid root-key-sealed `owner.yolo`
 /// record exists (a shell caller cannot pass `--yolo` to skip prompts).
 pub fn ask_blocking_or_yolo(keys: &dyn KeyStore, kind: &str, site: &str, what: &str, question: &str) -> Result<(), String> {
@@ -952,6 +1134,16 @@ fn system_folder() -> std::path::PathBuf {
     }
 }
 
+/// Refuses desktop OS dialogs (`osascript` / PowerShell / `zenity`) when headless mode is explicitly on
+/// (`UNBROWSE_HEADLESS=1` or `browser headless on`), even inside a macOS/Windows GUI login session, so pure-CLI
+/// runs fall back cleanly to `owner.passphrase` / `unbrowse-node confirm` instead of popping up and stalling 120s.
+fn headless_dialog_gate(headless_only: bool) -> Result<(), String> {
+    if headless_only {
+        return Err("headless mode is on (UNBROWSE_HEADLESS / `unbrowse-node browser headless on`): desktop dialogs are disabled; use `unbrowse-node confirm` with your owner passphrase".into());
+    }
+    Ok(())
+}
+
 /// Why this process can't show the owner a dialog now, or `None` when it can: whether the node's yes will be asked on
 /// a screen or with the owner passphrase on a terminal (`ask`), said before asking (`onboard`). A test has no screen.
 pub fn why_no_dialog() -> Option<String> {
@@ -961,6 +1153,9 @@ pub fn why_no_dialog() -> Option<String> {
     }
     #[cfg(not(test))]
     {
+        if let Err(why) = headless_dialog_gate(crate::browsers::headless_only()) {
+            return Some(why);
+        }
         if let Err(why) = screen() {
             return Some(why);
         }
@@ -975,6 +1170,7 @@ pub fn why_no_dialog() -> Option<String> {
 /// Whether this process's session can show a dialog, or why not.
 #[cfg(not(test))]
 fn screen() -> Result<(), String> {
+    headless_dialog_gate(crate::browsers::headless_only())?;
     #[cfg(target_os = "macos")]
     {
         #[link(name = "Security", kind = "framework")]
@@ -1166,6 +1362,50 @@ mod tests {
         }
         assert_ne!(asked[0], asked[1], "the same question twice shows two ids");
         assert_eq!(plain("a\tb\nc\u{7f}\u{feff}"), "a b\nc");
+    }
+
+    #[test]
+    fn autonomous_flags_default_off_and_seal_with_root_key() {
+        let home = store::scratch_home("auto-flags");
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        set_auto_sync_flag(false);
+        set_auto_login_flag(false);
+        set_auto_register_flag(None).unwrap();
+        assert!(!is_auto_sync_active(Some(&keys)));
+        assert!(!is_auto_login_active(Some(&keys)));
+        assert_eq!(auto_register_email(Some(&keys)), None);
+
+        // Process flags take effect immediately without touching disk.
+        set_auto_sync_flag(true);
+        set_auto_login_flag(true);
+        set_auto_register_flag(Some("signup@site.example".into())).unwrap();
+        assert!(is_auto_sync_active(Some(&keys)));
+        assert!(is_auto_login_active(Some(&keys)));
+        assert_eq!(auto_register_email(Some(&keys)).as_deref(), Some("signup@site.example"));
+        set_auto_sync_flag(false);
+        set_auto_login_flag(false);
+        set_auto_register_flag(None).unwrap();
+        assert!(set_auto_register_flag(Some("not-an-email".into())).is_err());
+
+        // Root-key-sealed files persist, reject tampering, and turn off cleanly.
+        assert!(set_auto_sync_sealed(&keys, true, "test").unwrap().sealed);
+        assert!(set_auto_login_sealed(&keys, true, "test").unwrap().sealed);
+        let reg = set_auto_register_sealed(&keys, Some("me@site.example"), "test").unwrap();
+        assert_eq!((reg.on, reg.sealed, reg.email.as_deref()), (true, true, Some("me@site.example")));
+        std::fs::write(auto_sync_file(), r#"{"approver":"on","since":1,"mac":"forged"}"#).unwrap();
+        assert!(!is_auto_sync_active(Some(&keys)), "forged seal must fail closed");
+        assert!(!set_auto_sync_sealed(&keys, false, "test").unwrap().on);
+        assert!(!set_auto_login_sealed(&keys, false, "test").unwrap().on);
+        assert!(!set_auto_register_sealed(&keys, None, "test").unwrap().on);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn headless_mode_refuses_gui_dialog() {
+        assert!(headless_dialog_gate(false).is_ok());
+        let err = headless_dialog_gate(true).unwrap_err();
+        assert!(err.contains("UNBROWSE_HEADLESS") && err.contains("confirm"), "{err}");
     }
 }
 

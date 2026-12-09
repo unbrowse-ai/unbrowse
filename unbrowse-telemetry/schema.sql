@@ -14,7 +14,10 @@ CREATE TABLE IF NOT EXISTS events (
   outcome TEXT NOT NULL,
   duration_ms INTEGER,
   error_class TEXT,
-  from_tag TEXT                    -- the event's `from`: the node's source tag, on node_start only
+  from_tag TEXT,                   -- the event's `from`: the node's source tag, on node_start only
+  intent TEXT,                     -- the event's `intent`: the caller's words, on tool_call only, when it sent them
+  routes INTEGER,                  -- the event's `routes`: how many routes the node held on start, on node_start only
+  choice TEXT                      -- the event's `choice`: `on`/`off`, on telemetry_choice only, sent as it is chosen
 );
 
 CREATE INDEX IF NOT EXISTS events_by_hour ON events (received_hour, event);

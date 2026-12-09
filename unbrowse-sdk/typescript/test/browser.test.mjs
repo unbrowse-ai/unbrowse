@@ -88,6 +88,10 @@ test("a request that asks the owner waits 30 s longer than the ask, and an ask i
     await b.askOwner("pass the check", { timeoutS: 600 });
     await b.askOwner("pass the check", { timeoutS: 99999 });
     assert.deepEqual(lastDo(), ["ask_owner", "pass the check", "--timeout", "99999"], "the node is told what was asked, and it decides its own limit");
+    await b.waitOtp("Stripe 2FA", { target: "@e5", timeoutS: 180, submit: false });
+    assert.deepEqual(lastDo(), ["wait_otp", "@e5", "Stripe 2FA", "--timeout", "180", "--no-submit"]);
+    await b.waitOtp();
+    assert.deepEqual(lastDo(), ["wait_otp"]);
   } finally {
     AbortSignal.timeout = real;
   }

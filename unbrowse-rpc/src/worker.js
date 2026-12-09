@@ -4,7 +4,8 @@
 //                                  becomes a member under that Privy user (at most MAX_NODES_PER_USER of them)
 //   POST /<network>/<pass>         a member node's JSON-RPC, one call or a batch; <pass> is <node>.<expiry>.<signature>,
 //                                  signed by the node's own key (gate.js `passMessage`)
-//   POST /clef/<pass>/v1/systemone  a member node's Clef Flash request, served by Workers AI
+//   POST /clef/<pass>/v1/systemone  a member node's full Clef (27B) request, free via Workers AI
+//   POST /clef/v1/systemone         a public full Clef (27B) request, optionally paid via x402 (Arc or Base USDC)
 //   POST /<network>/<pass>/createTask, /getTaskResult
 //                                  a member node's captcha task, relayed to the solver Unbrowse pays for (captcha.js)
 //
@@ -16,7 +17,8 @@
 
 import { DurableObject } from "cloudflare:workers";
 import { NETWORKS, MAX_BATCH, privyUser, readPass, refusal, cachedMember, withinRate } from "./gate.js";
-import { CLEF_SCOPE, CLEF_MODEL, readClefInput } from "./clef.js";
+import { CLEF_SCOPE, readClefInput, answerClef, clefRefusal } from "./clef.js";
+import { x402Config, readPaymentHeader, paymentRequiredResponse, verifyPaymentHeader, callFacilitator, encodePaymentResponse } from "./x402.js";
 import { day, dripCost, feeCap, send, withheld } from "./drip.js";
 import { SOLVER, CALLS, MAX_BODY_BYTES, taskRefusal, taskIdOf, forSolver, overCap, solverError } from "./captcha.js";
 
@@ -38,6 +40,45 @@ export class Members extends DurableObject {
     this.sql.exec("CREATE TABLE IF NOT EXISTS drips (node TEXT NOT NULL, network TEXT NOT NULL, tx TEXT, wei TEXT NOT NULL, day INTEGER NOT NULL, PRIMARY KEY (node, network))");
     this.sql.exec("CREATE TABLE IF NOT EXISTS tasks (slot INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT, node TEXT NOT NULL, user TEXT NOT NULL, day INTEGER NOT NULL)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS tasks_day ON tasks (day, user)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS x402_nonces (network TEXT NOT NULL, payer TEXT NOT NULL, nonce TEXT NOT NULL, amount TEXT NOT NULL, status TEXT NOT NULL, tx TEXT, at INTEGER NOT NULL, PRIMARY KEY (network, payer, nonce))");
+  }
+
+  /** Atomically reserves a single-use EIP-3009 nonce before verification/settlement (`spec/clef_x402.qnt`). */
+  async reservePayment(network, payer, nonce, amount, at) {
+    const existing = this.sql
+      .exec("SELECT status FROM x402_nonces WHERE network = ? AND payer = ? AND nonce = ?", network, payer, nonce)
+      .toArray()[0];
+    if (existing) return { ok: false, status: existing.status };
+    this.sql.exec(
+      "INSERT INTO x402_nonces (network, payer, nonce, amount, status, tx, at) VALUES (?, ?, ?, ?, 'reserved', NULL, ?)",
+      network,
+      payer,
+      nonce,
+      amount,
+      at,
+    );
+    return { ok: true };
+  }
+
+  /** Marks a reserved nonce settled (`tx`), uncertain (ambiguous network error), or releases it pre-settlement. */
+  async finalizePayment(network, payer, nonce, status, tx = null) {
+    if (status === "release") {
+      this.sql.exec(
+        "DELETE FROM x402_nonces WHERE network = ? AND payer = ? AND nonce = ? AND status = 'reserved'",
+        network,
+        payer,
+        nonce,
+      );
+      return;
+    }
+    this.sql.exec(
+      "UPDATE x402_nonces SET status = ?, tx = ? WHERE network = ? AND payer = ? AND nonce = ? AND status = 'reserved'",
+      status,
+      tx,
+      network,
+      payer,
+      nonce,
+    );
   }
 
   /** A slot for one captcha task by `node` today, counted against its Privy user's day and every member's before the
@@ -251,12 +292,78 @@ async function decide(request, env, pass) {
     return json({ error: "rate limit exceeded" }, 429);
   }
   const result = await readClefInput(request);
-  if (!result.input) return json({ error: "expected a bounded Clef Flash System One request" }, result.status);
+  if (!result.input) return json({ error: result.error || "expected a bounded Clef System One request" }, result.status);
   try {
-    return json(await env.AI.run(CLEF_MODEL, result.input));
-  } catch {
-    return json({ error: "Clef Flash did not answer" }, 502);
+    return json(await answerClef(env.AI, result));
+  } catch (e) {
+    return json({ error: clefRefusal(e) }, 502);
   }
+}
+
+/** Public optional x402-paid Clef endpoint (`POST /clef/v1/systemone`). Validates input BEFORE checking or
+ *  consuming any payment so a model the gateway does not serve never burns a caller's signed USDC authorization. */
+async function decidePaid(request, env) {
+  if (request.method !== "POST") return json({ error: "a System One request is POSTed" }, 405);
+  const result = await readClefInput(request);
+  if (!result.input) return json({ error: result.error || "expected a bounded Clef System One request" }, result.status);
+  const rawPayment = readPaymentHeader(request);
+  if (!rawPayment) return paymentRequiredResponse(request.url, env);
+  const cfg = x402Config(env);
+  if (!cfg.facilitator) {
+    return json({ error: "x402 settlement facilitator is not configured; use a Privy member pass or configure X402_FACILITATOR_URL" }, 503);
+  }
+  const nowS = Math.floor(Date.now() / 1000);
+  const checked = await verifyPaymentHeader(rawPayment, env, nowS);
+  if (!checked.ok) return paymentRequiredResponse(request.url, env, checked.why);
+  const { network, payer, nonce, amount } = checked.payment;
+  if (env.PER_NODE && !(await withinRate(env.PER_NODE, `x402:${payer}`, [null]))) {
+    return json({ error: "rate limit exceeded" }, 429);
+  }
+  const list = members(env);
+  const held = await list.reservePayment(network, payer, nonce, amount, nowS);
+  if (!held.ok) {
+    return json({ error: `payment nonce already ${held.status}` }, 409);
+  }
+  const fetchImpl = typeof env.X402_FETCH === "function" ? env.X402_FETCH : fetch;
+  try {
+    const verified = await callFacilitator(cfg.facilitator, "verify", checked.payload, checked.requirement, fetchImpl);
+    if (!verified.ok || !verified.body?.isValid) {
+      await list.finalizePayment(network, payer, nonce, "release");
+      return paymentRequiredResponse(request.url, env, verified.body?.invalidReason || "facilitator rejected payment authorization");
+    }
+  } catch {
+    await list.finalizePayment(network, payer, nonce, "release");
+    return json({ error: "payment verifier did not answer" }, 502);
+  }
+  let answer;
+  try {
+    answer = await answerClef(env.AI, result);
+  } catch (e) {
+    await list.finalizePayment(network, payer, nonce, "release");
+    return json({ error: clefRefusal(e) }, 502);
+  }
+  let settled;
+  try {
+    settled = await callFacilitator(cfg.facilitator, "settle", checked.payload, checked.requirement, fetchImpl);
+  } catch {
+    // Ambiguous network error after broadcast attempt: keep nonce locked rather than allowing replay.
+    await list.finalizePayment(network, payer, nonce, "uncertain", null);
+    return json({ error: "payment settlement status unknown; do not reuse this nonce until checked" }, 502);
+  }
+  if (!settled.ok || !settled.body?.success) {
+    await list.finalizePayment(network, payer, nonce, "release");
+    return paymentRequiredResponse(request.url, env, settled.body?.errorReason || "payment settlement failed");
+  }
+  const tx = settled.body.transaction ? String(settled.body.transaction) : null;
+  await list.finalizePayment(network, payer, nonce, "settled", tx);
+  const receipt = encodePaymentResponse({
+    success: true,
+    network,
+    transaction: tx,
+    payer,
+    amount,
+  });
+  return json(answer, 200, { "payment-response": receipt, "x-payment-response": receipt });
 }
 
 export default {
@@ -264,6 +371,9 @@ export default {
     const url = new URL(request.url);
     const parts = url.pathname.split("/").filter(Boolean);
     if (parts.length === 1 && parts[0] === "members") return join(request, env);
+    if (parts.length === 3 && parts[0] === CLEF_SCOPE && parts[1] === "v1" && parts[2] === "systemone") {
+      return decidePaid(request, env);
+    }
     if (parts.length === 4 && parts[0] === CLEF_SCOPE && parts[2] === "v1" && parts[3] === "systemone") {
       return decide(request, env, parts[1]);
     }

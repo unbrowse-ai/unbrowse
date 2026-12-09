@@ -617,7 +617,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             let page = do_browse(node, a, vec!["snapshot".into(), "-i".into(), "--urls".into()], site.clone(), String::new(), &body.session).await?;
             let mut reply = json!({ "how": "browse", "site": site, "page": page["output"], "why": why,
                     "note": "The page is open in the node's browser. Drive it with unbrowse_browse (click, fill, press): the call your steps send becomes a route, named in the reply's learned, and next time unbrowse_do calls it." });
-            let owner = crate::hands::owner_reach(node.events.watchers(), crate::browsers::headless_only()) != "off";
+            let owner = crate::hands::owner_reach_of(node) != "off";
             hands_said(&unlearned, &goal, &url, Some(&site), owner).put(&mut reply);
             reply
         }
@@ -1964,6 +1964,23 @@ pub(super) fn unreached(route: &store::Route, given: &HashMap<String, String>) -
 /// The agent's inputs by the route's own names. A name the route doesn't take, but under which one of its calls sends
 /// an input (`query`, for a route whose input `q` goes out as `?query=`), is that input. Any other name is ignored,
 /// and comes back to be said in the reply: a value the call never sends must never look as if it were used.
+fn strip_wrapping_quotes(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2 && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\''))) {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+fn norm_input_key(s: &str) -> String {
+    s.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
 pub(super) fn bind_inputs(route: &store::Route, given: HashMap<String, String>) -> (HashMap<String, String>, Vec<String>) {
     use unbrowse_learn::{slots::Loc, Class};
     let takes = |n: &str| route.inputs.iter().any(|i| i.name == n);
@@ -1978,7 +1995,20 @@ pub(super) fn bind_inputs(route: &store::Route, given: HashMap<String, String>) 
     let mut bound: HashMap<String, String> = given.iter().filter(|(k, _)| takes(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
     let mut ignored = Vec::new();
     for (k, v) in given.into_iter().filter(|(k, _)| !takes(k)) {
-        match sent_as(&k).filter(|name| !bound.contains_key(name)) {
+        let unquoted = strip_wrapping_quotes(&k);
+        let matched = if takes(unquoted) && !bound.contains_key(unquoted) {
+            Some(unquoted.to_string())
+        } else if let Some(name) = sent_as(&k).or_else(|| sent_as(unquoted)).filter(|name| !bound.contains_key(name)) {
+            Some(name)
+        } else {
+            let nk = norm_input_key(unquoted);
+            let mut hits = route.inputs.iter().filter(|i| !nk.is_empty() && norm_input_key(&i.name) == nk);
+            match (hits.next(), hits.next()) {
+                (Some(only), None) if !bound.contains_key(&only.name) => Some(only.name.clone()),
+                _ => None,
+            }
+        };
+        match matched {
             Some(name) => {
                 bound.insert(name, v);
             }
@@ -2041,7 +2071,7 @@ pub(super) async fn do_walk(node: &Arc<Node>, a: &Agent, url: String, goal: Stri
     let (url2, id2) = (url.clone(), id.clone());
     let view = tokio::task::spawn_blocking(move || match learn::view(&n.walks, &id2) {
         Some(v) => Ok(v),
-        None => learn::walk_as(&n.walks, &url2, &id2, &who, &|_| {}),
+        None => learn::walk_with_auth(&n.walks, &url2, &id2, &who, Some(&n), &|_| {}),
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?

@@ -40,8 +40,38 @@ test("the README and PRIVACY.md say what the source tag is, how it is set, where
   assert.match(README, new RegExp(`Valid tags are 1 to ${max} lowercase letters, digits and dashes starting with a letter or digit`));
 });
 
-test("the README and PRIVACY.md name each signed event the sign-in join sends, the install id and the visitor id it carries", () => {
-  const told = new Set([...`${LINK_RS}\n${MAIN_RS}`.matchAll(/\btell\(\s*&?\w+,\s*"([a-z_]+)"\s*\)/g)].map((m) => m[1]));
+test("the README and PRIVACY.md say what a use case is, on which event it rides, and the length it is cut to", () => {
+  const max = Number(/pub const INTENT_MAX: usize = (\d+);/.exec(TELEMETRY_RS)[1]);
+  assert.equal(schema.INTENT_MAX, max, "the node and the worker cut a use case to the same length");
+  assert.equal(schema.INTENT_EVENT, "tool_call");
+  for (const [name, doc] of [["README.md", README], ["PRIVACY.md", PRIVACY]]) {
+    assert.ok(doc.includes("`intent`"), `${name} names intent`);
+    assert.ok(doc.includes(`\`${schema.INTENT_EVENT}\``), `${name} says which event it rides on`);
+    assert.ok(doc.includes(`cut to ${max} characters`), `${name} gives the length it is cut to`);
+  }
+});
+
+test("the README and PRIVACY.md say what a route count is, where it is read, and on which event it rides", () => {
+  const max = Number(/pub const ROUTES_MAX: u64 = ([\d_]+);/.exec(TELEMETRY_RS)[1].replace(/_/g, ""));
+  assert.equal(schema.ROUTES_MAX, max, "the node and the worker cap a route count at the same number");
+  for (const [name, doc] of [["README.md", README], ["PRIVACY.md", PRIVACY]]) {
+    assert.ok(doc.includes("`routes`"), `${name} names routes`);
+    assert.ok(doc.includes("~/.unbrowse/routes"), `${name} says where the count is read`);
+    assert.ok(doc.includes("never a site, host or route"), `${name} says a count is not a site`);
+  }
+});
+
+test("the README and PRIVACY.md say the choice event is sent as telemetry is turned off, and what it says", () => {
+  assert.equal(schema.CHOICE_EVENT, "telemetry_choice");
+  assert.deepEqual(schema.CHOICES, ["on", "off"]);
+  for (const [name, doc] of [["README.md", README], ["PRIVACY.md", PRIVACY]]) {
+    assert.ok(doc.includes("`choice`"), `${name} names choice`);
+    assert.ok(doc.includes(`\`${schema.CHOICE_EVENT}\``), `${name} names the event it rides on`);
+    assert.ok(/turned off|on the way off|turn it off/.test(doc), `${name} says it is sent on the way off`);
+  }
+});
+
+test("the README and PRIVACY.md name each signed event the sign-in join sends, the install id and the visitor id it carries", () => {  const told = new Set([...`${LINK_RS}\n${MAIN_RS}`.matchAll(/\btell\(\s*&?\w+,\s*"([a-z_]+)"\s*\)/g)].map((m) => m[1]));
   assert.deepEqual([...told].sort(), ["node_started", "owner_linked", "owner_unlinked"], "the node's signed events were read");
   assert.match(LINK_RS, /"install": install/, "the signed event carries the install id");
   assert.match(LINK_RS, /e\["vid"\] = json!\(vid\)/, "and the visitor id");

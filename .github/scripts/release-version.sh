@@ -37,7 +37,9 @@ case $ref in
     line=${ref#refs/heads/release/}
     echo "$line" | grep -qE '^[0-9]+\.[0-9]+$' || { echo "release-version.sh: a release branch is release/MAJOR.MINOR, not release/$line" >&2; exit 1; }
     last=$(echo "$tags" | grep -E "^$(echo "$line" | sed 's/\./\\./')\.[0-9]+$" | cut -d. -f3 | sort -n | tail -n 1)
-    echo "$line.$(( ${last:--1} + 1 ))-rc.$run"
+    # RC_N names the rc explicitly (a cut the team counts by hand, rc.3); blank keeps the run's number.
+    [ -z "${RC_N:-}" ] || printf '%s' "$RC_N" | grep -qE '^[0-9]+$' || { echo "release-version.sh: RC_N is a whole number, not '$RC_N'" >&2; exit 2; }
+    echo "$line.$(( ${last:--1} + 1 ))-rc.${RC_N:-$run}"
     ;;
   refs/tags/v*)
     version=${ref#refs/tags/v}

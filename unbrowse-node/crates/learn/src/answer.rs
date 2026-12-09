@@ -299,15 +299,40 @@ fn address(u: &url::Url) -> String {
 /// asked page's own address to come back to (a sign-in, a consent wall, a check), the way `?dest=` or `?next=` does.
 /// A page of the same site may name it by its path alone (`?ReturnUrl=/domains/panel`); the site's front page (`/`) is
 /// in every address, so only a path below it counts.
+///
+/// The site's front page carrying another site's front page as a value is where the reader came from, not a page to
+/// come back to: a country's domain (`www.shop.com` → `www.shop.com.sg/?redirectedFrom=www.shop.com`) says the name
+/// it took over, and the page it lands on is the site's own. A path below the front, or a page of the same site, is
+/// the reader held at that page.
 pub fn detour(asked: &url::Url, landed: &url::Url) -> bool {
     let (a, l) = (address(asked), address(landed));
     let Some(q) = landed.query().filter(|_| a != l) else { return false };
-    if crate::trace::carries_text(q, &a) {
+    let same_site = asked.host_str().zip(landed.host_str()).is_some_and(|(x, y)| crate::identity::same_site(x, y));
+    // The site's own name under another suffix, landing on its front and naming that front alone: where the reader came
+    // from, not where to come back to. A front with a path under it is a page, and holds the reader at it.
+    let named = percent_encoding::percent_decode_str(q).decode_utf8_lossy().to_lowercase();
+    let front = front(asked);
+    let own_name = asked.host_str().zip(landed.host_str()).is_some_and(|(x, y)| crate::identity::same_name_elsewhere(x, y));
+    let to_the_front = own_name && landed.path().trim_end_matches('/').is_empty() && named.contains(front.as_str()) && !carries_below(&named, &front);
+    if crate::trace::carries_text(q, &a) && !to_the_front {
         return true;
     }
     let path = percent_encoding::percent_decode_str(asked.path()).decode_utf8_lossy().trim_end_matches('/').to_lowercase();
-    let same_site = asked.host_str().zip(landed.host_str()).is_some_and(|(x, y)| crate::identity::same_site(x, y));
     same_site && path.len() > 1 && crate::trace::carries_text(q, &path)
+}
+
+/// Whether `text` sends `value` and then a path under it (`www.shop.example/lamps`, `www.shop.example%2Flamps`): the
+/// page, not the front alone.
+fn carries_below(text: &str, value: &str) -> bool {
+    let low = text.to_lowercase();
+    let value = value.to_lowercase();
+    low.match_indices(&value).any(|(at, _)| low[at + value.len()..].chars().next().is_some_and(|c| c.is_alphanumeric() || c == '/' || c == '\\'))
+}
+
+/// A page's front as a page naming where the reader came from writes it: its host, lowercased, with no path
+/// (`www.shop.example`).
+fn front(u: &url::Url) -> String {
+    u.host_str().unwrap_or_default().to_lowercase()
 }
 
 /// Whether the browser moved from a non-sign-in page (`asked`) to a sign-in route (`landed`), e.g. an SPA
@@ -1739,6 +1764,21 @@ mod tests {
         let home = url::Url::parse("https://www.example.com/").unwrap();
         assert!(!detour(&home, &url::Url::parse("https://www.example.com/search?from=/").unwrap()));
         assert!(!detour(&panel, &url::Url::parse("https://other.example/login?next=/domains/domaincontrolpanel/example.si/domain").unwrap()), "another site's path is its own");
+        // A site sending the reader to its own country's domain names itself, not a page to come back to: it lands on
+        // its front and names that front alone.
+        let com = url::Url::parse("https://www.skyscanner.com/").unwrap();
+        let country = url::Url::parse("https://www.skyscanner.com.sg/?previousCultureSource=GEO_LOCATION&redirectedFrom=www.skyscanner.com").unwrap();
+        assert!(!detour(&com, &country), "a country's front page naming where the reader came from is the site, not a wall");
+        assert!(!detour(&url::Url::parse("https://www.skyscanner.com/transport/flights/lond/bangk?adultsv2=1").unwrap(), &country), "nor is the page asked for held: the landing names no page");
+        // A path below the front is a page: another owner's page naming it, or the site's own country domain naming it.
+        let sent = url::Url::parse("https://consent.other.example/?continue=https%3A%2F%2Fwww.skyscanner.com").unwrap();
+        assert!(detour(&com, &sent), "another owner's page naming the front holds the reader: {}", sent.path());
+        let orders = url::Url::parse("https://www.skyscanner.com/orders/9").unwrap();
+        let sister = url::Url::parse("https://www.skyscanner.com.sg/?next=www.skyscanner.com%2Forders%2F9").unwrap();
+        assert!(detour(&orders, &sister), "a page named below the front comes back to that page");
+        // And a landing page below the front is no front page, whatever it names.
+        let sign_in = url::Url::parse("https://accounts.skyscanner.com.sg/sign-in?next=www.skyscanner.com").unwrap();
+        assert!(detour(&com, &sign_in), "a sign-in naming the front is still a wall");
     }
 
     /// A feed, a sitemap, Markdown and plain text are answers as text; a picture is not.

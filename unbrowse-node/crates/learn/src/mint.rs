@@ -1795,6 +1795,7 @@ impl BrowserMint {
                         domain: clearance.domains.get(name).cloned(),
                         path: facts.map(|f| f.path.clone()),
                         http_only: facts.map(|f| f.http_only),
+                        expires: facts.and_then(|f| f.expires),
                     });
                 }
                 let retried = self.mint_in_process(url);
@@ -3090,9 +3091,9 @@ mod tests {
         assert_eq!(cleared.cookies.get("cf_clearance").map(String::as_str), Some("earned-1"), "{:?}", cleared.cookies);
         assert_eq!(cleared.facts.get("cf_clearance").map(|f| (f.path.as_str(), f.http_only)), Some(("/", false)), "a cookie its script wrote is one its script may read");
         // The cookie the session already holds as it was is no new clearance.
-        let held = BrowserMint { seed: vec![SeedCookie { name: "cf_clearance".into(), value: "earned-1".into(), domain: None, path: None, http_only: None }], ..a_mint("in-process".into(), &dir) };
+        let held = BrowserMint { seed: vec![SeedCookie { name: "cf_clearance".into(), value: "earned-1".into(), ..Default::default() }], ..a_mint("in-process".into(), &dir) };
         assert!(held.door_clearance(&url).is_none(), "a cookie held at the same value is not earned again");
-        let stale = BrowserMint { seed: vec![SeedCookie { name: "cf_clearance".into(), value: "old".into(), domain: None, path: None, http_only: None }], ..a_mint("in-process".into(), &dir) };
+        let stale = BrowserMint { seed: vec![SeedCookie { name: "cf_clearance".into(), value: "old".into(), ..Default::default() }], ..a_mint("in-process".into(), &dir) };
         assert_eq!(stale.door_clearance(&url).and_then(|c| c.cookies.get("cf_clearance").cloned()).as_deref(), Some("earned-1"), "a renewed value is");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3157,7 +3158,7 @@ mod tests {
         crate::sandbox::DOOR_PASS_IN_TEST.set(Some(true));
         let url = url::Url::parse("https://shop.example.com/search").unwrap();
         let bundle = vec![("https://shop.example.com/check.js".to_string(), "fetch('/verify', { method: 'POST', headers: { 'x-proof': 'p1' }, body: '{}' });".to_string())];
-        let seed = |name: &str, value: &str, domain: Option<&str>, path: Option<&str>| SeedCookie { name: name.into(), value: value.into(), domain: domain.map(String::from), path: path.map(String::from), http_only: Some(true) };
+        let seed = |name: &str, value: &str, domain: Option<&str>, path: Option<&str>| SeedCookie { name: name.into(), value: value.into(), domain: domain.map(String::from), path: path.map(String::from), http_only: Some(true), expires: None };
         let seed = [seed("sid", "s1", None, Some("/")), seed("wide", "w1", Some(".shop.example.com"), None), seed("other", "o1", Some("other.example"), None), seed("admin", "a1", None, Some("/admin"))];
         let seen = std::cell::RefCell::new(Vec::<String>::new());
         let net = |r: &crate::replay::Request, _: std::time::Instant| -> Result<crate::trace::Exchange, String> {

@@ -244,6 +244,15 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
         "yolo" if a.get("on").and_then(Value::as_bool) == Some(true) => Some(format!(
             "Something on this computer is asking Unbrowse to turn on persistent auto-approve (--yolo): routine prompts (browser session imports, agent grants, passkey sign-ins, vault actions, and routine settings) will proceed automatically and be logged in activity. Card checkouts and wallet sends or exports will still ask you. `unbrowse-node yolo off` turns it back off. {only}"
         )),
+        "auto_sync" if a.get("on").and_then(Value::as_bool) == Some(true) => Some(format!(
+            "Something on this computer is asking Unbrowse to turn on persistent browser cookie auto-sync (--auto-sync): signed-out pages will pull matching cookies from your installed browsers automatically and log it in activity. `unbrowse-node auto-sync off` turns it off. {only}"
+        )),
+        "auto_login" if a.get("on").and_then(Value::as_bool) == Some(true) => Some(format!(
+            "Something on this computer is asking Unbrowse to turn on persistent vault auto-login (--auto-login): signed-out pages with one unambiguous login in your vault may fill it in an isolated world (never bypassing 2FA or captchas). `unbrowse-node auto-login off` turns it off. {only}"
+        )),
+        "auto_register" if a.get("email").and_then(Value::as_str).is_some_and(|e| !e.trim().is_empty()) => Some(format!(
+            "Something on this computer is asking Unbrowse to turn on persistent auto-register (--auto-register) with derived vault:new: passwords (never bypassing email verification or captchas). `unbrowse-node auto-register off` turns it off. {only}"
+        )),
         // The two commands that set what `save_settings` asks about one at a time ask the same.
         "bounty_auto" if a.get("on").and_then(Value::as_bool) == Some(true) && !store::load_settings().bounty_auto => {
             Some(format!("Something on this computer is asking Unbrowse to take bounty steps for you. {only}"))
@@ -1657,8 +1666,85 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         }),
     },
     OwnerCommand {
+        name: "auto_sync",
+        description: "Opt-in browser cookie auto-sync (`--auto-sync`): off by default. `on` seals or removes `owner.auto-sync`; null reads status.",
+        input: || args(json!({ "on": { "type": ["boolean", "null"] } }), &[]),
+        returns: || json!({
+            "type": "object",
+            "properties": {
+                "on": { "type": "boolean" },
+                "sealed": { "type": "boolean" },
+                "flag": { "type": "boolean" },
+                "since": { "type": "integer" }
+            },
+            "required": ["on", "sealed", "flag"],
+            "additionalProperties": false
+        }),
+        sdk_ts: "autoSync",
+        sdk_py: "auto_sync",
+        run: |node, a| Box::pin(async move {
+            let keys = node.key()?;
+            match arg::<Option<bool>>(a, "on")? {
+                Some(on) => out(crate::owner_dialog::set_auto_sync_sealed(keys, on, "You")?),
+                None => out(crate::owner_dialog::auto_sync_status(Some(keys as &dyn unbrowse_core::KeyStore))),
+            }
+        }),
+    },
+    OwnerCommand {
+        name: "auto_login",
+        description: "Opt-in vault auto-login (`--auto-login`): off by default. `on` seals or removes `owner.auto-login`; null reads status.",
+        input: || args(json!({ "on": { "type": ["boolean", "null"] } }), &[]),
+        returns: || json!({
+            "type": "object",
+            "properties": {
+                "on": { "type": "boolean" },
+                "sealed": { "type": "boolean" },
+                "flag": { "type": "boolean" },
+                "since": { "type": "integer" }
+            },
+            "required": ["on", "sealed", "flag"],
+            "additionalProperties": false
+        }),
+        sdk_ts: "autoLogin",
+        sdk_py: "auto_login",
+        run: |node, a| Box::pin(async move {
+            let keys = node.key()?;
+            match arg::<Option<bool>>(a, "on")? {
+                Some(on) => out(crate::owner_dialog::set_auto_login_sealed(keys, on, "You")?),
+                None => out(crate::owner_dialog::auto_login_status(Some(keys as &dyn unbrowse_core::KeyStore))),
+            }
+        }),
+    },
+    OwnerCommand {
+        name: "auto_register",
+        description: "Opt-in account auto-registration (`--auto-register <email>`): off by default. `email` seals an address, empty string removes `owner.auto-register`, null reads status.",
+        input: || args(json!({ "email": { "type": ["string", "null"] } }), &[]),
+        returns: || json!({
+            "type": "object",
+            "properties": {
+                "on": { "type": "boolean" },
+                "sealed": { "type": "boolean" },
+                "flag": { "type": "boolean" },
+                "email": { "type": "string" },
+                "since": { "type": "integer" }
+            },
+            "required": ["on", "sealed", "flag"],
+            "additionalProperties": false
+        }),
+        sdk_ts: "autoRegister",
+        sdk_py: "auto_register",
+        run: |node, a| Box::pin(async move {
+            let keys = node.key()?;
+            match arg::<Option<String>>(a, "email")? {
+                Some(e) if e.trim().is_empty() => out(crate::owner_dialog::set_auto_register_sealed(keys, None, "You")?),
+                Some(e) => out(crate::owner_dialog::set_auto_register_sealed(keys, Some(&e), "You")?),
+                None => out(crate::owner_dialog::auto_register_status(Some(keys as &dyn unbrowse_core::KeyStore))),
+            }
+        }),
+    },
+    OwnerCommand {
         name: "hands_answer",
-        description: "Answers an agent's ask with what the owner sent from another device (`remote_answers` on): `text`, a two-step code, is typed into the page's code field as the owner's own typing, said as [typed by the owner] in anything the browser returns to an agent and kept out of the walk record, then Enter is pressed (`submit` false skips it) and the page is given back with done. `ask` names the ask (`hands` lists them); one that no longer waits, or is a card payment, is refused and nothing is typed. The code is never logged or answered.",
+        description: "Answers an agent's ask by immediately injecting a one-time code (`text`) into the target OTP field (or the page's detected code field) as the owner's own typing, said as [typed by the owner] in anything the browser returns to an agent and kept out of the walk record, then presses Enter (`submit` false skips it; omitted uses the ask's default) and gives the page back with done. Works directly from the local Unbrowse window or for an explicit `wait_otp` ask; remote devices (`via` other than `window`) require `remote_answers` on. `ask` names the ask (`hands` lists them); one that no longer waits, or is a card payment, is refused and nothing is typed. The code is never logged or answered.",
         input: || args(json!({ "site": s(), "ask": s(), "text": s(), "submit": { "type": ["boolean", "null"] }, "via": { "type": ["string", "null"] } }), &["site", "ask", "text"]),
         returns: || json!({ "type": "object", "properties": { "site": s(), "answered": { "type": "integer" }, "field": s() }, "required": ["site", "answered", "field"], "additionalProperties": false }),
         sdk_ts: "handsAnswer",
@@ -1666,11 +1752,15 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         run: |node, a| Box::pin(async move {
             let (site, ask, text) = (arg::<String>(a, "site")?, arg::<String>(a, "ask")?, arg::<String>(a, "text")?);
             let via = arg::<Option<String>>(a, "via")?.map(|v| crate::owner_dialog::plain(&v).replace('\n', " ").trim().chars().take(40).collect::<String>()).filter(|v| !v.is_empty());
-            let submit = arg::<Option<bool>>(a, "submit")?.unwrap_or(true);
-            if !crate::owner_dialog::remote_answers(node.key().ok().map(|k| k as &dyn unbrowse_core::KeyStore)).on {
+            let submit = arg::<Option<bool>>(a, "submit")?.unwrap_or_else(|| hands::otp_submit(&site, &ask));
+            let remote_on = crate::owner_dialog::remote_answers(node.key().ok().map(|k| k as &dyn unbrowse_core::KeyStore)).on;
+            let local_window = via.as_deref() == Some("window") && node.events.watchers() > 0;
+            let local_otp = via.is_none() && (node.events.watchers() > 0 || hands::otp_waiting(&site, &ask));
+            if !remote_on && !local_window && !local_otp {
                 return Err(OwnerError::Failed("answering asks from another device is off: the owner turns it on at the machine (`remote_answers` on, which asks in the dialog). Nothing was typed".into()));
             }
-            out(hands::answer_code(&site, &ask, &text, submit, via.as_deref().unwrap_or("another device"), &node.events).await?)
+            let via_label = via.as_deref().unwrap_or(if local_window { "the Unbrowse window" } else if local_otp { "this computer" } else { "another device" });
+            out(hands::answer_code(&site, &ask, &text, submit, via_label, &node.events).await?)
         }),
     },
     OwnerCommand {
@@ -2166,6 +2256,12 @@ mod tests {
             ("remote_answers", json!({ "on": false })),
             ("yolo", json!({ "on": null })),
             ("yolo", json!({ "on": false })),
+            ("auto_sync", json!({ "on": null })),
+            ("auto_sync", json!({ "on": false })),
+            ("auto_login", json!({ "on": null })),
+            ("auto_login", json!({ "on": false })),
+            ("auto_register", json!({ "email": null })),
+            ("auto_register", json!({ "email": "" })),
             ("remote_status", json!({})),
             ("remote_set", json!({ "on": true, "gateway": "https://gateway.example" })),
             ("remote_key_create", json!({ "name": "laptop" })),
@@ -2840,6 +2936,54 @@ mod tests {
         });
     }
 
+    /// With `remote_answers` off, the local Unbrowse window (`via: "window"` while a window watches) and an explicit
+    /// `wait_otp` ask (`via` omitted) are NOT blocked by the remote-device gate, while a remote `via: "Telegram"` still is.
+    #[test]
+    fn local_window_and_wait_otp_asks_bypass_remote_answers_gate() {
+        let home = store::scratch_home("local-otp-gate");
+        let (rt, node) = scratch_node(&home);
+        rt.block_on(async {
+            let site = "otp-local.example";
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let waiting = tokio::spawn(async move {
+                let mut tx = Some(tx);
+                hands::ask_otp(
+                    site,
+                    None,
+                    "enter 2FA code",
+                    "test",
+                    std::time::Duration::from_secs(30),
+                    hands::Otp { target: Some("@e5".into()), field: Some("@e5".into()), submit: true },
+                    move |a| {
+                        if let Some(t) = tx.take() {
+                            let _ = t.send(a.id.clone());
+                        }
+                    },
+                )
+                .await
+            });
+            let id = rx.await.unwrap();
+            // Remote `via: "Telegram"` is still blocked while `remote_answers` is off.
+            match owner(&node, "hands_answer", json!({ "site": site, "ask": id, "text": "461691", "via": "Telegram" })).await {
+                Err(OwnerError::Failed(m)) => assert!(m.contains("is off"), "{m}"),
+                other => panic!("remote via succeeded while off: {:?}", other.ok()),
+            }
+            // Local call (no `via`) passes the gate for an explicit `wait_otp` ask (fails later only because no browser is open).
+            match owner(&node, "hands_answer", json!({ "site": site, "ask": id, "text": "461691" })).await {
+                Err(OwnerError::Failed(m)) => assert!(!m.contains("is off") && !m.contains("461691"), "{m}"),
+                other => panic!("unexpected ok with no browser: {:?}", other.ok()),
+            }
+            // Local window (`via: "window"` with an active watcher) also passes the gate.
+            let _watcher = node.events.subscribe_for_test();
+            match owner(&node, "hands_answer", json!({ "site": site, "ask": id, "text": "461691", "via": "window" })).await {
+                Err(OwnerError::Failed(m)) => assert!(!m.contains("is off") && !m.contains("461691"), "{m}"),
+                other => panic!("unexpected ok with no browser: {:?}", other.ok()),
+            }
+            owner(&node, "hands_give_back", json!({ "site": site, "done": false, "ask": id })).await.ok().unwrap();
+            assert_eq!(waiting.await.unwrap(), Some(hands::Answer::Declined));
+        });
+    }
+
     /// The owner is shown the writes the node keeps (each by what it is and what it moved, and a hint only where the chain
     /// was read), none when none is kept; and a rank asked of entries that aren't entries is answered with none, with
     /// nothing read.
@@ -2884,6 +3028,9 @@ mod tests {
         let routine_args = json!({ "settings": routine_settings });
 
         let hard_guarded = [
+            "auto_login",
+            "auto_register",
+            "auto_sync",
             "bounty_confirm",
             "chain_kept_release",
             "coin_buy",
@@ -2934,7 +3081,7 @@ mod tests {
             "name": "n", "days": 7, "owner": "0x0000000000000000000000000000000000000001", "nonce": "00", "signature": "00",
             "settings": raised, "id": 1, "report": 1, "on": true, "approver": "sdk", "cdp": "9222",
             "entry": format!("{:#x}", alloy::primitives::FixedBytes::<32>::repeat_byte(1)), "unb": 50.0, "coins": 3.0,
-            "bps": store::COIN_DEV_BUY_BPS + 50,
+            "bps": store::COIN_DEV_BUY_BPS + 50, "email": "me@a.example",
         });
         for c in OWNER_COMMANDS {
             if asks_the_owner(c.name, &every).is_some() {

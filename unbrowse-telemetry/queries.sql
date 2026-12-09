@@ -21,8 +21,8 @@
 --   hour_1      the last hour (gate)                                     days_7, days_30   the last 7 or 30 days
 --   day_30      30 whole days, today the last (installs, calls)          day_189           190 whole days (days,
 --               releases, release_errors)
---   week_12     12 whole weeks, this one the last (funnel, funnel_by_from)
---   week_27     28 whole weeks, this one the last (weeks, cohorts, tool_weeks, error_weeks, arm_weeks)
+--   week_12     12 whole weeks, this one the last (funnel, funnel_by_from, intents)
+--   week_27     28 whole weeks, this one the last (weeks, cohorts, tool_weeks, error_weeks, arm_weeks, intents_by_week)
 --   settled_by  an install first seen at or before it has had its whole 7 days of follow-up: the 7 days, and the
 --               hour bucket the last qualifying call is kept in (arms, arm_weeks)
 clock AS (
@@ -147,6 +147,76 @@ SELECT date(first_hour - ((first_hour / 86400 + 3) % 7) * 86400, 'unixepoch') AS
 FROM firsts
 WHERE first_hour >= (SELECT week_12 FROM clock)
 GROUP BY week, COALESCE(tag, 'direct') ORDER BY week DESC, installs DESC;
+
+-- name: intents
+-- The use cases people asked for: a tool call's `intent`, the caller's own words, split by where the install came from
+-- (`funnel_by_from`'s tag; 'direct' for an install that sent none) and by tool. Each row is one use case: its calls,
+-- how many answered ok, and how many installs asked it. Real calls only, over the funnel's 12 weeks. Words are the
+-- scrubbed, cut text the node sent, so two calls asking the same thing in different words are two rows.
+WITH clock
+SELECT COALESCE(install_from, 'direct') AS from_tag, tool, intent,
+       COUNT(*) AS calls, SUM(outcome = 'ok') AS ok_calls, COUNT(DISTINCT install_id) AS installs
+FROM seen
+WHERE who = 'real' AND event = 'tool_call' AND intent IS NOT NULL AND received_hour >= (SELECT week_12 FROM clock)
+GROUP BY COALESCE(install_from, 'direct'), tool, intent ORDER BY COALESCE(install_from, 'direct'), calls DESC, intent;
+
+-- name: intents_by_week
+-- A vertical's vocabulary over time: per week and source tag, real tool calls, how many carried a use case
+-- (`intent_calls`), how many distinct use cases (`intents`), the installs that asked one, and how many of those calls
+-- answered ok. The 28 weeks `weeks`, `tool_weeks` and `arm_weeks` read.
+WITH clock
+SELECT date((received_hour / 86400 - (received_hour / 86400 + 3) % 7) * 86400, 'unixepoch') AS week,
+       COALESCE(install_from, 'direct') AS from_tag,
+       COUNT(*) AS calls,
+       SUM(intent IS NOT NULL) AS intent_calls,
+       COUNT(DISTINCT intent) AS intents,
+       COUNT(DISTINCT CASE WHEN intent IS NOT NULL THEN install_id END) AS asking_installs,
+       SUM(intent IS NOT NULL AND outcome = 'ok') AS ok_intent_calls
+FROM seen
+WHERE who = 'real' AND event = 'tool_call' AND received_hour >= (SELECT week_27 FROM clock)
+GROUP BY week, COALESCE(install_from, 'direct') ORDER BY week DESC, COALESCE(install_from, 'direct');
+
+-- name: routes
+-- How much of the network the installs carry: each real install's latest start count (`node_start`'s `routes`, a number
+-- and never a site or a route), by source tag: the installs that reported one, how many routes they hold between them,
+-- the most one holds, their average, and how many reported in the last 7 days (a node reports on start, so a count
+-- from a while ago is a node that has not started since). The latest report wins: a node's count grows as it indexes.
+WITH clock,
+held AS (
+  SELECT install_id, MIN(install_from) AS install_from,
+         MAX(printf('%012d|%09d', received_hour, routes)) AS at,
+         MAX(received_hour) AS told_hour
+  FROM seen
+  WHERE who = 'real' AND event = 'node_start' AND routes IS NOT NULL
+  GROUP BY install_id
+)
+SELECT COALESCE(install_from, 'direct') AS from_tag,
+       COUNT(*) AS installs,
+       SUM(CAST(substr(at, 14) AS INTEGER)) AS routes,
+       MAX(CAST(substr(at, 14) AS INTEGER)) AS most,
+       SUM(CAST(substr(at, 14) AS INTEGER)) / COUNT(*) AS average,
+       SUM(told_hour >= (SELECT days_7 FROM clock)) AS reported_7d
+FROM held
+GROUP BY COALESCE(install_from, 'direct') ORDER BY routes DESC, COALESCE(install_from, 'direct');
+
+-- name: choices
+-- How many installs stand on telemetry and how many chose it off: each real install's latest `telemetry_choice` (`on`
+-- or `off`), by source tag, and when it last chose. A choice is told once, as the owner changes it, so an install that
+-- never changed has no row: it stands on the default, and an install that has only ever been off tells nothing at all
+-- (there is nothing to send while it is off), so the off count is installs that chose off from on.
+WITH clock,
+lasts AS (
+  SELECT install_id, MIN(install_from) AS install_from,
+         substr(MAX(printf('%012d|%s', received_hour, choice)), 14) AS choice,
+         MAX(received_hour) AS chose_hour
+  FROM seen
+  WHERE who = 'real' AND event = 'telemetry_choice'
+  GROUP BY install_id
+)
+SELECT COALESCE(install_from, 'direct') AS from_tag, choice,
+       COUNT(*) AS installs, MAX(chose_hour) AS last_hour
+FROM lasts
+GROUP BY COALESCE(install_from, 'direct'), choice ORDER BY COALESCE(install_from, 'direct'), choice;
 
 -- name: arms
 -- The hero test judged on the first good call: for each arm, the installs whose source tag ends in -<arm> (one

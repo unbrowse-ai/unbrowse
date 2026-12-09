@@ -1,8 +1,11 @@
 {
-  "fields": ["event", "version", "os", "install_id", "tool", "outcome", "duration_ms", "error_class", "from"],
+  "fields": ["event", "version", "os", "install_id", "tool", "outcome", "duration_ms", "error_class", "from", "intent", "routes", "choice"],
   "from": { "event": "node_start", "pattern": "^[a-z0-9][a-z0-9-]{0,39}$", "max_chars": 40 },
+  "intent": { "event": "tool_call", "max_chars": 140, "allow_spaces": true },
+  "routes": { "event": "node_start", "max": 1000000 },
+  "choice": { "event": "telemetry_choice", "values": ["on", "off"] },
   "required": ["event", "version", "os", "install_id", "outcome"],
-  "events": ["node_start", "tool_call", "route_failed", "fetch_failed"],
+  "events": ["node_start", "tool_call", "route_failed", "fetch_failed", "telemetry_choice"],
   "tools": [
     "unbrowse_search",
     "unbrowse_do",

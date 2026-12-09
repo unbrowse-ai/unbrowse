@@ -790,6 +790,44 @@ pub fn profile_dir(exe: &str) -> Option<PathBuf> {
     profile_dir_in(exe, &unbrowse_files::private::user_home(), base_dir()?)
 }
 
+/// Whether `word` appears as a whole ASCII token separated by non-alphanumeric delimiters in `lower`
+/// (so e.g. `"arc"` matches `/Applications/Arc.app/...` and `"dia"` matches `/Applications/Dia.app/...`
+/// without falsely matching `/media/` or `search-archiver`).
+fn path_word(lower: &str, word: &str) -> bool {
+    lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| part == word)
+}
+
+/// Extracts the macOS LaunchServices default HTTPS handler bundle identifier from a parsed
+/// `com.apple.launchservices.secure.plist` JSON representation (`LSHandlers`).
+pub fn default_https_bundle_id_from(plist_json: &Value) -> Option<String> {
+    let handlers = plist_json.get("LSHandlers")?.as_array()?;
+    handlers.iter().rev().find_map(|h| {
+        let scheme = h.get("LSHandlerURLScheme").and_then(Value::as_str)?;
+        if !scheme.eq_ignore_ascii_case("https") {
+            return None;
+        }
+        let id = h.get("LSHandlerRoleAll").and_then(Value::as_str)?.trim();
+        let valid = !id.is_empty()
+            && !id.contains("..")
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+        valid.then(|| id.to_string())
+    })
+}
+
+/// The OS default HTTPS browser bundle identifier on macOS (`None` on other platforms or when unset).
+pub fn default_https_browser_bundle_id() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let p = unbrowse_files::private::user_home()
+            .join("Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist");
+        plist(&p).as_ref().and_then(default_https_bundle_id_from)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// [`profile_dir`] with the home and the OS's base directory given.
 pub(crate) fn profile_dir_in(exe: &str, home: &Path, base: PathBuf) -> Option<PathBuf> {
     // A Flatpak app keeps its profile in its sandbox's config folder, not in the owner's.
@@ -799,16 +837,30 @@ pub(crate) fn profile_dir_in(exe: &str, home: &Path, base: PathBuf) -> Option<Pa
     };
     let lower = exe.to_ascii_lowercase();
     let has = |name: &str| lower.contains(name);
-    // The vendor's folder under the OS's base directory, as (macOS, Linux, Windows). Brave, Edge, Vivaldi and
-    // Chromium name themselves in the path; Chrome is the rest, and Chrome for Testing shares its folder.
+    // The vendor's folder under the OS's base directory, as (macOS, Linux, Windows). Specific channels
+    // (Canary/Beta) and distinct Chromium derivatives come before generic `"chrome"`.
     let (mac, linux, win): (&str, &str, &str) = if has("brave") {
         ("BraveSoftware/Brave-Browser", "BraveSoftware/Brave-Browser", "BraveSoftware/Brave-Browser/User Data")
     } else if has("edge") || has("msedge") {
         ("Microsoft Edge", "microsoft-edge", "Microsoft/Edge/User Data")
     } else if has("vivaldi") {
         ("Vivaldi", "vivaldi", "Vivaldi/User Data")
+    } else if path_word(&lower, "opera") {
+        ("com.operasoftware.Opera", "opera", "Opera Software/Opera Stable")
+    } else if path_word(&lower, "arc") {
+        ("Arc/User Data", "arc", "Arc/User Data")
+    } else if path_word(&lower, "dia") {
+        ("Dia/User Data", "dia", "Dia/User Data")
+    } else if path_word(&lower, "comet") {
+        ("Comet/User Data", "comet", "Comet/User Data")
+    } else if path_word(&lower, "helium") {
+        ("net.imput.helium", "net.imput.helium", "Helium/User Data")
     } else if has("chromium") {
         ("Chromium", "chromium", "Chromium/User Data")
+    } else if (has("chrome") || has("google")) && has("canary") {
+        ("Google/Chrome Canary", "google-chrome-canary", "Google/Chrome SxS/User Data")
+    } else if (has("chrome") || has("google")) && has("beta") {
+        ("Google/Chrome Beta", "google-chrome-beta", "Google/Chrome Beta/User Data")
     } else if has("chrome") || has("google") {
         ("Google/Chrome", "google-chrome", "Google/Chrome/User Data")
     } else {
@@ -835,8 +887,22 @@ pub fn safe_storage(exe: &str) -> Option<(&'static str, &'static str)> {
         ("Microsoft Edge Safe Storage", "Microsoft Edge")
     } else if has("vivaldi") {
         ("Vivaldi Safe Storage", "Vivaldi")
+    } else if path_word(&lower, "opera") {
+        ("Opera Safe Storage", "Opera")
+    } else if path_word(&lower, "arc") {
+        ("Arc Safe Storage", "Arc")
+    } else if path_word(&lower, "dia") {
+        ("Dia Safe Storage", "Dia")
+    } else if path_word(&lower, "comet") {
+        ("Comet Safe Storage", "Comet")
+    } else if path_word(&lower, "helium") {
+        ("Helium Safe Storage", "Helium")
     } else if has("chromium") {
         ("Chromium Safe Storage", "Chromium")
+    } else if (has("chrome") || has("google")) && has("canary") {
+        ("Chrome Canary Safe Storage", "Chrome Canary")
+    } else if (has("chrome") || has("google")) && has("beta") {
+        ("Chrome Beta Safe Storage", "Chrome Beta")
     } else if has("chrome") || has("google") {
         ("Chrome Safe Storage", "Chrome")
     } else {
@@ -1181,6 +1247,44 @@ mod tests {
         let out = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Clients\\StartMenuInternet\\Browser\r\n    (Default)    REG_SZ    Some Browser\r\n";
         assert_eq!(reg_value(out).as_deref(), Some("Some Browser"));
         assert_eq!(reg_value("ERROR: The system was unable to find the specified registry key or value."), None);
+    }
+
+    #[test]
+    fn recognises_extra_chromium_families_and_channels() {
+        let base = crate::store::scratch_home("extra-browsers");
+        let cases: &[(&str, &str, &str, &str, (&str, &str))] = &[
+            ("/Applications/Arc.app/Contents/MacOS/Arc", "Arc/User Data", "arc", "Arc/User Data", ("Arc Safe Storage", "Arc")),
+            ("/Applications/Opera.app/Contents/MacOS/Opera", "com.operasoftware.Opera", "opera", "Opera Software/Opera Stable", ("Opera Safe Storage", "Opera")),
+            ("/Applications/Dia.app/Contents/MacOS/Dia", "Dia/User Data", "dia", "Dia/User Data", ("Dia Safe Storage", "Dia")),
+            ("/Applications/Comet.app/Contents/MacOS/Comet", "Comet/User Data", "comet", "Comet/User Data", ("Comet Safe Storage", "Comet")),
+            ("/Applications/Helium.app/Contents/MacOS/Helium", "net.imput.helium", "net.imput.helium", "Helium/User Data", ("Helium Safe Storage", "Helium")),
+            ("/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary", "Google/Chrome Canary", "google-chrome-canary", "Google/Chrome SxS/User Data", ("Chrome Canary Safe Storage", "Chrome Canary")),
+            ("/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta", "Google/Chrome Beta", "google-chrome-beta", "Google/Chrome Beta/User Data", ("Chrome Beta Safe Storage", "Chrome Beta")),
+        ];
+        for (exe, mac, linux, win, expected_key) in cases {
+            let rel = if cfg!(target_os = "macos") { mac } else if cfg!(target_os = "windows") { win } else { linux };
+            std::fs::create_dir_all(base.join(rel)).unwrap();
+            assert_eq!(profile_dir_in(exe, &base, base.clone()), Some(base.join(rel)), "{exe}");
+            assert_eq!(safe_storage(exe), Some(*expected_key), "{exe}");
+        }
+        assert_eq!(safe_storage("/usr/bin/media-archiver"), None, "substrings inside unrelated words must not match");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_default_https_browser_bundle_id() {
+        let parsed = serde_json::json!({
+            "LSHandlers": [
+                { "LSHandlerURLScheme": "mailto", "LSHandlerRoleAll": "com.apple.mail" },
+                { "LSHandlerURLScheme": "https", "LSHandlerRoleAll": "com.example.old" },
+                { "LSHandlerURLScheme": "https", "LSHandlerRoleAll": "com.example.browser" }
+            ]
+        });
+        assert_eq!(default_https_bundle_id_from(&parsed).as_deref(), Some("com.example.browser"));
+        let traversal = serde_json::json!({
+            "LSHandlers": [{ "LSHandlerURLScheme": "https", "LSHandlerRoleAll": "../bad/id" }]
+        });
+        assert_eq!(default_https_bundle_id_from(&traversal), None);
     }
 }
 

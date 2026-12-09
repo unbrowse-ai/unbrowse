@@ -50,4 +50,5 @@
 ## Operating
 
 * [Operations](OPERATIONS.md)
+* [Telemetry, use cases and verticals](TELEMETRY-VERTICALS.md)
 * [Testing](TESTING.md)
