@@ -302,6 +302,10 @@ jobs:
           npmrc="$RUNNER_TEMP/npmrc"
           (umask 077; printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > "$npmrc")
           export NPM_CONFIG_USERCONFIG="$npmrc"
+          # A version with a prerelease suffix (an rc) goes to `next` and never to `latest`: npm install must only
+          # ever get a shipped release. A plain version is the production release it is named after.
+          tag=latest
+          case "$VERSION" in *-*) tag=next ;; esac
           for tgz in ./dist/unbrowse-*-"$VERSION".tgz "./dist/unbrowse-$VERSION.tgz"; do
             meta=$(tar -xzOf "$tgz" package/package.json)
             name=$(printf %s "$meta" | node -p 'JSON.parse(require("fs").readFileSync(0)).name')
@@ -309,7 +313,7 @@ jobs:
               echo "$name@$VERSION already on npm"
               continue
             fi
-            npm publish "$tgz" --access public --tag latest
+            npm publish "$tgz" --access public --tag "$tag"
           done
           for tgz in ./dist/unbrowse-*-"$VERSION".tgz "./dist/unbrowse-$VERSION.tgz"; do
             meta=$(tar -xzOf "$tgz" package/package.json)
@@ -341,4 +345,9 @@ jobs:
             release-files/Unbrowse-windows-x64-setup.exe \
             release-files/unbrowse_amd64.deb \
             release-files/unbrowse_arm64.deb
-          gh release edit "v$VERSION" --repo "$GITHUB_REPOSITORY" --draft=false --latest --title "v$VERSION"
+          if printf '%s' "$VERSION" | grep -q -- '-'; then
+            # A prerelease stays a prerelease: it never takes the Latest badge from a shipped release.
+            gh release edit "v$VERSION" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --title "v$VERSION"
+          else
+            gh release edit "v$VERSION" --repo "$GITHUB_REPOSITORY" --draft=false --latest --title "v$VERSION"
+          fi
