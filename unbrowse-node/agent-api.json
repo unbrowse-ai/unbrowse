@@ -321,6 +321,55 @@
       ],
       "additionalProperties": false
     },
+    "AutoLoginHint": {
+      "title": "AutoLoginHint",
+      "type": "object",
+      "properties": {
+        "ref": {
+          "type": "string"
+        },
+        "account": {
+          "type": "string"
+        },
+        "has_code": {
+          "type": "boolean"
+        },
+        "code_ref": {
+          "type": "string"
+        },
+        "note": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ref",
+        "account",
+        "has_code",
+        "note"
+      ],
+      "additionalProperties": false
+    },
+    "AutoRegisterHint": {
+      "title": "AutoRegisterHint",
+      "type": "object",
+      "properties": {
+        "ref": {
+          "type": "string"
+        },
+        "email": {
+          "type": "string"
+        },
+        "note": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ref",
+        "email",
+        "note"
+      ],
+      "additionalProperties": false
+    },
     "BoardRow": {
       "title": "BoardRow",
       "type": "object",
@@ -585,6 +634,18 @@
         },
         "ask": {
           "type": "string"
+        },
+        "auto_login": {
+          "$ref": "#/types/AutoLoginHint"
+        },
+        "candidate_logins": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "auto_register": {
+          "$ref": "#/types/AutoRegisterHint"
         }
       },
       "required": [
@@ -2039,6 +2100,24 @@
           "required": [
             "site",
             "account"
+          ],
+          "additionalProperties": false
+        },
+        "otp": {
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "string"
+            },
+            "field": {
+              "type": "string"
+            },
+            "submit": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "submit"
           ],
           "additionalProperties": false
         }
@@ -5830,7 +5909,7 @@
     },
     {
       "tool": "unbrowse_browse",
-      "description": "The node's browser by hand, only for unbrowse_do's how: browse; not to read a page it answered (called, learned) or one of that kind (unbrowse_do with its url calls the route). Use no other browser: every step is learned (named by goal), unasked. A call sending what you typed becomes a route when it lands; a page only read, when you leave. Replies list learned; opening with a goal a route does gives route_for_goal: call that, don't click. Your session's tab is yours alone; a popup, sign-in or 3-D Secure window it opens takes your commands until it closes; idle 30 min, it closes. Each site's browser (site; default the last used) keeps its logins. Password box: fill <ref> vault:<site>:<account> to sign in (fills the account name, submits: click nothing), vault:new:<site>:<account> to sign up, vault:ask:<site>:<account> for an account the vault lacks (see unbrowse_logins). A person check: try yourself first with unbrowse_challenge. Owner needed (a two-step code, a check unbrowse_challenge couldn't pass): ask_owner <what you need> shows it in their window; waits 5 min (--timeout <seconds>, max 1800), replying within wait_ms or still_working (collect with unbrowse_do ask); owner: done|declined|no_answer, then it's yours, signed in; you never see what they type. unbrowse_whoami's owner says if ask_owner can reach them (off: refused at once; tell the user what you need). A click that changed nothing, or a landing on a sign-in, gives needs_owner: true, next: ask_owner, never done: ask, don't click again. Not done either: outcome gone (error status, site not reached), challenge (a person check; next: unbrowse_challenge). An eval's own requests (fetch, XHR) are never learned; only click, fill and press teach. To pay: fill the checkout's other fields, then the card: fill <ref> vault:card:<label>:number|expiry|name (:cvv only if unbrowse_logins lists it); the first card fill on a page waits for the owner's yes; you never see the card. Then ask_owner \"submit the payment\": the owner checks the order and pays. Until they finish or dismiss it, every site takes only get url, get title and close, no route runs, and closing the tab doesn't end it. A card form's frame fields get snapshot refs. do: one command, its words; one a call: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, frame <ref|selector>|main (the page), wait, back, reload, eval [--timeout <ms>] <js> (30 s, max 300 s), screenshot, ask_owner, close (your tab).",
+      "description": "The node's browser by hand, only for unbrowse_do's how: browse; not to read a page it answered (called, learned) or one of that kind (unbrowse_do with its url calls the route). Use no other browser: every step is learned (named by goal), unasked. A call sending what you typed becomes a route when it lands; a page only read, when you leave. Replies list learned; opening with a goal a route does gives route_for_goal: call that, don't click. Your session's tab is yours alone; a popup, sign-in or 3-D Secure window it opens takes your commands until it closes; idle 30 min, it closes. Each site's browser (site; default the last used) keeps its logins. Password box: fill <ref> vault:<site>:<account> to sign in (fills the account name, submits: click nothing), vault:new:<site>:<account> to sign up, vault:ask:<site>:<account> for an account the vault lacks (see unbrowse_logins). One-time code (OTP/2FA) without a vault TOTP key: wait_otp [<ref>] [<why>] [--timeout <seconds>] [--no-submit] or fill <ref> vault:otp opens an immediate OTP input field in the owner's window and injects the code straight into the page (never shown to you). A person check: try yourself first with unbrowse_challenge. Owner needed (a sign-in, a check unbrowse_challenge couldn't pass): ask_owner <what you need> shows it in their window; waits 5 min (--timeout <seconds>, max 1800), replying within wait_ms or still_working (collect with unbrowse_do ask); owner: done|declined|no_answer, then it's yours, signed in; you never see what they type. unbrowse_whoami's owner says if ask_owner/wait_otp can reach them (off: refused at once; tell the user what you need). A click that changed nothing, or a landing on a sign-in, gives needs_owner: true, next: ask_owner, never done: ask, don't click again. Not done either: outcome gone (error status, site not reached), challenge (a person check; next: unbrowse_challenge). An eval's own requests (fetch, XHR) are never learned; only click, fill and press teach. To pay: fill the checkout's other fields, then the card: fill <ref> vault:card:<label>:number|expiry|name (:cvv only if unbrowse_logins lists it); the first card fill on a page waits for the owner's yes; you never see the card. Then ask_owner \"submit the payment\": the owner checks the order and pays. Until they finish or dismiss it, every site takes only get url, get title and close, no route runs, and closing the tab doesn't end it. A card form's frame fields get snapshot refs. do: one command, its words; one a call: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, frame <ref|selector>|main (the page), wait, back, reload, eval [--timeout <ms>] <js> (30 s, max 300 s), screenshot, wait_otp, ask_owner, close (your tab).",
       "method": "POST",
       "path": "/v1/browse",
       "renamed": [],
@@ -5870,7 +5949,7 @@
           },
           "wait_ms": {
             "type": "integer",
-            "description": "ask_owner: ms before still_working; 45000 unsaid."
+            "description": "ask_owner/wait_otp: ms before still_working; 45000 unsaid."
           }
         },
         "required": [
@@ -6965,6 +7044,138 @@
       "sdk": {
         "ts": "agentsSpend",
         "py": "agents_spend"
+      }
+    },
+    {
+      "command": "auto_login",
+      "description": "Opt-in vault auto-login (`--auto-login`): off by default. `on` seals or removes `owner.auto-login`; null reads status.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "on": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": []
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "on": {
+            "type": "boolean"
+          },
+          "sealed": {
+            "type": "boolean"
+          },
+          "flag": {
+            "type": "boolean"
+          },
+          "since": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "on",
+          "sealed",
+          "flag"
+        ],
+        "additionalProperties": false
+      },
+      "sdk": {
+        "ts": "autoLogin",
+        "py": "auto_login"
+      }
+    },
+    {
+      "command": "auto_register",
+      "description": "Opt-in account auto-registration (`--auto-register <email>`): off by default. `email` seals an address, empty string removes `owner.auto-register`, null reads status.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": []
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "on": {
+            "type": "boolean"
+          },
+          "sealed": {
+            "type": "boolean"
+          },
+          "flag": {
+            "type": "boolean"
+          },
+          "email": {
+            "type": "string"
+          },
+          "since": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "on",
+          "sealed",
+          "flag"
+        ],
+        "additionalProperties": false
+      },
+      "sdk": {
+        "ts": "autoRegister",
+        "py": "auto_register"
+      }
+    },
+    {
+      "command": "auto_sync",
+      "description": "Opt-in browser cookie auto-sync (`--auto-sync`): off by default. `on` seals or removes `owner.auto-sync`; null reads status.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "on": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": []
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "on": {
+            "type": "boolean"
+          },
+          "sealed": {
+            "type": "boolean"
+          },
+          "flag": {
+            "type": "boolean"
+          },
+          "since": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "on",
+          "sealed",
+          "flag"
+        ],
+        "additionalProperties": false
+      },
+      "sdk": {
+        "ts": "autoSync",
+        "py": "auto_sync"
       }
     },
     {
@@ -8106,7 +8317,7 @@
     },
     {
       "command": "hands_answer",
-      "description": "Answers an agent's ask with what the owner sent from another device (`remote_answers` on): `text`, a two-step code, is typed into the page's code field as the owner's own typing, said as [typed by the owner] in anything the browser returns to an agent and kept out of the walk record, then Enter is pressed (`submit` false skips it) and the page is given back with done. `ask` names the ask (`hands` lists them); one that no longer waits, or is a card payment, is refused and nothing is typed. The code is never logged or answered.",
+      "description": "Answers an agent's ask by immediately injecting a one-time code (`text`) into the target OTP field (or the page's detected code field) as the owner's own typing, said as [typed by the owner] in anything the browser returns to an agent and kept out of the walk record, then presses Enter (`submit` false skips it; omitted uses the ask's default) and gives the page back with done. Works directly from the local Unbrowse window or for an explicit `wait_otp` ask; remote devices (`via` other than `window`) require `remote_answers` on. `ask` names the ask (`hands` lists them); one that no longer waits, or is a card payment, is refused and nothing is typed. The code is never logged or answered.",
       "input": {
         "type": "object",
         "properties": {

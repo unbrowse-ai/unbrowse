@@ -46,7 +46,7 @@
 //!                                           `--client` (any), what the app's Connect or `connect --client` changed
 //!   unb grant [<n> | first]                 let agent `n` (else the node's first key) be used by a client on this
 //!                                           machine: the owner is asked once, and the yes is kept as its grant
-//!   unb install [--skill] [--commands] [--dry-run]
+//!   unb install [--skill] [--commands] [--mcp] [--dry-run]
 //!                                           the agent skill, where the agent apps on this machine read skills, and the
 //!                                           commands on the PATH (`~/.local/bin`), as the app puts them in place on its
 //!                                           first run: dragging a disk image in runs no code of its own
@@ -85,13 +85,15 @@ mod signed_client;
 mod legacy;
 #[path = "unb/migrate.rs"]
 mod migrate;
+#[path = "unb/act.rs"]
+mod act;
 #[path = "../connect.rs"]
 mod connect;
 #[path = "../install.rs"]
 #[allow(dead_code)]
 mod install;
 
-const UNB_USAGE: &str = "usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] [--browser auto|if_present|never] [--wait <seconds>] [--ask <id>] | unb browse <command...> [--site <site>] [--goal <words>] | unb challenge <look|click|drag|type --text -|press|wait|done> [--url <page>] [--site <site>] [--session <name>] | unb search [words] | unb open <unbrowse://link> | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb setup [accept_terms|sign_in|connect_apps|tools|web|connect_site <host>] | unb install [--skill] [--commands] [--dry-run] | unb skill [dir] | unb where | unb app | unb start [<words>…] | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--bounty <id> --entry <entry>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]";
+const UNB_USAGE: &str = "usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] [--browser auto|if_present|never] [--wait <seconds>] [--ask <id>] | unb act --goal <words> [--url <page>] [--max-steps <n>] [--endpoint <url>] [--x402] | unb browse <command...> [--site <site>] [--goal <words>] | unb challenge <look|click|drag|type --text -|press|wait|done> [--url <page>] [--site <site>] [--session <name>] | unb search [words] | unb open <unbrowse://link> | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb setup [accept_terms|sign_in|connect_apps|tools|web|connect_site <host>] | unb install [--skill] [--commands] [--mcp] [--dry-run] | unb skill [dir] | unb where | unb app | unb start [<words>…] | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--bounty <id> --entry <entry>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]";
 
 /// Default wall-clock budget `unb do` spends waiting/polling for a slow ask (`how: "working"`),
 /// matching the node's live walk wall (`LIVE_WALL = 120 s`).
@@ -116,6 +118,7 @@ fn subcommand_help(args: &[String]) -> Option<&'static str> {
     }
     Some(match first {
         "do" => "usage: unb do <goal words...> [--url <page>] [name=value ...] [--fields <path,...> | --fields '*'] [--browser auto|if_present|never] [--wait <seconds>] [--ask <id>]",
+        "act" => act::USAGE,
         "search" => "usage: unb search [words]",
         "call" => "usage: unb call <route id> [name=value ...] [--fields <path,...>] [--browser auto|never]",
         "browse" => "usage: unb browse <command...> [--site <site>] [--goal <words>] [--session <name>]",
@@ -210,6 +213,23 @@ fn main() -> ExitCode {
     if let Some(why) = text_on_command_line(&args) {
         eprintln!("{why}");
         return ExitCode::from(2);
+    }
+    if args.first().map(String::as_str) == Some("act") {
+        let http = client(WAIT);
+        if let Err(e) = proven(&http, &base, &token) {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+        return match act::execute(&args[1..], |body| ask(&base, &token, Req::Post("/v1/browse".into(), body))) {
+            Ok(v) => {
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
     }
     // What the command asks for, worked out before anything is sent: a command unb doesn't know says its usage and
     // reaches no one, so the token never leaves for it.
@@ -1398,7 +1418,7 @@ fn own_usage() -> ExitCode {
 /// Full usage for `unbrowse --help-all`.
 fn own_usage_all() -> ExitCode {
     println!(
-        "usage: unbrowse app | unbrowse start [--from <tag>] | unbrowse install [--skill] [--commands] [--dry-run] | unbrowse skill [dir] | unbrowse where\n\
+        "usage: unbrowse app | unbrowse start [--from <tag>] | unbrowse install [--skill] [--commands] [--mcp] [--dry-run] | unbrowse skill [dir] | unbrowse where\n\
          \x20      unbrowse do <goal> [--url <page>] | unbrowse browse <command…> | unbrowse search [words] | unbrowse call <id> [name=value …]\n\
          \x20      unbrowse onboard … | unbrowse connect | unbrowse mcp [--agent <n|first>] | unbrowse agent new | unbrowse vault … | unbrowse session …\n\
          \x20      unbrowse update [channel …] | unbrowse restart | unbrowse share … | unbrowse sign-up | unbrowse login | unbrowse sign-in … | unbrowse browser …\n\
@@ -1469,33 +1489,35 @@ fn install(args: &[String]) -> ExitCode {
     let remove = args.iter().any(|a| a == "--remove-commands");
     for a in args {
         if !matches!(a.as_str(), "--skill" | "--commands" | "--remove-commands" | "--dry-run") {
-            eprintln!("usage: unb install [--skill] [--commands] [--dry-run]");
+            eprintln!("usage: unb install [--skill] [--commands] [--mcp] [--dry-run]");
             return ExitCode::from(2);
         }
     }
     if remove {
-        if args.iter().any(|a| matches!(a.as_str(), "--skill" | "--commands")) {
-            eprintln!("usage: unb install [--skill] [--commands] [--dry-run]");
+        if args.iter().any(|a| matches!(a.as_str(), "--skill" | "--commands" | "--mcp")) {
+            eprintln!("usage: unb install [--skill] [--commands] [--mcp] [--dry-run]");
             return ExitCode::from(2);
         }
         let done = install::run(
             &legacy::Machine::here(""),
             &programs_dir(),
-            install::Parts { skill: false, commands: false, remove_commands: true },
+            install::Parts { skill: false, commands: false, mcp: false, remove_commands: true },
             dry,
         );
         println!("{}", serde_json::to_string_pretty(&done).unwrap_or_default());
         return if done.skipped.is_some() { ExitCode::FAILURE } else { ExitCode::SUCCESS };
     }
-    let parts = install::Parts {
-        skill: !args.iter().any(|a| a == "--commands"),
-        commands: !args.iter().any(|a| a == "--skill"),
-        remove_commands: false,
+    let only = |name: &str| args.iter().any(|a| a == name);
+    let (want_skill, want_commands, want_mcp) = if args.iter().any(|a| matches!(a.as_str(), "--skill" | "--commands" | "--mcp")) {
+        (only("--skill"), only("--commands"), only("--mcp"))
+    } else {
+        (true, true, true)
     };
+    let parts = install::Parts { skill: want_skill, commands: want_commands, mcp: want_mcp, remove_commands: false };
     let done = install::run(&legacy::Machine::here(""), &programs_dir(), parts, dry);
     println!("{}", serde_json::to_string_pretty(&done).unwrap_or_default());
     println!("{}", done.said());
-    if done.skill.is_empty() && done.commands.is_empty() { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+    if done.skill.is_empty() && done.commands.is_empty() && done.mcp.is_empty() { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }
 
 /// `unb skill [dir]`: the agent skill into that folder (default: every agent found on this machine), as `unbrowse skill`
@@ -1518,7 +1540,7 @@ fn skill(args: &[String]) -> ExitCode {
             }
         },
         None => {
-            let done = install::run(&legacy::Machine::here(""), &programs_dir(), install::Parts { skill: true, commands: false, remove_commands: false }, dry);
+            let done = install::run(&legacy::Machine::here(""), &programs_dir(), install::Parts { skill: true, commands: false, mcp: false, remove_commands: false }, dry);
             println!("{}", serde_json::to_string_pretty(&done).unwrap_or_default());
             println!("{}", done.said());
             ExitCode::SUCCESS
@@ -2237,7 +2259,7 @@ mod tests {
         assert_eq!(subcommand_help(&a(&["help"])), Some(UNB_USAGE));
         assert_eq!(subcommand_help(&a(&["do", "check"])), None);
         assert_eq!(subcommand_help(&a(&["unknown", "--help"])), None);
-        for cmd in ["do", "search", "call", "browse", "challenge", "open", "logins", "whoami", "judge", "report", "setup", "inspect", "observe", "walk"] {
+        for cmd in ["do", "act", "search", "call", "browse", "challenge", "open", "logins", "whoami", "judge", "report", "setup", "inspect", "observe", "walk"] {
             assert!(subcommand_help(&a(&[cmd, "--help"])).is_some_and(|u| u.contains("usage:")), "{cmd}");
         }
 

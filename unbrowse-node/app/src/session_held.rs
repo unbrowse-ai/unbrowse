@@ -130,17 +130,38 @@ fn a_dotted_name(v: &str) -> bool {
     labels.len() >= 2 && labels.iter().all(|l| !l.is_empty() && l.split('-').all(part))
 }
 
+/// Whether `v` is an IANA-style timezone identifier (`Asia/Singapore`, `America/New_York`,
+/// `America/Argentina/Buenos_Aires`, `Etc/UTC`): 2 or 3 `/`-separated plain-word segments, each starting with an ASCII
+/// uppercase letter, no digits and no random mixed case. Sites often store visitor timezone in a cookie; masking it
+/// rewrote `"timezone"` across unrelated sites' answers while no such value signs anyone in.
+const IANA_ZONE_AREAS: &[&str] = &[
+    "Africa", "America", "Antarctica", "Arctic", "Asia", "Atlantic", "Australia", "Etc", "Europe", "Indian", "Pacific",
+];
+
+fn an_iana_zone(v: &str) -> bool {
+    if v.chars().count() > 36 {
+        return false;
+    }
+    let parts: Vec<&str> = v.split('/').collect();
+    (2..=3).contains(&parts.len())
+        && IANA_ZONE_AREAS.contains(&parts[0])
+        && parts.iter().all(|seg| {
+            seg.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                && seg.split(['-', '_']).all(unbrowse_learn::provenance::a_plain_word)
+        })
+}
+
 /// Whether a value, read as itself and with its address escapes undone, carries nothing a visitor was issued: shorter
 /// than [`SHORTEST`] (`%7B%7D` is `{}`), a site's setting ([`a_setting`]), a dotted name ([`a_dotted_name`]) or a
-/// cookie's domain written as one (`.allrecipes.com`, RFC 6265's leading dot), or a page's path of plain words under
-/// [`ANYWHERE`] (`/pricing`, `/en/help`, the page a visitor landed on). Cookies hold each (UNB-300), and each took the
-/// same text out of every answer that said it.
+/// cookie's domain written as one (`.allrecipes.com`, RFC 6265's leading dot), an IANA timezone ([`an_iana_zone`]), or
+/// a page's path of plain words under [`ANYWHERE`] (`/pricing`, `/en/help`, the page a visitor landed on). Cookies hold
+/// each (UNB-300), and each took the same text out of every answer that said it.
 fn carries_nothing(v: &str) -> bool {
     let d = percent_encoding::percent_decode_str(v.trim()).decode_utf8_lossy().into_owned();
     let page_path = |p: &str| {
         p.len() > 1 && p.chars().count() < ANYWHERE && p.starts_with('/') && p[1..].split('/').all(|s| s.is_empty() || a_setting(s)) && p[1..].split('/').any(|s| !s.is_empty())
     };
-    let nothing = |x: &str| x.chars().count() < SHORTEST || a_setting(x) || a_dotted_name(x.strip_prefix('.').unwrap_or(x)) || page_path(x);
+    let nothing = |x: &str| x.chars().count() < SHORTEST || a_setting(x) || a_dotted_name(x.strip_prefix('.').unwrap_or(x)) || an_iana_zone(x) || page_path(x);
     nothing(v.trim()) || nothing(&d)
 }
 
@@ -926,6 +947,27 @@ mod tests {
         }
         assert_eq!(held.text("/aB3xZ9kQ"), "{session}", "a path that reads as a token is still masked");
         assert_eq!(held.text("t=Zq9xSessionToken77"), "t={session}");
+    }
+
+    #[test]
+    fn iana_timezone_cookie_is_left_in_answers() {
+        let held = Held::of([
+            "Asia/Singapore",
+            "America/New_York",
+            "America/Argentina/Buenos_Aires",
+            "Etc/UTC",
+            "AbCdEf/GhIjKl",
+            "Asia/Singapore99",
+            "secret/token",
+            "Secret/Password",
+            "A/B/C/D",
+        ].map(String::from)).unwrap();
+        for tz in ["Asia/Singapore", "America/New_York", "America/Argentina/Buenos_Aires", "Etc/UTC"] {
+            assert_eq!(held.text(tz), tz, "plain IANA zone must stay readable: {tz}");
+        }
+        for tok in ["AbCdEf/GhIjKl", "Asia/Singapore99", "secret/token", "Secret/Password", "A/B/C/D"] {
+            assert_eq!(held.text(tok), "{session}", "token-like slash value must stay masked: {tok}");
+        }
     }
 
     /// The words a call asked with are its goal, its address and the pieces of it, its inputs, a batch's pages, a query,

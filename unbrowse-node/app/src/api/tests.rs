@@ -349,6 +349,63 @@ fn what_the_owners_session_gave_is_never_said_to_an_agent() {
     assert_eq!(route_json(&named)["inputs"][0]["default"], json!("lamps"));
 }
 
+#[test]
+fn unbrowse_logins_preserves_vault_refs_when_account_matches_held_cookie() {
+    let home = store::scratch_home("logins-unmasked-ref");
+    std::fs::create_dir_all(store::jars_dir()).unwrap();
+    let (rt, node, agent) = agent_node(&home);
+    let keep = crate::vault_keep(node.key().map(|k| k as &dyn unbrowse_core::KeyStore)).unwrap();
+    crate::vault::add(&keep, "venues.example", "alice@example.org", "stored", Some("demo-secret"), "You").unwrap();
+    let jar = std::collections::BTreeMap::from([("member_email".to_string(), "alice@example.org".to_string())]);
+    store::write_json(&store::jar_path("other.example"), &unbrowse_files::JAR, &jar).unwrap();
+    let p = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_logins").unwrap();
+    let reply = rt.block_on(run_primitive(p, &node, &agent, json!({}), "unbrowse_logins")).unwrap();
+    let refs: Vec<&str> = reply["logins"].as_array().unwrap().iter().filter_map(|x| x["ref"].as_str()).collect();
+    assert!(refs.contains(&"vault:venues.example:alice@example.org"), "vault ref corrupted: {refs:?}");
+    assert!(refs.iter().all(|r| !r.contains("vault:session:")), "session ref leaked into login ref: {refs:?}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn bind_inputs_accepts_quoted_and_slugified_spaced_input_names() {
+    let r = route("spaced", "shop.example", "search venues", &["regions", "Search venues at City"]);
+    let (quoted, ignored_q) = goal::bind_inputs(&r, HashMap::from([
+        ("regions".into(), "27".into()),
+        ("\"Search venues at City\"".into(), "Little Green Cafe".into()),
+    ]));
+    assert!(ignored_q.is_empty(), "{ignored_q:?}");
+    assert_eq!(quoted.get("Search venues at City").map(String::as_str), Some("Little Green Cafe"));
+
+    let (slug, ignored_s) = goal::bind_inputs(&r, HashMap::from([
+        ("regions".into(), "27".into()),
+        ("search_venues_at_city".into(), "Little Green Cafe".into()),
+    ]));
+    assert!(ignored_s.is_empty(), "{ignored_s:?}");
+    assert_eq!(slug.get("Search venues at City").map(String::as_str), Some("Little Green Cafe"));
+
+    let ambig = route("ambig", "shop.example", "search", &["First-Name", "First Name"]);
+    let (_, ignored_a) = goal::bind_inputs(&ambig, HashMap::from([("first_name".into(), "Ada".into())]));
+    assert_eq!(ignored_a, vec!["first_name".to_string()], "ambiguous normalized match must stay ignored");
+    let (_, ignored_a2) = goal::bind_inputs(&ambig, HashMap::from([("First-Name".into(), "Ada".into()), ("first_name".into(), "Grace".into())]));
+    assert_eq!(ignored_a2, vec!["first_name".to_string()], "ambiguous normalized match stays ignored even when one variant is already bound");
+}
+
+#[test]
+fn said_to_an_agent_spares_walked_phrase_inside_callers_input() {
+    let mut r = route("phrase", "shop.example", "search Green Cafe", &["Search venues at City"]);
+    r.inputs[0].default = Some("Green Cafe".into());
+    r.given = vec!["Search venues at City".into()];
+    r.session_gave = true;
+    let payload = json!({ "list": [{ "name": "Little Green Cafe @ Bukit" }, { "name": "Green Cafe @ West" }] });
+    let spared = said_to_an_agent_who_sent(&r, payload.clone(), &["Little Green Cafe"]);
+    assert_eq!(spared["list"][0]["name"], "Little Green Cafe @ Bukit");
+    assert_eq!(spared["list"][1]["name"], "Green Cafe @ West");
+    let masked = said_to_an_agent_who_sent(&r, payload.clone(), &["Blue Bistro"]);
+    assert_eq!(masked["list"][0]["name"], "Little {Search venues at City} @ Bukit");
+    let partial = said_to_an_agent_who_sent(&r, payload, &["LittleGreenCafeNow"]);
+    assert_eq!(partial["list"][0]["name"], "Little {Search venues at City} @ Bukit", "non-word-boundary must stay masked");
+}
+
 /// A node for an agent's calls in a scratch home: its runtime, the node and the agent's key.
 fn agent_node(home: &std::path::Path) -> (tokio::runtime::Runtime, Arc<Node>, Agent) {
     let h = home.to_path_buf();
@@ -4387,6 +4444,36 @@ fn an_open_that_lands_on_an_error_page_says_gone() {
     assert_eq!(landed_reply("open", Some(page), Some(page), &[]).0, crate::browse::Came::Done);
 }
 
+/// The walk that exposed it (example.com, 9 December 2026): the page's document is a sentence and a script, and the
+/// script draws the rest in place, its links among it. No other document ever comes, so the open waited out the door's
+/// whole wait and then said "a check that asks for a person" of a page that asks nobody anything. A page whose script
+/// drew links its document never had, with no check's widget, is the page: not waited on, not a check. A door that
+/// draws nothing new, or draws a check's widget, is still waited on and still a check.
+#[test]
+fn a_page_its_own_script_drew_in_place_is_the_page_not_a_check() {
+    use crate::browse::{drew_its_page, landed_in, landed_settled, waits_on_its_own_code};
+    let page = "https://example.com/";
+    let served = r##"<!doctype html><html lang=en><head><meta charset=utf-8><link rel=icon href=data:,><meta name=viewport content="width=device-width,initial-scale=1"><title>Example Domain</title><style>html{color-scheme:light dark;background:light-dark(#eee,#222)}body{font:16px/1.6 system-ui,sans-serif;max-width:26em;margin:auto;padding:25vh 2em 2em;text-align:center}</style></head><body><p>This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.</p><script src=/s.js></script></body></html>
+"##;
+    let rendered = r##"<style>svg{display:block;margin:-2.75em auto 0;opacity:.55}p+p{font-size:.875em;opacity:.6}</style><svg viewBox="0,0,20,20" width="44" height="44" fill="currentColor" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" d="M6 4H3v12q4 0 7 1.5-1-3.5-4-4.5V2q3.5 1 4 3v12.5q3-1.5 7-1.5V4q-4.5 0-7 1"></path><g transform="rotate(-6,13.6,8.3)"><path id="q" d="M11.5 6.6h1.8v1.8l-1 1.6-.6-.3.8-1.3h-1z"></path><use href="#q" x="2.4"></use></g></svg><p lang="en">This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.</p><p lang="ar" dir="rtl">هذا النطاق مُخصص للاستخدام في أمثلة التوثيق دون الحاجة إلى إذن. هذه ليست خدمة، يُرجى تجنب الاعتماد عليها لأغراض الاختبار والمراقبة.</p><p lang="zh">该域名仅用于文档示例，无需获得许可。这并非一项服务，请勿将其用于测试和监控目的。</p><p lang="fr">L’usage de ce domaine est réservé à des exemples de documentation, sans autorisation préalable.  Il ne s’agit pas d’un service ; son utilisation à des fins de test ou de surveillance est à éviter.</p><p lang="ru">Данный домен предназначен для использования в примерах документации без необходимости получения предварительного разрешения. Это не сервис; не рекомендуется его использование для тестирования и мониторинга.</p><p lang="es">Este dominio está destinado al uso en ejemplos de documentación sin necesidad de permiso. Esto no es un servicio; evitar utilizarlo para realizar pruebas o monitoreos.</p><a href="https://iana.org/help/example-domains">Learn more</a><script src="/s.js"></script>"##;
+    let doc = landed_in(&(capture_line("Document", page, 200, Some(served)) + "\n"), page).expect("the document");
+    assert!(waits_on_its_own_code(&doc), "the served document alone reads as a door: a script and a sentence");
+    assert!(drew_its_page(&doc, rendered), "its script drew the page in place: links its document never had");
+    // Read once the page is drawn: no wait for a door that will never move on.
+    let pause = |_: std::time::Duration| {};
+    let (_, _, looks) = landed_settled(|| (rendered.to_string(), Some(doc.clone())), |tab: &String, d| drew_its_page(d, tab), pause);
+    assert_eq!(looks, 0, "a drawn page is not waited on");
+    // A door that draws nothing of the site's own: still a door, still waited on.
+    let shell = "<p>One moment, please.</p><script src=\"/s.js\"></script>";
+    assert!(!drew_its_page(&doc, shell));
+    // A door that draws a check's widget: a check, whatever else it draws.
+    let widget = "<p>Just a moment.</p><a href=\"https://www.example.com/help\">Help</a><iframe src=\"https://challenges.widget.example/turnstile/if/ov2/av0/rcv/1/0x4AAAA\"></iframe>";
+    assert!(!drew_its_page(&doc, widget), "a widget drawn in is a check, links or not");
+    // A page that isn't a door to begin with is never read this way.
+    let plain = landed_in(&(capture_line("Document", page, 200, Some("<html><body><h1>Brass lamp</h1><a href=\"/\">Home</a></body></html>")) + "\n"), page).unwrap();
+    assert!(!drew_its_page(&plain, rendered));
+}
+
 /// The walk that exposed it: an open of a page the site has not got landed first on a page that only loads its own
 /// code (a notice for a browser without scripts, an error kept hidden, a loader), and a second later on the site's 404
 /// at the same address. The reply had gone on the first, as answered. An open reads where it landed until it is a page:
@@ -4409,6 +4496,7 @@ fn an_open_reads_past_a_page_that_only_waits_on_its_own_code() {
             seen.set(seen.get() + 1);
             ((), landed_in(if seen.get() > 3 { &then } else { &first }, page))
         },
+        |_, _| false,
         pause,
     );
     assert_eq!(looks, 3);
@@ -4419,18 +4507,18 @@ fn an_open_reads_past_a_page_that_only_waits_on_its_own_code() {
     assert_eq!(said, format!("✓ Brass desk lamp\n  {page}"));
     // A door that never moves on is read as the check it is, after a bounded wait.
     paused.set(std::time::Duration::ZERO);
-    let (_, landed, _) = landed_settled(|| ((), landed_in(&first, page)), pause);
+    let (_, landed, _) = landed_settled(|| ((), landed_in(&first, page)), |_, _| false, pause);
     assert!(paused.get() <= DOOR_PASSES_WITHIN, "{:?}", paused.get());
     assert!(matches!(crate::browse::came_to_page("open", Some(page), None, Some(&after), landed.as_ref()), Came::Check { .. }));
     // A check that asks a person doesn't move on by itself: no wait for it.
     let check = "<html><head><title>One moment</title><script src=\"/check.js\"></script></head><body><div class=\"box\" data-sitekey=\"0x4AAAAAAAB\"></div></body></html>";
     let asks = capture_line("Document", page, 200, Some(check)) + "\n";
-    assert_eq!(landed_settled(|| ((), landed_in(&asks, page)), pause).2, 0);
+    assert_eq!(landed_settled(|| ((), landed_in(&asks, page)), |_, _| false, pause).2, 0);
     // The page itself: read once. Nothing written yet: looked for a little, never long.
     let found = capture_line("Document", page, 200, Some(missing.replace("We looked everywhere", "Brass desk lamp").as_str())) + "\n";
-    assert_eq!(landed_settled(|| ((), landed_in(&found, page)), pause).2, 0);
+    assert_eq!(landed_settled(|| ((), landed_in(&found, page)), |_, _| false, pause).2, 0);
     paused.set(std::time::Duration::ZERO);
-    assert!(landed_settled(|| ((), landed_in("", page)), pause).1.is_none());
+    assert!(landed_settled(|| ((), landed_in("", page)), |_, _| false, pause).1.is_none());
     assert!(paused.get() <= LANDED_FIRST_WAIT, "{:?}", paused.get());
 }
 
@@ -8110,4 +8198,36 @@ fn said_with_another_value_reuses_a_path_input_route_for_a_new_entity() {
     assert!(rt.block_on(do_goal(&node, &agent, bad_ask)).is_err(), "mismatching URL path must not serve 'beta'");
     assert_eq!(beta_hits.load(std::sync::atomic::Ordering::SeqCst), 1, "must not overwrite '/package/gamma' with 'beta'");
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A call's use case is the caller's own words, scrubbed: the `intent` it named wins over its `goal`, an address alone
+/// is no use case, and a question keeps its sentence with the mark off its end. Nothing else about a call changes.
+#[test]
+fn a_calls_use_case_is_its_callers_own_words_scrubbed() {
+    assert_eq!(
+        intent_of(&json!({ "goal": "find flights to tokyo" })).as_deref(),
+        Some("find flights to tokyo")
+    );
+    assert_eq!(
+        intent_of(&json!({ "goal": "what are the top stories today?" })).as_deref(),
+        Some("what are the top stories today"),
+        "a question is a use case; its end's mark is the one thing a use case may not carry"
+    );
+    assert_eq!(
+        intent_of(&json!({ "goal": "read https://news.ycombinator.com/item?id=42" })).as_deref(),
+        Some("read [url]"),
+        "an address is replaced, the words around it kept"
+    );
+    assert_eq!(intent_of(&json!({ "goal": "https://news.ycombinator.com/item?id=42" })).as_deref(), Some("[url]"));
+    assert_eq!(
+        intent_of(&json!({ "goal": "find a job", "intent": "search hn for hiring posts" })).as_deref(),
+        Some("search hn for hiring posts"),
+        "a caller that names its intent is read by it"
+    );
+    assert_eq!(intent_of(&json!({ "goal": "   " })), None, "no words is no use case");
+    assert_eq!(intent_of(&json!({ "goal": 7 })), None);
+    assert_eq!(intent_of(&json!({ "url": "https://example.com" })), None, "a call with no goal carries none");
+    let long = "word ".repeat(60);
+    let cut = intent_of(&json!({ "goal": long })).unwrap();
+    assert_eq!(cut.chars().count(), telemetry::INTENT_MAX, "{cut}");
 }

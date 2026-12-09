@@ -653,6 +653,18 @@ pub fn template_path(path: &str, c: &mut Counts) -> String {
         .join("/")
 }
 
+/// A caller's own words, as usage telemetry may keep them: every address, host, number and secret the report scrubber
+/// knows taken out (`[url]`, `[email]`, `[number]`), one line, and cut to `max` characters. Words the node keeps because
+/// a product wants to know what its users asked for: never a URL, page, cookie or credential, and no free text beyond
+/// what the caller itself sent. `None` when nothing is left.
+pub fn text_for_telemetry(s: &str, max: usize) -> Option<String> {
+    // A goal is often written as a question; the end's `?` is the only mark a use case may not carry (a `?` is how a
+    // URL's query begins), so it is dropped rather than the whole sentence with it.
+    let kept = clean(&scrub(s, &mut Counts::new()), true);
+    let kept = kept.trim_end_matches('?');
+    (!kept.is_empty()).then(|| cap(kept, max))
+}
+
 /// At most `max` characters, cut with an ellipsis.
 pub fn cap(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -2386,6 +2398,26 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let reply = rt.block_on(file(&cfg("http://127.0.0.1:9/v1/reports"), r, c, "agent", 1_000_000));
         assert_eq!((reply["report"].clone(), reply["why"].clone()), (json!("refused"), json!("field not allowed: cookie")));
+    }
+
+    /// A caller's words, as telemetry keeps them: the sentence survives, and every address, host and number is the
+    /// scrubber's placeholder, one line, cut to the cap.
+    #[test]
+    fn a_callers_words_keep_their_sentence_and_lose_their_addresses() {
+        assert_eq!(text_for_telemetry("find flights to tokyo in march", 140).as_deref(), Some("find flights to tokyo in march"));
+        assert_eq!(
+            text_for_telemetry("read https://news.ycombinator.com/item?id=42 then email lewis@unbrowse.ai", 140).as_deref(),
+            Some("read [url] then email [email]")
+        );
+        let one_line = text_for_telemetry("book a table\nat the place\tby 7pm", 140).unwrap();
+        assert!(!one_line.contains(['\n', '\t']), "{one_line}");
+        // A question is a use case, and its end's `?` (the mark a URL's query would begin with) is dropped, not the
+        // sentence: the words are what a vertical learns from.
+        assert_eq!(text_for_telemetry("what are the top stories today?", 140).as_deref(), Some("what are the top stories today"));
+        assert_eq!(text_for_telemetry("   ", 140), None, "nothing left is nothing sent");
+        let cut = text_for_telemetry(&"word ".repeat(60), 20).unwrap();
+        assert_eq!(cut.chars().count(), 20, "{cut}");
+        assert!(cut.ends_with('…'), "{cut}");
     }
 }
 

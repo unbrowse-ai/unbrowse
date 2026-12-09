@@ -13,6 +13,8 @@ every node's second RPC (`check_rpc`), which this gateway's operator isn't.
 | `POST /members` | the link page | `Authorization: Bearer <Privy access token>`, body `{"node": "0x…"}`: the node becomes a member under the Privy user the token names, at most 10 nodes a user |
 | `POST /<network>/<pass>` | a member node | JSON-RPC, one call or a batch of up to 50, relayed to Alchemy; `<network>` is `arc-mainnet` or `arc-testnet` |
 | `POST /<network>/<pass>/createTask`, `/getTaskResult` | a member node | a captcha task, relayed to the solver Unbrowse pays for with its key (`SOLVER_KEY`) put in: the node's own solver (`unbrowse-node/app/src/solver.rs`) when its owner configured none |
+| `POST /clef/<pass>/v1/systemone` | a member node | a Clef System One decision call on Workers AI — **free** for Privy-registered member nodes. `"model": "clef"` is full Clef (`@cf/cloudflare/clef`, 27B); `"model": "clef-flash"` is Clef Flash (`@cf/cloudflare/clef-flash`, 9B), which member nodes browse on. A choice question with one possible answer is answered by the gateway, since the model refuses it; a model refusal comes back as `502` with the model's reason |
+| `POST /clef/v1/systemone` | any caller (optional x402) | the same decision call, `clef` or `clef-flash`, paid per request via x402 exact EIP-3009 USDC on **Arc mainnet** (`eip155:5042`, `0x3600000000000000000000000000000000000000`) or **Base mainnet** (`eip155:8453`, `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`) |
 
 A **pass** is `<node>.<expiry>.<signature>`: the node's own key signs `passMessage(network, expiry)` (`src/gate.js`) as
 an EIP-191 message, for at most two days ahead. The gateway recovers the signer, holds it to the node the pass names and to
@@ -47,6 +49,28 @@ Both are deployed by the release train (`.deploy/manifest.json`), never by hand.
 - `ALCHEMY_KEY`: Arc RPC provider API key
 - `GAS_KEY`: signing key for the member gas wallet
 - `SOLVER_KEY`: captcha solver API key (without it, captcha paths answer `ERROR_NO_SOLVER`)
+
+Optional x402 variables for public `POST /clef/v1/systemone` (Privy member passes at `/clef/<pass>/v1/systemone` remain free regardless):
+
+- `X402_FACILITATOR_URL`: x402 facilitator base URL (`/verify` and `/settle`); when unset, paid submissions fail closed with `503` (never free inference)
+- `X402_PAY_TO`: USDC recipient address (defaults to `0x9F3b4e0bc5fA502F107b0274010f8BC998218E8c`)
+- `X402_CLEF_PRICE_MICRO_USDC`: per-decision price in USDC micro-units (`1000` = `$0.001` USDC)
+- `X402_ARC_DOMAIN_NAME`: optional EIP-712 domain name override for Arc mainnet USDC (defaults to `"USDC"`)
+
+### Using with `unb act` or standalone `forvela/jev-agent-browser`
+
+Both `unb act` (which drives the local node's browser with `vault:` isolation and automatic route learning) and standalone `jev-agent-browser` speak the same `/v1/systemone` schema. For standalone `jev-agent-browser`, write `~/.config/jev/config.json`:
+
+```json
+{
+  "apiBase": "https://rpc.unbrowse.ai/clef",
+  "model": "clef"
+}
+```
+
+(Or set `apiBase` to `https://rpc.unbrowse.ai/clef/<member-pass>` for free Privy member access. `"model": "clef-flash"` asks Clef Flash; any other model name is refused with HTTP `400`.)
+
+State-machine invariants for single-use nonce replay protection and fail-closed settlement live in [`spec/clef_x402.qnt`](./spec/clef_x402.qnt).
 
 ```sh
 npx wrangler secret put ALCHEMY_KEY -c wrangler.staging.jsonc

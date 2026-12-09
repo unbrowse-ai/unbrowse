@@ -1,0 +1,20 @@
+{
+  "claim": "unbrowse-rpc serves full @cf/cloudflare/clef (rejecting clef-flash), exposes optional x402 payment on Arc mainnet USDC and Base mainnet USDC with single-use DO nonce replay protection proven by Quint invariants, and unb act runs a bounded typed browser loop.",
+  "test": [
+    "bash",
+    ".contracts/regressions/check_clef_x402.sh"
+  ],
+  "inputs": [
+    "unbrowse-rpc/src/clef.js",
+    "unbrowse-rpc/src/x402.js",
+    "unbrowse-rpc/src/worker.js",
+    "unbrowse-rpc/spec/clef_x402.qnt",
+    "unbrowse-node/app/src/bin/unb.rs",
+    "unbrowse-node/app/src/bin/unb/act.rs"
+  ],
+  "qualified": {
+    "at": "2026-12-08T05:54:48.514950+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

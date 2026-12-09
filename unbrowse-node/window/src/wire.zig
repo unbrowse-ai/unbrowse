@@ -55,6 +55,20 @@ pub const AnswerField = struct {
     example: []const u8 = "",
 };
 
+pub const AutoLoginHint = struct {
+    ref: []const u8 = "",
+    account: []const u8 = "",
+    has_code: bool = false,
+    code_ref: []const u8 = "",
+    note: []const u8 = "",
+};
+
+pub const AutoRegisterHint = struct {
+    ref: []const u8 = "",
+    email: []const u8 = "",
+    note: []const u8 = "",
+};
+
 pub const BoardRow = struct {
     contributor: []const u8 = "",
     entries: f64 = 0,
@@ -128,6 +142,9 @@ pub const BrowseReply = struct {
     outcome_from: []const u8 = "",
     next: ?Next = null,
     ask: []const u8 = "",
+    auto_login: ?AutoLoginHint = null,
+    candidate_logins: []const []const u8 = &.{},
+    auto_register: ?AutoRegisterHint = null,
 };
 
 pub const BrowserFound = struct {
@@ -414,6 +431,11 @@ pub const HandsAsk = struct {
         site: []const u8 = "",
         account: []const u8 = "",
     };
+    pub const Otp = struct {
+        target: []const u8 = "",
+        field: []const u8 = "",
+        submit: bool = false,
+    };
     id: []const u8 = "",
     site: []const u8 = "",
     why: []const u8 = "",
@@ -422,6 +444,7 @@ pub const HandsAsk = struct {
     expires_at: f64 = 0,
     pay: ?Pay = null,
     login: ?HandsAskLogin = null,
+    otp: ?Otp = null,
 };
 
 pub const HandsBrowser = struct {
@@ -1164,6 +1187,9 @@ pub const Command = enum {
     agent_set_cap,
     agents_list,
     agents_spend,
+    auto_login,
+    auto_register,
+    auto_sync,
     board,
     bounty_auto,
     bounty_confirm,
@@ -1299,6 +1325,9 @@ pub fn Returns(comptime c: Command) type {
         .agent_set_cap => Agent,
         .agents_list => []const Agent,
         .agents_spend => []const AgentSpend,
+        .auto_login => std.json.Value,
+        .auto_register => std.json.Value,
+        .auto_sync => std.json.Value,
         .board => []const BoardRow,
         .bounty_auto => BountyAuto,
         .bounty_confirm => BountyDone,
@@ -1435,6 +1464,9 @@ pub fn Input(comptime c: Command) type {
         .agent_set_cap => struct { index: ?f64 = null, cap_usdc: ?f64 = null },
         .agents_list => struct {},
         .agents_spend => struct {},
+        .auto_login => struct { on: ?bool = null },
+        .auto_register => struct { email: ?[]const u8 = null },
+        .auto_sync => struct { on: ?bool = null },
         .board => struct {},
         .bounty_auto => struct { on: ?bool = null },
         .bounty_confirm => struct { id: ?f64 = null, entry: ?[]const u8 = null },

@@ -243,6 +243,30 @@ class Browser:
         # The node answers once the owner does: the request waits a little longer than the ask.
         return self._run(args, timeout=min(timeout_s or 300, 1800) + 30)
 
+    def wait_otp(
+        self,
+        why: str = "",
+        *,
+        target: Optional[str] = None,
+        timeout_s: Optional[int] = None,
+        submit: bool = True,
+    ) -> BrowseReply:
+        """Wait for the owner to enter a one-time code (OTP/2FA) and inject it straight into the page.
+
+        The Unbrowse app opens an immediate OTP input field; submitting it injects the code directly into ``target``
+        (e.g. ``@e5``) or the page's detected code field without ever showing the code to the agent.
+        """
+        args = ["wait_otp"]
+        if target:
+            args.append(target)
+        if why:
+            args.append(why)
+        if timeout_s is not None:
+            args += ["--timeout", str(timeout_s)]
+        if not submit:
+            args.append("--no-submit")
+        return self._run(args, timeout=min(timeout_s or 300, 1800) + 30)
+
     def close(self) -> BrowseReply:
         """Close the site's browser. The node learns the flow first, while the browser still holds its session."""
         return self.run("close")

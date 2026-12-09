@@ -437,7 +437,7 @@ async fn a_browser_that_refuses_the_walks_extras_still_walks_the_page() {
     })
     .await;
     let mut options = quick("https://shop.example/", &fake.url);
-    options.cookies = vec![agent_browser_core::session::SeedCookie { name: "seed".into(), value: "1".into(), domain: None, path: None, http_only: None }];
+    options.cookies = vec![agent_browser_core::session::SeedCookie { name: "seed".into(), value: "1".into(), domain: None, path: None, http_only: None, expires: None }];
     let session = mint(options).await.unwrap();
     assert_eq!(session.cookies.get("k").map(String::as_str), Some("v"));
     assert!(fake.saw("Network.setCookies"), "the caller's session was offered to the page first");

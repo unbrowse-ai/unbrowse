@@ -1102,6 +1102,7 @@ impl RouteClient {
                 domain: self.jar_domains.get(*k).cloned(),
                 path: self.cookie_meta.get(*k).map(|m| m.path.clone()),
                 http_only: self.cookie_meta.get(*k).and_then(|m| m.http_only),
+                expires: self.cookie_meta.get(*k).and_then(|m| m.expires),
             })
             .collect();
         let fingerprint = self.fingerprint.clone();

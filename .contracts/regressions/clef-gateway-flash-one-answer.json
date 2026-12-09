@@ -1,0 +1,20 @@
+{
+  "claim": "The Clef gateway serves the model a member names (clef or clef-flash), answers a choice with one possible answer itself instead of sending the model a question it refuses, and a model refusal reaches the caller with its reason",
+  "test": [
+    "node",
+    "--test",
+    "unbrowse-rpc/test/clef.test.mjs",
+    "unbrowse-rpc/test/x402.test.mjs"
+  ],
+  "inputs": [
+    "unbrowse-rpc/src/clef.js",
+    "unbrowse-rpc/src/worker.js",
+    "unbrowse-rpc/test/clef.test.mjs",
+    "unbrowse-rpc/test/x402.test.mjs"
+  ],
+  "qualified": {
+    "at": "2026-12-08T19:16:07.112823+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

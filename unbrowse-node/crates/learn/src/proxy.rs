@@ -237,7 +237,23 @@ fn start_stoppable(carries: Carries, label: Option<std::sync::Arc<str>>, mut sto
                 },
                 None => listener.accept().await,
             };
-            let Ok((client, _)) = accepted else { continue };
+            let client = match accepted {
+                Ok((client, _)) => client,
+                Err(_) => {
+                    // Back off on accept errors (e.g. EMFILE/ENFILE) instead of zero-sleep spinning a CPU core at 100%.
+                    match stop.as_mut() {
+                        Some(rx) => tokio::select! {
+                            biased;
+                            _ = stop_signalled(rx) => break,
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => continue,
+                        },
+                        None => {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            continue;
+                        }
+                    }
+                }
+            };
             tokio::spawn(serve(client, carries, label.clone(), stop.clone()));
         }
         drop(listener);

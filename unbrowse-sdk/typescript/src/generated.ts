@@ -68,6 +68,8 @@ export type AnswerField = {
   kind: "text" | "long text" | "number" | "true/false" | "money" | "link" | "date" | "address" | "list" | "object" | "empty";
   example?: string;
 };
+export type AutoLoginHint = { ref: string; account: string; has_code: boolean; code_ref?: string; note: string };
+export type AutoRegisterHint = { ref: string; email: string; note: string };
 export type BoardRow = { contributor: string; entries: number; lines: number; earned: number; sites: number };
 export type BountyAnswer = { answered: { bounty: number; entry: string; does: boolean }; next: string };
 export type BountyAsks = {
@@ -107,6 +109,9 @@ export type BrowseReply = {
   outcome_from?: string;
   next?: Next;
   ask?: string;
+  auto_login?: AutoLoginHint;
+  candidate_logins?: string[];
+  auto_register?: AutoRegisterHint;
 };
 export type BrowserFound = { name: string; path: string; downloaded: boolean };
 export type BrowserState = "present" | "missing" | "installing";
@@ -370,6 +375,7 @@ export type HandsAsk = {
     over?: string;
   };
   login?: { site: string; account: string };
+  otp?: { target?: string; field?: string; submit: boolean };
 };
 export type HandsBrowser = { site: string; url: string; held: boolean; walk: string };
 export type HandsInput =
@@ -909,7 +915,7 @@ export interface AgentPrimitives {
       goal?: string;
       /** One tab each; MCP uses your client's. Name one to keep pages apart (over HTTP, from other agents on your key). The SDKs send one per client. */
       session?: string;
-      /** ask_owner: ms before still_working; 45000 unsaid. */
+      /** ask_owner/wait_otp: ms before still_working; 45000 unsaid. */
       wait_ms?: number;
     };
     result: BrowseReply;
@@ -1173,6 +1179,18 @@ export interface OwnerCommandTypes {
   agents_spend: {
     args: Record<string, never>;
     result: AgentSpend[];
+  };
+  auto_login: {
+    args: { on?: boolean | null };
+    result: { on: boolean; sealed: boolean; flag: boolean; since?: number };
+  };
+  auto_register: {
+    args: { email?: string | null };
+    result: { on: boolean; sealed: boolean; flag: boolean; email?: string; since?: number };
+  };
+  auto_sync: {
+    args: { on?: boolean | null };
+    result: { on: boolean; sealed: boolean; flag: boolean; since?: number };
   };
   board: {
     args: Record<string, never>;
@@ -1784,6 +1802,21 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"agents_spend">>("agents_spend");
   }
 
+  /** Opt-in vault auto-login (`--auto-login`): off by default. `on` seals or removes `owner.auto-login`; null reads status. */
+  autoLogin(on?: boolean | null): Promise<{ on: boolean; sealed: boolean; flag: boolean; since?: number }> {
+    return this.command<OwnerResult<"auto_login">>("auto_login", { on });
+  }
+
+  /** Opt-in account auto-registration (`--auto-register <email>`): off by default. `email` seals an address, empty string removes `owner.auto-register`, null reads status. */
+  autoRegister(email?: string | null): Promise<{ on: boolean; sealed: boolean; flag: boolean; email?: string; since?: number }> {
+    return this.command<OwnerResult<"auto_register">>("auto_register", { email });
+  }
+
+  /** Opt-in browser cookie auto-sync (`--auto-sync`): off by default. `on` seals or removes `owner.auto-sync`; null reads status. */
+  autoSync(on?: boolean | null): Promise<{ on: boolean; sealed: boolean; flag: boolean; since?: number }> {
+    return this.command<OwnerResult<"auto_sync">>("auto_sync", { on });
+  }
+
   /** The contributors' leaderboard, from the chain's own logs. */
   board(): Promise<BoardRow[]> {
     return this.command<OwnerResult<"board">>("board");
@@ -2021,7 +2054,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"hands">>("hands");
   }
 
-  /** Answers an agent's ask with what the owner sent from another device (`remote_answers` on): `text`, a two-step code, is typed into the page's code field as the owner's own typing, said as [typed by the owner] in anything the browser returns to an agent and kept out of the walk record, then Enter is pressed (`submit` false skips it) and the page is given back with done. `ask` names the ask (`hands` lists them); one that no longer waits, or is a card payment, is refused and nothing is typed. The code is never logged or answered. */
+  /** Answers an agent's ask by immediately injecting a one-time code (`text`) into the target OTP field (or the page's detected code field) as the owner's own typing, said as [typed by the owner] in anything the browser returns to an agent and kept out of the walk record, then presses Enter (`submit` false skips it; omitted uses the ask's default) and gives the page back with done. Works directly from the local Unbrowse window or for an explicit `wait_otp` ask; remote devices (`via` other than `window`) require `remote_answers` on. `ask` names the ask (`hands` lists them); one that no longer waits, or is a card payment, is refused and nothing is typed. The code is never logged or answered. */
   handsAnswer(site: string, ask: string, text: string, submit?: boolean | null, via?: string | null): Promise<{ site: string; answered: number; field: string }> {
     return this.command<OwnerResult<"hands_answer">>("hands_answer", { site, ask, text, submit, via });
   }

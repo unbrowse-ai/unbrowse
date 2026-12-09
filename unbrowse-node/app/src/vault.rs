@@ -70,6 +70,87 @@ pub fn list() -> Vec<Login> {
     store::read_json(&path(), &unbrowse_files::VAULT)
 }
 
+/// Path holding owner-configured email/account aliases (`alias@old` -> `primary@new`), zero secrets.
+pub fn aliases_path() -> PathBuf {
+    store::home().join("vault.aliases.json")
+}
+
+/// Reads owner-configured lowercase account aliases (`from -> to`).
+pub fn aliases() -> BTreeMap<String, String> {
+    std::fs::read_to_string(aliases_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<BTreeMap<String, String>>(&s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+        .collect()
+}
+
+/// Stores or removes an email/account alias (`from -> Some(to)` sets; `None` removes).
+pub fn set_alias(from: &str, to: Option<&str>) -> Result<BTreeMap<String, String>, String> {
+    let key = from.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return Err("alias source cannot be empty".into());
+    }
+    let mut map = aliases();
+    match to.map(str::trim) {
+        Some(target) if !target.is_empty() => {
+            map.insert(key, target.to_string());
+        }
+        Some(_) => return Err("alias target cannot be empty".into()),
+        None => {
+            map.remove(&key);
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&map).map_err(|e| e.to_string())?;
+    unbrowse_files::private::write(&aliases_path(), &bytes).map_err(|e| e.to_string())?;
+    Ok(map)
+}
+
+/// Resolves `(site, account)` against stored logins using:
+/// 1. Exact `(site, account)` (preserving legacy exact precedence).
+/// 2. Owner-configured account alias + case-insensitive account match on exact `site`.
+/// 3. Unambiguous eTLD+1 (`site_of`) fallback when exactly one login matches the normalized account.
+pub fn resolve_login(logins: &[Login], site: &str, account: &str, alias_map: &BTreeMap<String, String>, require_code: bool) -> Option<Login> {
+    let pool = || logins.iter().filter(|l| !require_code || l.code);
+    if let Some(exact) = pool().find(|l| l.site == site && l.account == account) {
+        return Some(exact.clone());
+    }
+    let lower_acct = account.trim().to_ascii_lowercase();
+    let target_acct = alias_map.get(&lower_acct).map(|s| s.to_ascii_lowercase()).unwrap_or(lower_acct);
+    let lower_site = site.trim().to_ascii_lowercase();
+    let exact_site: Vec<&Login> = pool()
+        .filter(|l| l.site.to_ascii_lowercase() == lower_site && l.account.to_ascii_lowercase() == target_acct)
+        .collect();
+    if exact_site.len() == 1 {
+        return Some(exact_site[0].clone());
+    }
+    let want_root = unbrowse_learn::identity::site_of(&lower_site);
+    if want_root.is_empty() {
+        return None;
+    }
+    let by_root: Vec<&Login> = pool()
+        .filter(|l| unbrowse_learn::identity::site_of(&l.site) == want_root && l.account.to_ascii_lowercase() == target_acct)
+        .collect();
+    (by_root.len() == 1).then(|| by_root[0].clone())
+}
+
+/// Vault logins applicable to `site` (exact host match first, else matching registrable domain `site_of`).
+pub fn candidate_logins_for_site(site: &str) -> Vec<Login> {
+    let all = list();
+    let lower = site.trim().to_ascii_lowercase();
+    let exact: Vec<Login> = all.iter().filter(|l| l.site.to_ascii_lowercase() == lower).cloned().collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    let root = unbrowse_learn::identity::site_of(&lower);
+    if root.is_empty() {
+        return Vec::new();
+    }
+    all.into_iter().filter(|l| unbrowse_learn::identity::site_of(&l.site) == root).collect()
+}
+
 /// Which secret: a login's password, the key its one-time codes are made from, or a payment card.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Slot {
@@ -894,22 +975,25 @@ pub fn secret_for(keep: &Keep, keys: &dyn KeyStore, r: &Ref) -> Result<Zeroizing
     if r.session {
         return Err(format!("{} is a session the site issued, not a login password", r.name()));
     }
+    let logins = list();
+    let alias_map = aliases();
     if r.code {
-        let l = list().into_iter().find(|l| l.site == r.site && l.account == r.account && l.code);
-        l.ok_or(format!("{} has no one-time code key in the vault: the owner adds it in the Unbrowse app (Vault)", r.name()))?;
-        let key = keep.get(Slot::Code, &r.site, &r.account)?;
+        let l = resolve_login(&logins, &r.site, &r.account, &alias_map, true)
+            .ok_or(format!("{} has no one-time code key in the vault: the owner adds it in the Unbrowse app (Vault)", r.name()))?;
+        let key = keep.get(Slot::Code, &l.site, &l.account)?;
         let key = unbrowse_core::CodeKey::parse(&key).ok_or("the kept one-time code key no longer reads")?;
         return Ok(Zeroizing::new(key.now().to_string()));
     }
-    if let Some(l) = list().into_iter().find(|l| l.site == r.site && l.account == r.account) {
+    if let Some(l) = resolve_login(&logins, &r.site, &r.account, &alias_map, false) {
         // A stored login whose secret the vault no longer holds (one an older build kept in the system's keystore) is
         // given its password back from the login keychain when the keychain has it.
-        if l.kind != "derived" && keep.find(Slot::Password, &r.site, &r.account)?.is_none() {
-            if let Some(password) = from_login_keychain(keep, r, true)? {
+        if l.kind != "derived" && keep.find(Slot::Password, &l.site, &l.account)?.is_none() {
+            let matched_ref = Ref { site: l.site.clone(), account: l.account.clone(), new: false, code: false, session: false };
+            if let Some(password) = from_login_keychain(keep, &matched_ref, true)? {
                 return Ok(password);
             }
         }
-        return reveal(keep, keys, &r.site, &r.account);
+        return reveal(keep, keys, &l.site, &l.account);
     }
     if !r.new {
         return from_login_keychain(keep, r, false)?.ok_or_else(|| missing(r));
@@ -3608,5 +3692,27 @@ mod tests {
         assert!(r.fits_page("https://shop.example/login") && r.fits_page("https://www.shop.example/login"));
         assert!(!r.fits_page("http://shop.example/login"));
         assert!(!r.fits_page("https://shop.example.evil.example/login") && !r.fits_page("about:blank") && !r.fits_page(""));
+    }
+
+    #[test]
+    fn resolve_login_normalises_case_alias_and_unambiguous_site() {
+        let _home = store::scratch_home("vault-aliases");
+        let saved = set_alias("Alias@Foundry.Example", Some("primary@site.example")).unwrap();
+        assert_eq!(saved.get("alias@foundry.example").map(String::as_str), Some("primary@site.example"));
+        let logins = vec![
+            Login { site: "site.example".into(), account: "primary@site.example".into(), kind: "stored".into(), counter: 0, created: 1, code: true, derivation: 1 },
+            Login { site: "a.multi.example".into(), account: "me@multi.example".into(), kind: "stored".into(), counter: 0, created: 1, code: false, derivation: 1 },
+            Login { site: "b.multi.example".into(), account: "me@multi.example".into(), kind: "stored".into(), counter: 0, created: 1, code: false, derivation: 1 },
+        ];
+        // Case-insensitive + alias + unambiguous eTLD+1 subdomain fallback all resolve cleanly.
+        let hit = resolve_login(&logins, "dashboard.site.example", "ALIAS@FOUNDRY.EXAMPLE", &aliases(), true).unwrap();
+        assert_eq!((hit.site.as_str(), hit.account.as_str()), ("site.example", "primary@site.example"));
+        // Ambiguous subdomain fallback refuses to guess.
+        assert!(resolve_login(&logins, "c.multi.example", "me@multi.example", &saved, false).is_none());
+        // Exact subdomain still matches even when sibling exists.
+        let exact = resolve_login(&logins, "a.multi.example", "ME@MULTI.EXAMPLE", &saved, false).unwrap();
+        assert_eq!(exact.site, "a.multi.example");
+        // Removing alias clears it.
+        assert!(set_alias("alias@foundry.example", None).unwrap().is_empty());
     }
 }

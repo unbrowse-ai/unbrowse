@@ -1,0 +1,24 @@
+{
+  "claim": "A member goal browse runs jev in the agent's own tab: jev's browser session is bound and pinned to that tab's target before it starts (never a fresh blank tab), each run has its own folder, and jev's browser daemon is ended after the run",
+  "test": [
+    "cargo",
+    "test",
+    "--manifest-path",
+    "unbrowse-node/Cargo.toml",
+    "-p",
+    "unbrowse-node-app",
+    "--bin",
+    "unbrowse-node",
+    "a_member_loop_acts_in_the_agents_own_tab"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/jev.rs",
+    "unbrowse-node/app/src/api/browse.rs"
+  ],
+  "cache": true,
+  "qualified": {
+    "at": "2026-12-09T00:27:35.013678+00:00",
+    "by": "pre-work",
+    "exit": 124
+  }
+}

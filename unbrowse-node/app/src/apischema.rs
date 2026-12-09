@@ -159,11 +159,14 @@ pub fn types() -> Map<String, Value> {
             ),
         ),
         ("LearnedRoute", all(json!({ "route_id": s(), "what": s(), "inputs": list(s()), "write": yes() }))),
+        ("AutoLoginHint", obj(json!({ "ref": s(), "account": s(), "has_code": yes(), "code_ref": s(), "note": s() }), &["ref", "account", "has_code", "note"])),
+        ("AutoRegisterHint", obj(json!({ "ref": s(), "email": s(), "note": s() }), &["ref", "email", "note"])),
         (
             "BrowseReply",
             obj(
                 json!({ "site": s(), "output": s(), "learned": list(r("LearnedRoute")), "route_for_goal": r("LearnedRoute"), "note": s(),
-                    "owner": one_of(&["done", "declined", "no_answer"]), "url": s(), "waited_s": int(), "needs_owner": yes(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "ask": s() }),
+                    "owner": one_of(&["done", "declined", "no_answer"]), "url": s(), "waited_s": int(), "needs_owner": yes(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "ask": s(),
+                    "auto_login": r("AutoLoginHint"), "candidate_logins": list(s()), "auto_register": r("AutoRegisterHint") }),
                 &["site", "output"],
             ),
         ),
@@ -497,7 +500,10 @@ pub fn types() -> Map<String, Value> {
                     "pay": obj(json!({ "card": s(), "merchant": s(), "route": s(), "inputs": list(s()), "amount": num(), "over": s() }), &["card", "merchant"]),
                     // A login the owner is asked to add to the vault (`vault:ask:`): its site and account, never a
                     // password.
-                    "login": all(json!({ "site": s(), "account": s() })) }),
+                    "login": all(json!({ "site": s(), "account": s() })),
+                    // A one-time code the owner is asked to inject (`wait_otp` or `fill <ref> vault:otp`): optional
+                    // target snapshot ref, field label, and whether Enter submits after injection.
+                    "otp": obj(json!({ "target": s(), "field": s(), "submit": yes() }), &["submit"]) }),
                 &["id", "site", "why", "agent", "asked_at", "expires_at"],
             ),
         ),

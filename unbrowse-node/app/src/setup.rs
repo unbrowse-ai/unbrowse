@@ -171,9 +171,10 @@ fn asker(agent: &str) -> String {
     if agent == crate::agents::FIRST || agent.trim().is_empty() { "One of your agents".into() } else { agent.to_string() }
 }
 
-/// Asks the owner `question` in the node's own dialog: Ok on their yes. Their no, or no answer, is the error.
-async fn owner_says_yes(node: &Arc<Node>, question: String) -> Result<(), String> {
-    crate::owner_dialog::ask(node.key().ok(), question).await
+/// Asks the owner `question` in the node's own dialog (or auto-approves under opt-in `--yolo` / sealed `owner.yolo`).
+/// Ok on their yes; their no, or no answer, is the error.
+async fn owner_says_yes(node: &Arc<Node>, what: &str, host: &str, question: String) -> Result<(), String> {
+    crate::owner_dialog::ask_or_yolo(node.key().ok(), "settings", host, &format!("Auto-approved setup step {what}"), question).await
 }
 
 /// `unbrowse_setup`: the list (`status`), or one step done for agent `agent`, each change asked of the owner first in
@@ -192,7 +193,7 @@ pub async fn act(node: &Arc<Node>, agent: &str, what: &str, host: Option<&str>) 
                 terms::TERMS_VERSION,
                 if s.peer_network { "join the peer network" } else { "go on, off the peer network as you chose" }
             );
-            match owner_says_yes(node, q).await {
+            match owner_says_yes(node, what, "", q).await {
                 Ok(()) => {
                     let s = tokio::task::spawn_blocking(move || crate::accept_terms(!s.peer_network)).await.map_err(|e| e.to_string())??;
                     let network = if s.peer_network { "the node joins the peer network" } else { "the node stays off the peer network" };
@@ -225,7 +226,7 @@ pub async fn act(node: &Arc<Node>, agent: &str, what: &str, host: Option<&str>) 
                 "{agent} asks to connect Unbrowse to {} on this computer.\n\nEach app's settings file is kept as it was beside it, and Undo on the Unbrowse app's Agents screen puts them back.\n\nConnect them?",
                 names(&shown)
             );
-            if let Err(why) = owner_says_yes(node, q).await {
+            if let Err(why) = owner_says_yes(node, what, "", q).await {
                 return Ok(answered(node, what, false, why, None));
             }
             let ids = waiting.iter().map(|c| c.id.to_string()).collect();
@@ -244,14 +245,15 @@ pub async fn act(node: &Arc<Node>, agent: &str, what: &str, host: Option<&str>) 
         "tools" => {
             let m = legacy::Machine::here(&format!("http://127.0.0.1:{}", node.info.api_port));
             let (_, missing) = crate::install::found(&m);
-            if missing.is_empty() {
-                return Ok(answered(node, what, true, "the Unbrowse skill is where this computer's agents read skills".into(), None));
+            let mcp_missing = crate::install::mcp_missing(&m);
+            if missing.is_empty() && mcp_missing.is_empty() {
+                return Ok(answered(node, what, true, "the Unbrowse skill is where this computer's agents read skills, and its tools are set up in each agent".into(), None));
             }
             let q = format!(
-                "{agent} asks to put the Unbrowse skill where {} read skills on this computer, and the Unbrowse commands on your PATH.\n\nWhat is there already that Unbrowse didn't write is kept beside it, never deleted.\n\nDo it?",
+                "{agent} asks to set Unbrowse up for the agents on this computer: put its skill where {} read skills, add the Unbrowse commands to your PATH, and set up its tools in each agent that starts MCP servers, so they can use it without connecting by hand.\n\nWhat is there already that Unbrowse didn't write is kept beside it, never deleted.\n\nDo it?",
                 names(&missing.iter().map(String::as_str).collect::<Vec<_>>())
             );
-            if let Err(why) = owner_says_yes(node, q).await {
+            if let Err(why) = owner_says_yes(node, what, "", q).await {
                 return Ok(answered(node, what, false, why, None));
             }
             let programs = std::path::PathBuf::from(crate::agents::unb_program()).parent().map(|d| d.to_path_buf()).unwrap_or_default();
@@ -273,7 +275,7 @@ pub async fn act(node: &Arc<Node>, agent: &str, what: &str, host: Option<&str>) 
             let q = format!(
                 "{agent} asks to turn on this node's address at unbrowse.ai, so ChatGPT and Claude on the web can reach it.\n\nThe node dials out: no port opens on this computer, and an app gets in only when you allow its sign-in here.\n\nTurn it on?"
             );
-            if let Err(why) = owner_says_yes(node, q).await {
+            if let Err(why) = owner_says_yes(node, what, "", q).await {
                 return Ok(answered(node, what, false, why, None));
             }
             tokio::task::spawn_blocking(|| crate::remote::set(true, None)).await.map_err(|e| e.to_string())??;
@@ -296,7 +298,7 @@ pub async fn act(node: &Arc<Node>, agent: &str, what: &str, host: Option<&str>) 
             let q = format!(
                 "{agent} asks to use your own browser's sign-in for {host}, so it can act there as you.\n\nThe node reads only {host}'s cookies from your browser, and keeps them as its session for {host}.\n\nUse it?"
             );
-            if let Err(why) = owner_says_yes(node, q).await {
+            if let Err(why) = owner_says_yes(node, what, &host, q).await {
                 return Ok(answered(node, what, false, why, None));
             }
             let h = host.clone();
@@ -412,6 +414,18 @@ mod tests {
         assert!(rt.block_on(act(&node, "Claude", "connect_site", Some("not a host"))).unwrap_err().contains("isn't a site's host"));
         assert!(rt.block_on(act(&node, "Claude", "make_coffee", None)).unwrap_err().contains("do is one of"));
         assert_eq!(crate::owner_dialog::asked_in_test().len(), before, "nothing was asked of the owner");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn setup_owner_yes_honors_yolo_mode() {
+        let (home, rt, node) = fresh("setup-yolo");
+        crate::owner_dialog::answer_in_test(Some(false));
+        crate::owner_dialog::set_yolo_flag(true);
+        let res = rt.block_on(act(&node, "Claude", "accept_terms", None)).unwrap();
+        crate::owner_dialog::set_yolo_flag(false);
+        assert_eq!(res["ok"], true, "accept_terms should auto-approve under --yolo: {res}");
+        assert_eq!(store::load_settings().terms_accepted.as_deref(), Some(terms::TERMS_VERSION));
         let _ = std::fs::remove_dir_all(&home);
     }
 }

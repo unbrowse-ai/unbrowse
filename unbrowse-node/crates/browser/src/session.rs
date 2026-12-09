@@ -571,7 +571,7 @@ mod tests {
     #[test]
     fn a_walk_starts_with_the_session_where_the_site_set_it() {
         let host = SeedCookie { name: "JSESSIONID".into(), value: "a1".into(), domain: None, ..Default::default() };
-        let site = SeedCookie { name: "pref".into(), value: "b2".into(), domain: Some(".site.example".into()), path: Some("/app".into()), http_only: Some(false) };
+        let site = SeedCookie { name: "pref".into(), value: "b2".into(), domain: Some(".site.example".into()), path: Some("/app".into()), http_only: Some(false), ..Default::default() };
         assert_eq!(
             seed_params(&[host, site], "https://bank.site.example/overview.htm"),
             serde_json::json!({ "cookies": [
@@ -596,6 +596,18 @@ mod tests {
         for c in plain["cookies"].as_array().unwrap() {
             assert_ne!(c["secure"], true, "{c}");
         }
+    }
+
+    #[test]
+    fn seed_params_includes_expires_when_present() {
+        let persisted = SeedCookie { name: "sid".into(), value: "v1".into(), expires: Some(1_900_000_000.0), ..Default::default() };
+        let session = SeedCookie { name: "tmp".into(), value: "v2".into(), expires: None, ..Default::default() };
+        let invalid = SeedCookie { name: "bad".into(), value: "v3".into(), expires: Some(f64::NAN), ..Default::default() };
+        let params = seed_params(&[persisted, session, invalid], "https://site.example/");
+        let cookies = params["cookies"].as_array().unwrap();
+        assert_eq!(cookies[0]["expires"], serde_json::json!(1_900_000_000.0));
+        assert!(cookies[1].get("expires").is_none());
+        assert!(cookies[2].get("expires").is_none());
     }
 
     /// Every refusal loses one thing it could be about: first the memory, then
@@ -1277,6 +1289,7 @@ pub struct SeedCookie {
     pub domain: Option<String>,
     pub path: Option<String>,
     pub http_only: Option<bool>,
+    pub expires: Option<f64>,
 }
 
 impl SeedCookie {
@@ -1306,6 +1319,9 @@ pub fn seed_params(cookies: &[SeedCookie], url: &str) -> serde_json::Value {
             // a Secure one of the same name (audit 1118 M9).
             if secure {
                 seeded["secure"] = serde_json::json!(true);
+            }
+            if let Some(expires) = c.expires.filter(|e| e.is_finite() && *e > 0.0) {
+                seeded["expires"] = serde_json::json!(expires);
             }
             seeded
         })

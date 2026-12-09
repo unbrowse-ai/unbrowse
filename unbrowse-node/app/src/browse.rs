@@ -71,9 +71,24 @@ struct Held {
 /// site's last one. Kept in memory only: a node that restarts finds the browsers' tabs by name again ([`sweep`]).
 static TABS: Mutex<Vec<Held>> = Mutex::new(Vec::new());
 
-/// How long a session's tab may sit unused before the node closes it: a client that went away without closing its
-/// tab (an MCP session, an SDK client) leaves no page open for good.
+/// How long a session's tab may sit unused before the node closes it by default: a client that went away without
+/// closing its tab (an MCP session, an SDK client) leaves no page open for good.
 pub(crate) const TAB_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+const TAB_IDLE_MIN_SECS: u64 = 60;
+const TAB_IDLE_MAX_SECS: u64 = 24 * 60 * 60;
+
+fn parse_tab_idle(raw: Option<&str>) -> std::time::Duration {
+    match raw.and_then(|s| s.trim().parse::<u64>().ok()) {
+        Some(secs) if secs > 0 => std::time::Duration::from_secs(secs.clamp(TAB_IDLE_MIN_SECS, TAB_IDLE_MAX_SECS)),
+        _ => TAB_IDLE,
+    }
+}
+
+/// Active tab idle limit: reads `UNBROWSE_TAB_IDLE_SECS` (clamped `60..=86400`), defaulting to [`TAB_IDLE`] (30 min).
+pub(crate) fn tab_idle() -> std::time::Duration {
+    parse_tab_idle(std::env::var("UNBROWSE_TAB_IDLE_SECS").ok().as_deref())
+}
 
 /// The most sessions' tabs one site's browser holds. A new session past it takes the place of the one that has gone
 /// longest without acting.
@@ -118,8 +133,9 @@ pub fn front_tab(site: &str) -> Option<String> {
 fn to_close(open: &[(String, std::time::Duration)], tab: Option<&str>, asked: Option<&str>) -> Vec<String> {
     let mut stay: Vec<&(String, std::time::Duration)> = open.iter().filter(|(t, _)| Some(t.as_str()) != tab).collect();
     let mut close: Vec<String> = Vec::new();
+    let limit = tab_idle();
     stay.retain(|(t, idle)| {
-        let idle_out = *idle >= TAB_IDLE && Some(t.as_str()) != asked;
+        let idle_out = *idle >= limit && Some(t.as_str()) != asked;
         if idle_out {
             close.push(t.clone());
         }
@@ -205,7 +221,7 @@ fn sweep(site: &str, tab: Option<&str>) {
     }
     for t in going {
         if run(site, None, &["tab", "close", t.as_str()]).is_ok_and(|o| o.status.success()) {
-            let idled = open.iter().any(|(l, idle)| *l == t && *idle >= TAB_IDLE);
+            let idled = open.iter().any(|(l, idle)| *l == t && *idle >= tab_idle());
             tab_taken(site, &t, if idled { Gone::Idled } else { Gone::Room });
         }
     }
@@ -228,7 +244,7 @@ impl Gone {
     /// What the session hears, after "your tab in <site>'s browser was closed".
     fn why(self, site: &str) -> String {
         match self {
-            Gone::Idled => format!("it went {} minutes without a command", TAB_IDLE.as_secs() / 60),
+            Gone::Idled => format!("it went {} minutes without a command", (tab_idle().as_secs() / 60).max(1)),
             Gone::Room => format!("it was the one unused longest when {site}'s browser, which holds {TABS_PER_SITE}, needed room for another session"),
             Gone::ByHand => "it was closed outside the node, by hand in the browser's window or by the page itself".to_string(),
             Gone::Stopped => format!("{site}'s browser stopped (it crashed, or its window was closed)"),
@@ -317,6 +333,8 @@ fn clear_browser_state(site: &str, clear_goals: bool) {
 fn browser_gone(site: &str) {
     closed(&sockets(), site);
     clear_browser_state(site, true);
+    mark_seeded(site);
+    crate::learn::compact_log_after_close(site);
 }
 
 /// Looks over every site's tabs for ones gone idle, with no command needed to ask: a page handed to an agent that never
@@ -413,6 +431,102 @@ pub fn heal_done(site: &str) {
 /// The sites whose browser agents have opened since the node started, oldest first: the ones the owner can take
 /// over from the window.
 static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Sites whose running browser could not be seeded with the node's kept jar session on launch: `refresh_jar` merges
+/// new browser cookies into the jar instead of dropping unseeded pre-existing cookies.
+static UNSEEDED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub(crate) fn is_seeded(site: &str) -> bool {
+    let key = site_of(site);
+    !UNSEEDED.locked().iter().any(|s| s == &key)
+}
+
+pub(crate) fn mark_seeded(site: &str) {
+    let key = site_of(site);
+    UNSEEDED.locked().retain(|s| s != &key);
+}
+
+pub(crate) fn mark_unseeded(site: &str) {
+    let key = site_of(site);
+    let mut guard = UNSEEDED.locked();
+    if !guard.iter().any(|s| s == &key) {
+        guard.push(key);
+    }
+}
+
+/// Collects kept jar cookies across `url`'s host, `site`, and every learned route host on `site` (matching what
+/// `refresh_jar` refreshes on `site`), prioritizing `url`'s host on `(name, scope, path)` ties and filling missing
+/// expiries with `fallback_exp` so Chrome keeps session cookies across exits.
+fn seed_cookies_for_site(site: &str, url: &url::Url, fallback_exp: f64) -> Vec<serde_json::Value> {
+    let Some(host) = url.host_str().filter(|h| !h.is_empty()) else { return Vec::new() };
+    let root_site = site_of(site);
+    let mut extras = std::collections::BTreeSet::new();
+    if !root_site.is_empty() && root_site != host {
+        extras.insert(root_site.clone());
+    }
+    if !root_site.is_empty() {
+        for r in store::load_routes() {
+            if r.site != host && site_of(&r.site) == root_site {
+                extras.insert(r.site);
+            }
+        }
+    }
+    let mut list = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for h in std::iter::once(host.to_string()).chain(extras) {
+        let mut cookies = crate::learn::kept_session(&h);
+        if cookies.is_empty() {
+            continue;
+        }
+        for c in &mut cookies {
+            if c.expires.is_none() {
+                c.expires = Some(fallback_exp);
+            }
+        }
+        let target_url = if h == host { url.as_str().to_string() } else { format!("{}://{h}/", url.scheme()) };
+        let payload = agent_browser_core::session::seed_params(&cookies, &target_url);
+        if let Some(arr) = payload.get("cookies").and_then(|v| v.as_array()) {
+            for item in arr {
+                let key = (
+                    item.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                    item.get("domain").or_else(|| item.get("url")).and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                    item.get("path").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                );
+                if seen.insert(key) {
+                    list.push(item.clone());
+                }
+            }
+        }
+    }
+    list
+}
+
+/// Seeds the node's kept jar cookies (`R1.37`) into a freshly started site browser before navigating to `url`,
+/// giving session cookies `import::SESSION_KEPT` expiry so Chrome keeps them across exits. On failure, marks
+/// `site` unseeded so `refresh_jar` preserves existing jar cookies instead of wiping them.
+fn seed_browser_before_open(site: &str, tab: &str, url: &url::Url) {
+    let fallback_exp = store::now() as f64 + crate::import::SESSION_KEPT;
+    let list = seed_cookies_for_site(site, url, fallback_exp);
+    if list.is_empty() {
+        mark_seeded(site);
+        return;
+    }
+    let seeded = run(site, Some(tab), &["open", "about:blank"]).and_then(|o| {
+        if !o.status.success() {
+            return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
+        }
+        let ws = cdp_of(site).ok_or_else(|| "browser DevTools address unavailable".to_string())?;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+        rt.block_on(crate::import::set_cookies(&ws, &list))
+    });
+    match seeded {
+        Ok(()) => mark_seeded(site),
+        Err(why) => {
+            mark_unseeded(site);
+            eprintln!("   [browse] {site}: could not seed kept session before open ({why}); preserving existing jar cookies");
+        }
+    }
+}
 
 /// What each session said it is doing on each site, (site, session, goal), the newest last: what the node names the
 /// routes it learns there.
@@ -1737,6 +1851,11 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
         // Tabs gone idle close, and a new one finds room, before this one acts.
         if session != HEAL && !owners {
             sweep(&site, Some(&tab));
+        }
+        if let Some(u) = &opened {
+            if !running(&site) && matches!(u.scheme(), "http" | "https") {
+                seed_browser_before_open(&site, &tab, u);
+            }
         }
         let out = Said::of(run(&site, Some(&tab), &script_timeout_first(args))?);
         if out.ok {
@@ -3450,6 +3569,61 @@ pub(crate) fn session_cookies() -> Result<Vec<String>, String> {
     session_cookies_with_sites().map(|xs| xs.into_iter().map(|(_, v)| v).collect())
 }
 
+/// Last known DevTools WebSocket address for each browser daemon socket, used strictly as a fallback when a busy
+/// daemon socket fails `cdp_url` with transient `WouldBlock` (`os error 35`) so live `Storage.getCookies` masking
+/// stays both available and fail-closed.
+static CDP_URL_CACHE: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+fn is_transient_busy(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("resource temporarily unavailable")
+        || lower.contains("os error 35")
+        || lower.contains("os error 11")
+        || lower.contains("wouldblock")
+        || lower.contains("timed out")
+}
+
+fn remember_cdp_url(door: &Path, ws: &str) {
+    let mut cache = CDP_URL_CACHE.locked();
+    cache.retain(|(p, _)| p != door);
+    cache.push((door.to_path_buf(), ws.to_string()));
+}
+
+fn forget_cdp_url(door: &Path) {
+    CDP_URL_CACHE.locked().retain(|(p, _)| p != door);
+}
+
+fn cached_cdp_url(door: &Path) -> Option<String> {
+    CDP_URL_CACHE.locked().iter().find(|(p, _)| p == door).map(|(_, ws)| ws.clone())
+}
+
+fn resolve_cdp_url_with(
+    door: &Path,
+    asked: Result<serde_json::Value, String>,
+) -> Result<Option<String>, String> {
+    match asked {
+        Err(e) if e == NOT_LAUNCHED => {
+            forget_cdp_url(door);
+            Ok(None)
+        }
+        Err(e) if is_transient_busy(&e) => match cached_cdp_url(door) {
+            Some(ws) => Ok(Some(ws)),
+            None => Err(e),
+        },
+        Err(e) => Err(e),
+        Ok(data) => {
+            let ws = data
+                .get("cdpUrl")
+                .and_then(|u| u.as_str())
+                .filter(|u| u.starts_with("ws"))
+                .ok_or_else(|| "no DevTools address".to_string())?
+                .to_string();
+            remember_cdp_url(door, &ws);
+            Ok(Some(ws))
+        }
+    }
+}
+
 /// Every `(domain, value)` cookie pair held by the node's running site browsers (`Storage.getCookies`), asked at
 /// once within [`ASK_WAIT`] so `session_held` binds each masked cookie to its issuing site (`credential.reference`).
 pub(crate) fn session_cookies_with_sites() -> Result<Vec<(String, String)>, String> {
@@ -3476,21 +3650,22 @@ pub(crate) fn session_cookies_with_sites() -> Result<Vec<(String, String)>, Stri
     for door in doors {
         let tx = tx.clone();
         std::thread::spawn(move || {
-            let read = match send_at(&door, serde_json::json!({ "id": format!("cdp-{}", store::now()), "action": "cdp_url" }), ASK_WAIT) {
-                // A browser's daemon whose browser never started, or went (a cancelled ask can leave one, core #643),
-                // holds no session to keep out: it is passed over, where it used to fail every answer.
-                Err(e) if e == NOT_LAUNCHED => Ok(Vec::new()),
-                read => read.and_then(|data| {
-                    let ws = data.get("cdpUrl").and_then(|u| u.as_str()).filter(|u| u.starts_with("ws")).ok_or_else(|| "no DevTools address".to_string())?.to_string();
+            let asked = send_at(&door, serde_json::json!({ "id": format!("cdp-{}", store::now()), "action": "cdp_url" }), ASK_WAIT);
+            let read = match resolve_cdp_url_with(&door, asked) {
+                Ok(None) => Ok(Vec::new()),
+                Ok(Some(ws)) => {
                     // A daemon whose browser is gone (it crashed or was killed, and its daemon lived on) gives a
                     // DevTools address on this machine that nothing listens at: no browser holds a session there, so
                     // it is passed over too. Left to fail, one dead site browser failed every agent's every answer
                     // until someone closed it (audit 1118 N2). A browser that listens but can't be read still fails.
                     if gone_at(&ws) {
-                        return Ok(Vec::new());
+                        forget_cdp_url(&door);
+                        Ok(Vec::new())
+                    } else {
+                        cookie_entries_at(&ws)
                     }
-                    cookie_entries_at(&ws)
-                }),
+                }
+                Err(e) => Err(e),
             };
             let _ = tx.send(read);
         });
@@ -3598,6 +3773,21 @@ pub fn page_url(site: &str, tab: Option<&str>) -> Option<String> {
         }
     };
     url.starts_with("http").then_some(url)
+}
+
+/// Focuses `target` (a snapshot ref such as `@e5` or a CSS selector) in `tab` of `site`'s running browser so the
+/// owner's OTP injection lands in that exact input field. Never starts a browser and never returns field contents.
+pub fn focus_for_owner(site: &str, tab: Option<&str>, target: &str) -> Result<(), String> {
+    if !running(site) {
+        return Err(format!("{site}'s browser isn't running"));
+    }
+    let out = run(site, tab, &["focus", target])?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if err.is_empty() { format!("couldn't focus {target}") } else { err })
+    }
 }
 
 /// What `tab` of `site`'s browser shows: the page's address, and its readable text (the body's) with the state of its
@@ -3902,18 +4092,46 @@ pub fn waits_on_its_own_code(doc: &unbrowse_learn::trace::Exchange) -> bool {
     doc.status != 0 && unbrowse_learn::page::a_door(doc.status, body, &doc.url) && !unbrowse_learn::challenge::shows_a_widget(body, &doc.url)
 }
 
+/// Whether the tab shows a page its own script drew in place over a door's document (`waits_on_its_own_code`): the
+/// rendered page (`rendered`, the tab's body as the browser holds it now) links where the served document never did,
+/// and shows no check's widget. A door that only waits on its own code moves on to another document; it never draws the
+/// site's links where it stands, so such a page is the page: not waited on, and not a check.
+pub fn drew_its_page(doc: &unbrowse_learn::trace::Exchange, rendered: &str) -> bool {
+    if !waits_on_its_own_code(doc) || unbrowse_learn::challenge::shows_a_widget(rendered, &doc.url) {
+        return false;
+    }
+    let links = |html: &str| -> std::collections::HashSet<String> {
+        let page = unbrowse_learn::page::read(html, &doc.url);
+        page["links"].as_array().map(|l| l.iter().filter_map(|x| x["url"].as_str().map(String::from)).collect()).unwrap_or_default()
+    };
+    let served = links(doc.response_body.as_deref().unwrap_or_default());
+    links(rendered).iter().any(|to| !served.contains(to))
+}
+
+/// The tab's body as the browser holds it now, its script's drawing included. Asked only of a door
+/// (`waits_on_its_own_code`): whether it drew its page in place (`drew_its_page`).
+pub fn rendered_body(site: &str, tab: &str) -> Option<String> {
+    let out = run(site, Some(tab), &["get", "html", "body"]).ok().filter(|o| o.status.success())?;
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// Where a step that navigated landed, read (`read`: what the tab shows, and the document it landed on) until it is a
 /// page: looked at again every `SETTLE_LOOK` while no document is in the step's lines (at most `LANDED_FIRST_WAIT`), and
-/// while the document is a page that only waits on its own code (at most `DOOR_PASSES_WITHIN`). What it read last, and
-/// how many times it paused. The pauses are the caller's (`pause`), so a test counts them.
-pub fn landed_settled<T>(mut read: impl FnMut() -> (T, Option<unbrowse_learn::trace::Exchange>), mut pause: impl FnMut(std::time::Duration)) -> (T, Option<unbrowse_learn::trace::Exchange>, u32) {
+/// while the document is a page that only waits on its own code (at most `DOOR_PASSES_WITHIN`) and hasn't drawn its
+/// page in place (`drawn`, as `drew_its_page` reads it). What it read last, and how many times it paused. The pauses are the caller's (`pause`), so a test counts them.
+pub fn landed_settled<T>(
+    mut read: impl FnMut() -> (T, Option<unbrowse_learn::trace::Exchange>),
+    drawn: impl Fn(&T, &unbrowse_learn::trace::Exchange) -> bool,
+    mut pause: impl FnMut(std::time::Duration),
+) -> (T, Option<unbrowse_learn::trace::Exchange>, u32) {
     let mut looks = 0u32;
     loop {
         let (tab, doc) = read();
         let waited = SETTLE_LOOK * looks;
         let again = match &doc {
             None => waited < LANDED_FIRST_WAIT,
-            Some(d) => waits_on_its_own_code(d) && waited < DOOR_PASSES_WITHIN,
+            // A door that drew its page in place never moves on: it is the page, read now.
+            Some(d) => waits_on_its_own_code(d) && !drawn(&tab, d) && waited < DOOR_PASSES_WITHIN,
         };
         if !again {
             return (tab, doc, looks);
@@ -6228,6 +6446,58 @@ mod order_tests {
         FILLED.locked().retain(|(s, ..)| s != site);
         PLACES.locked().retain(|p| p.site != site);
         assert!(!said.contains("4242 4242"), "{said}");
+    }
+
+    #[test]
+    fn tab_idle_respects_env_and_bounds() {
+        assert_eq!(parse_tab_idle(None), TAB_IDLE);
+        assert_eq!(parse_tab_idle(Some("")), TAB_IDLE);
+        assert_eq!(parse_tab_idle(Some("0")), TAB_IDLE);
+        assert_eq!(parse_tab_idle(Some("bogus")), TAB_IDLE);
+        assert_eq!(parse_tab_idle(Some("10")), std::time::Duration::from_secs(TAB_IDLE_MIN_SECS));
+        assert_eq!(parse_tab_idle(Some("7200")), std::time::Duration::from_secs(7200));
+        assert_eq!(parse_tab_idle(Some("999999")), std::time::Duration::from_secs(TAB_IDLE_MAX_SECS));
+    }
+
+    #[test]
+    fn cached_cdp_url_falls_back_only_on_transient_busy() {
+        let door = PathBuf::from("/tmp/unbrowse-test-cdp-cache.sock");
+        forget_cdp_url(&door);
+        assert!(resolve_cdp_url_with(&door, Err("Resource temporarily unavailable (os error 35)".into())).is_err());
+        let ws = "ws://127.0.0.1:41234/devtools/browser/abc";
+        assert_eq!(resolve_cdp_url_with(&door, Ok(serde_json::json!({ "cdpUrl": ws }))).unwrap().as_deref(), Some(ws));
+        assert_eq!(
+            resolve_cdp_url_with(&door, Err("the node's browser didn't answer: Resource temporarily unavailable (os error 35)".into())).unwrap().as_deref(),
+            Some(ws),
+        );
+        assert!(resolve_cdp_url_with(&door, Err("permission denied".into())).is_err());
+        assert_eq!(resolve_cdp_url_with(&door, Err(NOT_LAUNCHED.into())).unwrap(), None);
+        assert!(cached_cdp_url(&door).is_none());
+    }
+
+    #[test]
+    fn seed_cookies_for_site_includes_apex_and_dedups_host_first() {
+        let _home = store::scratch_home("seed-cookies-site");
+        std::fs::create_dir_all(store::jars_dir()).unwrap();
+        let www = std::collections::BTreeMap::from([("shared".to_string(), "from-www".to_string())]);
+        let apex = std::collections::BTreeMap::from([
+            ("shared".to_string(), "from-apex".to_string()),
+            ("auth".to_string(), "apex-tok".to_string()),
+        ]);
+        store::write_json(&store::jar_path("www.seed.example"), &unbrowse_files::JAR, &www).unwrap();
+        store::write_json(&store::jar_path("seed.example"), &unbrowse_files::JAR, &apex).unwrap();
+        let scope = std::collections::BTreeMap::from([("shared".to_string(), ".seed.example".to_string())]);
+        store::write_json(&store::jar_scope_path("www.seed.example"), &unbrowse_files::JAR, &scope).unwrap();
+        store::write_json(&store::jar_scope_path("seed.example"), &unbrowse_files::JAR, &scope).unwrap();
+        let url = url::Url::parse("https://www.seed.example/home").unwrap();
+        let out = seed_cookies_for_site("seed.example", &url, 1_960_000_000.0);
+        let shared: Vec<_> = out.iter().filter(|c| c["name"] == "shared").collect();
+        assert_eq!(shared.len(), 1, "duplicate domain cookie deduped: {out:?}");
+        assert_eq!(shared[0]["value"], "from-www", "opened host takes precedence");
+        assert_eq!(shared[0]["expires"], 1_960_000_000.0, "session cookie gets fallback expiry");
+        let auth = out.iter().find(|c| c["name"] == "auth").expect("apex cookie seeded");
+        assert_eq!(auth["value"], "apex-tok");
+        assert_eq!(auth["url"], "https://seed.example/");
     }
 }
 

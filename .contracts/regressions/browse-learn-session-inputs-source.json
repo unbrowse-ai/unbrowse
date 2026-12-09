@@ -1,0 +1,29 @@
+{
+  "claim": "All unit tests for bounded browse learn wait, read-only beacon/write pre-filter, browse capture log compaction & asset body dedup, cookie expiry/seeding preservation, clean unbrowse_logins refs & IANA timezones, and quoted/slugified input binding + caller-phrase sparing pass",
+  "test": [
+    "bash",
+    ".contracts/regressions/check_browse_learn_session_inputs.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/learn.rs",
+    "unbrowse-node/app/src/browse.rs",
+    "unbrowse-node/app/src/api/browse.rs",
+    "unbrowse-node/app/src/api.rs",
+    "unbrowse-node/app/src/api/goal.rs",
+    "unbrowse-node/app/src/session_held.rs",
+    "unbrowse-node/app/src/import.rs",
+    "unbrowse-node/crates/browser/src/session.rs",
+    "unbrowse-node/crates/browser/src/capture.rs",
+    "unbrowse-browser/cli/src/native/unbrowse/capture.rs"
+  ],
+  "role": "source",
+  "against": "65f9afb2",
+  "verifier_inputs": [
+    ".contracts/regressions/check_browse_learn_session_inputs.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-08T08:06:05.232207+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

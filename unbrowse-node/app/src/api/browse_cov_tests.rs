@@ -807,3 +807,62 @@ fn a_name_with_a_quote_inside_is_read_whole() {
     let els = parse_snapshot("- radio \"A \\\"q\\\" one\" [ref=e7]\n- button \"Go\" [ref=e8]");
     assert_eq!(els.iter().map(|e| e["name"].as_str().unwrap_or_default()).collect::<Vec<_>>(), ["A \"q\" one", "Go"]);
 }
+
+#[cfg(unix)]
+#[test]
+fn wait_otp_and_vault_otp_fill_expose_typed_otp_ask_and_wake_on_answer() {
+    stable(|| {
+        use crate::hands::Answer;
+        let (home, rt, node, a) = browsing_node("wait-otp");
+        let _fake = fake_program(&home);
+        let _window = node.events.subscribe_for_test();
+        let (_d1, _d2) = (
+            door_on_page(&home, "otp-explicit.example", &a, "https://otp-explicit.example/2fa"),
+            door_on_page(&home, "otp-fill.example", &a, "https://otp-fill.example/2fa"),
+        );
+
+        // `wait_otp @e5 ... --no-submit` creates an Ask with `otp: Some(...)` and wakes cleanly when answered.
+        let waiter = std::thread::spawn(move || {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            loop {
+                if let Some(ask) = crate::hands::asks().into_iter().find(|x| x.site == "otp-explicit.example") {
+                    let otp = ask.otp.expect("typed otp payload on Ask");
+                    assert_eq!(otp.target.as_deref(), Some("@e5"));
+                    assert!(!otp.submit);
+                    assert!(crate::hands::otp_waiting("otp-explicit.example", &ask.id));
+                    assert!(!crate::hands::otp_submit("otp-explicit.example", &ask.id));
+                    crate::hands::answer("otp-explicit.example", Answer::Done);
+                    return;
+                }
+                assert!(std::time::Instant::now() < until, "wait_otp never registered its ask");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        let got = step(&rt, &node, &a, &["wait_otp", "@e5", "Stripe 2FA", "--no-submit"], "otp-explicit.example").unwrap();
+        waiter.join().unwrap();
+        assert_eq!(got["owner"], "done", "{got}");
+        assert!(got["output"].as_str().unwrap().contains("one-time code"), "{got}");
+
+        // `fill @e7 vault:otp` delegates to `wait_otp` targeting `@e7` with `submit: true`.
+        let waiter = std::thread::spawn(move || {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            loop {
+                if let Some(ask) = crate::hands::asks().into_iter().find(|x| x.site == "otp-fill.example") {
+                    let otp = ask.otp.expect("vault:otp fill should create typed otp ask");
+                    assert_eq!(otp.target.as_deref(), Some("@e7"));
+                    assert!(otp.submit);
+                    crate::hands::answer("otp-fill.example", Answer::Declined);
+                    return;
+                }
+                assert!(std::time::Instant::now() < until, "fill vault:otp never registered its ask");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        let declined = step(&rt, &node, &a, &["fill", "@e7", "vault:otp"], "otp-fill.example").unwrap();
+        waiter.join().unwrap();
+        assert_eq!(declined["owner"], "declined", "{declined}");
+
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&home);
+    });
+}

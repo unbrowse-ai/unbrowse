@@ -1,0 +1,25 @@
+{
+  "claim": "A signed-in goal browse posts each decision to the member Clef path, with a pass signed for clef and model clef-flash (Lewis, 9 December 2026), and the pass stays off the command line",
+  "test": [
+    "cargo",
+    "test",
+    "--manifest-path",
+    "unbrowse-node/Cargo.toml",
+    "-p",
+    "unbrowse-node-app",
+    "--bin",
+    "unbrowse-node",
+    "clef_member"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/gateway.rs",
+    "unbrowse-node/app/src/jev.rs",
+    "unbrowse-node/app/src/api/browse.rs"
+  ],
+  "cache": true,
+  "qualified": {
+    "at": "2026-12-08T16:32:47.312849+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

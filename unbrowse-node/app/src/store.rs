@@ -1085,6 +1085,13 @@ pub fn routes_dir() -> PathBuf {
     home().join("routes")
 }
 
+/// How many routes this node keeps: one per route file, counted without reading one. What a node reports holding on its
+/// start (`telemetry::start_event`), as a number, never a site.
+pub fn routes_on_disk() -> u64 {
+    let Ok(dir) = fs::read_dir(routes_dir()) else { return 0 };
+    dir.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json")).count() as u64
+}
+
 /// Routes as last read from their files, each by its file's length and when it was last written: a route's file
 /// holds its graph and its page's code (megabytes for a busy page), every ask reads every route, and each call writes
 /// one. A file changed since, by this node or anything else, is read again. Holds no route that isn't on disk.

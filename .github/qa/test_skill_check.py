@@ -38,6 +38,17 @@ class SkillCheckTest(unittest.TestCase):
     def test_a_description_too_short_to_choose_by_fails(self):
         self.assertEqual(self.run_on(GOOD.replace("Use websites through the node; say what you want with unbrowse_do and a url.", "Web.")), 1)
 
+    def test_a_plain_description_yaml_rejects_fails(self):
+        # skills/unbrowse/SKILL.md, 9 Dec 2026: `npx skills add unbrowse-ai/unbrowse` skipped the skill with "Nested
+        # mappings are not allowed in compact mappings": a plain YAML value may not hold ": ".
+        bad = GOOD.replace("say what you want with", "say what you want: with")
+        self.assertEqual(self.run_on(bad), 1)
+
+    def test_a_quoted_description_with_a_colon_passes(self):
+        good = GOOD.replace("description: Use websites through the node; say what you want with unbrowse_do and a url.",
+                            'description: "Use websites through the node: say what you want with unbrowse_do and a url."')
+        self.assertEqual(self.run_on(good), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

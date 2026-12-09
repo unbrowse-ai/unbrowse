@@ -134,6 +134,54 @@ class AnswerField(_AnswerFieldRequired, total=False):
     example: str
 
 
+class _AutoLoginHintRequired(TypedDict):
+    ref: str
+    account: str
+    has_code: bool
+    note: str
+
+
+class AutoLoginHint(_AutoLoginHintRequired, total=False):
+    code_ref: str
+
+
+class _AutoLoginResultRequired(TypedDict):
+    on: bool
+    sealed: bool
+    flag: bool
+
+
+class AutoLoginResult(_AutoLoginResultRequired, total=False):
+    since: int
+
+
+class AutoRegisterHint(TypedDict):
+    ref: str
+    email: str
+    note: str
+
+
+class _AutoRegisterResultRequired(TypedDict):
+    on: bool
+    sealed: bool
+    flag: bool
+
+
+class AutoRegisterResult(_AutoRegisterResultRequired, total=False):
+    email: str
+    since: int
+
+
+class _AutoSyncResultRequired(TypedDict):
+    on: bool
+    sealed: bool
+    flag: bool
+
+
+class AutoSyncResult(_AutoSyncResultRequired, total=False):
+    since: int
+
+
 class BoardRow(TypedDict):
     contributor: str
     entries: int
@@ -206,7 +254,7 @@ class BrowseArgs(_BrowseArgsRequired, total=False):
     session: str
     """One tab each; MCP uses your client's. Name one to keep pages apart (over HTTP, from other agents on your key). The SDKs send one per client."""
     wait_ms: int
-    """ask_owner: ms before still_working; 45000 unsaid."""
+    """ask_owner/wait_otp: ms before still_working; 45000 unsaid."""
 
 
 class _BrowseReplyRequired(TypedDict):
@@ -226,6 +274,9 @@ class BrowseReply(_BrowseReplyRequired, total=False):
     outcome_from: str
     next: Next
     ask: str
+    auto_login: AutoLoginHint
+    candidate_logins: List[str]
+    auto_register: AutoRegisterHint
 
 
 class BrowserFound(TypedDict):
@@ -696,11 +747,21 @@ class _HandsAskRequired(TypedDict):
 class HandsAsk(_HandsAskRequired, total=False):
     pay: HandsAskPay
     login: HandsAskLogin
+    otp: HandsAskOtp
 
 
 class HandsAskLogin(TypedDict):
     site: str
     account: str
+
+
+class _HandsAskOtpRequired(TypedDict):
+    submit: bool
+
+
+class HandsAskOtp(_HandsAskOtpRequired, total=False):
+    target: str
+    field: str
 
 
 class _HandsAskPayRequired(TypedDict):
@@ -1998,6 +2059,18 @@ class OwnerCommands:
         """What each agent key has spent this epoch, against its cap."""
         return self.command("agents_spend")
 
+    def auto_login(self, on: Optional[bool] = None) -> AutoLoginResult:
+        """Opt-in vault auto-login (`--auto-login`): off by default. `on` seals or removes `owner.auto-login`; null reads status."""
+        return self.command("auto_login", _args({}, on=on))
+
+    def auto_register(self, email: Optional[str] = None) -> AutoRegisterResult:
+        """Opt-in account auto-registration (`--auto-register <email>`): off by default. `email` seals an address, empty string removes `owner.auto-register`, null reads status."""
+        return self.command("auto_register", _args({}, email=email))
+
+    def auto_sync(self, on: Optional[bool] = None) -> AutoSyncResult:
+        """Opt-in browser cookie auto-sync (`--auto-sync`): off by default. `on` seals or removes `owner.auto-sync`; null reads status."""
+        return self.command("auto_sync", _args({}, on=on))
+
     def board(self) -> List[BoardRow]:
         """The contributors' leaderboard, from the chain's own logs."""
         return self.command("board")
@@ -2183,7 +2256,7 @@ class OwnerCommands:
         return self.command("hands")
 
     def hands_answer(self, site: str, ask: str, text: str, submit: Optional[bool] = None, via: Optional[str] = None) -> HandsAnswerResult:
-        """Answers an agent's ask with what the owner sent from another device (`remote_answers` on): `text`, a two-step code, is typed into the page's code field as the owner's own typing, said as [typed by the owner] in anything the browser returns to an agent and kept out of the walk record, then Enter is pressed (`submit` false skips it) and the page is given back with done. `ask` names the ask (`hands` lists them); one that no longer waits, or is a card payment, is refused and nothing is typed. The code is never logged or answered."""
+        """Answers an agent's ask by immediately injecting a one-time code (`text`) into the target OTP field (or the page's detected code field) as the owner's own typing, said as [typed by the owner] in anything the browser returns to an agent and kept out of the walk record, then presses Enter (`submit` false skips it; omitted uses the ask's default) and gives the page back with done. Works directly from the local Unbrowse window or for an explicit `wait_otp` ask; remote devices (`via` other than `window`) require `remote_answers` on. `ask` names the ask (`hands` lists them); one that no longer waits, or is a card payment, is refused and nothing is typed. The code is never logged or answered."""
         return self.command("hands_answer", _args({"site": site, "ask": ask, "text": text}, submit=submit, via=via))
 
     def hands_give_back(self, site: str, done: Optional[bool] = None, ask: Optional[str] = None, via: Optional[str] = None) -> HandsGiveBackResult:
