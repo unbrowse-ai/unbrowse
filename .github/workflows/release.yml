@@ -14,13 +14,17 @@ on:
         description: Release version without v prefix (e.g. 13.23.0-rc.3)
         type: string
         required: true
+      runner:
+        description: The mac runner label (the org's capacity decides which one answers)
+        type: string
+        default: ""
 
 permissions: {}
 
 jobs:
   notarize:
     name: Notarize and staple (macos)
-    runs-on: blacksmith-6vcpu-macos-15
+    runs-on: ${{ inputs.runner != '' && inputs.runner || 'blacksmith-4vcpu-macos-15' }}
     environment: release
     timeout-minutes: 75
     permissions:
