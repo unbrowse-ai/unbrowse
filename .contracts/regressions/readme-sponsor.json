@@ -1,0 +1,15 @@
+{
+  "claim": "The first paragraph after the Unbrowse title credits Babysittr as sponsor exactly once",
+  "test": [
+    "python3",
+    ".contracts/regressions/readme_sponsor.py"
+  ],
+  "inputs": [
+    "README.md"
+  ],
+  "qualified": {
+    "at": "2026-12-12T09:27:09.449852+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}
