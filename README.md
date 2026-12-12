@@ -1,5 +1,9 @@
 # Unbrowse
 
+<p align="center">
+  Sponsored by <a href="https://github.com/unbrowse-ai/unbrowse/discussions/266"><strong>Babysittr</strong></a>, a Mac app that helps your AI sign in without asking you to paste passwords into chat.
+</p>
+
 **Browse once. Call directly forever. Earn when you share.**
 
 Unbrowse turns websites into fast, direct API calls for your AI agents. The local node on your machine watches a page once in its browser, learns the website's own internal API call as a reusable **route**, and replays it over plain HTTP after that — no browser, milliseconds instead of seconds, and a fraction of the token cost.
