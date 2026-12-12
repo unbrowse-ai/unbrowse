@@ -1,0 +1,15 @@
+{
+  "claim": "The Unbrowse README introduction credits Babysittr as sponsor exactly once with its public discussion link",
+  "test": [
+    "python3",
+    ".contracts/regressions/readme_sponsor.py"
+  ],
+  "inputs": [
+    "README.md"
+  ],
+  "qualified": {
+    "at": "2026-12-12T09:21:04.581490+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

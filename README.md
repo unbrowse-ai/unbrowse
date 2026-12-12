@@ -24,6 +24,10 @@
   <a href="https://unbrowse.ai">Website</a>
 </p>
 
+<p align="center">
+  Sponsored by <a href="https://github.com/unbrowse-ai/unbrowse/discussions/266"><strong>Babysittr</strong></a>, a Mac app that helps your AI sign in without asking you to paste passwords into chat.
+</p>
+
 ---
 
 ## Why Unbrowse?
