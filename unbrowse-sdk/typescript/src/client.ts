@@ -260,6 +260,18 @@ export class UnbrowseNode {
 
   /** One agent primitive, shared with the tool adapters. @internal */
   async primitive<P extends keyof AgentPrimitives>(tool: P, args: PrimitiveArgs<P>, signal?: AbortSignal, timeoutMs?: number): Promise<PrimitiveResult<P>> {
+    if (tool === "unbrowse_do" && "browser" in args && args.browser === "never" && !("ask" in args && args.ask)) {
+      // A node from before the option reads past it and may open its browser: "never" isn't sent where it can't
+      // hold, whether one page is asked or several, and however the ask reaches the node (do, doPages, a tool
+      // adapter). Collecting an ask sends no new work, so it needs no guard.
+      this.caps ??= this.capabilities().catch((e) => {
+        this.caps = null;
+        throw e;
+      });
+      if (!(await this.caps).browserOption) {
+        throw errorFor("this node is from before do's browser option, so it can't keep a call off its browser: update the node, or leave browser unset", 0, "unsupported");
+      }
+    }
     if (tool === "unbrowse_call" && "browser" in args && args.browser === "never") {
       if ((await this.primitive("unbrowse_whoami", {}, signal, timeoutMs)).call_browser !== true) {
         throw errorFor("this node does not support browser: never on direct route calls. Update it or leave browser unset", 0, "unsupported");
@@ -384,16 +396,6 @@ export class UnbrowseNode {
    * answered as it failed, never retried another way: read `result.retry`.
    */
   async do<T = Json>(goal: string, opts: DoOptions = {}): Promise<DoResult<T>> {
-    if (opts.browser === "never") {
-      // A node from before the option reads past it and may open its browser: "never" isn't sent where it can't hold.
-      this.caps ??= this.capabilities().catch((e) => {
-        this.caps = null;
-        throw e;
-      });
-      if (!(await this.caps).browserOption) {
-        throw errorFor("this node is from before do's browser option, so it can't keep a call off its browser: update the node, or leave browser unset", 0, "unsupported");
-      }
-    }
     const waitMs = opts.waitMs === undefined ? {} : { wait_ms: Math.trunc(opts.waitMs) };
     let r = opts.ask
       ? await this.primitive("unbrowse_do", { ask: opts.ask, session: this.session, ...waitMs }, opts.signal)
