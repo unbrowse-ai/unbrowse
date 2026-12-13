@@ -156,7 +156,7 @@ async function join(request, env) {
   } catch {
     return json({ error: "a JSON body with the node's address" }, 400, headers);
   }
-  const node = String(body.node || "").toLowerCase();
+  const node = (typeof body?.node === "string" ? body.node : "").toLowerCase();
   if (!/^0x[0-9a-f]{40}$/.test(node)) return json({ error: "a node address" }, 400, headers);
   const who = await privyUser(token, await jwks(env), env.PRIVY_APP_ID, Math.floor(Date.now() / 1000));
   if (!who.user) return json({ error: who.why }, 401, headers);
