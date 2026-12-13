@@ -46,6 +46,19 @@ test("the hard-site report reads as counts and sites", () => {
   assert.deepEqual(sites[1], { site: "g2.com", label: "wrong", seconds: 164 });
 });
 
+test("prototype labels are not hard-site labels", () => {
+  const text = JSON.stringify({
+    counts: { right: 1 },
+    rows: [
+      { site: "a.example", label: "constructor", seconds: 1 },
+      { site: "b.example", label: "__proto__", seconds: 2 },
+      { site: "c.example", label: "toString", seconds: 3 },
+      { site: "d.example", label: "right", seconds: 4 },
+    ],
+  });
+  assert.deepEqual(parseHardSites(text).sites, [{ site: "d.example", label: "right", seconds: 4 }]);
+});
+
 test("a workflow's artifacts become metrics under the right scope", () => {
   const gb = metricsFrom("Gate bank", {
     "gate-bank-full-abc/verdict.md": fx("full-verdict.md"),
