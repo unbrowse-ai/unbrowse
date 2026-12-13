@@ -102,14 +102,19 @@ export function isIpv4(s) {
   return parts.length === 4 && parts.every((p) => /^[0-9]{1,3}$/.test(p));
 }
 
-/** An IPv6 address: groups of 1 to 4 hex digits split by `:`, eight of them, or fewer with one `::`. */
+/** An IPv6 address: groups of 1 to 4 hex digits split by `:`, eight of them, or fewer with one `::`. The last
+ * 32 bits may be written as an IPv4 address (`::ffff:192.0.2.1`), counting as two groups. */
 export function isIpv6(s) {
   const halves = s.split("::");
   if (halves.length > 2) return false;
   const groups = (h) => (h === "" ? [] : h.split(":"));
   const all = halves.flatMap(groups);
-  if (!all.every((g) => g.length >= 1 && g.length <= 4 && Array.from(g).every(isHex))) return false;
-  return halves.length === 2 ? all.length < 8 : all.length === 8;
+  const embedded = all.length > 0 && all[all.length - 1].includes(".");
+  if (embedded && !isIpv4(all[all.length - 1])) return false;
+  const hex = embedded ? all.slice(0, -1) : all;
+  if (!hex.every((g) => g.length >= 1 && g.length <= 4 && Array.from(g).every(isHex))) return false;
+  const count = hex.length + (embedded ? 2 : 0);
+  return halves.length === 2 ? count < 8 : count === 8;
 }
 
 const SEP_IN_NUMBER = new Set([..." -()."]);
