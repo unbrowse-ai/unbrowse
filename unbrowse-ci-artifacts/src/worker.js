@@ -85,6 +85,16 @@ function validKey(key) {
   return key && !key.includes("..") && !key.startsWith("/") && /^[A-Za-z0-9._/@:-]+$/.test(key);
 }
 
+/** The object key a `/v1/objects/<key>` path names, or null when its percent-encoding is malformed:
+ *  `decodeURIComponent` throws on a lone `%` or a truncated UTF-8 escape, and a bad key is a 400, not a 500. */
+function objectKey(pathname) {
+  try {
+    return decodeURIComponent(pathname.slice("/v1/objects/".length));
+  } catch {
+    return null;
+  }
+}
+
 function canWrite(claims, key) {
   const runId = String(claims.run_id || "");
   if (!runId) return false;
@@ -126,13 +136,14 @@ export default {
     // OIDC-authenticated pushes to staging / release/*). Keeps `release.yml`'s promotion-gate step free
     // of `id-token: write`. All writes, listings, and `runs/*` reads remain strictly OIDC-gated below.
     if (request.method === "GET" && url.pathname.startsWith("/v1/objects/")) {
-      const key = decodeURIComponent(url.pathname.slice("/v1/objects/".length));
+      const key = objectKey(url.pathname);
+      if (key === null) return json({ error: "invalid key" }, 400);
       if (validKey(key) && key.startsWith("summary/")) {
         const obj = await bucket.get(key);
         if (!obj) return json({ error: "not found" }, 404);
         return new Response(obj.body, {
           status: 200,
-          headers: { "content-type": "application/octet-stream" },
+         headers: { "content-type": "application/octet-stream" },
         });
       }
     }
@@ -154,8 +165,8 @@ export default {
 
     // Single-shot GET / PUT: /v1/objects/<key>
     if (url.pathname.startsWith("/v1/objects/")) {
-      const key = decodeURIComponent(url.pathname.slice("/v1/objects/".length));
-      if (!validKey(key)) return json({ error: "invalid key" }, 400);
+      const key = objectKey(url.pathname);
+      if (key === null || !validKey(key)) return json({ error: "invalid key" }, 400);
 
       if (request.method === "PUT") {
         if (!canWrite(claims, key)) return json({ error: "forbidden write" }, 403);
@@ -167,8 +178,8 @@ export default {
         const obj = await bucket.get(key);
         if (!obj) return json({ error: "not found" }, 404);
         return new Response(obj.body, {
-          status: 200,
-          headers: { "content-type": "application/octet-stream" },
+      status: 200,
+        headers: { "content-type": "application/octet-stream" },
         });
       }
       return json({ error: "method not allowed" }, 405);
