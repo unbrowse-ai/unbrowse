@@ -22,7 +22,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -486,8 +486,11 @@ function resolveOnPathSkippingSelf(program: string): string | undefined {
   for (const entry of (process.env.PATH ?? "").split(delimiter)) {
     if (!entry) continue;
     const candidate = join(entry, name);
-    if (!existsSync(candidate)) continue;
     try {
+      // A directory or a file that can't run is not the program: it must not shadow one later on PATH,
+      // as the Python command's lookup already has it.
+      if (!statSync(candidate).isFile()) continue;
+      accessSync(candidate, constants.X_OK);
       if (realpathSync(candidate) === selfReal) continue;
     } catch {
       continue;
