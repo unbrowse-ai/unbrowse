@@ -107,7 +107,7 @@ function answer(req, body) {
     case "POST /v1/routes/hn-search/call":
       return [200, { ok: true, ms: 212, data: { hits: [{ title: body.inputs.q }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is" }];
     case "POST /v1/routes/list-rows/call": {
-      const truncated = { kept_bytes: 65400, total_bytes: 2900000, cuts: [{ at: "/items", kept: 70, total: 3000, unit: "items" }], whole: "/home/me/.unbrowse/answers/1-list-rows.json", note: "The answer is 2832 KB, over the 64 KB a reply carries" };
+      const truncated = { kept_bytes: 65400, total_bytes: 2900000, cuts: [{ at: "/items", kept: 70, total: 3000, unit: "items" }], whole: "/home/me/.unbrowse/answers/1-list-rows.json", left_out: ["items[].id", "items[].name", "items[].body"], next_page: { cursor: "page-2" }, note: "The answer is 2832 KB, over the 64 KB a reply carries" };
       const fields = { returned: ["items[].id"], more: [{ path: "items[].title", kind: "long text", example: "x…" }], more_total: 1, whole: false, add: "call again with fields" };
       return [200, { ok: true, ms: 90, data: { items: [] }, error: null, paid_usdc: null, possible_commit: false, retry: "as_is", truncated, fields }];
     }
@@ -328,7 +328,8 @@ test("a call whose answer was cut down says where, how much, and where the whole
   const r = await node().call("list-rows");
   assert.deepEqual(r.truncated, {
     keptBytes: 65400, totalBytes: 2900000, cuts: [{ at: "/items", kept: 70, total: 3000, unit: "items" }],
-    whole: "/home/me/.unbrowse/answers/1-list-rows.json", note: "The answer is 2832 KB, over the 64 KB a reply carries",
+    whole: "/home/me/.unbrowse/answers/1-list-rows.json", leftOut: ["items[].id", "items[].name", "items[].body"],
+    nextPage: { cursor: "page-2" }, note: "The answer is 2832 KB, over the 64 KB a reply carries",
   });
 });
 
