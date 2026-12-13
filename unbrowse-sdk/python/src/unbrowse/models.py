@@ -83,6 +83,21 @@ class Reputation:
         )
 
 @dataclass
+class RouteStep:
+    """A step a route sends besides the call that answers: its method, host and path."""
+
+    method: str
+    host: str
+    path: str
+
+    @classmethod
+    def of_list(cls, d: Any) -> List["RouteStep"]:
+        if not isinstance(d, list):
+            return []
+        return [cls(method=str(x.get("method") or ""), host=str(x.get("host") or ""), path=str(x.get("path") or "")) for x in d if isinstance(x, dict)]
+
+
+@dataclass
 class Route:
     """A website's own API call, learned once and replayed without a browser.
 
@@ -117,6 +132,10 @@ class Route:
     """Network routes: the entry's standing among its route's entries, as the node ranks them from the chain."""
     link: Optional[str] = None
     """The route's ``unbrowse://`` link, to share: only a listed route has one."""
+    also_sends: List[RouteStep] = field(default_factory=list)
+    """Steps this route sends that aren't plain reads, beside the call that answers (a POST to a metrics host, a
+    visit recorded): ``write`` speaks for the answering call, so read these before calling. Empty when every
+    other step is a plain read, and on network routes, whose steps the node doesn't show."""
 
     @classmethod
     def of(cls, d: wire.Route) -> "Route":
@@ -139,6 +158,7 @@ class Route:
             listed_what=listed.get("what") or "",
             reputation=Reputation.of(d.get("reputation")),
             link=d.get("link"),
+            also_sends=RouteStep.of_list(d.get("also_sends")),
         )
 
 
@@ -256,6 +276,8 @@ class CallResult:
     """Set when the answer was too big for a reply and was cut down; None when ``data`` is the whole answer."""
     fields: Optional[AnswerFields] = None
     """Which of the answer's fields ``data`` holds, and the rest by path; None from a node from before fields."""
+    also_sends: List[RouteStep] = field(default_factory=list)
+    """Steps this call sent that aren't plain reads, beside the call that answered, as on the route (``also_sends``)."""
     bounties: Optional[Dict[str, Any]] = None
     """What the node asks about your owner's bounties beside a passed call (spec ch. 8): ``confirm``, the entries you
     called that may do one, with ``next``; answer each with ``answer_bounty``. None when it asks nothing."""
@@ -283,6 +305,7 @@ class CallResult:
             remote=False,
             truncated=Truncated.of(d.get("truncated")),
             fields=AnswerFields.of(d.get("fields")),
+            also_sends=RouteStep.of_list(d.get("also_sends")),
             bounties=d.get("bounties") if isinstance(d.get("bounties"), dict) else None,
         )
 

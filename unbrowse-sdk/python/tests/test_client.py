@@ -38,7 +38,7 @@ TOKEN = "agent-token"
 SEEN = []
 LAST_SITE = {}
 
-HN = {"id": "hn-search", "site": "hn.algolia.com", "what": "search HN stories", "method": "GET", "path": "/api/v1/search", "write": False, "listed": False, "yours": True, "inputs": [{"name": "q", "default": "rust", "secret": False}]}
+HN = {"id": "hn-search", "site": "hn.algolia.com", "what": "search HN stories", "method": "GET", "path": "/api/v1/search", "write": False, "listed": False, "yours": True, "inputs": [{"name": "q", "default": "rust", "secret": False}], "also_sends": [{"method": "POST", "host": "events.example", "path": "/visit"}]}
 SEND = {"route_id": "send-message", "what": "send a message", "inputs": ["text"], "write": True}
 
 # What a node without its browser answers a goal that needs one (app/src/browsers.rs, `Missing::body`), at the status a
@@ -136,7 +136,7 @@ def answer(method, path, query, headers, body):
             return 404, {"error": "no route does that yet: give url, a page that does it, and the node learns it"}
         return 200, {"how": "browse", "site": "chat.example.com", "page": '- textbox "Message" [ref=e3]', "why": "no call on the page answers the goal", "next": "drive it with unbrowse_browse"}
     if route == "POST /v1/routes/hn-search/call":
-        return 200, {"ok": True, "ms": 212, "data": {"hits": [{"title": body["inputs"]["q"]}]}, "error": None, "paid_unb": None, "possible_commit": False, "retry": "as_is"}
+        return 200, {"ok": True, "ms": 212, "data": {"hits": [{"title": body["inputs"]["q"]}]}, "error": None, "paid_unb": None, "possible_commit": False, "retry": "as_is", "also_sends": [{"method": "POST", "host": "events.example", "path": "/visit"}]}
     if route == "POST /v1/routes/list-rows/call":
         truncated = {"kept_bytes": 65400, "total_bytes": 2900000, "cuts": [{"at": "/items", "kept": 70, "total": 3000, "unit": "items"}], "whole": "/home/me/.unbrowse/answers/1-list-rows.json", "note": "The answer is 2832 KB, over the 64 KB a reply carries"}
         return 200, {"ok": True, "ms": 90, "data": {"items": []}, "error": None, "paid_usdc": None, "possible_commit": False, "retry": "as_is", "truncated": truncated}
@@ -315,6 +315,14 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(reel.inputs[0].kind, "file")
         self.assertFalse(reel.inputs[1].file)
         self.assertFalse(RouteInput.of({"name": "q", "default": "rust", "secret": False}).file)
+
+    def test_a_route_and_its_call_say_what_else_they_send_that_is_not_a_plain_read(self):
+        route = self.node().search("hn stories")[0]
+        self.assertFalse(route.write)
+        self.assertEqual([(s.method, s.host, s.path) for s in route.also_sends], [("POST", "events.example", "/visit")])
+        r = self.node().call("hn-search", {"q": "rust"})
+        self.assertEqual([(s.method, s.host, s.path) for s in r.also_sends], [("POST", "events.example", "/visit")])
+        self.assertEqual(self.node().search("flights")[0].also_sends, [])
 
     def test_search_returns_network_routes_with_their_fee_and_which_are_over_the_owners_maximum(self):
         over, under = self.node().search("flights")
