@@ -116,7 +116,7 @@ function answer(req, body) {
     case "POST /v1/routes/paused/call":
       return [503, { error: "the node is paused by its owner" }];
     case "GET /v1/open":
-      return [200, { link: "unbrowse://example.com", site: "example.com", routes: [{ id: "0xe", remote: true, contributor: "0xc", fee: 0.5, listed_as: { site: "example.com", what: "flights" }, link: "unbrowse://example.com/0xe" }], unavailable: "no chain", next: "Nothing was called or paid." }];
+      return [200, { link: "unbrowse://example.com", site: "example.com", routes: [{ id: "0xe", remote: true, contributor: "0xc", fee: 0.5, listed_as: { site: "example.com", what: "flights" }, link: "unbrowse://example.com/0xe" }], unavailable: "no chain", checked: false, asked_network: true, next: "Nothing was called or paid." }];
     case "GET /v1/logins":
       return [200, {
         logins: [{ ref: "vault:example.com:me", site: "example.com" }],
@@ -402,6 +402,10 @@ test("opening a link shows what it names and calls nothing", async () => {
   assert.equal(p.unavailable, "no chain");
   assert.equal(p.routes[0].link, "unbrowse://example.com/0xe");
   assert.equal(p.routes[0].listedAs.what, "flights");
+  assert.equal(p.checked, false);
+  assert.equal(p.askedNetwork, true);
+  assert.equal(p.notAsked, undefined);
+  assert.equal(p.next, "Nothing was called or paid.");
 });
 
 test("logins are references only", async () => {
