@@ -371,7 +371,7 @@ class UnbrowseNode:
         inputs: Optional[Mapping[str, Value]] = None,
         *,
         browser: Optional[str] = None,
-        fields: Optional[Sequence[str]] = None,
+        fields: Optional[Union[str, Sequence[str]]] = None,
         wait_ms: Optional[int] = None,
         ask: Optional[str] = None,
         pays_usd: Optional[float] = None,
@@ -425,7 +425,7 @@ class UnbrowseNode:
         if browser in ("if_present", "never"):
             args["browser"] = browser  # type: ignore[typeddict-item]
         if fields:
-            args["fields"] = list(fields)  # type: ignore[typeddict-item]
+            args["fields"] = _fields(fields)  # type: ignore[typeddict-item]
         if wait_ms is not None:
             args["wait_ms"] = int(wait_ms)  # type: ignore[typeddict-item]
         return self._collected(self._primitive("unbrowse_do", dict(args)), wait_ms)
@@ -445,7 +445,7 @@ class UnbrowseNode:
         inputs: Optional[Mapping[str, Value]] = None,
         *,
         browser: Optional[str] = None,
-        fields: Optional[Sequence[str]] = None,
+        fields: Optional[Union[str, Sequence[str]]] = None,
         wait_ms: Optional[int] = None,
         ask: Optional[str] = None,
     ) -> PagesResult:
@@ -487,7 +487,7 @@ class UnbrowseNode:
         if browser in ("if_present", "never"):
             args["browser"] = browser
         if fields:
-            args["fields"] = list(fields)
+            args["fields"] = _fields(fields)
         if wait_ms is not None:
             args["wait_ms"] = int(wait_ms)
         r = self._primitive("unbrowse_do", args)
@@ -500,7 +500,7 @@ class UnbrowseNode:
         route_id: str,
         inputs: Optional[Mapping[str, Value]] = None,
         *,
-        fields: Optional[Sequence[str]] = None,
+        fields: Optional[Union[str, Sequence[str]]] = None,
         browser: Optional[Literal["auto", "never"]] = None,
         pays_usd: Optional[float] = None,
         pays: bool = False,
@@ -518,7 +518,7 @@ class UnbrowseNode:
         _ignored(pays_usd, pays)
         args: wire.CallArgs = {"route_id": route_id, "inputs": {k: _str(v) for k, v in (inputs or {}).items()}}
         if fields:
-            args["fields"] = list(fields)
+            args["fields"] = _fields(fields)
         if browser is not None:
             args["browser"] = browser
         return CallResult.of(self._primitive("unbrowse_call", dict(args)))
@@ -577,7 +577,7 @@ class UnbrowseNode:
         url: Optional[str] = None,
         why: Optional[str] = None,
         what: Optional[str] = None,
-        fields: Optional[Sequence[str]] = None,
+        fields: Optional[Union[str, Sequence[str]]] = None,
         writes: Optional[bool] = None,
     ) -> JudgeResult:
         """Tell the node what you saw in a route's answer, so its next answers are right.
@@ -589,7 +589,7 @@ class UnbrowseNode:
         are the answer, kept as the route's defaults. ``writes=True``: calling it changes the site whatever its
         method says (a GET that unsubscribes or adds to a cart), so it is held as a write; ``False`` takes that back.
         """
-        args: Dict[str, Any] = {"route_id": route_id, "verdict": verdict, "url": url or None, "why": why or None, "what": what or None, "fields": list(fields) if fields else None, "writes": writes}
+        args: Dict[str, Any] = {"route_id": route_id, "verdict": verdict, "url": url or None, "why": why or None, "what": what or None, "fields": _fields(fields) if fields else None, "writes": writes}
         r: wire.JudgeResult = self._primitive("unbrowse_judge", args)
         return JudgeResult.of(r or {})
 
@@ -776,6 +776,12 @@ def _str(v: Value) -> str:
     if isinstance(v, bool):
         return "true" if v else "false"
     return str(v)
+
+
+def _fields(fields: Union[str, Sequence[str]]) -> List[str]:
+    # One field given bare is that field: a string is a sequence of its letters, and the node would be asked
+    # for each letter as a path and hand back none of what was wanted.
+    return [fields] if isinstance(fields, str) else list(fields)
 
 
 def _ignored(pays_usd: Optional[float], pays: bool) -> None:

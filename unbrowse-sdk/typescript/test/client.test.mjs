@@ -543,6 +543,13 @@ test("a report goes in the API's names and comes back saying it was scrubbed and
   assert.equal(r.contents.url, "https://github.com/superdesigndev/treg");
 });
 
+test("one field given as a bare string is that field, not sent as a string the node reads past", async () => {
+  await node().call("list-rows", {}, { fields: "items[].title" });
+  assert.deepEqual(last().body.fields, ["items[].title"]);
+  await node().judge({ routeId: "hn-search", verdict: "right", fields: "hits[].title" });
+  assert.deepEqual(last().body.fields, ["hits[].title"]);
+});
+
 test("a judgment goes in the API's names and says what the route now holds", async () => {
   const r = await node().judge({ routeId: "hn-search", verdict: "wrong", url: "https://hn.algolia.com/?q=x#top", why: "no stories", what: "", fields: [] });
   assert.equal(last().url, "/v1/routes/hn-search/judge");
