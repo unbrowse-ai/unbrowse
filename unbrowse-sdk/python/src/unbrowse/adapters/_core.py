@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -66,6 +67,64 @@ def _is_string_map(s: Optional[Dict[str, Any]]) -> bool:
     return bool(s) and s.get("type") == "object" and (s.get("additionalProperties") or {}).get("type") == "string"
 
 
+def _float_str(v: float) -> str:
+    """A float as JavaScript's Number::toString writes it, as the TypeScript adapter's String() does: Python
+    writes 1.0 as "1.0" and 1e16 as "1e+16", JavaScript as "1" and "10000000000000000", and a site reading the
+    input sees two different values. The shortest digits that read back as the same float (Python's repr gives
+    those same digits), laid out JavaScript's way: plain from 1e-6 up to (not including) 1e21, exponential
+    outside it, "0" for both zeroes."""
+    if math.isnan(v):
+        return "NaN"
+    if math.isinf(v):
+        return "-Infinity" if v < 0 else "Infinity"
+    if v == 0:
+        return "0"
+    sign = "-" if v < 0 else ""
+    mantissa, _, exponent = repr(abs(v)).partition("e")
+    whole, _, fraction = mantissa.partition(".")
+    digits = (whole + fraction).lstrip("0")
+    power = (int(exponent) if exponent else 0) - len(fraction)
+    trimmed = digits.rstrip("0")
+    power += len(digits) - len(trimmed)
+    digits = trimmed
+    k, n = len(digits), power + len(digits)
+    if k <= n <= 21:
+        return sign + digits + "0" * (n - k)
+    if 0 < n <= 21:
+        return sign + digits[:n] + "." + digits[n:]
+    if -6 < n <= 0:
+        return sign + "0." + "0" * (-n) + digits
+    laid = digits if k == 1 else digits[0] + "." + digits[1:]
+    return f"{sign}{laid}e{'+' if n - 1 >= 0 else '-'}{abs(n - 1)}"
+
+
+def _string_value(v: Any) -> str:
+    """One value of a string-valued map (a route's inputs) as the string both SDKs send for it: a float as
+    JavaScript writes it, anything else that isn't a string as its JSON, as the node itself reads a bare
+    value in such a map."""
+    if isinstance(v, str):
+        return v
+    if isinstance(v, float):
+        return _float_str(v)
+    return json.dumps(v, ensure_ascii=False, separators=(",", ":"))
+
+
+def _as_schema(s: Optional[Dict[str, Any]], v: Any) -> Any:
+    """An argument as its schema says: a string-valued map's values as strings, and a list of records (a
+    batch's pages) with only each record's own arguments, theirs read the same way, so a page's own inputs
+    are strings as the call's are."""
+    if _is_string_map(s) and isinstance(v, dict):
+        return {n: _string_value(x) for n, x in v.items()}
+    items = (s or {}).get("items") or {}
+    props = items.get("properties") if isinstance(items, dict) else None
+    if props and isinstance(v, list):
+        return [
+            {n: _as_schema(props[n], x) for n, x in page.items() if n in props and x is not None} if isinstance(page, dict) else page
+            for page in v
+        ]
+    return v
+
+
 def run_tool(node: UnbrowseNode, spec: Dict[str, Any], given: Optional[Dict[str, Any]]) -> Any:
     """Runs one tool against the node and answers what the MCP server would: the node's own JSON, in its snake case, or
     ``{"error", "code"}`` when the call fails. It never raises for a failed call."""
@@ -76,7 +135,7 @@ def run_tool(node: UnbrowseNode, spec: Dict[str, Any], given: Optional[Dict[str,
             # Only the tool's own arguments; a model in non-strict mode may send None for one it leaves out.
             if k not in props or v is None:
                 continue
-            args[k] = {n: x if isinstance(x, str) else json.dumps(x) for n, x in v.items()} if _is_string_map(props[k]) and isinstance(v, dict) else v
+            args[k] = _as_schema(props[k], v)
         # As the MCP server answers a call missing an argument it needs.
         for k in spec["input_schema"].get("required", []):
             if args.get(k) in (None, ""):

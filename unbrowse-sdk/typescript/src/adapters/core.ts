@@ -69,6 +69,36 @@ const isStringMap = (s: Record<string, unknown> | undefined) =>
   s?.type === "object" && (s.additionalProperties as { type?: string } | undefined)?.type === "string";
 
 /**
+ * One value of a string-valued map as the string both SDKs send for it: a value of its own shape as its JSON, as
+ * the node itself reads a bare value in such a map, never "[object Object]".
+ */
+const stringValue = (v: unknown): string => (typeof v === "object" && v !== null ? JSON.stringify(v) : String(v));
+
+/**
+ * An argument as its schema says: a string-valued map's values as strings, and a list of records (a batch's
+ * pages) with only each record's own arguments, theirs read the same way, so a page's own inputs are strings as
+ * the call's are.
+ */
+function asSchema(s: Record<string, unknown> | undefined, v: unknown): unknown {
+  if (isStringMap(s) && typeof v === "object" && v !== null && !Array.isArray(v)) {
+    return Object.fromEntries(Object.entries(v as object).map(([n, x]) => [n, stringValue(x)]));
+  }
+  const props = (s?.items as { properties?: Record<string, Record<string, unknown>> } | undefined)?.properties;
+  if (props && Array.isArray(v)) {
+    return v.map((page) =>
+      typeof page === "object" && page !== null && !Array.isArray(page)
+        ? Object.fromEntries(
+            Object.entries(page as object)
+              .filter(([n, x]) => n in props && x !== null && x !== undefined)
+              .map(([n, x]) => [n, asSchema(props[n], x)]),
+          )
+        : page,
+    );
+  }
+  return v;
+}
+
+/**
  * Runs one tool against the node and answers what the MCP server would: the node's own JSON, in its snake case, or
  * `{ error, code }` when the call fails. It never throws for a failed call.
  */
@@ -78,7 +108,7 @@ export async function runTool(node: UnbrowseNode, spec: ToolSpec, input: unknown
     for (const [k, v] of Object.entries((input ?? {}) as Record<string, unknown>)) {
       // A model in non-strict mode may send null for an argument it leaves out.
       if (v === null || v === undefined) continue;
-      args[k] = isStringMap(spec.inputSchema.properties[k]) && typeof v === "object" ? Object.fromEntries(Object.entries(v as object).map(([n, x]) => [n, String(x)])) : v;
+      args[k] = asSchema(spec.inputSchema.properties[k], v);
     }
     // As the MCP server answers a call missing an argument it needs.
     const absent = (k: string) => args[k] === undefined || args[k] === "";
