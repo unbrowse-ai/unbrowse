@@ -211,17 +211,24 @@ fn is_ipv4(s: &str) -> bool {
     parts.len() == 4 && parts.iter().all(|p| (1..=3).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// An IPv6 address: groups of 1 to 4 hex digits split by `:`, eight of them, or fewer with one `::`.
+/// An IPv6 address: groups of 1 to 4 hex digits split by `:`, eight of them, or fewer with one `::`. The last
+/// 32 bits may be written as an IPv4 address (`::ffff:192.0.2.1`), counting as two groups.
 fn is_ipv6(s: &str) -> bool {
     let halves: Vec<&str> = s.split("::").collect();
     if halves.len() > 2 {
         return false;
     }
     let all: Vec<&str> = halves.iter().flat_map(|h| if h.is_empty() { Vec::new() } else { h.split(':').collect() }).collect();
-    if !all.iter().all(|g| (1..=4).contains(&g.len()) && g.bytes().all(|b| b.is_ascii_hexdigit())) {
+    let embedded = all.last().is_some_and(|g| g.contains('.'));
+    if embedded && !is_ipv4(all.last().unwrap()) {
         return false;
     }
-    if halves.len() == 2 { all.len() < 8 } else { all.len() == 8 }
+    let hex = if embedded { &all[..all.len() - 1] } else { &all[..] };
+    if !hex.iter().all(|g| (1..=4).contains(&g.len()) && g.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return false;
+    }
+    let count = hex.len() + if embedded { 2 } else { 0 };
+    if halves.len() == 2 { count < 8 } else { count == 8 }
 }
 
 /// A `.` followed by two letters or more, anywhere: what an email's domain ends with.
