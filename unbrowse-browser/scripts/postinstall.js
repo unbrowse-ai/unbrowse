@@ -13,7 +13,7 @@
  * (bin/agent-browser.js) then performs the same linking on its first run.
  */
 
-import { existsSync, mkdirSync, chmodSync, createWriteStream, realpathSync, unlinkSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, chmodSync, createWriteStream, realpathSync, renameSync, rmSync, writeFileSync } from 'fs';
 import { basename, dirname, isAbsolute, join, sep } from 'path';
 import { fileURLToPath } from 'url';
 import { platform, arch, tmpdir } from 'os';
@@ -43,33 +43,55 @@ const GITHUB_REPO = 'vercel-labs/agent-browser';
 const DOWNLOAD_URL = `https://github.com/${GITHUB_REPO}/releases/download/v${version}/${binaryName}`;
 
 async function downloadFile(url, dest) {
+  // Staged beside the destination and renamed only once whole: a download
+  // that fails (a release asset not there yet, a dropped connection) must
+  // leave no file at dest, or the empty or partial file left behind is
+  // taken for the binary by every later run.
+  const staged = `${dest}.download-${process.pid}`;
   return new Promise((resolve, reject) => {
-    const file = createWriteStream(dest);
-    
+    const fail = (err) => {
+      try {
+        rmSync(staged, { force: true });
+      } catch {
+        // A staged leftover is never taken for the binary; the name is ours.
+      }
+      reject(err);
+    };
     const request = (url) => {
       get(url, (response) => {
         // Handle redirects
         if (response.statusCode === 301 || response.statusCode === 302) {
+          response.destroy();
           request(response.headers.location);
           return;
         }
-        
+
         if (response.statusCode !== 200) {
-          reject(new Error(`Failed to download: HTTP ${response.statusCode}`));
+          response.destroy();
+          fail(new Error(`Failed to download: HTTP ${response.statusCode}`));
           return;
         }
-        
+
+        const file = createWriteStream(staged);
+        file.on('error', fail);
+        response.on('error', (err) => {
+          file.destroy();
+          fail(err);
+        });
         response.pipe(file);
         file.on('finish', () => {
-          file.close();
-          resolve();
+          file.close(() => {
+            try {
+              renameSync(staged, dest);
+              resolve();
+            } catch (err) {
+              fail(err);
+            }
+          });
         });
-      }).on('error', (err) => {
-        unlinkSync(dest);
-        reject(err);
-      });
+      }).on('error', fail);
     };
-    
+
     request(url);
   });
 }
