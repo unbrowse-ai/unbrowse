@@ -51,6 +51,17 @@ test('new_items: fires with the items it hadn\'t seen, named', () => {
   expect(b.summary).toBe('1 new: Rust 2.0')
 })
 
+test('new_items: an item whose key field is missing is told apart by the item itself', () => {
+  const when = parseWhen({ kind: 'new_items', path: 'hits', key: 'id' }) as Watch['when']
+  const a = evaluate({ when, last: null }, { hits: [{ title: 'a' }, { id: null, title: 'b' }] })
+  expect(a.fired).toBe(false)
+  const b = evaluate({ when, last: a.next }, { hits: [{ title: 'c' }, { id: null, title: 'b' }, { title: 'a' }] })
+  expect(b.fired).toBe(true)
+  expect(b.summary).toBe('1 new: c')
+  const c = evaluate({ when, last: b.next }, { hits: [{ title: 'c' }, { title: 'a' }] })
+  expect(c.fired).toBe(false)
+})
+
 test('settings read the way people say them', () => {
   expect(parseEvery('5m')).toBe(300)
   expect(parseEvery('30s')).toBe(60)
