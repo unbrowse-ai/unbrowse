@@ -376,6 +376,34 @@ test("events arrive by name, whole, however the stream is cut", async () => {
   stream.close();
 });
 
+test("an event whose CRLF line endings are split across chunks keeps its name", async () => {
+  // The transport cuts the stream where it likes, including between a CRLF's two halves; the halves are one
+  // line ending, not a blank line that ends the event before its data.
+  const enc = new TextEncoder();
+  const chunks = ["event: eye\r", "\ndata: {\"kind\":\"failed\"}\r", "\n\r", "\n"];
+  const proxied = () =>
+    Promise.resolve(
+      new Response(
+        new ReadableStream({
+          start(c) {
+            for (const chunk of chunks) c.enqueue(enc.encode(chunk));
+            c.close();
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      ),
+    );
+  const stream = new UnbrowseOwner({ baseUrl: base, fetch: proxied }).events();
+  const got = [];
+  stream.on("eye", (p) => got.push(p));
+  try {
+    await until(() => got.length === 1);
+    assert.deepEqual(got, [{ kind: "failed" }]);
+  } finally {
+    stream.close();
+  }
+});
+
 test("an event the node didn't sign is never passed on, and the stream drops", async () => {
   const errors = [];
   const stream = owner().events({ onError: (e) => errors.push(e) });
