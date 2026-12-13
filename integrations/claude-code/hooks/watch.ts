@@ -91,7 +91,13 @@ export function evaluate(w: Pick<Watch, 'when' | 'last'>, data: unknown): Verdic
   const keys = items.map(keyOf)
   const seen = Array.isArray(w.last) ? new Set(w.last) : null
   const fresh = seen === null ? [] : items.filter((_, i) => !seen.has(keys[i] ?? ''))
-  const kept = [...new Set([...keys, ...(Array.isArray(w.last) ? w.last : [])])].slice(0, KEEP_KEYS)
+  // The cap trims keys of items that have left the list, never keys still in it: a still-listed
+  // item whose key was dropped reads as new on the next check, so a list longer than the cap
+  // would fire on every check for an answer that never changed.
+  const current = [...new Set(keys)]
+  const inList = new Set(current)
+  const gone = (Array.isArray(w.last) ? w.last : []).filter(k => !inList.has(k))
+  const kept = [...current, ...gone].slice(0, Math.max(KEEP_KEYS, current.length))
   const names = fresh.slice(0, 3).map(label).join('; ')
   return {
     fired: fresh.length > 0,
