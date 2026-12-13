@@ -66,6 +66,22 @@ class BehaviourCoverage(unittest.TestCase):
         problems, _ = bc.judge(CONFIG, hits, root, "test api::tests::a ... ok\n", bc.parse_diff(DIFF))
         self.assertEqual(problems, [])
 
+    def test_a_changed_serving_file_the_report_never_mentions_counts_as_not_run(self):
+        # The behaviour report holds goal.rs alone: run.rs was not compiled into the suite, or the
+        # report lost it. Its changed lines are not lines the suite ran, so they count against the
+        # floor instead of vanishing from both sides of it.
+        root, lcov = tree({1: 1, 2: 1, 3: 1})
+        with open(os.path.join(root, "unbrowse-node/app/src/run.rs"), "w") as f:
+            f.write(SRC)
+        cfg = dict(CONFIG, paths=CONFIG["paths"] + ["unbrowse-node/app/src/run.rs"])
+        hits = bc.read_lcov(lcov, root, cfg["paths"])
+        changed = {"unbrowse-node/app/src/api/goal.rs": {2, 3}, "unbrowse-node/app/src/run.rs": {2, 3}}
+        problems, report = bc.judge(cfg, hits, root, "test api::tests::a ... ok\n", changed)
+        self.assertEqual(report["changed"]["covered"], 2)
+        self.assertEqual(report["changed"]["total"], 4)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("run.rs: 2-3", problems[0])
+
     def test_a_listed_test_that_did_not_pass_is_refused(self):
         root, lcov = tree({1: 1})
         hits = bc.read_lcov(lcov, root, CONFIG["paths"])
