@@ -87,7 +87,14 @@ export function evaluate(w: Pick<Watch, 'when' | 'last'>, data: unknown): Verdic
   }
   const list = getPath(data, when.path)
   const items = Array.isArray(list) ? list : []
-  const keyOf = (it: unknown) => (when.key ? String(getPath(it, when.key)) : hash(it))
+  const keyOf = (it: unknown) => {
+    if (!when.key) return hash(it)
+    const k = getPath(it, when.key)
+    // An item whose key field is missing, null or an object has no name of its own: String() would call every
+    // such item "undefined", "null" or "[object Object]", and each later one would read as already seen. The
+    // item itself still tells it apart, as it does when no key is named.
+    return typeof k === 'string' || typeof k === 'number' || typeof k === 'boolean' ? String(k) : hash(it)
+  }
   const keys = items.map(keyOf)
   const seen = Array.isArray(w.last) ? new Set(w.last) : null
   const fresh = seen === null ? [] : items.filter((_, i) => !seen.has(keys[i] ?? ''))
