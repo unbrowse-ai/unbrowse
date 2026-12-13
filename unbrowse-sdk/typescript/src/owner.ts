@@ -110,17 +110,28 @@ export class EventStream {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
+    // A chunk's last \r is held back: the next chunk says whether it was half of a CRLF or a line ending of
+    // its own. Read as a line ending at once, a CRLF split across chunks becomes a blank line, and the event
+    // after it loses its name (and, on a signed stream, its place: the stream drops).
+    let held = "";
     const seq = { next: 0 };
     try {
       for (;;) {
         const { done, value } = await reader.read();
-        if (done) return;
-        buf += decoder.decode(value, { stream: true }).replace(/\r\n?/g, "\n");
+        if (done) {
+          buf += (held + decoder.decode()).replace(/\r\n?/g, "\n");
+        } else {
+          let text = held + decoder.decode(value, { stream: true });
+          held = text.endsWith("\r") ? "\r" : "";
+          if (held) text = text.slice(0, -1);
+          buf += text.replace(/\r\n?/g, "\n");
+        }
         let end: number;
         while ((end = buf.indexOf("\n\n")) >= 0) {
           await this.dispatch(buf.slice(0, end), nonce, seq);
           buf = buf.slice(end + 2);
         }
+        if (done) return;
       }
     } finally {
       reader.releaseLock();
