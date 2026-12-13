@@ -213,6 +213,27 @@ class Reporting(unittest.TestCase):
         self.assertIn("No rule applies to src/lib.rs", approvals.title(result))
 
 
+class Gathering(unittest.TestCase):
+    def test_every_commit_author_is_a_pr_author_not_only_the_head(self):
+        class Gh:
+            def api(self, path):
+                return {"user": {"login": "lewis", "type": "User"}}
+            def pages(self, path):
+                if path.endswith("/files"):
+                    return [{"filename": ".github/workflows/ci.yml", "status": "modified",
+                             "additions": 1, "deletions": 0}]
+                if path.endswith("/reviews"):
+                    return [{"user": {"login": "ana", "type": "User"}, "state": "APPROVED",
+                             "submitted_at": "2026-12-14T00:00:00Z", "author_association": "MEMBER"}]
+                if path.endswith("/commits"):
+                    return [{"author": {"login": "ana"}, "committer": {"login": "ana"}},
+                            {"author": {"login": "lewis"}, "committer": {"login": "lewis"}}]
+                raise AssertionError(path)
+        data = approvals.gather(Gh(), "o/r", 1)
+        self.assertEqual(data["facts"]["pr/authors"], {"ana", "lewis"})
+        self.assertFalse(approvals.admits(["humans", "!pr/authors"], who("ana"), data["facts"]))
+
+
 class Answers(unittest.TestCase):
     def test_code_review_s_answer_is_read_from_its_check_run(self):
         def gh(text):
