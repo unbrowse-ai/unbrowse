@@ -92,6 +92,16 @@ class Options(unittest.TestCase):
         self.assertEqual(e.exception.code, "unsupported")
         self.assertIn("collect it with do", e.exception.message)
 
+    def test_do_refuses_a_batch_reply_saying_to_collect_it_with_do_pages(self):
+        # The mirror of do_pages refusing a single ask: a batch collected through do says so,
+        # instead of crashing on the route a single answer would have carried.
+        stub = StubNode(lambda m, p, q, h, b: (200, {"how": "pages", "pages": []}))
+        self.addCleanup(stub.close)
+        with self.assertRaises(UnbrowseError) as e:
+            UnbrowseNode(token=TOKEN, base_url=stub.base).do("", ask="ask_batch")
+        self.assertEqual(e.exception.code, "unsupported")
+        self.assertIn("collect it with do_pages", e.exception.message)
+
     def test_do_pages_refuses_a_browser_setting_the_node_does_not_know_before_sending_anything(self):
         before = len(self.stub.seen)
         with self.assertRaises(ValueError) as e:
