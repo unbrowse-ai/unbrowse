@@ -300,11 +300,23 @@ async function relay(request, env, now, fetcher) {
         const { issue } = await file(row.issue_number);
         if (issue) return answer(201, { issue: issue.html_url, number: issue.number, new: true, reports: 1, fingerprint: fp });
       } else {
-        const said = await db.prepare(BUMP).bind(`comments:${day}`, day).first();
-        if (said.count <= report.COMMENTS_PER_DAY) {
-          const commented = await github(env, fetcher, `/issues/${row.issue_number}/comments`, { body: report.seenAgainBody(r, row.reports) }).catch(() => null);
-          if (commented && commented.ok) {
-            await db.prepare("UPDATE report_issues SET last_comment_day = ? WHERE fingerprint = ?").bind(day, fp).run();
+        // Claim the day's comment before filing it, in one update only one report can win: two reports read
+        // together both see a last_comment_day before today, so marking it only after the comment lands lets
+        // both comment. A claim that doesn't become a comment (the day's cap, or GitHub refusing) is given
+        // back, so a later report that day can still make it.
+        const claimed = await db
+          .prepare("UPDATE report_issues SET last_comment_day = ? WHERE fingerprint = ? AND last_comment_day < ? RETURNING last_comment_day")
+          .bind(day, fp, day)
+          .first();
+        if (claimed) {
+          const giveBack = () =>
+            db.prepare("UPDATE report_issues SET last_comment_day = ? WHERE fingerprint = ? AND last_comment_day = ?").bind(row.last_comment_day, fp, day).run();
+          const said = await db.prepare(BUMP).bind(`comments:${day}`, day).first();
+          if (said.count > report.COMMENTS_PER_DAY) {
+            await giveBack();
+          } else {
+            const commented = await github(env, fetcher, `/issues/${row.issue_number}/comments`, { body: report.seenAgainBody(r, row.reports) }).catch(() => null);
+            if (!commented || !commented.ok) await giveBack();
           }
         }
       }
