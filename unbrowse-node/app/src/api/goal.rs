@@ -383,24 +383,28 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
     // with nothing to approve, up to the owner's per-fetch maximum; one over it is passed over, and the reply says so.
     super::asks::phase("network");
     let (answered, failures, skipped) = network_goal(node, a, &goal, &url, &body, &tried).await?;
+    // What the network pass met before the entry that answered (or before it gave up) is said beside either
+    // answer: a route passed over for its fee, the site's listings in other words, and a fee that couldn't be
+    // paid are the owner's to act on however the goal came out.
+    let unpaid = payment_refused(&failures);
+    let offers = skipped.offers();
+    let skipped = skipped.said();
     if let Some(mut answered) = answered {
         if let Some(f) = failed {
             answered["route_failed"] = f;
         }
+        say_beside(&mut answered, skipped, offers, unpaid);
         return Ok(answered);
     }
     if let Some(failure) = page_call_failure {
         return Err(failure);
     }
-    let unpaid = payment_refused(&failures);
     if failed.is_none() {
         failed = failures.into_iter().next().map(|mut f| {
             f.as_object_mut().map(|o| o.remove("payment"));
             f
         });
     }
-    let offers = skipped.offers();
-    let skipped = skipped.said();
     if !store::load_settings().map_while_browsing {
         let mut why = "no route does that, and the owner has turned learning off".to_string();
         if let Some(s) = &skipped {
@@ -632,15 +636,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
     if let Some(f) = failed {
         reply["route_failed"] = f;
     }
-    if let Some(s) = skipped {
-        reply["network_skipped"] = s;
-    }
-    if let Some(o) = offers {
-        reply["network_offers"] = o;
-    }
-    if let Some(u) = unpaid {
-        reply["payment_refused"] = u;
-    }
+    say_beside(&mut reply, skipped, offers, unpaid);
     Ok(reply)
 }
 
@@ -990,6 +986,22 @@ fn tried_first(said: String, refused: Option<&str>) -> String {
 /// nothing, so the goal goes on to the next route, the network and the page, and says what failed.
 pub(super) fn ends_the_goal(route: &store::Route, url: &str) -> bool {
     route.write || url.is_empty()
+}
+
+/// Says beside a `do` reply what its network pass met: the routes passed over for costing more than the limit,
+/// the site's listings in other words, and a fee that couldn't be paid. Each is said only when there is one,
+/// and beside a network answer as beside a learned or browse one: succeeding through one entry doesn't make
+/// the others the owner passed over, or couldn't pay for, stop mattering.
+pub(super) fn say_beside(reply: &mut Value, skipped: Option<Value>, offers: Option<Value>, unpaid: Option<Value>) {
+    if let Some(s) = skipped {
+        reply["network_skipped"] = s;
+    }
+    if let Some(o) = offers {
+        reply["network_offers"] = o;
+    }
+    if let Some(u) = unpaid {
+        reply["payment_refused"] = u;
+    }
 }
 
 /// What the agent is told when a route other contributors list would have done the goal but its fee couldn't be paid
