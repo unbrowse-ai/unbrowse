@@ -76,6 +76,7 @@ function toRoute(r: W.Route): Route {
     ...(r.write !== undefined && { write: r.write }),
     ...(r.listed !== undefined && { listed: r.listed }),
     ...(r.yours !== undefined && { yours: r.yours }),
+    ...(r.link && { link: r.link }),
     ...(Array.isArray(r.inputs) && { inputs: r.inputs }),
   };
 }

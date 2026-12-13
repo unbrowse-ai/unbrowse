@@ -56,6 +56,9 @@ function answer(req, body) {
       return [200, { agent: "claude", address: "0xabc", node: "lewis-mac", browser: "missing", browser_fetch: false, call_browser: true, owner: "off" }];
     case "GET /v1/routes":
       if (url.searchParams.get("q") === "nothing here") return [200, { routes: [] }];
+      if (url.searchParams.get("q") === "listed local") {
+        return [200, { routes: [{ id: "hn-search", site: "hn.algolia.com", what: "search HN stories", method: "GET", path: "/api/v1/search", write: false, listed: true, yours: true, inputs: [], link: "unbrowse://hn.algolia.com/hn-search" }] }];
+      }
       if (url.searchParams.get("q") === "flights") {
         return [200, { routes: [
           { id: "0x" + "a".repeat(64), site: "example-air.com", what: "search flights", contributor: "0xdef", fee: 0.4, remote: true, over_max: "it costs 0.4 USDC to fetch, over the owner's maximum of 0.05 USDC a fetch, and the node never pays more" },
@@ -205,6 +208,13 @@ test("search encodes the query and marks local routes as not remote", async () =
   assert.equal(routes[0].id, "hn-search");
   assert.equal(routes[0].remote, false);
   assert.deepEqual(routes[0].inputs, [{ name: "q", default: "rust", secret: false }]);
+});
+
+test("a listed local route keeps the link it can be shared by", async () => {
+  const [route] = await node().search("listed local");
+  assert.equal(route.remote, false);
+  assert.equal(route.listed, true);
+  assert.equal(route.link, "unbrowse://hn.algolia.com/hn-search");
 });
 
 test("search returns network routes with their fee, and says which are over the owner's maximum", async () => {
