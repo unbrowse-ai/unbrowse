@@ -136,7 +136,7 @@ def answer(method, path, query, headers, body):
             return 404, {"error": "no route does that yet: give url, a page that does it, and the node learns it"}
         return 200, {"how": "browse", "site": "chat.example.com", "page": '- textbox "Message" [ref=e3]', "why": "no call on the page answers the goal", "next": "drive it with unbrowse_browse"}
     if route == "POST /v1/routes/hn-search/call":
-        return 200, {"ok": True, "ms": 212, "data": {"hits": [{"title": body["inputs"]["q"]}]}, "error": None, "paid_unb": None, "possible_commit": False, "retry": "as_is"}
+        return 200, {"ok": True, "ms": 212, "data": {"hits": [{"title": body["inputs"]["q"]}]}, "error": None, "paid_unb": None, "possible_commit": False, "retry": "as_is", "route_id": "hn-search-2", "replaced": "hn-search", "learned_again": "hn-search-2", "session_refs": ["vault:session:hn.algolia.com:h-1"]}
     if route == "POST /v1/routes/list-rows/call":
         truncated = {"kept_bytes": 65400, "total_bytes": 2900000, "cuts": [{"at": "/items", "kept": 70, "total": 3000, "unit": "items"}], "whole": "/home/me/.unbrowse/answers/1-list-rows.json", "note": "The answer is 2832 KB, over the 64 KB a reply carries"}
         return 200, {"ok": True, "ms": 90, "data": {"items": []}, "error": None, "paid_usdc": None, "possible_commit": False, "retry": "as_is", "truncated": truncated}
@@ -434,6 +434,10 @@ class ClientTest(unittest.TestCase):
         self.assertFalse(r.possible_commit)
         self.assertIsNone(r.paid_usdc)
         self.assertIsNone(r.truncated)
+        # The handles the next call is made with: the route that answered now, the one it took the place of,
+        # and the session references the site issued, to pass as a later call's session input.
+        self.assertEqual((r.route_id, r.replaced, r.learned_again), ("hn-search-2", "hn-search", "hn-search-2"))
+        self.assertEqual(r.session_refs, ["vault:session:hn.algolia.com:h-1"])
 
     def test_a_call_whose_answer_was_cut_down_says_where_how_much_and_where_the_whole_is(self):
         r = self.node().call("list-rows")

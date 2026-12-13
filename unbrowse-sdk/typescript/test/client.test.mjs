@@ -105,7 +105,7 @@ function answer(req, body) {
       return [200, { how: "browse", site: "chat.example.com", page: '- textbox "Message" [ref=e3]', why: "no call on the page answers the goal", next: "drive it with unbrowse_browse" }];
     }
     case "POST /v1/routes/hn-search/call":
-      return [200, { ok: true, ms: 212, data: { hits: [{ title: body.inputs.q }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is" }];
+      return [200, { ok: true, ms: 212, data: { hits: [{ title: body.inputs.q }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is", route_id: "hn-search-2", replaced: "hn-search", learned_again: "hn-search-2", session_refs: ["vault:session:hn.algolia.com:h-1"] }];
     case "POST /v1/routes/list-rows/call": {
       const truncated = { kept_bytes: 65400, total_bytes: 2900000, cuts: [{ at: "/items", kept: 70, total: 3000, unit: "items" }], whole: "/home/me/.unbrowse/answers/1-list-rows.json", note: "The answer is 2832 KB, over the 64 KB a reply carries" };
       const fields = { returned: ["items[].id"], more: [{ path: "items[].title", kind: "long text", example: "x…" }], more_total: 1, whole: false, add: "call again with fields" };
@@ -313,7 +313,7 @@ test("do without a url or a route, or with routes on two sites, throws", async (
 test("call sends inputs as strings, and nothing about payment", async () => {
   const r = await node().call("hn-search", { q: "tauri", page: 2, tags: true }, { paysUsd: 12.5 });
   assert.deepEqual(last().body, { inputs: { q: "tauri", page: "2", tags: "true" } });
-  assert.deepEqual(r, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, truncated: null, error: null, paidUsdc: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false, fields: null });
+  assert.deepEqual(r, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, truncated: null, error: null, paidUsdc: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false, fields: null, routeId: "hn-search-2", replaced: "hn-search", learnedAgain: "hn-search-2", sessionRefs: ["vault:session:hn.algolia.com:h-1"] });
 });
 
 test("call refuses to send browser never to a node that does not support it", async () => {
