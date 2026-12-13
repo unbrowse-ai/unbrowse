@@ -21,7 +21,10 @@ def owner_token(home: Union[str, Path, None] = None) -> Optional[str]:
     goes stale on the next restart. None when the node has never run here."""
     try:
         return (Path(home or node_home()) / "owner.token").read_text().strip() or None
-    except OSError:
+    except (OSError, ValueError):
+        # ValueError covers a token file that is not UTF-8 (a partial or
+        # corrupt write): like a missing file, it names no usable token.
+        # node_port below already treats unreadable settings the same way.
         return None
 
 
