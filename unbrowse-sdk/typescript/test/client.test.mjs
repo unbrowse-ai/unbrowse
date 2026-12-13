@@ -56,6 +56,10 @@ function answer(req, body) {
       return [200, { agent: "claude", address: "0xabc", node: "lewis-mac", browser: "missing", browser_fetch: false, call_browser: true, owner: "off" }];
     case "GET /v1/routes":
       if (url.searchParams.get("q") === "nothing here") return [200, { routes: [] }];
+      if (url.searchParams.get("q") === "sort rows") return [200, { routes: [{ id: "sort-rows", site: "rows.example", what: "list rows", write: false, inputs: [
+        { name: "sort", default: null, secret: false, kind: "text", supply: true, optional: true, description: "how to order the rows", options: [{ value: "new", label: "Newest" }, { value: "top" }] },
+        { name: "file", default: null, secret: false, kind: "file" },
+      ] }] }];
       if (url.searchParams.get("q") === "flights") {
         return [200, { routes: [
           { id: "0x" + "a".repeat(64), site: "example-air.com", what: "search flights", contributor: "0xdef", fee: 0.4, remote: true, over_max: "it costs 0.4 USDC to fetch, over the owner's maximum of 0.05 USDC a fetch, and the node never pays more" },
@@ -205,6 +209,14 @@ test("search encodes the query and marks local routes as not remote", async () =
   assert.equal(routes[0].id, "hn-search");
   assert.equal(routes[0].remote, false);
   assert.deepEqual(routes[0].inputs, [{ name: "q", default: "rust", secret: false }]);
+});
+
+test("a route input says what the caller must supply and may leave out", async () => {
+  const routes = await node().search("sort rows");
+  assert.deepEqual(routes[0].inputs, [
+    { name: "sort", default: null, secret: false, kind: "text", supply: true, optional: true, description: "how to order the rows", options: [{ value: "new", label: "Newest" }, { value: "top" }] },
+    { name: "file", default: null, secret: false, kind: "file" },
+  ]);
 });
 
 test("search returns network routes with their fee, and says which are over the owner's maximum", async () => {
