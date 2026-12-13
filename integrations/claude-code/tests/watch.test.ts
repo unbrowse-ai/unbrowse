@@ -42,6 +42,24 @@ test('threshold: fires when it becomes true, not while it stays true', () => {
   expect(run(7)).toBe(true)
 })
 
+test('threshold: a value that is not a number never crosses the line', () => {
+  const when = parseWhen({ path: 'items[0].price', op: '<', value: 10 }) as Watch['when']
+  let last: Watch['last'] = false
+  const run = (price: number | string) => {
+    const v = evaluate({ when, last }, { items: [{ price }] })
+    last = v.next
+    return v.fired
+  }
+  // No digits at all: not 0, however the site says the price is gone.
+  expect(run('')).toBe(false)
+  expect(run('$')).toBe(false)
+  expect(run('sold out')).toBe(false)
+  expect(run('N/A')).toBe(false)
+  // A price that is a number still crosses, and only once.
+  expect(run('$9.50')).toBe(true)
+  expect(run('sold out')).toBe(false)
+})
+
 test('new_items: fires with the items it hadn\'t seen, named', () => {
   const when = parseWhen({ kind: 'new_items', path: 'hits', key: 'id' }) as Watch['when']
   const a = evaluate({ when, last: null }, { hits: [{ id: 1, title: 'a' }] })
