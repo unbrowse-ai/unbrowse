@@ -163,6 +163,27 @@ test("a node that doesn't answer within the time given is said to have timed out
   await assert.rejects(slow.whoami(), (e) => e instanceof NodeTimeoutError && e.code === "timeout" && /didn't answer within 80 ms/.test(e.message));
 });
 
+test("a caller who aborts while the node is proving itself is let go at once, not after the proof's own wait", async () => {
+  // A proof that never answers: only its signal ends it, as a real fetch's would.
+  const hangs = (url, init) => new Promise((_, reject) => {
+    if (init.signal.aborted) return reject(init.signal.reason);
+    init.signal.addEventListener("abort", () => reject(init.signal.reason));
+  });
+  const n = new UnbrowseNode({ token: TOKEN, baseUrl: fake.base, fetch: hangs });
+  const stop = new AbortController();
+  const call = n.call("hn-search", {}, { signal: stop.signal });
+  setTimeout(() => stop.abort(), 50);
+  const outcome = await Promise.race([
+    call.then(() => "answered", (e) => e),
+    new Promise((r) => setTimeout(() => r("still waiting"), 2000)),
+  ]);
+  assert.equal(outcome?.name, "AbortError", `aborting during the node proof ends the call at once, got ${outcome}`);
+  // A signal already aborted sends nothing at all.
+  const gone = new AbortController();
+  gone.abort();
+  await assert.rejects(n.call("hn-search", {}, { signal: gone.signal }), (e) => e.name === "AbortError");
+});
+
 test("what a node can do is asked again after a failed ask, so one bad moment doesn't keep a call off the node for good", async () => {
   answers(500, JSON.stringify({ error: "starting up" }));
   const n = node();
