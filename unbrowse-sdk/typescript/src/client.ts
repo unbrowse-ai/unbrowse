@@ -587,8 +587,26 @@ export class UnbrowseNode {
   }
 
   /** @internal One raw browse command, as `POST /v1/browse` takes it. */
-  async browse(args: string[], opts: { site?: string; goal?: string; session?: string; signal?: AbortSignal; timeoutMs?: number } = {}): Promise<BrowseReply> {
-    const r = await this.primitive("unbrowse_browse", { do: args, site: opts.site ?? "", goal: opts.goal ?? "", session: opts.session ?? this.session }, opts.signal, opts.timeoutMs);
+  async browse(args: string[], opts: { site?: string; goal?: string; session?: string; signal?: AbortSignal; timeoutMs?: number; waitMs?: number } = {}): Promise<BrowseReply> {
+    // waitMs is how long the node waits before answering still_working (ask_owner only; 45 s unsaid, 300 s at
+    // most): a still-working answer is collected by its ask, within timeoutMs, so the caller hears how the
+    // owner answered instead of a reply with no owner in it.
+    let r: W.BrowseReply = await this.primitive(
+      "unbrowse_browse",
+      { do: args, site: opts.site ?? "", goal: opts.goal ?? "", session: opts.session ?? this.session, ...(opts.waitMs === undefined ? {} : { wait_ms: Math.trunc(opts.waitMs) }) },
+      opts.signal,
+      opts.timeoutMs,
+    );
+    const until = Date.now() + (opts.timeoutMs ?? CALL_WAIT_MS);
+    while (r.outcome === "still_working" && r.ask && Date.now() < until) {
+      const leftMs = Math.max(1, until - Date.now());
+      r = (await this.primitive(
+        "unbrowse_do",
+        { ask: r.ask, session: opts.session ?? this.session, wait_ms: Math.min(300_000, leftMs) },
+        opts.signal,
+        leftMs,
+      )) as unknown as W.BrowseReply;
+    }
     return {
       site: r.site ?? "",
       output: r.output ?? "",

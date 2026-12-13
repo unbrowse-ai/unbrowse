@@ -618,10 +618,27 @@ class UnbrowseNode:
         goal: str = "",
         timeout: Optional[float] = None,
         session: Optional[str] = None,
+        wait_ms: Optional[int] = None,
     ) -> BrowseReply:
-        """One raw browse command, as ``POST /v1/browse`` takes it. ``browser()`` is the usual way in."""
+        """One raw browse command, as ``POST /v1/browse`` takes it. ``browser()`` is the usual way in.
+
+        ``wait_ms`` is how long the node waits before answering ``still_working`` (``ask_owner`` only; 45 s unsaid,
+        300 s at most): a still-working answer is collected by its ask, within ``timeout``, so the caller hears how
+        the owner answered instead of a reply with no owner in it.
+        """
         browse: wire.BrowseArgs = {"do": list(args), "site": site, "goal": goal, "session": session or self.session}
-        return BrowseReply.of(self._primitive("unbrowse_browse", dict(browse), timeout=timeout))
+        if wait_ms is not None:
+            browse["wait_ms"] = int(wait_ms)
+        r = self._primitive("unbrowse_browse", dict(browse), timeout=timeout)
+        until = time.monotonic() + (timeout or self.timeout)
+        while isinstance(r, dict) and r.get("outcome") == "still_working" and r.get("ask") and time.monotonic() < until:
+            left_ms = max(1, int((until - time.monotonic()) * 1000))
+            r = self._primitive(
+                "unbrowse_do",
+                {"ask": r["ask"], "session": session or self.session, "wait_ms": min(300000, left_ms)},
+                timeout=left_ms / 1000,
+            )
+        return BrowseReply.of(r)
 
     def mcp_server(self) -> Dict[str, Any]:
         """The node as an MCP server, for agent frameworks that take one: ``unbrowse mcp`` over stdio.

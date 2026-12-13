@@ -455,7 +455,7 @@ test("the browser's methods throw BrowserMissingError on a node without it", asy
 test("a browser asks the owner for what only they can do, and hears how it went", async () => {
   const b = node().browser({ site: "chat.example.com" });
   const r = await b.askOwner("sign in to the chat", { timeoutS: 600 });
-  assert.deepEqual(last().body, { do: ["ask_owner", "sign in to the chat", "--timeout", "600"], site: "chat.example.com", goal: "", session: b.session });
+  assert.deepEqual(last().body, { do: ["ask_owner", "sign in to the chat", "--timeout", "600"], site: "chat.example.com", goal: "", session: b.session, wait_ms: 300_000 });
   assert.equal(r.owner, "done");
   assert.equal(r.url, "https://chat.example.com/inbox");
   await b.askOwner("pass the check");
