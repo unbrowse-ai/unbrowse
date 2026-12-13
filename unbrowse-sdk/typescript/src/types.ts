@@ -277,6 +277,9 @@ export type DoResult<T = Json> =
       entry: NetworkEntry;
       result: CallResult<T>;
       routeFailed: RouteFailure | null;
+      networkSkipped: NetworkSkipped | null;
+      networkOffers: NetworkOffers | null;
+      paymentRefused: PaymentRefused | null;
       /** Set when this pick tried an unverified entry ahead of the route's default (a small share of read picks do). */
       explored?: boolean;
     }

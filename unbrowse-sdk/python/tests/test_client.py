@@ -118,7 +118,10 @@ def answer(method, path, query, headers, body):
             return 200, {"how": "learned", "picked_by": "judge", "route": dict(HN, id="hn-comments", what=goal), "result": call, "route_failed": failed}
         if goal == "search flights":
             entry = {"id": "0x" + "b" * 64, "contributor": "0xfed", "fee": 0.02, "listed_as": {"site": "example-air.com", "what": "Search flights"}}
-            return 200, {"how": "network", "entry": entry, "result": dict(call, paid_unb=0.02, network={"entry_id": entry["id"], "cached": False})}
+            skipped = {"entries": [{"entry_id": "0x" + "c" * 64, "fee_usdc": 0.4}], "max_fetch_usdc": 0.05, "why": "over the owner's maximum"}
+            offers = {"entries": [{"entry_id": "0x" + "d" * 64, "what": "book flights", "fee_usdc": 0.01}], "next": "call it with unbrowse_call and its entry_id"}
+            refused = {"entry_id": "0x" + "e" * 64, "error": "daily limit", "why": "the owner can raise this agent's daily limit"}
+            return 200, {"how": "network", "entry": entry, "result": dict(call, paid_unb=0.02, network={"entry_id": entry["id"], "cached": False}), "network_skipped": skipped, "network_offers": offers, "payment_refused": refused}
         if goal == "search hotels":
             skipped = {"entries": [{"entry_id": "0x" + "c" * 64, "fee_usdc": 0.4}], "max_fetch_usdc": 0.05, "why": "the cheapest costs 0.4 USDC to fetch, over the owner's maximum of 0.05 USDC a fetch"}
             return 200, {"how": "browse", "site": "hotels.example", "page": "- searchbox [ref=e1]", "why": "no call on the page answers the goal", "network_skipped": skipped}
@@ -388,6 +391,9 @@ class ClientTest(unittest.TestCase):
         with self.assertWarns(DeprecationWarning):
             self.assertEqual(r.result.paid_unb, 0.02, "the old name still reads the same amount")
         self.assertIsNone(r.route)
+        self.assertEqual([(e.entry_id, e.fee_usdc) for e in r.network_skipped.entries], [("0x" + "c" * 64, 0.4)])
+        self.assertEqual([(e.entry_id, e.what) for e in r.network_offers.entries], [("0x" + "d" * 64, "book flights")])
+        self.assertEqual(r.payment_refused.entry_id, "0x" + "e" * 64)
 
     def test_do_says_which_routes_it_passed_over_for_costing_more_than_the_owners_maximum(self):
         r = self.node().do("search hotels", url="https://hotels.example/")

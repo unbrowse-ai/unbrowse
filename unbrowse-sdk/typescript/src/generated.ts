@@ -246,6 +246,9 @@ export type DoResult =
       entry: NetworkEntry;
       result: CallResult;
       route_failed?: RouteFailure;
+      network_skipped?: NetworkSkipped;
+      network_offers?: NetworkOffers;
+      payment_refused?: PaymentRefused;
       explored?: boolean;
       outcome?: Outcome;
       outcome_from?: string;

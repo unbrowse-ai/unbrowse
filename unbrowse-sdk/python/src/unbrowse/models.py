@@ -500,7 +500,7 @@ class DoResult:
                 listed_what=listed.get("what") or "",
                 reputation=Reputation.of(e.get("reputation")),
             )
-            return cls(how="network", entry=entry, result=CallResult.of(d.get("result") or {}), route_failed=failed, explored=d.get("explored") is True)
+            return cls(how="network", entry=entry, result=CallResult.of(d.get("result") or {}), route_failed=failed, network_skipped=skipped, network_offers=offers, payment_refused=refused, explored=d.get("explored") is True)
         return cls(
             how="learned" if d.get("how") == "learned" else "called",
             route=Route.of(d["route"]),
