@@ -552,6 +552,9 @@ test("a judgment goes in the API's names and says what the route now holds", asy
   assert.equal(r.route.id, "hn-search");
   const kept = await node().judge({ routeId: "hn-search", verdict: "right", what: "search HN stories by date", fields: ["hits[].title"] });
   assert.deepEqual([kept.named, kept.fields, kept.route.what], [true, ["hits[].title"], "search HN stories by date"]);
+  // Rewiring a value inspect showed goes as links, with the word the site surely answers there.
+  await node().judge({ routeId: "hn-search", verdict: "right", links: [{ step: 1, at: "header:x-request-id", is: "drop" }], word: "rust" });
+  assert.deepEqual(last().body, { verdict: "right", links: [{ step: 1, at: "header:x-request-id", is: "drop" }], word: "rust" });
 });
 
 test("a bounty is answered by its id and the entry it names", async () => {
