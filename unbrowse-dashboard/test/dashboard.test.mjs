@@ -86,6 +86,10 @@ test("a record with junk is refused", () => {
   assert.equal(checkRecord({ ...ok, metrics: { cost_usd: "1" } }).error, "metric cost_usd");
   assert.equal(checkRecord({ ...ok, conclusion: "great" }).error, "conclusion");
   assert.equal(checkRecord({ ...ok, sites: [{ site: "x.com", label: "fine" }] }).error, "site label");
+  assert.equal(checkRecord({ ...ok, sites: {} }).error, "sites");
+  assert.equal(checkRecord({ ...ok, sites: 123 }).error, "sites");
+  assert.equal(checkRecord({ ...ok, metrics: 123 }).error, "metrics");
+  assert.equal(checkRecord({ ...ok, metrics: [] }).error, "metrics");
 });
 
 test("a signature checks out only with the key, the body and a fresh time", async () => {
