@@ -106,6 +106,9 @@ def answer(method, path, query, headers, body):
         if body.get("ask") == "ask_1":
             # Collected: still working while a collect said a short wait, else the answer.
             return 200, working if body.get("wait_ms") == 10 else learned
+        # A node whose work hurried its caller answers a collect at once, still working, for as long as the work goes on.
+        if body.get("ask") == "ask_endless" or goal == "list the items endlessly":
+            return 200, dict(working, ask="ask_endless")
         if goal == "list the items slowly":
             return 200, working
         if not goal:
@@ -368,6 +371,14 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(whole.how, "learned")
         self.assertNotIn("wait_ms", SEEN[before]["body"])
         self.assertEqual(SEEN[-1]["body"], {"ask": "ask_1", "session": node.session})
+
+    def test_collecting_a_still_working_answer_that_comes_back_at_once_never_tight_loops_on_the_node(self):
+        node = UnbrowseNode(token=TOKEN, base_url=self.base, timeout=1.6)
+        before = sum(1 for r in SEEN if (r["body"] or {}).get("ask") == "ask_endless")
+        r = node.do("list the items endlessly", url="https://shop.example/items")
+        self.assertTrue(r.still_working)
+        collects = sum(1 for x in SEEN if (x["body"] or {}).get("ask") == "ask_endless") - before
+        self.assertTrue(2 <= collects <= 5, f"{collects} collects in the client's own wait: a collect answered at once is asked again at a pace, not in a tight loop")
 
     def test_an_older_callers_payment_words_are_dropped_and_said(self):
         with warnings.catch_warnings(record=True) as said:

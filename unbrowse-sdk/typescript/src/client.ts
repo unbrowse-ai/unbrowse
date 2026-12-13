@@ -134,6 +134,24 @@ function toCall<T>(r: W.CallResult): CallResult<T> {
 
 const inputStrings = (inputs: Record<string, string | number | boolean>) => Object.fromEntries(Object.entries(inputs).map(([k, v]) => [k, String(v)]));
 
+/** Waits `ms`, ending at once when `signal` aborts: a paced collect never holds a caller who has given up. */
+function pace(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(done, ms);
+    function done() {
+      signal?.removeEventListener("abort", stopped);
+      resolve();
+    }
+    function stopped() {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    }
+    if (signal?.aborted) stopped();
+    else signal?.addEventListener("abort", stopped, { once: true });
+  });
+}
+
 /** The browse command a reply's `next` names (`{tool: "unbrowse_browse", args: {do: [...]}}`); a node from before `next`
  * was a call sent the command bare. */
 function browseCommand(next: unknown): string[] | null {
@@ -403,9 +421,14 @@ export class UnbrowseNode {
           opts.signal,
         );
     // A caller that said no wait is answered as before: the ask is collected while the node still works on it, within
-    // the client's own wait.
+    // the client's own wait. Work that hurried its caller (a profile another walk holds) answers a collect at once,
+    // still working, for as long as it goes on: collects are paced half a second apart, so that answer is never
+    // asked again in a tight loop. The first collect goes at once: the answer may already be there.
     const until = Date.now() + this.line.timeoutMs;
+    let collectedAt = 0;
     while (opts.waitMs === undefined && r.how === "working" && r.ask && Date.now() < until) {
+      if (collectedAt) await pace(Math.min(collectedAt + 500 - Date.now(), until - Date.now()), opts.signal);
+      collectedAt = Date.now();
       r = await this.primitive("unbrowse_do", { ask: r.ask, session: this.session }, opts.signal);
     }
     if (r.how === "working") return { how: "working", ask: r.ask ?? "", phase: r.phase ?? "" };
