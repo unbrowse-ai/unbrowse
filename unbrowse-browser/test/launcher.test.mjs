@@ -65,7 +65,12 @@ await import('./bin/agent-browser.js');
 `,
   );
   for (const { name, marker } of binaries) {
-    await writeFakeBinary(join(packageRoot, 'bin', name), marker);
+    if (marker === null) {
+      await writeFile(join(packageRoot, 'bin', name), '');
+      await chmod(join(packageRoot, 'bin', name), 0o755);
+    } else {
+      await writeFakeBinary(join(packageRoot, 'bin', name), marker);
+    }
   }
   if (platformPackage) {
     await writePlatformPackage(packageRoot, platformPackage.name, platformPackage.file, platformPackage.marker);
@@ -164,6 +169,22 @@ test('Windows launcher runs the binary from the platform package', async (t) => 
 
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(result.stdout.trim().split('\n'), ['win32-package-ran', ...args]);
+});
+
+// A download that failed before its first byte used to leave an empty file
+// in bin/, and the launcher then took it for the binary on every later run,
+// shadowing the platform package even once that was installed.
+test('an empty file in bin is not the binary: the platform package runs', async (t) => {
+  const result = await runLauncher(t, {
+    platform: 'darwin',
+    arch: 'arm64',
+    binaries: [{ name: 'agent-browser-darwin-arm64', marker: null }],
+    platformPackage: { name: '@agent-browser/cli-darwin-arm64', file: 'agent-browser', marker: 'platform-package-ran' },
+    args: ['--version'],
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split('\n'), ['platform-package-ran', '--version']);
 });
 
 test('launcher reports a missing platform package', async (t) => {
