@@ -186,7 +186,7 @@ export function classify(s, inPath = false) {
 
 // A key names a secret (or a person) when a word of its name says so: part of it (`access_token`, `x-api-key`,
 // `jsessionid`), or the whole of one of its words (`code`, `pin`, `sig`). Stated as a rule of names, never of sites.
-const SECRET_IN_NAME = ["token", "secret", "passw", "session", "sessid", "apikey", "auth", "cookie", "signature", "credential", "csrf", "xsrf", "bearer", "private"];
+const SECRET_IN_NAME = ["token", "secret", "passw", "passcode", "passphrase", "session", "sessid", "apikey", "auth", "cookie", "signature", "credential", "csrf", "xsrf", "bearer", "private"];
 const SECRET_NAME_WORDS = ["key", "code", "pwd", "pass", "sig", "sid", "otp", "jwt", "pin", "ssn", "email", "phone", "nonce", "ticket"];
 
 /** Whether a key's name says its value is a secret or a person's. */
