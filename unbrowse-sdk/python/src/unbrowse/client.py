@@ -274,6 +274,14 @@ class UnbrowseNode:
 
     def _primitive(self, tool: str, args: Dict[str, Any], timeout: Optional[float] = None) -> Any:
         """One agent primitive, as its ``/v1`` route takes it (``_generated.PRIMITIVES``), answering the wire record."""
+        if tool == "unbrowse_do" and args.get("browser") == "never" and not args.get("ask"):
+            # A node from before the option reads past it and may open its browser: "never" isn't sent where it can't
+            # hold, whether one page is asked or several, and however the ask reaches the node (do, do_pages, a tool
+            # adapter). Collecting an ask sends no new work, so it needs no guard.
+            if self._caps is None:
+                self._caps = self.capabilities()
+            if not self._caps.browser_option:
+                raise error_for("this node is from before do's browser option, so it can't keep a call off its browser: update the node, or leave browser unset", 0, "unsupported")
         if tool == "unbrowse_call" and args.get("browser") == "never":
             if (self._primitive("unbrowse_whoami", {}, timeout=timeout) or {}).get("call_browser") is not True:
                 raise error_for("this node does not support browser: never on direct route calls. Update it or leave browser unset", 0, "unsupported")
@@ -415,12 +423,6 @@ class UnbrowseNode:
             return self._collected(self._primitive("unbrowse_do", collect), wait_ms)
         if browser not in (None, "auto", "if_present", "never"):
             raise ValueError(f"browser is auto, if_present or never, not {browser!r}")
-        if browser == "never":
-            # A node from before the option reads past it and may open its browser: "never" isn't sent where it can't hold.
-            if self._caps is None:
-                self._caps = self.capabilities()
-            if not self._caps.browser_option:
-                raise error_for("this node is from before do's browser option, so it can't keep a call off its browser: update the node, or leave browser unset", 0, "unsupported")
         args: wire.DoArgs = {"goal": goal, "url": url or "", "inputs": {k: _str(v) for k, v in (inputs or {}).items()}, "session": self.session}
         if browser in ("if_present", "never"):
             args["browser"] = browser  # type: ignore[typeddict-item]
