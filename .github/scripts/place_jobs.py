@@ -305,7 +305,7 @@ def main(argv, env):
     except ValueError as error:
         fb_linux = None
         print(f"::warning::FALLBACK_LINUX is invalid ({error}); using default hosted fallback")
-    fallbacks = {"linux": fb_linux, "mac": fb_linux} if fb_linux is not None else None
+    fallbacks = {"linux": fb_linux} if fb_linux is not None else None
     try:
         placed, why = place(requests, dict(pools, **{MAC_ONLY: own_mac, LINUX_ONLY: own_linux}), states, fork,
                             env.get("GITHUB_REPOSITORY") or GATED_IN, fallbacks=fallbacks)
