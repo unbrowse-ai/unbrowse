@@ -311,13 +311,18 @@ class NetworkSkipped:
     entries: List[SkippedEntry]
     max_fetch_usdc: float
     why: str
+    budget_usdc: Optional[float] = None
+    """The budget this task set (``do``'s ``budget_usdc``), when it set one: the lower of it and
+    ``max_fetch_usdc`` is what a fee had to fit. None when the task set none, or from an older node."""
 
     @classmethod
     def of(cls, d: Optional[wire.NetworkSkipped]) -> Optional["NetworkSkipped"]:
         if not isinstance(d, dict) or not isinstance(d.get("entries"), list):
             return None
         entries = [SkippedEntry(entry_id=str(e.get("entry_id", "")), fee_usdc=float(e.get("fee_usdc") or 0)) for e in d["entries"]]
-        return cls(entries=entries, max_fetch_usdc=float(d.get("max_fetch_usdc") or 0), why=d.get("why") if isinstance(d.get("why"), str) else "")
+        budget = d.get("budget_usdc")
+        return cls(entries=entries, max_fetch_usdc=float(d.get("max_fetch_usdc") or 0), why=d.get("why") if isinstance(d.get("why"), str) else "",
+                   budget_usdc=float(budget) if isinstance(budget, (int, float)) and not isinstance(budget, bool) else None)
 
 
 @dataclass

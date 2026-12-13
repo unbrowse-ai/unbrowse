@@ -374,6 +374,7 @@ class UnbrowseNode:
         fields: Optional[Sequence[str]] = None,
         wait_ms: Optional[int] = None,
         ask: Optional[str] = None,
+        budget_usdc: Optional[float] = None,
         pays_usd: Optional[float] = None,
         pays: bool = False,
     ) -> DoResult:
@@ -405,6 +406,10 @@ class UnbrowseNode:
         "working"``) with its ``ask``, and the work goes on: ``do("", ask=r.ask)`` collects it, waiting again. Without
         ``wait_ms`` the client collects it itself, within its own wait, so a caller sees the answer as before.
 
+        ``budget_usdc`` is the most this task pays to fetch one network route (0: only free routes and the node's
+        own). It only lowers the owner's per-fetch maximum, never raises it; a fee over it is passed over and
+        ``network_skipped`` says so. Left out, the owner's maximum alone applies.
+
         ``pays_usd`` and ``pays`` are accepted from older code and ignored: nothing is sent for them.
         """
         _ignored(pays_usd, pays)
@@ -428,6 +433,8 @@ class UnbrowseNode:
             args["fields"] = list(fields)  # type: ignore[typeddict-item]
         if wait_ms is not None:
             args["wait_ms"] = int(wait_ms)  # type: ignore[typeddict-item]
+        if budget_usdc is not None:
+            args["budget_usdc"] = budget_usdc  # type: ignore[typeddict-item]
         return self._collected(self._primitive("unbrowse_do", dict(args)), wait_ms)
 
     def _collected(self, r: Any, wait_ms: Optional[int]) -> DoResult:
@@ -448,6 +455,7 @@ class UnbrowseNode:
         fields: Optional[Sequence[str]] = None,
         wait_ms: Optional[int] = None,
         ask: Optional[str] = None,
+        budget_usdc: Optional[float] = None,
     ) -> PagesResult:
         """Several pages at once, each done as ``do`` does one url, side by side on the node.
 
@@ -460,7 +468,8 @@ class UnbrowseNode:
         The batch is one ask (``ask``) and each page an ask of its own (each page's ``ask``). Answered within ``wait_ms``
         (the node's 40 s unsaid) while pages are still being learned, it says ``still_working``, with the pages answered
         so far and the rest ``how == "working"``, listed in ``pending``: ``do_pages("", [], ask=r.ask)`` collects the
-        whole batch, and ``do("", ask=page.ask)`` that page alone.
+        whole batch, and ``do("", ask=page.ask)`` that page alone. ``budget_usdc`` is as for ``do``: the most
+        this task pays to fetch one network route, for every page.
         """
         if ask:
             collect: Dict[str, Any] = {"ask": ask, "session": self.session}
@@ -490,6 +499,8 @@ class UnbrowseNode:
             args["fields"] = list(fields)
         if wait_ms is not None:
             args["wait_ms"] = int(wait_ms)
+        if budget_usdc is not None:
+            args["budget_usdc"] = budget_usdc
         r = self._primitive("unbrowse_do", args)
         if (r or {}).get("how") != "pages":
             raise error_for("this node is from before do's pages: update it, or ask for each page with do", 0, "unsupported")

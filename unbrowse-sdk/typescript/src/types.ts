@@ -175,6 +175,12 @@ export type DoOptions = Omit<CallOptions, "browser"> & {
   waitMs?: number;
   /** The ask a still-working answer named: collects its answer, waiting again (up to `waitMs`). */
   ask?: string;
+  /**
+   * The most this task pays to fetch one network route, in USDC (0: only free routes and the node's own). It only
+   * lowers the owner's per-fetch maximum, never raises it; a fee over it is passed over and `networkSkipped` says
+   * so. Left out, the owner's maximum alone applies.
+   */
+  budgetUsdc?: number;
 };
 
 /** One page of several asked at once (`doPages`): a url, or a url with its own goal and inputs. */
@@ -189,6 +195,8 @@ export type DoPagesOptions = Omit<CallOptions, "browser"> & {
   waitMs?: number;
   /** A batch's `ask` (a reply that said `stillWorking`): collects the whole batch; goal and pages are the ask's already. */
   ask?: string;
+  /** As `DoOptions.budgetUsdc`, for every page. */
+  budgetUsdc?: number;
 };
 
 /** One page's answer among several: how it went, its time, and its data, or why it has none. */
@@ -236,7 +244,14 @@ export type RouteFailure = { routeId: string; error: string | null };
  * Other contributors' routes that do the goal but cost more to fetch than the owner's per-fetch maximum: the node
  * passed them over and paid nothing. `why` says so in a sentence, with both numbers.
  */
-export type NetworkSkipped = { entries: { entryId: string; feeUsdc: number }[]; maxFetchUsdc: number; why: string };
+export type NetworkSkipped = {
+  entries: { entryId: string; feeUsdc: number }[];
+  maxFetchUsdc: number;
+  /** The budget this task set (`budgetUsdc`), when it set one: the lower of it and `maxFetchUsdc` is what a fee had
+   * to fit. Null when the task set none, or from an older node. */
+  budgetUsdc: number | null;
+  why: string;
+};
 /**
  * The site's routes other contributors list in other words than the goal's. The node doesn't take one for the goal by
  * guessing: if one does what you asked, `call(entryId)` runs it, paid like any route, its fee only if the call passes.

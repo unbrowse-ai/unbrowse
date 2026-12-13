@@ -120,7 +120,7 @@ def answer(method, path, query, headers, body):
             entry = {"id": "0x" + "b" * 64, "contributor": "0xfed", "fee": 0.02, "listed_as": {"site": "example-air.com", "what": "Search flights"}}
             return 200, {"how": "network", "entry": entry, "result": dict(call, paid_unb=0.02, network={"entry_id": entry["id"], "cached": False})}
         if goal == "search hotels":
-            skipped = {"entries": [{"entry_id": "0x" + "c" * 64, "fee_usdc": 0.4}], "max_fetch_usdc": 0.05, "why": "the cheapest costs 0.4 USDC to fetch, over the owner's maximum of 0.05 USDC a fetch"}
+            skipped = {"entries": [{"entry_id": "0x" + "c" * 64, "fee_usdc": 0.4}], "max_fetch_usdc": 0.05, "budget_usdc": 0.01, "why": "the cheapest costs 0.4 USDC to fetch, over the owner's maximum of 0.05 USDC a fetch"}
             return 200, {"how": "browse", "site": "hotels.example", "page": "- searchbox [ref=e1]", "why": "no call on the page answers the goal", "network_skipped": skipped}
         if goal == "find python libraries":
             offers = {"entries": [{"entry_id": "0x" + "d" * 64, "what": "search PyPI packages", "fee_usdc": 0.01}], "next": "If one does what you asked, call it with unbrowse_call and its entry_id"}
@@ -394,7 +394,15 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(r.how, "browse")
         self.assertEqual([(e.entry_id, e.fee_usdc) for e in r.network_skipped.entries], [("0x" + "c" * 64, 0.4)])
         self.assertEqual(r.network_skipped.max_fetch_usdc, 0.05)
+        self.assertEqual(r.network_skipped.budget_usdc, 0.01)
         self.assertIn("over the owner's maximum", r.network_skipped.why)
+
+    def test_do_sends_a_budget_for_this_task_alone_including_zero(self):
+        node = self.node()
+        node.do("search hotels", url="https://hotels.example/", budget_usdc=0.01)
+        self.assertEqual(last()["body"]["budget_usdc"], 0.01)
+        node.do_pages("list the items", ["https://shop.example/items/1"], budget_usdc=0)
+        self.assertEqual(last()["body"]["budget_usdc"], 0)
 
     def test_do_offers_the_sites_routes_listed_in_other_words(self):
         r = self.node().do("find python libraries", url="https://pypi.org/search/?q=numpy")
