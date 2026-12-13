@@ -129,6 +129,10 @@ function toCall<T>(r: W.CallResult): CallResult<T> {
       ? { returned: r.fields.returned ?? [], more: (r.fields.more ?? []).map((f) => ({ path: f.path, kind: f.kind, ...(f.example !== undefined && { example: f.example }) })), moreTotal: r.fields.more_total ?? 0, whole: r.fields.whole === true }
       : null,
     ...(r.bounties && { bounties: r.bounties }),
+    ignoredInputs: Array.isArray(r.ignored_inputs) ? r.ignored_inputs.map(String) : [],
+    outcome: str(r.outcome),
+    outcomeFrom: str(r.outcome_from),
+    next: r.next && typeof r.next === "object" ? { tool: String(r.next.tool ?? ""), args: (r.next.args ?? {}) as Record<string, unknown> } : null,
   };
 }
 

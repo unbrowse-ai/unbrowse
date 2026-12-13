@@ -259,6 +259,18 @@ class CallResult:
     bounties: Optional[Dict[str, Any]] = None
     """What the node asks about your owner's bounties beside a passed call (spec ch. 8): ``confirm``, the entries you
     called that may do one, with ``next``; answer each with ``answer_bounty``. None when it asks nothing."""
+    ignored_inputs: List[str] = field(default_factory=list)
+    """Inputs the caller gave that the route has no place for: the call ran without them, so an answer that looks
+    unfiltered may be. Empty when every input was used, or from a node from before it said so."""
+    outcome: Optional[str] = None
+    """What the call came to, as the node stamps it (``answered``, ``answered_empty``, ``answered_cut``,
+    ``challenge``, ``call_failed``, ...); None from an older node, or inside a ``do`` result the node left unstamped."""
+    outcome_from: Optional[str] = None
+    """The reader that decided ``outcome`` (``call.ok``, ``call.truncated``, ``call.asks_a_person``, ...)."""
+    next: Optional[Dict[str, Any]] = None
+    """The call the node says to make next (``{"tool": ..., "args": ...}``), when there is one: a call whose answer
+    asks for a person names the challenge to look at."""
+
 
     @property
     def paid_unb(self) -> Optional[float]:
@@ -284,6 +296,10 @@ class CallResult:
             truncated=Truncated.of(d.get("truncated")),
             fields=AnswerFields.of(d.get("fields")),
             bounties=d.get("bounties") if isinstance(d.get("bounties"), dict) else None,
+            ignored_inputs=[str(x) for x in d.get("ignored_inputs") or []],
+            outcome=d.get("outcome") if isinstance(d.get("outcome"), str) else None,
+            outcome_from=d.get("outcome_from") if isinstance(d.get("outcome_from"), str) else None,
+            next=d.get("next") if isinstance(d.get("next"), dict) else None,
         )
 
 
