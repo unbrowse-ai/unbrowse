@@ -113,6 +113,10 @@ for (const [fw, a] of Object.entries(ADAPTERS)) {
     assert.deepEqual(a.names(a.tools({ include: [...aiSdk.DEFAULT_TOOLS, "browse"] })), [...DEFAULT, "unbrowse_browse"]);
     assert.deepEqual(a.names(a.tools({ include: ["unbrowse_do", "report"] })), ["unbrowse_do", "unbrowse_report"]);
     assert.throws(() => a.tools({ include: ["scrape"] }), /no Unbrowse tool scrape/);
+    // Inherited Object.prototype names are not tools either.
+    for (const name of ["constructor", "toString", "hasOwnProperty", "__proto__", "unbrowse_constructor"]) {
+      assert.throws(() => a.tools({ include: [name] }), new RegExp(`no Unbrowse tool ${name}`), name);
+    }
   });
 
   test(`${fw}: each tool has the MCP server's description and input schema`, () => {
