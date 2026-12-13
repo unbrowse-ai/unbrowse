@@ -702,7 +702,8 @@ def _send(base_url: str, token: Optional[str], method: str, path: str, body: Opt
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         res = _NO_REDIRECT.open(req, timeout=timeout)
-        streams = (res.headers.get("content-type") or "").startswith("text/event-stream")
+        # A media type is case-insensitive and may carry parameters (RFC 9110): read it as the type it names.
+        streams = (res.headers.get("content-type") or "").split(";")[0].strip().lower() == "text/event-stream"
         if raw and streams:
             if token and not answer_is_the_nodes(token, res.status, res.headers, STREAM, nonce):
                 res.close()

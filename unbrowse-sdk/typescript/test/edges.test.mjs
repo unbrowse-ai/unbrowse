@@ -17,6 +17,8 @@ let fake;
 
 // What the next whoami is answered with.
 const reply = { status: 200, raw: "{}", headers: {} };
+// The media type the next event stream is answered with.
+let streamType = "text/event-stream";
 
 before(async () => {
   fake = await fakeNode({
@@ -28,7 +30,7 @@ before(async () => {
         return res.end(reply.raw);
       }
       if (req.url === "/owner/events") {
-        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.writeHead(200, { "content-type": streamType });
         res.flushHeaders();
         res.write("event: note\ndata: not json at all\n\n");
         res.write("event: note\ndata: {\"kind\":\"json\"}\n\n");
@@ -198,5 +200,23 @@ test("a CRLF stream cut between its CR and its LF is read event by event (UNB-18
     stream.close();
     server.closeAllConnections();
     server.close();
+  }
+});
+
+test("a signed stream is read whatever case its media type is written in", async () => {
+  // A media type is case-insensitive (RFC 9110): a proxy that rewrites the header's case still answers
+  // with the node's signed stream, and it must be read as one, not refused as unsigned.
+  streamType = "Text/Event-Stream; charset=utf-8";
+  const heard = [];
+  const errors = [];
+  const stream = new UnbrowseOwner({ token: OWNER, baseUrl: fake.base }).events({ onError: (e) => errors.push(e) });
+  stream.on("note", (p) => heard.push(p));
+  try {
+    for (let i = 0; i < 300 && heard.length < 2 && !errors.length; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(errors, []);
+    assert.deepEqual(heard, ["not json at all", { kind: "json" }]);
+  } finally {
+    streamType = "text/event-stream";
+    stream.close();
   }
 });
