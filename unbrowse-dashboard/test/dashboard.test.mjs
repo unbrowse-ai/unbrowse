@@ -137,6 +137,20 @@ test("an older attempt never overwrites a newer one, and hard sites are kept per
   assert.equal(await get(env, "/nope"), null);
 });
 
+test("a newer attempt that reports no hard sites clears the older attempt's sites", async () => {
+  const env = { DB: fakeD1(), INGEST_KEY: KEY };
+  const bank = { ...run, id: 8, name: "Bank", run_attempt: 1 };
+  const rec = recordFromRun(bank, { "hard-sites-report/hard-sites.json": fx("hard-sites.json") });
+  assert.equal((await post(env, rec)).status, 200);
+  assert.equal((await (await get(env, "/api/sites?run=8")).json()).sites.length, 3);
+  // The next attempt's report named no hard sites: its empty list is the snapshot, not "keep the old ones".
+  assert.equal((await post(env, { ...rec, attempt: 2, sites: [] })).status, 200);
+  assert.deepEqual((await (await get(env, "/api/sites?run=8")).json()).sites, []);
+  // And an older attempt arriving late still cannot put its sites back under the newer row.
+  assert.equal((await post(env, rec)).status, 200);
+  assert.deepEqual((await (await get(env, "/api/sites?run=8")).json()).sites, []);
+});
+
 test("the deploy gate's made-up runs show only when asked for by branch, and go a day later", async () => {
   const env = { DB: fakeD1(), INGEST_KEY: KEY };
   const gate = { ...recordFromRun({ ...run, id: 9, head_branch: "gate-x" }, {}) };
