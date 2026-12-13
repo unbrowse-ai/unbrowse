@@ -67,6 +67,10 @@ test("a failed reply that is not JSON says its own words, and a structured one k
   await assert.rejects(node().whoami(), (e) => e.status === 500 && e.message.length > 0, "an empty body still says something");
   answers(409, JSON.stringify({ error: "two sites do that", code: "not_a_code_of_ours" }));
   await assert.rejects(node().whoami(), (e) => e.status === 409 && e.message === "two sites do that" && e.code === "conflict" && e.body.code === "not_a_code_of_ours", "a code the SDK doesn't know falls back to the status's");
+  for (const code of ["toString", "constructor", "__proto__"]) {
+    answers(409, JSON.stringify({ error: "two sites do that", code }));
+    await assert.rejects(node().whoami(), (e) => e instanceof UnbrowseError && !(e instanceof TypeError) && e.status === 409 && e.code === "conflict" && e.body.code === code, "a code naming a prototype member is not a code of ours");
+  }
 });
 
 test("an answer that points elsewhere is never followed, and the request that got it says why", async () => {
