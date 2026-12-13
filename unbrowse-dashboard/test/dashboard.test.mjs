@@ -133,6 +133,9 @@ test("an older attempt never overwrites a newer one, and hard sites are kept per
   assert.equal(row.conclusion, "success");
   const { sites } = await (await get(env, "/api/sites?run=7")).json();
   assert.equal(sites.length, 3);
+  // An older attempt carrying sites of its own must not replace the newer attempt's either.
+  assert.equal((await post(env, { ...rec, attempt: 1, sites: [{ site: "stale.example", label: "wrong", seconds: 1 }] })).status, 200);
+  assert.deepEqual((await (await get(env, "/api/sites?run=7")).json()).sites, sites);
   assert.equal((await get(env, "/api/sites?run=x")).status, 400);
   assert.equal(await get(env, "/nope"), null);
 });
