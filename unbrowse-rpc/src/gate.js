@@ -28,6 +28,9 @@ export const METHODS = new Set([
 export const MAX_LOG_SPAN = 10_000n;
 /** The most calls one request may batch. */
 export const MAX_BATCH = 50;
+/** The largest JSON-RPC body relayed upstream: MAX_BATCH bounds the call count, not the bytes, and the rate
+ *  limit charges per call, so without this one call could carry unbounded params to the paid upstream. */
+export const MAX_RPC_BODY_BYTES = 1_000_000;
 /** How far ahead a pass may run out: a node signs one a day (`rpc::gateway_pass`). */
 export const MAX_PASS_AHEAD_S = 2 * 24 * 3600;
 
@@ -140,4 +143,31 @@ export function cachedMember(hit, now) {
 export async function withinRate(limiter, node, calls) {
   const results = await Promise.all(calls.map(() => limiter.limit({ key: node })));
   return results.every((r) => r.success);
+}
+
+/** Read and parse a JSON-RPC body within MAX_RPC_BODY_BYTES, streaming so an oversized body is refused
+ *  (413) before it is fully buffered, parsed or relayed; unparseable is 400. */
+export async function readRpcBody(request) {
+  if (Number(request.headers.get("content-length")) > MAX_RPC_BODY_BYTES) return { status: 413 };
+  const reader = request.body?.getReader();
+  if (!reader) return { status: 400 };
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let bytes = 0;
+  let text = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.length;
+      if (bytes > MAX_RPC_BODY_BYTES) {
+        await reader.cancel();
+        return { status: 413 };
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    return { body: JSON.parse(text + decoder.decode()) };
+  } catch {
+    await reader.cancel().catch(() => {});
+    return { status: 400 };
+  }
 }
