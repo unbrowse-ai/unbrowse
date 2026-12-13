@@ -259,6 +259,17 @@ class CallResult:
     bounties: Optional[Dict[str, Any]] = None
     """What the node asks about your owner's bounties beside a passed call (spec ch. 8): ``confirm``, the entries you
     called that may do one, with ``next``; answer each with ``answer_bounty``. None when it asks nothing."""
+    route_id: Optional[str] = None
+    """The route that answered, when it is not the one asked for: keep this id for the next call, judge or inspect.
+    None when the route asked for answered as itself."""
+    replaced: Optional[str] = None
+    """The retired route id ``route_id`` took the place of, when the call was answered under its successor."""
+    learned_again: Optional[str] = None
+    """The new route the site was learned again as after it drifted, and which answered this call; keep this id."""
+    session_refs: List[str] = field(default_factory=list)
+    """References (``vault:session:<site>:<handle>``) to the session values the site issued on this call, sealed in
+    the node's vault. Pass one as a later call's session input to continue as that session; the raw value is
+    never shown. Empty when the call issued none."""
 
     @property
     def paid_unb(self) -> Optional[float]:
@@ -284,6 +295,10 @@ class CallResult:
             truncated=Truncated.of(d.get("truncated")),
             fields=AnswerFields.of(d.get("fields")),
             bounties=d.get("bounties") if isinstance(d.get("bounties"), dict) else None,
+            route_id=d.get("route_id") if isinstance(d.get("route_id"), str) else None,
+            replaced=d.get("replaced") if isinstance(d.get("replaced"), str) else None,
+            learned_again=d.get("learned_again") if isinstance(d.get("learned_again"), str) else None,
+            session_refs=[r for r in d.get("session_refs") or [] if isinstance(r, str)],
         )
 
 

@@ -129,6 +129,10 @@ function toCall<T>(r: W.CallResult): CallResult<T> {
       ? { returned: r.fields.returned ?? [], more: (r.fields.more ?? []).map((f) => ({ path: f.path, kind: f.kind, ...(f.example !== undefined && { example: f.example }) })), moreTotal: r.fields.more_total ?? 0, whole: r.fields.whole === true }
       : null,
     ...(r.bounties && { bounties: r.bounties }),
+    ...(typeof r.route_id === "string" && { routeId: r.route_id }),
+    ...(typeof r.replaced === "string" && { replaced: r.replaced }),
+    ...(typeof r.learned_again === "string" && { learnedAgain: r.learned_again }),
+    ...(Array.isArray(r.session_refs) && r.session_refs.length && { sessionRefs: r.session_refs.filter((x) => typeof x === "string") }),
   };
 }
 
