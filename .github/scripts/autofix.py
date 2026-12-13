@@ -175,8 +175,10 @@ def changed(base, where="."):
     """The files the agent changed against `base` in the work tree `where`: each one's text at `base` (empty for a new
     file) and its diff with no context, leaving out the agent's own notes."""
     git = lambda *a: subprocess.run(["git", "-C", where, *a], capture_output=True, text=True)
-    names = git("diff", "--name-only", base).stdout.split()
-    untracked = git("ls-files", "--others", "--exclude-standard").stdout.split()
+    # `-z`: a name is one path however it is spelled. Splitting the listing on whitespace would hand the guard
+    # fragments of a name holding a space, and git quotes a name holding a non-ASCII letter without it.
+    names = [n for n in git("diff", "--name-only", "-z", base).stdout.split("\0") if n]
+    untracked = [n for n in git("ls-files", "--others", "--exclude-standard", "-z").stdout.split("\0") if n]
     out = {}
     for f in [n for n in names + untracked if not n.startswith(".autofix/")]:
         if f in untracked:
