@@ -60,17 +60,37 @@ function tail(child: ChildProcess): () => string {
 /** Runs `unbrowse-node agent token` until the node has made its first agent key, and answers its token. */
 async function agentToken(program: string, nodeEnv: NodeJS.ProcessEnv, deadline: number): Promise<string> {
   for (;;) {
-    const { code, out, err } = await new Promise<{ code: number | null; out: string; err: string }>((resolve) => {
+    // One attempt gets only the time left: a command that never answers (a locked keystore) is ended at the
+    // deadline, not waited on past the ready timeout the caller set.
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw errorFor("couldn't get an agent token from the node: `unbrowse-node agent token` didn't answer before the ready timeout", 401, "unauthorized");
+    }
+    const { code, out, err, timedOut } = await new Promise<{ code: number | null; out: string; err: string; timedOut: boolean }>((resolve) => {
       const p = spawn(program, ["agent", "token"], { env: nodeEnv, stdio: ["ignore", "pipe", "pipe"] });
       let out = "";
       let err = "";
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        p.kill("SIGKILL");
+      }, remaining);
       p.stdout.on("data", (b) => (out += b));
       p.stderr.on("data", (b) => (err += b));
-      p.on("error", (e) => resolve({ code: -1, out: "", err: e.message }));
-      p.on("close", (code) => resolve({ code, out, err }));
+      p.on("error", (e) => {
+        clearTimeout(timer);
+        resolve({ code: -1, out: "", err: e.message, timedOut });
+      });
+      p.on("close", (code) => {
+        clearTimeout(timer);
+        resolve({ code, out, err, timedOut });
+      });
     });
     const token = out.trim();
     if (code === 0 && token) return token;
+    if (timedOut) {
+      throw errorFor("couldn't get an agent token from the node: `unbrowse-node agent token` didn't answer before the ready timeout", 401, "unauthorized");
+    }
     // 3: no agent key yet; the node makes its first once its key is open.
     if (code !== 3 || Date.now() > deadline) {
       throw errorFor(`couldn't get an agent token from the node: ${err.trim() || `unbrowse-node agent token exited ${code}`}`, 401, "unauthorized");
