@@ -49,6 +49,8 @@ async function verifyOidc(request, env) {
   } catch {
     return null;
   }
+  if (!header || typeof header !== "object" || Array.isArray(header)) return null;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
   if (header.alg !== "RS256" || !header.kid) return null;
   if (payload.iss !== GITHUB_ISSUER) return null;
 
