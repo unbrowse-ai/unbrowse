@@ -203,13 +203,31 @@ class AnswerFields:
     more: List[AnswerField]
     more_total: int
     whole: bool
+    add: Optional[str] = None
+    """How to ask for more, when something was left out. None when the answer came back whole, or from an older node."""
+    copies: Optional[List[str]] = None
+    """The parts of the records left out as another of their fields said again with markup added, each by its path:
+    name one in ``fields`` to have it back; the fields under them are not listed in ``more``. None when none were
+    left out, or from an older node."""
+    goal_left_out: Optional[List[str]] = None
+    """The fields left out that the goal names (a price, a link, a date it asked for), each by its path, to name in
+    ``fields`` on the next call: a reply that leaves one out is not the whole of what was asked. None when none
+    were left out, or from an older node."""
 
     @classmethod
     def of(cls, d: Any) -> Optional["AnswerFields"]:
         if not isinstance(d, dict):
             return None
         more = [AnswerField(path=str(f.get("path", "")), kind=str(f.get("kind", "")), example=f.get("example") if isinstance(f.get("example"), str) else None) for f in d.get("more") or [] if isinstance(f, dict)]
-        return cls(returned=[str(x) for x in d.get("returned") or []], more=more, more_total=int(d.get("more_total") or 0), whole=d.get("whole") is True)
+        return cls(
+            returned=[str(x) for x in d.get("returned") or []],
+            more=more,
+            more_total=int(d.get("more_total") or 0),
+            whole=d.get("whole") is True,
+            add=d.get("add") if isinstance(d.get("add"), str) else None,
+            copies=[str(x) for x in d["copies"]] if isinstance(d.get("copies"), list) else None,
+            goal_left_out=[str(x) for x in d["goal_left_out"]] if isinstance(d.get("goal_left_out"), list) else None,
+        )
 
 
 @dataclass
