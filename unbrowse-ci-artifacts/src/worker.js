@@ -75,7 +75,12 @@ async function verifyOidc(request, env) {
     false,
     ["verify"],
   );
-  const sig = b64urlToBytes(parts[2]);
+  let sig;
+  try {
+    sig = b64urlToBytes(parts[2]);
+  } catch {
+    return null;
+  }
   const msg = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
   const ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", cryptoKey, sig, msg);
   return ok ? payload : null;
