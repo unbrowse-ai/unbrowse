@@ -65,6 +65,7 @@
       { "in": "mail john.doe&#64;gmail.com or john%2540gmail.com or john\\u0040gmail.com", "out": "mail [email] or [email] or [email]", "private": ["john", "gmail"] },
       { "in": "sk_live_\u200bABCDEFGH12345678abcdefgh then \u202eevil\u2066 text\ufeff", "out": "[token] then evil text", "private": ["sk_live", "ABCDEFGH", "\u200b", "\u202e", "\u2066", "\ufeff"] },
       { "in": "on https://acme-corp.atlassian.net/browse/X, http://intranet.corp:8080/admin, http://localhost:3000/ and 2001:db8::1", "out": "on https://*.atlassian.net/browse/X, http://[internal]/admin, http://[internal]/ and [ip]", "private": ["acme-corp", "intranet", "2001:db8"] },
+      { "in": "server 2001:db8::ffff:192.168.0.1 and ::ffff:10.0.0.12 said 503", "out": "server [ip] and [ip] said 503", "private": ["2001:db8", "192.168", "10.0.0.12"] },
       { "in": "redirected to /cb#access_token=abcdef&x=1 (issue #12)", "out": "redirected to /cb (issue #12)", "private": ["access_token", "abcdef"] }
     ],
     "fingerprint_examples": [
