@@ -234,6 +234,17 @@ class People(unittest.TestCase):
         self.assertTrue(approvals.admits("bot:claude", who("claude", "bot"), FACTS))
         self.assertFalse(approvals.admits("nobody", who("ana"), FACTS))
 
+    def test_an_excluded_class_never_fills_a_seat(self):
+        # Every form people() accepts after a `!` removes the people its positive form admits:
+        # a bot under `!bots`, the opener under `!pr/opened_by`, a named bot under `!bot:<name>`.
+        self.assertFalse(approvals.admits(["everyone", "!bots"], who("dependabot", "bot"), FACTS))
+        self.assertTrue(approvals.admits(["everyone", "!bots"], who("ana"), FACTS))
+        self.assertFalse(approvals.admits(["humans", "!pr/opened_by"], who("lewis"), FACTS))
+        self.assertTrue(approvals.admits(["humans", "!pr/opened_by"], who("ana"), FACTS))
+        self.assertFalse(approvals.admits(["bots", "!bot:claude"], who("claude", "bot"), FACTS))
+        self.assertTrue(approvals.admits(["bots", "!bot:claude"], who("dependabot", "bot"), FACTS))
+        self.assertFalse(approvals.admits(["everyone", "!humans"], who("ana"), FACTS))
+
     def test_decode_pages_parses_concatenated_gh_paginate_arrays(self):
         self.assertEqual(approvals._decode_pages('[{"a":1}][{"a":2}]\n[{"a":3}]'), [{"a": 1}, {"a": 2}, {"a": 3}])
         self.assertEqual(approvals._decode_pages(""), [])
