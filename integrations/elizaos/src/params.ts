@@ -56,8 +56,12 @@ function read(p: Param, raw: unknown): Values[string] {
       const n = typeof raw === "number" ? raw : Number(String(raw).replace(/[$,\s]/g, ""));
       return String(raw).trim() !== "" && Number.isFinite(n) && n >= 0 ? n : undefined;
     }
-    case "boolean":
-      return raw === true || String(raw).trim().toLowerCase() === "true" ? true : undefined;
+    case "boolean": {
+      // false is a value, not an omission: judge's `writes: false` undoes a write marking.
+      if (raw === true || raw === false) return raw;
+      const said = String(raw).trim().toLowerCase();
+      return said === "true" ? true : said === "false" ? false : undefined;
+    }
     case "object": {
       const o = typeof raw === "string" ? json(raw.trim()) : raw;
       if (!o || typeof o !== "object" || Array.isArray(o)) return undefined;
