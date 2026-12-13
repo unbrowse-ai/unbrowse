@@ -179,6 +179,12 @@ class Shapes(unittest.TestCase):
         self.assertIsNone(step({"tool": "unbrowse_browse"}))
 
 
+    def test_a_sent_report_says_how_many_reports_the_relay_holds_for_it(self):
+        reply = {"report": "sent", "fingerprint": "f", "scrubbed": {}, "contents": {}, "public": "p", "next": "n", "reports": 3}
+        got = self.stub(lambda *a: (200, reply)).report("slow", "x", "x", "y")
+        self.assertEqual((got.public, got.next, got.reports), ("p", "n", 3))
+
+
 class Failures(WithoutAnyToken, unittest.TestCase):
     def failing(self, status, body):
         stub = StubNode(lambda *a: (status, body))

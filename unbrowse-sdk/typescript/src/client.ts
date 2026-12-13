@@ -540,6 +540,9 @@ export class UnbrowseNode {
       fingerprint: x.fingerprint ?? "",
       scrubbed: x.scrubbed ?? {},
       contents: (x.contents ?? null) as Json,
+      public: str(x.public) ?? "",
+      next: str(x.next) ?? "",
+      reports: typeof x.reports === "number" ? x.reports : null,
     };
   }
 
