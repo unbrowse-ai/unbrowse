@@ -68,7 +68,9 @@ def decide(pr, mode, dispatch, repo, gh=gh):
 def already(pr_number, head, repo, gh=gh):
     """Whether a review already ran on this exact commit: a neutral `Code review` check run on the head."""
     runs = json.loads(gh(["api", f"repos/{repo}/commits/{head}/check-runs?per_page=100"])).get("check_runs") or []
-    return any(r.get("name") == "Code review" and r.get("status") == "completed" for r in runs)
+    # The review job is itself a check run of this name, so only the neutral check it posts
+    # counts: a job that failed or was cancelled before posting left no review behind.
+    return any(r.get("name") == "Code review" and r.get("status") == "completed" and r.get("conclusion") == "neutral" for r in runs)
 
 
 def main(argv=None):
