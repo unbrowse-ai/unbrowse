@@ -551,6 +551,13 @@ class BrowseReply:
     """On ``ask_owner``: ``done`` (the owner did it and gave the page back), ``declined`` or ``no_answer``."""
     url: Optional[str] = None
     """On ``ask_owner``: the page's address once the owner gave it back."""
+    waited_s: Optional[int] = None
+    """On ``ask_owner``: how long the owner was waited on, in seconds."""
+    outcome: Optional[str] = None
+    """How the step came out, as the node names it (``answered``, ``gone``, ``challenge``, ``needs_hands``…):
+    ``challenge`` is a person check to try, ``gone`` a page that never landed. None from an older node."""
+    outcome_from: Optional[str] = None
+    """Which check read that outcome (``browse.landed.check``…), so a reader can tell one ``gone`` from another."""
     needs_owner: bool = False
     """The step didn't do what was asked and the page needs the owner: a click that changed nothing, or a page that
     landed on a sign-in instead of the one asked for. ``next`` is the command to send (``["ask_owner", …]``)."""
@@ -567,6 +574,9 @@ class BrowseReply:
             note=d.get("note") if isinstance(d.get("note"), str) else None,
             owner=d.get("owner") if d.get("owner") in ("done", "declined", "no_answer") else None,
             url=d.get("url") if isinstance(d.get("url"), str) else None,
+            waited_s=d.get("waited_s") if isinstance(d.get("waited_s"), int) and not isinstance(d.get("waited_s"), bool) else None,
+            outcome=d.get("outcome") if isinstance(d.get("outcome"), str) else None,
+            outcome_from=d.get("outcome_from") if isinstance(d.get("outcome_from"), str) else None,
             needs_owner=d.get("needs_owner") is True,
             next=_browse_command(d.get("next")),
         )

@@ -178,6 +178,13 @@ class Shapes(unittest.TestCase):
         self.assertIsNone(step({"tool": "unbrowse_do", "args": {"do": ["x"]}}), "a tool that is not browse is not a browse command")
         self.assertIsNone(step({"tool": "unbrowse_browse"}))
 
+    def test_a_browse_reply_says_how_it_came_out_and_how_long_the_owner_was_waited_on(self):
+        reply = {"site": "shop.example", "output": "a person check", "outcome": "challenge", "outcome_from": "browse.landed.check", "owner": "done", "waited_s": 300}
+        got = self.stub(lambda *a: (200, reply)).browse(["open", "https://shop.example/"])
+        self.assertEqual((got.outcome, got.outcome_from, got.waited_s), ("challenge", "browse.landed.check", 300))
+        bare = self.stub(lambda *a: (200, {"site": "shop.example", "output": "ok", "outcome": 7, "waited_s": "300"})).browse(["snapshot"])
+        self.assertEqual((bare.outcome, bare.outcome_from, bare.waited_s), (None, None, None))
+
 
 class Failures(WithoutAnyToken, unittest.TestCase):
     def failing(self, status, body):

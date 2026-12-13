@@ -597,6 +597,9 @@ export class UnbrowseNode {
       note: str(r.note),
       owner: r.owner === "done" || r.owner === "declined" || r.owner === "no_answer" ? r.owner : null,
       url: str(r.url),
+      waitedS: typeof r.waited_s === "number" ? r.waited_s : null,
+      outcome: str(r.outcome),
+      outcomeFrom: str(r.outcome_from),
       needsOwner: r.needs_owner === true,
       next: browseCommand(r.next),
     };
