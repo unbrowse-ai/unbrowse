@@ -105,3 +105,11 @@ test("a batch costs one unit of the rate limit per call", async () => {
   spent.length = 0;
   assert.equal(await gate.withinRate(limiter(5), "0xnode", [{ id: 1 }]), true, "a single call costs one");
 });
+
+test("a network named like a prototype member is no network", () => {
+  for (const name of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
+    assert.equal(gate.NETWORKS[name], undefined, name);
+  }
+  assert.equal(gate.NETWORKS["arc-mainnet"].chainId, 5042);
+  assert.equal(gate.NETWORKS["arc-testnet"].chainId, 5042002);
+});
