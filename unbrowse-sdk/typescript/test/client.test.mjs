@@ -68,7 +68,9 @@ function answer(req, body) {
       const slow = { id: "slow", site: "shop.example", what: "list the items", method: "GET", path: "/api/items", write: false, listed: false, yours: true, inputs: [] };
       const learned = { how: "learned", picked_by: "the rule", route: slow, ask: "ask_1", outcome: "answered", result: { ok: true, ms: 9, data: { items: [{ name: "desk lamp" }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is" } };
       // A batch: one ask, and each page its own; still working while a page is pending, the whole batch once collected.
-      const page = (url, ask, done) => (done ? { url, how: "learned", ms: 9, ok: true, route_id: "slow", data: { items: [{ name: "desk lamp" }] }, ask, outcome: "answered", outcome_from: "result.outcome" }
+      const page = (url, ask, done) => (done ? { url, how: "learned", ms: 9, ok: true, route_id: "slow", data: { items: [{ name: "desk lamp" }] }, ask, outcome: "answered_cut", outcome_from: "result.outcome",
+          truncated: { kept_bytes: 65000, total_bytes: 400000, cuts: [{ at: "/items", kept: 1, total: 9, unit: "items" }], whole: "/node/answers/1.json", note: "cut at 64 KB" },
+          fields: [{ path: "items[].price", kind: "number", example: "3" }] }
         : { url, how: "working", ms: 200, ok: false, ask, outcome: "still_working", outcome_from: "ask.wait", next: { tool: "unbrowse_do", args: { ask } } });
       const batch = (done) => ({ how: "pages", ms: 200, count: done ? { learned: 2 } : { learned: 1, working: 1 }, fields: {}, ask: "ask_batch",
         pages: [page("https://shop.example/items/1", "ask_p1", true), page("https://shop.example/items/2", "ask_p2", done)],
@@ -256,6 +258,12 @@ test("doPages names the batch's ask and each page's own, and the batch's ask col
   assert.equal(r.ask, "ask_batch");
   assert.deepEqual(r.pages.map((p) => [p.how, p.ask]), [["learned", "ask_p1"], ["working", "ask_p2"]]);
   assert.deepEqual(r.pending, ["https://shop.example/items/2"]);
+  const [cut, workingPage] = r.pages;
+  assert.deepEqual([cut.outcome, cut.outcomeFrom], ["answered_cut", "result.outcome"]);
+  assert.deepEqual([cut.truncated.keptBytes, cut.truncated.totalBytes, cut.truncated.whole], [65000, 400000, "/node/answers/1.json"]);
+  assert.deepEqual(cut.fields, [{ path: "items[].price", kind: "number", example: "3" }]);
+  assert.deepEqual([workingPage.outcome, workingPage.next], ["still_working", { tool: "unbrowse_do", args: { ask: "ask_p2" } }]);
+  assert.equal(workingPage.truncated, null);
   const whole = await n.doPages("", [], { ask: r.ask });
   assert.deepEqual(last().body, { ask: "ask_batch", session: n.session });
   assert.equal(whole.stillWorking, false);

@@ -206,6 +206,17 @@ export type PageAnswer<T = Json> = {
   routeFailed: RouteFailure | null;
   /** The page's own ask: collects it alone, and a `do` of this page alone joins its walk. Null from an older node. */
   ask: string | null;
+  /** Set when this page's answer was too big for the batch reply and was cut down, as a call's is; null when
+   * `data` is the whole answer. Its `note` says how to get the rest. */
+  truncated: Truncated | null;
+  /** The other fields this page's route can hand back, by path: pass the ones wanted as `fields` on the next
+   * call, or ask `do` for the page alone. */
+  fields: AnswerField[];
+  /** What this page came to, as one `do` of it says (`answered`, `answered_cut`, `still_working`, ...). */
+  outcome: string | null;
+  outcomeFrom: string | null;
+  /** The call the node says to make next for this page, when there is one. */
+  next: { tool: string; args: Record<string, unknown> } | null;
 };
 
 /** What `doPages` did: each page's answer in the order asked, how many went each way, and the whole run's time. */
