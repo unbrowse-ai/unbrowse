@@ -126,7 +126,15 @@ function toCall<T>(r: W.CallResult): CallResult<T> {
     // the node sends no `remote` on a call.
     remote: false,
     fields: r.fields
-      ? { returned: r.fields.returned ?? [], more: (r.fields.more ?? []).map((f) => ({ path: f.path, kind: f.kind, ...(f.example !== undefined && { example: f.example }) })), moreTotal: r.fields.more_total ?? 0, whole: r.fields.whole === true }
+      ? {
+          returned: r.fields.returned ?? [],
+          more: (r.fields.more ?? []).map((f) => ({ path: f.path, kind: f.kind, ...(f.example !== undefined && { example: f.example }) })),
+          moreTotal: r.fields.more_total ?? 0,
+          whole: r.fields.whole === true,
+          ...(typeof r.fields.add === "string" && { add: r.fields.add }),
+          ...(Array.isArray(r.fields.copies) && { copies: r.fields.copies }),
+          ...(Array.isArray(r.fields.goal_left_out) && { goalLeftOut: r.fields.goal_left_out }),
+        }
       : null,
     ...(r.bounties && { bounties: r.bounties }),
   };

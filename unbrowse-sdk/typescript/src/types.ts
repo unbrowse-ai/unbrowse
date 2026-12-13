@@ -130,7 +130,26 @@ export type BountyAsks = W.BountyAsks;
 export type AnswerField = { path: string; kind: string; example?: string };
 
 /** What a call handed back of an answer, and what it left out. */
-export type AnswerFields = { returned: string[]; more: AnswerField[]; moreTotal: number; whole: boolean };
+export type AnswerFields = {
+  returned: string[];
+  more: AnswerField[];
+  moreTotal: number;
+  whole: boolean;
+  /** How to ask for more, when something was left out. Absent when the answer came back whole, or from an older node. */
+  add?: string;
+  /**
+   * The parts of the records left out as another of their fields said again with markup added, each by its path:
+   * name one in `fields` to have it back; the fields under them are not listed in `more`. Absent when none were
+   * left out, or from an older node.
+   */
+  copies?: string[];
+  /**
+   * The fields left out that the goal names (a price, a link, a date it asked for), each by its path, to name in
+   * `fields` on the next call: a reply that leaves one out is not the whole of what was asked. Absent when none
+   * were left out, or from an older node.
+   */
+  goalLeftOut?: string[];
+};
 
 export type CallOptions = {
   signal?: AbortSignal;
