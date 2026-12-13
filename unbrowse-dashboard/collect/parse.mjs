@@ -86,7 +86,7 @@ export function parseHardSites(text) {
     const metrics = {};
     for (const [label, key] of Object.entries(HARD_KEY)) if (Number.isFinite(j.counts?.[label])) metrics[key] = j.counts[label];
     const sites = (j.rows ?? [])
-      .filter((r) => typeof r?.site === "string" && r.label in HARD_KEY)
+      .filter((r) => typeof r?.site === "string" && Object.hasOwn(HARD_KEY, r.label))
       .map((r) => ({ site: r.site, label: r.label, seconds: Number.isFinite(r.seconds) ? r.seconds : null }));
     return { metrics, sites };
   } catch {
