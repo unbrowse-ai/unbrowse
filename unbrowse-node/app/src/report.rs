@@ -353,6 +353,12 @@ fn is_plain_value(v: &str) -> bool {
     ((1..=3).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_digit())) || ["true", "false", "null"].contains(&v.to_lowercase().as_str())
 }
 
+/// An auth scheme word (`Authorization: Bearer <credential>`): the scheme names how the credential
+/// after it is read, so it is kept and the word after it is the secret.
+fn is_auth_scheme(v: &str) -> bool {
+    ["bearer", "basic", "digest", "negotiate", "ntlm", "token"].contains(&v.to_lowercase().as_str())
+}
+
 /// A host as a report keeps it, read from the name alone: an address is `[ip]`; a single name, or a host on a port
 /// other than the web's (80, 443), is a machine's, `[internal]`; and the labels left of the site's own name (the
 /// last two, or three under a short second level such as co.uk) are `*`, since a company's or a person's name is
@@ -460,6 +466,11 @@ fn scrub_pieces(core: &str, c: &mut Counts, in_path: bool) -> (String, Option<En
                 m += 1;
             }
             if value.is_empty() && m == pieces.len() - 1 {
+                ends = Some(Ends::Value);
+                break;
+            }
+            if is_auth_scheme(&value) && m == pieces.len() - 1 {
+                out.push_str(&value);
                 ends = Some(Ends::Value);
                 break;
             }
@@ -600,6 +611,10 @@ pub fn scrub(text: &str, c: &mut Counts) -> String {
         }
         if state == Some(Ends::Value) {
             let (core, tail) = split_tail(&p);
+            if is_auth_scheme(core) {
+                out.push_str(&p);
+                continue;
+            }
             state = None;
             if !core.is_empty() && !is_plain_value(core) {
                 count(c, "secret");
@@ -612,6 +627,11 @@ pub fn scrub(text: &str, c: &mut Counts) -> String {
             state = None;
             let rest = &p[1..];
             if rest.is_empty() {
+                out.push_str(&p);
+                state = Some(Ends::Value);
+                continue;
+            }
+            if is_auth_scheme(rest) {
                 out.push_str(&p);
                 state = Some(Ends::Value);
                 continue;
