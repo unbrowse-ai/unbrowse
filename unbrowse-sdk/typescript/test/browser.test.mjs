@@ -98,6 +98,22 @@ test("a request that asks the owner waits 30 s longer than the ask, and an ask i
   assert.ok(!limits.includes(100_029_000), "the asked 99999 s is not waited out");
 });
 
+test("a wait is waited on longer than the wait asked for", async () => {
+  const limits = [];
+  const real = AbortSignal.timeout;
+  AbortSignal.timeout = (ms) => (limits.push(ms), real.call(AbortSignal, ms));
+  try {
+    const b = node().browser({ site: "shop.example" });
+    await b.wait({ text: "Export ready", timeoutMs: 600_000 });
+    await b.wait(600_000);
+  } finally {
+    AbortSignal.timeout = real;
+  }
+  // Each request first proves the node (its own wait), then waits: a 600 s wait is waited on for 630 s, as an
+  // ask of the owner is, not cut off at the client's own 330 s.
+  assert.ok(limits.includes(630_000), `a 600 s wait is waited on for 630 s, not ${limits.join(", ")}`);
+});
+
 test("a browser opened on a goal remembers the route the node found for it, and a reply without one keeps it", async () => {
   const b = node().browser({ site: "" });
   await b.open("https://shop.example/a", { goal: "reload" });

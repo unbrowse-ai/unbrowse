@@ -186,7 +186,7 @@ export class Browser {
 
   /** Wait for an element (selector or ref), a time in ms, text, a URL pattern, a load state or a JS condition. */
   wait(what: WaitFor): Promise<BrowseReply> {
-    if (typeof what === "number") return this.run("wait", String(what));
+    if (typeof what === "number") return this.runWaiting(["wait", String(what)], what > 0 ? what + 30_000 : undefined);
     if (typeof what === "string") return this.run("wait", what);
     const args = ["wait"];
     if ("text" in what) args.push("--text", what.text);
@@ -194,7 +194,9 @@ export class Browser {
     if ("load" in what) args.push("--load", what.load);
     if ("fn" in what) args.push("--fn", what.fn);
     if (what.timeoutMs !== undefined) args.push("--timeout", String(what.timeoutMs));
-    return this.run(...args);
+    // The node answers once the wait ends: the request waits a little longer than the wait, as askOwner's does,
+    // so a wait past the client's own timeout isn't cut off before the page can answer it.
+    return this.runWaiting(args, what.timeoutMs !== undefined && what.timeoutMs > 0 ? what.timeoutMs + 30_000 : undefined);
   }
 
   back(): Promise<BrowseReply> {

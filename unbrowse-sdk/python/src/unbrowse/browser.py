@@ -199,6 +199,11 @@ class Browser:
             args += ["--fn", fn]
         if timeout_ms is not None:
             args += ["--timeout", str(timeout_ms)]
+        asked_ms = timeout_ms if timeout_ms is not None else target if isinstance(target, int) and not isinstance(target, bool) else None
+        if asked_ms is not None and asked_ms > 0:
+            # The node answers once the wait ends: the request waits a little longer than the wait, as ask_owner's
+            # does, so a wait past the client's own timeout isn't cut off before the page can answer it.
+            return self._run(args, timeout=asked_ms / 1000 + 30)
         return self.run(*args)
 
     def back(self) -> BrowseReply:
