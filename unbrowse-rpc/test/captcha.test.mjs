@@ -38,7 +38,10 @@ test("the solver is sent the node's task or task id and Unbrowse's key, and noth
 test("a task id is a positive whole number, as a number or its digits", () => {
   assert.equal(taskIdOf({ taskId: 72345678 }), "72345678");
   assert.equal(taskIdOf({ taskId: "72345678" }), "72345678");
-  for (const bad of [{}, { taskId: 0 }, { taskId: -1 }, { taskId: 1.5 }, { taskId: "1 OR 1" }, { taskId: null }]) assert.equal(taskIdOf(bad), null, JSON.stringify(bad));
+  // The digits are the number they name, as the task was stored: a leading zero still finds it, zero is no
+  // task, and an id too large to send back exactly is refused rather than rounded to another task.
+  assert.equal(taskIdOf({ taskId: "072345678" }), "72345678");
+  for (const bad of [{}, { taskId: 0 }, { taskId: -1 }, { taskId: 1.5 }, { taskId: "1 OR 1" }, { taskId: null }, { taskId: "0" }, { taskId: "9007199254740993" }]) assert.equal(taskIdOf(bad), null, JSON.stringify(bad));
 });
 
 test("an account's nodes, and every member together, start at most so many tasks a day", () => {
