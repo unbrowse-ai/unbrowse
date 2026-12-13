@@ -17,11 +17,13 @@ export async function saveRun(db, r, now = new Date().toISOString()) {
     stmts.push(db.prepare("DELETE FROM sites WHERE run_id IN (SELECT run_id FROM runs WHERE branch LIKE 'gate-%' AND received_at < ?1)").bind(new Date(Date.parse(now) - 86400_000).toISOString()));
     stmts.push(db.prepare("DELETE FROM runs WHERE branch LIKE 'gate-%' AND received_at < ?1").bind(new Date(Date.parse(now) - 86400_000).toISOString()));
   }
-  if (r.sites.length) {
-    stmts.push(db.prepare("DELETE FROM sites WHERE run_id = ?1").bind(r.run_id));
-    for (const s of r.sites) {
-      stmts.push(db.prepare("INSERT INTO sites (run_id, site, label, seconds) VALUES (?1, ?2, ?3, ?4)").bind(r.run_id, s.site, s.label, s.seconds));
-    }
+  // The sites are the winning attempt's snapshot, empty included, as the metrics are: a newer attempt that
+  // reported no hard sites clears the older attempt's, instead of leaving them under its row. After the upsert
+  // the stored attempt is the newer of the two, so this attempt won only when the stored one is no newer than
+  // it; an older attempt arriving late deletes and inserts nothing.
+  stmts.push(db.prepare("DELETE FROM sites WHERE run_id = ?1 AND EXISTS (SELECT 1 FROM runs WHERE run_id = ?2 AND attempt <= ?3)").bind(r.run_id, r.run_id, r.attempt));
+  for (const s of r.sites) {
+    stmts.push(db.prepare("INSERT INTO sites (run_id, site, label, seconds) SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM runs WHERE run_id = ?5 AND attempt <= ?6)").bind(r.run_id, s.site, s.label, s.seconds, r.run_id, r.attempt));
   }
   await db.batch(stmts);
 }
