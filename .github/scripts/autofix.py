@@ -210,9 +210,10 @@ def removed_lines(diff):
 
 
 def in_test(path, base, number):
-    """Whether line `number` (from 1) of `path`, as it was, is test code: a test file, a Rust file's `#[cfg(test)]`
-    module or `#[test]` function, or a Zig `test` block."""
-    if re.search(r"(^|/)(tests/|test_[^/]*\.py$|[^/]*_test\.[a-z]+$|tests\.zig$)", path):
+    """Whether line `number` (from 1) of `path`, as it was, is test code: a test file (a `test/` or `tests/` folder,
+    `test_*.py`, `*_test.*` or `*.test.*`), a Rust file's `#[cfg(test)]` module or `#[test]` function, or a Zig
+    `test` block."""
+    if re.search(r"(^|/)(tests?/|test_[^/]*\.py$|[^/]*[._]test\.[a-z]+$|tests\.zig$)", path):
         return True
     lines = base.splitlines()[: max(number - 1, 0)]
     if path.endswith(".rs"):
