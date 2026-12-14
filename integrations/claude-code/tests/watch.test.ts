@@ -188,3 +188,16 @@ test('the same route asked twice in a session is offered as a watch, once', asyn
   await settle()
   expect(x.suggested).toEqual(['Watch search stories on hn.example for me and tell me when it changes'])
 })
+
+test('a watch keeps a boolean route input, replayed as the string the node takes', async ($, on) => {
+  const x = engine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await settle()
+  await $.tool.call({
+    tool: 'mcp__unbrowse__watch', route_id: 'r1', every: '1m', when: { kind: 'changed', path: 'hits' },
+    inputs: { in_stock: false, page: 2, q: 'rust' },
+  } as never)
+  const watches = x.store.watches as Watch[]
+  expect(watches.length).toBe(1)
+  expect(watches[0]?.inputs).toEqual({ in_stock: 'false', page: '2', q: 'rust' })
+})
