@@ -80,6 +80,23 @@ class PublicSurface(unittest.TestCase):
                                      ".github/scripts/test/test_x.py:1: a home folder (/home/someone)"])
             self.assertEqual(public_tree.problems(top), found)
 
+    def test_a_symlinks_target_is_checked_like_the_text_it_publishes(self):
+        # A sync copies a link as a link, so its target string is what goes public; git stores only that string,
+        # and the file it points at is never read (secret_scan.py reads a link the same way).
+        with tempfile.TemporaryDirectory() as tmp:
+            top = repo(pathlib.Path(tmp) / "core", {
+                ".github/public-tree-forbidden": "acme ?corp\ta client's name\n/home/someone\ta home folder\n",
+                ".github/public-tree-exclude": ".github/public-tree-forbidden\n",
+                "README.md": "nothing here\n",
+                "docs/GUIDE.md": "plain\n",
+            })
+            (top / "client-link").symlink_to("/home/someone/acmecorp-work")
+            (top / "guide-link").symlink_to("docs/GUIDE.md")
+            git(top, "add", "-A")
+            found = public_tree.names_found(top, public_tree.public_files(top))
+            self.assertEqual(found, ["client-link:1: a home folder (/home/someone)"])
+            self.assertEqual(public_tree.problems(top), found)
+
     def test_the_names_to_keep_out_are_never_in_the_public_tree_themselves(self):
         # 27 Nov 2026: the list sat in public_tree.py and its test, and a sync pull request published it.
         self.assertIn(".github/public-tree-forbidden", public_tree.excluded(ROOT))
