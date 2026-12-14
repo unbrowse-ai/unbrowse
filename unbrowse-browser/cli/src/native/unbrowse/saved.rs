@@ -9,7 +9,7 @@
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-use crate::native::state::{get_sessions_dir, state_rename, state_show};
+use crate::native::state::{get_sessions_dir, state_show};
 
 /// The answer to a state command that names a saved state, or `None` for upstream's dispatch to answer.
 pub fn by_name(cmd: &Value) -> Option<Result<Value, String>> {
@@ -20,9 +20,7 @@ pub fn by_name(cmd: &Value) -> Option<Result<Value, String>> {
         }
         "state_rename" if field("path").is_none() => {
             let (old, new) = (field("oldName")?, field("newName")?);
-            let dir = get_sessions_dir();
-            let old_path = saved_file(&dir, old).unwrap_or_else(|| dir.join(format!("{old}.json")));
-            Some(state_rename(&old_path.to_string_lossy(), new))
+            Some(rename_saved(&get_sessions_dir(), old, new))
         }
         "state_show" => {
             let path = field("path")?;
@@ -51,4 +49,57 @@ fn clear_session(dir: &Path, session: &str) -> Value {
         }
     }
     json!({ "deleted": deleted, "session": session })
+}
+
+/// Renames the saved state called `old` to `new`, keeping the ending its file
+/// carries: an encrypted state (`<old>.json.enc`) stays encrypted under its
+/// new name, so `state show` and loading still read it as encrypted instead
+/// of meeting ciphertext in a plain `.json` file.
+fn rename_saved(dir: &Path, old: &str, new: &str) -> Result<Value, String> {
+    let old_path = saved_file(dir, old).unwrap_or_else(|| dir.join(format!("{old}.json")));
+    if !old_path.exists() {
+        return Err(format!("State file not found: {}", old_path.display()));
+    }
+    let ending = if old_path.to_string_lossy().ends_with(".json.enc") { ".json.enc" } else { ".json" };
+    let new_path = dir.join(format!("{new}{ending}"));
+    std::fs::rename(&old_path, &new_path).map_err(|e| format!("Failed to rename state: {e}"))?;
+    Ok(json!({
+        "renamed": true,
+        "from": old_path.to_string_lossy(),
+        "to": new_path.to_string_lossy(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("unbrowse-saved-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn renaming_an_encrypted_state_keeps_it_encrypted_under_its_new_name() {
+        let dir = scratch("encrypted-rename");
+        std::fs::write(dir.join("before.json.enc"), b"ciphertext").unwrap();
+        let answer = rename_saved(&dir, "before", "after").unwrap();
+        assert!(answer["to"].as_str().unwrap().ends_with("after.json.enc"), "{answer}");
+        assert_eq!(std::fs::read(dir.join("after.json.enc")).unwrap(), b"ciphertext");
+        assert!(!dir.join("after.json").exists());
+        assert!(!dir.join("before.json.enc").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renaming_a_plain_state_keeps_its_json_ending() {
+        let dir = scratch("plain-rename");
+        std::fs::write(dir.join("before.json"), b"{}").unwrap();
+        let answer = rename_saved(&dir, "before", "after").unwrap();
+        assert!(answer["to"].as_str().unwrap().ends_with("after.json"), "{answer}");
+        assert_eq!(std::fs::read(dir.join("after.json")).unwrap(), b"{}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
