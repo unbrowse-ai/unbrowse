@@ -67,3 +67,21 @@ test('a temporary exchange failure preserves the current grant only while it is 
   assert.equal(expired.headers.get('X-ChatGPT-OAuth-Status'), 'exchange_transport');
   assert.deepEqual(await expired.json(), { error: 'chatgpt_authorization_unavailable' });
 });
+
+test('an exchange answer with no token in it does not replace the session', async (t) => {
+  const session = { clientID: 'public-id', access: 'old', refresh: 'old-refresh', expiresAt: 0 };
+  const state = storage(session);
+  const answers = [
+    { access_token: '', refresh_token: 'new-refresh', expires_in: 3600 },
+    { access_token: 'new-access', refresh_token: '   ', expires_in: 3600 },
+  ];
+  const renew = t.mock.method(globalThis, 'fetch', async () => Response.json(answers.shift()));
+  const object = new ChatGPTSession({ storage: state }, {});
+  for (let i = 0; i < 2; i++) {
+    const refused = await object.fetch();
+    assert.equal(refused.status, 503);
+    assert.equal(refused.headers.get('X-ChatGPT-OAuth-Status'), 'exchange_incomplete');
+    assert.deepEqual(await state.get('oauth'), session, 'the stored session is untouched');
+  }
+  assert.equal(renew.mock.callCount(), 2);
+});

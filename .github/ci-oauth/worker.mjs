@@ -112,7 +112,7 @@ export class ChatGPTSession {
         'too_early_to_refresh', 'temporarily_unavailable'];
       throw new RenewalError(`exchange_${response.status}${safe.includes(code) ? `_${code}` : ''}`);
     }
-    if (typeof next?.access_token !== 'string' || typeof next.refresh_token !== 'string') {
+    if (typeof next?.access_token !== 'string' || !next.access_token.trim() || typeof next.refresh_token !== 'string' || !next.refresh_token.trim()) {
       throw new RenewalError('exchange_incomplete');
     }
     const lifetime = Number(next.expires_in);
