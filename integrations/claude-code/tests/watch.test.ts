@@ -13,6 +13,9 @@ test('paths read the route\'s data', () => {
   expect(getPath(d, 'stats.downloads')).toBe(5)
   expect(getPath(d, '')).toBe(d)
   expect(getPath(d, 'nope.deeper')).toBe(undefined)
+  expect(getPath(d, 'constructor')).toBe(undefined)
+  expect(getPath(d, 'stats.toString')).toBe(undefined)
+  expect(getPath({ constructor: 'the site said so' }, 'constructor')).toBe('the site said so')
   expect(hash({ a: 1, b: 2 })).toBe(hash({ b: 2, a: 1 }))
 })
 
