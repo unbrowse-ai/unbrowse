@@ -235,19 +235,27 @@ def probe_boat(boat_bin: str, min_day_headroom: int = 10) -> tuple[bool, str]:
 
 def probe_steam(gh_bin: str, repo: str) -> tuple[int, int, int, str]:
     try:
-        proc = subprocess.run(
-            [gh_bin, "api", f"repos/{repo}/actions/runners?per_page=100"],
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=25,
-            check=False,
-        )
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout).strip().splitlines()[-1:] or ["non-zero exit"]
-            return 0, 0, 0, f"gh runners api exit {proc.returncode}: {err[0]}"
-        data = json.loads(proc.stdout)
-        runners = data.get("runners") or []
+        runners: list = []
+        page = 1
+        while True:
+            proc = subprocess.run(
+                [gh_bin, "api", f"repos/{repo}/actions/runners?per_page=100&page={page}"],
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=25,
+                check=False,
+            )
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout).strip().splitlines()[-1:] or ["non-zero exit"]
+                return 0, 0, 0, f"gh runners api exit {proc.returncode}: {err[0]}"
+            data = json.loads(proc.stdout)
+            batch = data.get("runners") or []
+            runners.extend(batch)
+            total = data.get("total_count")
+            if len(batch) < 100 or (isinstance(total, int) and len(runners) >= total):
+                break
+            page += 1
         online, idle = count_online_steam(runners)
         heavy_online, _ = count_online_steam(runners, ("self-hosted", "linux", "x64", "steam-machine-heavy"))
         return online, idle, heavy_online, f"{online} online ({heavy_online} heavy), {idle} idle"
