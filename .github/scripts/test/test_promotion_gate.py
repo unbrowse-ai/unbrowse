@@ -957,6 +957,28 @@ class TheBenchCommands(unittest.TestCase):
         self.assertIn('--top1k-meta "$dir/gate-1k-$tree/meta.json"', sh)
 
 
+class TheBaselineRecord(unittest.TestCase):
+    """`record` writes promoted.json, the floor every later promotion is held to (test-banks/gate/README.md)."""
+
+    def test_a_partial_or_unmeasured_run_cannot_replace_the_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            top = pathlib.Path(tmp)
+            bank = top / "bank.json"
+            bank.write_text(json.dumps({"tasks": [{"id": "a"}, {"id": "b"}]}))
+            results, out = top / "results.jsonl", top / "promoted.json"
+            out.write_text("previous baseline")
+            for verdict in (None, "error", "infra", "unknown"):
+                with self.subTest(verdict=verdict):
+                    rows = [result("a", "right")]
+                    if verdict is not None:
+                        rows.append(result("b", verdict))
+                    results.write_text("".join(json.dumps(r) + "\n" for r in rows))
+                    with self.assertRaisesRegex(SystemExit, "1 of 2 tasks .*unmeasured"):
+                        gate.main(["record", "--bank-results", str(results), "--bank", str(bank),
+                                   "--build", "v13.18.1", "--out", str(out)])
+                    self.assertEqual(out.read_text(), "previous baseline")
+
+
 class TheBaselineDryRun(unittest.TestCase):
     """Staging e1bb35c6 as measured on 17 Nov 2026 (programme 887958 step 1): the gate refuses, naming every part."""
 
