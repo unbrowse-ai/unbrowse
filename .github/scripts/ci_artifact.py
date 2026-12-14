@@ -211,6 +211,35 @@ def object_key(scope: str, name: str) -> str:
     return f"runs/{run_id()}/{name}.tar.gz"
 
 
+def extract_archive(archive_path: pathlib.Path, dest: pathlib.Path) -> None:
+    """Extract a downloaded artifact into dest, and nowhere else.
+
+    A member's name is not enough to check as text: `../dest-evil/x` begins
+    with dest's own path, and a symlink member pointing out of dest makes
+    the member after it (`link/x`) write outside while its name stays
+    inside. So every member, and every link's target, must land in dest.
+    """
+    root = dest.resolve()
+    with tarfile.open(archive_path, "r:gz") as tf:
+        for member in tf.getmembers():
+            target = (root / member.name).resolve()
+            if target != root and root not in target.parents:
+                raise RuntimeError(f"unsafe tar path: {member.name}")
+            if member.issym() or member.islnk():
+                link = pathlib.Path(member.linkname)
+                if link.is_absolute():
+                    pointed = link.resolve()
+                elif member.issym():
+                    pointed = (target.parent / link).resolve()
+                else:  # a hard link's target is named from the archive's root
+                    pointed = (root / link).resolve()
+                if pointed != root and root not in pointed.parents:
+                    raise RuntimeError(f"unsafe tar link: {member.name} -> {member.linkname}")
+            elif not (member.isfile() or member.isdir()):
+                raise RuntimeError(f"unsafe tar member: {member.name}")
+        tf.extractall(root)
+
+
 def download_and_extract(url_base: str, token: str | None, key: str, dest: pathlib.Path) -> bool:
     headers = {"User-Agent": "unbrowse-ci-artifact/1"}
     if token:
@@ -246,12 +275,7 @@ def download_and_extract(url_base: str, token: str | None, key: str, dest: pathl
                     time.sleep(delay)
                     continue
                 raise
-        with tarfile.open(tmp_path, "r:gz") as tf:
-            for member in tf.getmembers():
-                target = (dest / member.name).resolve()
-                if not str(target).startswith(str(dest.resolve())):
-                    raise RuntimeError(f"unsafe tar path: {member.name}")
-            tf.extractall(dest)
+        extract_archive(tmp_path, dest)
         print(f"downloaded {key} -> {dest}")
         return True
     finally:
