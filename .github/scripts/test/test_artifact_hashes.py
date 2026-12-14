@@ -38,6 +38,7 @@ class PublishedArtifactsTest(unittest.TestCase):
             packages = root / "sdk-packages"
             build.mkdir()
             packages.mkdir()
+            (packages / "unbrowse_py-13.20.0-py3-none-any.whl").write_bytes(b"wheel")
             platform_name = "unbrowse-linux-x64-13.20.0.tgz"
             (build / platform_name).write_bytes(b"platform package from build job")
             (packages / platform_name).write_bytes(b"platform package from build job")
@@ -123,14 +124,16 @@ class PublishedArtifactsTest(unittest.TestCase):
             outside.write_bytes(b"outside")
             packages = root / "packages"
             packages.mkdir()
+            (packages / "unbrowse_py-13.20.0-py3-none-any.whl").write_bytes(b"wheel")
             (packages / "unbrowse-13.20.0.tgz").symlink_to(outside)
             with self.assertRaisesRegex(ValueError, "not a regular file"):
-                module.artifact_hashes(packages, "13.20.0")
+                module.artifact_hashes(packages)
             (packages / "unbrowse-13.20.0.tgz").unlink()
             (packages / "unbrowse-13.20.0.tgz").write_bytes(b"npm package")
+            (packages / "unbrowse_py-13.20.0-py3-none-any.whl").unlink()
             (packages / "unbrowse_py-13.20.0-py3-none-any.whl").mkdir()
             with self.assertRaisesRegex(ValueError, "not a regular file"):
-                module.artifact_hashes(packages, "13.20.0")
+                module.artifact_hashes(packages)
 
 
 if __name__ == "__main__":
