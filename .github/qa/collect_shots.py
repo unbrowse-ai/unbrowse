@@ -20,11 +20,30 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import urlsplit
 
 # The report job runs this with `python3 -I`, which leaves the script's own folder off the import path: put it back
 # (only this trusted checkout's .github/qa), or the import below fails and no check gets a picture (UNB-235).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mcp_check import chrome_shot, draw_card, is_png  # noqa: E402
+
+
+def page_url(value):
+    """The check's page, if the verdict named a web page: only http(s) is opened.
+
+    The verdict is the agent's own writing, and `shot` is already fenced to the allowed folders so a path
+    outside them is never read. An unfenced `url` undid that: `file:` (or `view-source:file:`) had Chrome
+    screenshot a file on the report runner into the uploaded pictures, `data:`/`chrome:` opened pages no
+    check visited, and a leading `--` was read as a Chrome switch, not a page. Anything that is not a web
+    page answers "" here and the check is pictured by its result, drawn, like a check with no url. The
+    drawn card is a `file:` page this script makes, so the fence is on the verdict's url, not chrome_shot.
+    """
+    url = str(value or "").strip()
+    try:
+        scheme = urlsplit(url).scheme.lower()
+    except ValueError:
+        return ""
+    return url if scheme in ("http", "https") else ""
 
 
 def allowed(path, roots):
@@ -62,7 +81,7 @@ def main(argv=None):
             if Path(shot).resolve() != target.resolve():
                 shutil.copyfile(shot, target)
             source = "the agent's screenshot, through the node"
-        elif chrome_shot(args.chrome, str(c.get("url") or ""), target, args.shots / ".profile"):
+        elif chrome_shot(args.chrome, page_url(c.get("url")), target, args.shots / ".profile"):
             source = "the check's page, straight in Chrome"
         elif chrome_shot(args.chrome, draw_card(args.shots / f".{n:02d}.html", f"check {n}: {c.get('result', '?')}", "", c.get("note", "")), target, args.shots / ".profile"):
             source = "the check's result, drawn"
