@@ -102,6 +102,19 @@ class Placing(unittest.TestCase):
         paths, lines = code_review.changed_lines(DIFF)
         self.assertEqual(code_review.place({"severity": "nit", "path": "pr/app/src/lib.rs", "line": 11}, paths, lines, "pr")[0], "inline")
 
+    def test_a_finding_in_a_dot_directory_is_placed_inline_at_its_touched_line(self):
+        diff = ("diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n"
+                "--- a/.github/workflows/ci.yml\n"
+                "+++ b/.github/workflows/ci.yml\n"
+                "@@ -1,1 +1,2 @@\n"
+                " name: CI\n"
+                "+on: push\n")
+        paths, lines = code_review.changed_lines(diff)
+        for said in (".github/workflows/ci.yml", "./.github/workflows/ci.yml", "pr/.github/workflows/ci.yml"):
+            where, path, number, _, why = code_review.place(
+                {"severity": "nit", "path": said, "line": 2}, paths, lines, "pr")
+            self.assertEqual((where, path, number, why), ("inline", ".github/workflows/ci.yml", 2, None), said)
+
 
 class TheReview(unittest.TestCase):
     def test_workflow_render_step_passes_the_diff_and_writes_the_review(self):

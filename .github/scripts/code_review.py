@@ -134,8 +134,12 @@ def changed_lines(diff):
 
 def place(finding, paths, lines, tree):
     """Where the finding goes: an inline line the change touched, the file on its own, or the body only."""
-    path = str(finding.get("path") or "").strip().lstrip("./")
+    path = str(finding.get("path") or "").strip()
+    while path.startswith("./"):
+        path = path[2:]
     path = re.sub(r"^(?:pr/)+", "", path)
+    while path.startswith("./"):
+        path = path[2:]
     severity = SEVERITIES.get(str(finding.get("severity") or "").strip().lower())
     if not severity:
         return None, path, None, None, f"severity {finding.get('severity')!r} is not one of Important, Nit, Pre-existing"
