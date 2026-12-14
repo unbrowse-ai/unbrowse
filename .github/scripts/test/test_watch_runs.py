@@ -101,6 +101,14 @@ class WatchRuns(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("1:CI:in_progress", out)
 
+    def test_a_run_first_seen_in_the_final_listing_is_watched_not_ignored(self):
+        listings = [[run(1, "CI")]] * 5 + [[run(1, "CI"), run(2, "QA", conclusion="failure")]]
+        fake = FakeGh(listings)
+        code, out = watch(fake)
+        self.assertEqual(fake.watched(), [1, 2])
+        self.assertEqual(code, 1)
+        self.assertIn("RUNS_RED sha=abc123 red=2:QA:failure", out)
+
     def test_no_run_at_all_is_not_green(self):
         code, out = watch(FakeGh([[]]))
         self.assertEqual(code, 2)
