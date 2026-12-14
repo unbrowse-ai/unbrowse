@@ -1372,6 +1372,7 @@ class _Route2Required(TypedDict):
 
 class Route2(_Route2Required, total=False):
     over_max: str
+    site_policy: str
     link: str
 
 
