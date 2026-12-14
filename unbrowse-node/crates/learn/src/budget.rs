@@ -69,11 +69,18 @@ fn note_for(host: &str, left: u64, now: Instant) {
     note_until(host, left, now, now + BELIEVED);
 }
 
+/// Forgets every count no longer believed at `now`: a count past its time says nothing, and keeping its place
+/// would keep every place ever noted for as long as the node runs, however long ago it stopped saying anything.
+fn forget_expired(map: &mut HashMap<String, (u64, Instant)>, now: Instant) {
+    map.retain(|_, (_, believed_until)| now < *believed_until);
+}
+
 /// Keeps `left` for `host`, believed until `until`. Within the time an earlier count is believed the lower one stands.
 fn note_until(host: &str, left: u64, now: Instant, until: Instant) {
     let mut guard = LEFT.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
-    let lower = map.get(host).filter(|(_, believed_until)| now < *believed_until).map_or(left, |(was, _)| left.min(*was));
+    forget_expired(map, now);
+    let lower = map.get(host).map_or(left, |(was, _)| left.min(*was));
     map.insert(host.to_string(), (lower, until));
 }
 
@@ -155,5 +162,16 @@ mod tests {
         assert_eq!(left_at(&place, Instant::now() + Duration::from_secs(41)), None, "past its reset it says nothing");
         // An old count is not believed.
         assert_eq!(left_at("counts.example", start + BELIEVED + Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn a_count_past_its_time_is_forgotten_not_kept_for_every_place_ever_noted() {
+        let start = Instant::now();
+        let mut map: HashMap<String, (u64, Instant)> = HashMap::new();
+        map.insert("gone.example/v1".into(), (1, start + Duration::from_secs(60)));
+        map.insert("kept.example/v1".into(), (2, start + BELIEVED));
+        forget_expired(&mut map, start + Duration::from_secs(61));
+        assert!(!map.contains_key("gone.example/v1"), "past its time, a count and its place are forgotten");
+        assert_eq!(map.get("kept.example/v1").map(|(n, _)| *n), Some(2), "a count still believed stands");
     }
 }
