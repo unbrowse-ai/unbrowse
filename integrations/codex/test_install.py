@@ -206,7 +206,11 @@ class Install(unittest.TestCase):
         self.assertEqual([p.name for p in mine.iterdir()], ["SKILL.md"])
 
     def test_only_a_plain_node_address_goes_into_config(self):
-        for hostile in ['http://a"b', "http://a|b", "http://a&b", "http://a\\b", "http://ok\n[mcp_servers.evil]", "file:///etc", "http://", "javascript:x"]:
+        for hostile in ['http://a"b', "http://a|b", "http://a&b", "http://a\\b", "http://ok\n[mcp_servers.evil]", "file:///etc", "http://", "javascript:x",
+                        # Plain characters, but no node could be at this address: a port outside 1-65535 or not a
+                        # number, a second colon, an unbalanced bracket, an empty host or label.
+                        "http://127.0.0.1:99999", "http://127.0.0.1:0", "http://127.0.0.1:abc", "http://host:1:2",
+                        "http://[::1", "http://::1]", "http://:7788", "http://host..example", "http://.example", "http://-host.example"]:
             with self.subTest(node=hostile):
                 r = self.run_install(hostile)
                 self.assertNotEqual(r.returncode, 0, f"{hostile!r} was taken")
@@ -216,6 +220,12 @@ class Install(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         config = (self.codex / "config.toml").read_text()
         self.assertIn('UNBROWSE_NODE = "http://127.0.0.1:9000"', config)
+
+    def test_a_bracketed_ipv6_node_address_goes_into_config(self):
+        r = self.run_install("http://[::1]:9000")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        config = (self.codex / "config.toml").read_text()
+        self.assertIn('UNBROWSE_NODE = "http://[::1]:9000"', config)
 
     def test_codex_starts_the_proving_bridge_never_hands_the_token_to_its_own_transport(self):
         r = self.run_install()
