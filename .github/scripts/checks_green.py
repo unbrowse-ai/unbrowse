@@ -129,9 +129,11 @@ def red_merge(pr: dict, message: str, ignore_workflows: set[str]) -> dict:
     if (pr.get("headRefName") or "").startswith("revert/"):
         return {"red": False, "why": f"#{number} is a revert; a revert is not reverted"}
     items = from_rollup(pr.get("statusCheckRollup") or [], ignore_workflows)
-    bad = not_green(items)
-    if not items:
-        return {"red": False, "why": f"#{number} had no checks to read", "checks": 0}
+    # No check reported is not every check green: a check that did not run is not a pass, as the sha reading
+    # already holds for a commit no run passed. A merge made before any check reported (or whose rollup holds
+    # only the closing workflow's own jobs) is read the same way.
+    bad = not_green(items) or ([] if items else
+                               [{"workflow": "", "name": "checks", "url": "", "state": "missing"}])
     if not bad:
         return {"red": False, "why": f"#{number} merged with all {len(items)} checks green", "checks": len(items)}
     who = ((pr.get("mergedBy") or {}).get("login")) or "an unknown account"
@@ -139,8 +141,11 @@ def red_merge(pr: dict, message: str, ignore_workflows: set[str]) -> dict:
     agent = ", ".join(t["agent"]) or "none"
     model = ", ".join(t["agent_model"]) or "none"
     lines = [
-        f"**This pull request was merged into staging by `{who}` while {len(bad)} of its {len(items)} checks were not "
-        "green.** Nothing on GitHub refuses a red merge on this plan, so this backstop opens a revert and merges nothing. "
+        (f"**This pull request was merged into staging by `{who}` while {len(bad)} of its {len(items)} checks were not "
+         "green.**" if items else
+         f"**This pull request was merged into staging by `{who}` with no check on its head: nothing shows a check "
+         "ran, let alone passed.**")
+        + " Nothing on GitHub refuses a red merge on this plan, so this backstop opens a revert and merges nothing. "
         "Merge the revert, or fix forward and close it.",
         "",
         f"- Merged by: `{who}`",
@@ -151,7 +156,9 @@ def red_merge(pr: dict, message: str, ignore_workflows: set[str]) -> dict:
         lines.append(f"- Co-authored-by: {', '.join(t['co_authored_by'])}")
     lines += ["", "Checks not green at the merge:", ""]
     lines += [f"- {label(i)}" for i in bad]
-    return {"red": True, "why": f"#{number} merged by {who} with {len(bad)} checks not green", "checks": len(items),
+    return {"red": True, "checks": len(items),
+            "why": (f"#{number} merged by {who} with {len(bad)} checks not green" if items
+                    else f"#{number} merged by {who} with no check reported"),
             "bad": [label(i) for i in bad], "merged_by": who, "agent": t["agent"], "agent_model": t["agent_model"],
             "body": "\n".join(lines) + "\n"}
 
