@@ -307,5 +307,25 @@ class TheComment(unittest.TestCase):
         self.assertIn("Coverage, node", body)
 
 
+class AShotNameStaysInItsFolder(unittest.TestCase):
+    def test_a_shot_name_that_walks_out_of_the_shots_folder_puts_no_picture(self):
+        a = Artifacts()
+        try:
+            a.write("outside.png", PNG + b"out")
+            a.write("qa-mcp-check/mcp-check.json", {"pass": False, "steps": [
+                {"part": "journey", "id": "x", "pass": False, "problems": ["p"], "shot": "../../outside.png"}]})
+            a.write("qa-report-3/qa-verdict.json", {"pass": False, "checks": [
+                {"n": 1, "result": "fail", "note": "n", "shot": "check-1.png"}]})
+            a.write("qa-screenshots/shots.json", {"checks": [{"n": 1, "shot": "../outside.png"}]})
+            put = []
+            picture = lambda p: (put.append(p) or f"https://shots.example/{p.name}") if p and p.is_file() else None
+            body = R.render({"head": "fdb8890bea33"}, [("pr", "fdb8890bea33", [run(1, "CI", "failure")])],
+                            {1: a.root}, {}, picture)
+            self.assertEqual(put, [], "no picture outside the shots folders is put")
+            self.assertNotIn("outside.png", body)
+        finally:
+            a.tmp.cleanup()
+
+
 if __name__ == "__main__":
     unittest.main()
