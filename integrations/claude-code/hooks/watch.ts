@@ -20,7 +20,14 @@ export function getPath(root: unknown, path: string | undefined): unknown {
   let cur: unknown = root
   for (const part of path.replace(/\[(\d+)\]/g, '.$1').split('.').filter(Boolean)) {
     if (cur === null || cur === undefined) return undefined
-    cur = Array.isArray(cur) ? cur[Number(part)] : obj(cur)[part]
+    // Own fields only: an inherited name ("constructor", "toString") is a
+    // field the answer does not have, not the function every object inherits.
+    const o = obj(cur)
+    cur = Array.isArray(cur)
+      ? cur[Number(part)]
+      : Object.prototype.hasOwnProperty.call(o, part)
+        ? o[part]
+        : undefined
   }
   return cur
 }
