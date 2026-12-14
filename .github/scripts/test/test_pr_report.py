@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import pr_report as R  # noqa: E402
@@ -64,7 +65,9 @@ class WhatTheReportSays(unittest.TestCase):
         newer = {**run(200, "CI", "success"), "run_attempt": 1,
                  "created_at": "2026-12-14T02:00:00Z"}
         for runs in ([older, newer], [newer, older]):
-            self.assertEqual([r["id"] for r in R.latest_runs(runs, {"CI"})], [200])
+            with mock.patch.object(R, "api", return_value={"workflow_runs": runs}):
+                self.assertEqual(
+                    [r["id"] for r in R.latest_runs("o/r", "sha", ["CI"])], [200])
 
     def test_a_failure_comes_first_with_its_step_its_log_and_its_picture(self):
         b = self.body()
