@@ -295,3 +295,11 @@ test("the client stays the same one while nothing changes", async () => {
   const rt = await runtime();
   assert.equal(unbrowse(rt).node, unbrowse(rt).node);
 });
+
+test("a list item left out as null is left out, not sent as the word null", async () => {
+  const rt = await runtime();
+  await run(browseAction, rt, message("open the chat", { actionParams: { do: ["open", "https://chat.example/", null] } }));
+  assert.deepEqual(last().body.do, ["open", "https://chat.example/"]);
+  await run(doAction, rt, message("x", { actionParams: { goal: "search stories", fields: [null, "items[].title"] } }));
+  assert.deepEqual(last().body.fields, ["items[].title"]);
+});

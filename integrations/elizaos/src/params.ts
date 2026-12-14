@@ -66,8 +66,14 @@ function read(p: Param, raw: unknown): Values[string] {
     }
     case "list": {
       const l = Array.isArray(raw) ? raw : json(String(raw).trim());
-      // An item that is an object (one of a call's pages) stays one; anything else is its text.
-      if (Array.isArray(l)) return l.length ? l.map((x) => (x && typeof x === "object" ? (x as object) : String(x))) : undefined;
+      if (Array.isArray(l)) {
+        // An item left out as null is left out, not sent as the word "null":
+        // a fields list would ask for a field named null, a browse list
+        // would run "null" as a command, a pages list would open it as a url.
+        const items = l.filter((x) => x !== null && x !== undefined);
+        // An item that is an object (one of a call's pages) stays one; anything else is its text.
+        return items.length ? items.map((x) => (x && typeof x === "object" ? (x as object) : String(x))) : undefined;
+      }
       // Not JSON: the command as words.
       const words = String(raw).trim().split(/\s+/).filter(Boolean);
       return words.length ? words : undefined;
