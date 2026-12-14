@@ -51,6 +51,16 @@ sys.exit(1 if failed else 0)
 
 
 class ShardedRustTestsTest(unittest.TestCase):
+    def test_a_named_skip_file_that_is_not_there_is_refused_not_ignored(self):
+        # coverage.yml names tests-not-run.tsv explicitly: if it moves, the known-failing tests it
+        # lists must not quietly run (ci.yml's grep of the same file fails loudly when it is gone).
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = pathlib.Path(tmp) / "tests-not-run.tsv"
+            with self.assertRaisesRegex(FileNotFoundError, "tests-not-run"):
+                MOD.load_skips(missing, [])
+            with self.assertRaisesRegex(FileNotFoundError, "skip file"):
+                MOD.load_skips(pathlib.Path(tmp), [])
+
     def test_parallel_sharding_isolates_tmpdir_and_retries_flake_once(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
