@@ -171,6 +171,15 @@ for (const [fw, a] of Object.entries(ADAPTERS)) {
   });
 }
 
+test("a nested route input reaches the node as its JSON text, not [object Object]", async () => {
+  const t = aiSdk.unbrowseTools(node());
+  await t.unbrowse_do.execute(
+    { goal: "search HN stories", url: "https://hn.algolia.com/?q=rust", inputs: { q: { tags: ["rust"] }, ids: [1, 2], page: 2, exact: true } },
+    { toolCallId: "c1", messages: [] },
+  );
+  assert.deepEqual(last().body.inputs, { q: '{"tags":["rust"]}', ids: "[1,2]", page: "2", exact: "true" });
+});
+
 // ---- each framework's own tool-calling path, with a scripted model ----
 
 test("ai-sdk: generateText calls unbrowse_do through the tool set", async () => {
