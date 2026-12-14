@@ -166,6 +166,8 @@ class Guard(unittest.TestCase):
             ".github/workflows/ci.yml": diff(".github/workflows/ci.yml", added=["      continue-on-error: true"]),
             "a fixture": diff("unbrowse-node/crates/files/fixtures/heard.json", added=['{"apps": []}']),
             "a generated file": diff("unbrowse-sdk/typescript/src/generated.ts", added=["x"]),
+            "a generated adapter tools file": diff("unbrowse-sdk/typescript/src/adapters/tools.ts", added=["x"]),
+            "a generated python adapter tools file": diff("unbrowse-sdk/python/src/unbrowse/adapters/_tools.py", added=["x"]),
             "the agent guide": diff("AGENTS.md", added=["x"]),
             "the ledger": diff("docs/REQUIREMENTS.md", added=["x"]),
             "an ignored test": diff("unbrowse-node/app/src/heard.rs", added=["    #[ignore]"]),
