@@ -76,7 +76,9 @@ def latest_runs(repo: str, sha: str, names: list[str]) -> list[dict]:
     runs = api(f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100").get("workflow_runs") or []
     newest: dict[str, dict] = {}
     for r in runs:
-        if r["name"] in names and (r["name"] not in newest or r["run_attempt"] > newest[r["name"]]["run_attempt"] or r["id"] > newest[r["name"]]["id"]):
+        # The newest run is the one made last (the largest id); a rerun of an older run raises its
+        # attempt, not its id, and must not stand in for the newer run.
+        if r["name"] in names and (r["name"] not in newest or r["id"] > newest[r["name"]]["id"]):
             newest[r["name"]] = r
     return [newest[n] for n in names if n in newest]
 

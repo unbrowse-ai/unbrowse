@@ -307,5 +307,18 @@ class TheComment(unittest.TestCase):
         self.assertIn("Coverage, node", body)
 
 
+class TheNewestRun(unittest.TestCase):
+    def test_a_rerun_of_an_older_run_does_not_stand_in_for_the_newer_run(self):
+        runs = {"workflow_runs": [
+            {"id": 20, "name": "CI", "run_attempt": 1, "html_url": "https://example/20"},
+            {"id": 10, "name": "CI", "run_attempt": 3, "html_url": "https://example/10"}]}
+        old = R.api
+        R.api = lambda path, **kw: runs
+        try:
+            self.assertEqual([r["id"] for r in R.latest_runs("o/r", "abc", ["CI"])], [20])
+        finally:
+            R.api = old
+
+
 if __name__ == "__main__":
     unittest.main()
