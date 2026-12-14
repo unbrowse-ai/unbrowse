@@ -80,6 +80,17 @@ class PublicSurface(unittest.TestCase):
                                      ".github/scripts/test/test_x.py:1: a home folder (/home/someone)"])
             self.assertEqual(public_tree.problems(top), found)
 
+    def test_a_forbidden_name_in_a_file_name_is_found_even_when_the_file_is_clean(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            top = repo(pathlib.Path(tmp) / "core", {
+                ".github/public-tree-forbidden": "acme ?corp\ta client's name\n",
+                ".github/public-tree-exclude": ".github/public-tree-forbidden\n",
+                "docs/acmecorp-notes.md": "nothing here\n",
+                "README.md": "nothing here\n",
+            })
+            self.assertEqual(public_tree.names_found(top, public_tree.public_files(top)),
+                             ["docs/acmecorp-notes.md: a client's name in the file name (acmecorp)"])
+
     def test_the_names_to_keep_out_are_never_in_the_public_tree_themselves(self):
         # 27 Nov 2026: the list sat in public_tree.py and its test, and a sync pull request published it.
         self.assertIn(".github/public-tree-forbidden", public_tree.excluded(ROOT))
