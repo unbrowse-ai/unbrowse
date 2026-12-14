@@ -277,6 +277,28 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertLess(rules.index({"action": "shell", "resource": "*", "effect": "deny"}), len(rules))
             self.assertNotIn("--auto", self.argv(d), "a restricted run is not auto-approved")
 
+    def test_a_tools_list_is_the_built_in_set_an_allow_list_can_open(self):
+        """`--tools` names the built-in tools in hand at all: an allow list opens only what is in it, and on its
+        own it is a closed set, never a flag quietly dropped. The init names that set, as Claude's does."""
+        for argv, opened, in_hand in (
+            (["--tools", "Read", "--allowedTools", "Read,Bash"], {"read"}, ["Read"]),
+            (["--tools", "Read,Grep"], {"read", "grep"}, ["Read", "Grep"]),
+            (["--tools", "Skill,WebFetch,WebSearch", "--allowedTools", "Skill"], {"skill"},
+             ["Skill", "WebFetch", "WebSearch"]),
+        ):
+            with tempfile.TemporaryDirectory() as d:
+                d = pathlib.Path(d)
+                self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+                got = run(self.env(d), ["-p", "x", "--output-format", "stream-json", *argv], cwd=d)
+                self.assertEqual(got.returncode, 0, got.stderr)
+                rules = json.loads((d / "config.json").read_text())["permissions"]
+                self.assertEqual(rules[0], {"action": "*", "resource": "*", "effect": "deny"})
+                self.assertEqual({r["action"] for r in rules if r["effect"] == "allow"}, opened)
+                self.assertNotIn("--auto", self.argv(d), "a restricted run is not auto-approved")
+                events = [json.loads(line) for line in got.stdout.splitlines() if line.startswith("{")]
+                init = next(e for e in events if e.get("type") == "system" and e.get("subtype") == "init")
+                self.assertEqual(init["tools"], in_hand)
+
     def test_a_server_prefix_names_each_tool_the_server_lists(self):
         """`mcp__unbrowse` is every tool of that server to Claude. opencode 2.4.1 keeps a prefix as `unbrowse_*`,
         and the gate's clients on PR agent checks 45572219035 (25 Nov 2026) then saw no unbrowse tool once the
