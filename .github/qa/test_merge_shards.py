@@ -103,6 +103,12 @@ class MergeTest(unittest.TestCase):
                                     shard(root, 2, {"pass": True, "checks": [{"n": 3, "result": "pass"}]})),
             "shard says fail": lambda root: (shard(root, 1, {"pass": False, "checks": [{"n": 1, "result": "pass"}, {"n": 2, "result": "pass"}]}),
                                              shard(root, 2, {"pass": True, "checks": [{"n": 3, "result": "pass"}]})),
+            "a result that is none of the four words": lambda root: (
+                shard(root, 1, {"pass": True, "checks": [{"n": 1, "result": "pass"}, {"n": 2, "result": "passed"}]}),
+                shard(root, 2, {"pass": True, "checks": [{"n": 3, "result": "pass"}]})),
+            "a check with no result": lambda root: (
+                shard(root, 1, {"pass": True, "checks": [{"n": 1, "result": "pass"}, {"n": 2}]}),
+                shard(root, 2, {"pass": True, "checks": [{"n": 3, "result": "pass"}]})),
             "answers another's check": lambda root: (shard(root, 1, {"pass": True, "checks": [{"n": 1, "result": "pass"}, {"n": 2, "result": "pass"}, {"n": 3, "result": "pass"}]}),
                                                      shard(root, 2, {"pass": True, "checks": [{"n": 3, "result": "fail"}]})),
         }

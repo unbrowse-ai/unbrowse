@@ -85,6 +85,9 @@ def merge(shard_dirs, numbers, shards, out):
                     problems.append(f"shard {shard} answered check {n} twice")
                 else:
                     results[n] = check
+                    if check.get("result") not in ("pass", "fail", "blocked", "not run"):
+                        problems.append(f"shard {shard} answered check {n} with result {check.get('result')!r}, "
+                                        "which is none of pass, fail, blocked or not run")
         if folder:
             report = folder / "qa-report.md"
             text = report.read_text() if report.is_file() and not report.is_symlink() else "No report from this shard."
