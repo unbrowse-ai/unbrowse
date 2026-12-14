@@ -38,7 +38,6 @@ class PublishedArtifactsTest(unittest.TestCase):
             packages = root / "sdk-packages"
             build.mkdir()
             packages.mkdir()
-            (packages / "unbrowse_py-13.20.0-py3-none-any.whl").write_bytes(b"wheel")
             platform_name = "unbrowse-linux-x64-13.20.0.tgz"
             (build / platform_name).write_bytes(b"platform package from build job")
             (packages / platform_name).write_bytes(b"platform package from build job")
