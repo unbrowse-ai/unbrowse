@@ -171,6 +171,12 @@ for (const [fw, a] of Object.entries(ADAPTERS)) {
   });
 }
 
+test("a route input left out as null is left out, not sent as the word null", async () => {
+  const { runTool, TOOLS } = await import("../dist/adapters/core.js");
+  await runTool(node(), TOOLS.do, { goal: "search HN stories", inputs: { q: null, page: 2 } });
+  assert.deepEqual(last().body.inputs, { page: "2" });
+});
+
 // ---- each framework's own tool-calling path, with a scripted model ----
 
 test("ai-sdk: generateText calls unbrowse_do through the tool set", async () => {

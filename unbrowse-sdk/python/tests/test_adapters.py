@@ -107,6 +107,11 @@ class CoreTest(Server, unittest.TestCase):
         self.assertEqual(run_tool(node, spec["unbrowse_browse"], {"do": ["open", "https://chat.example.com"], "session": "b"})["output"], "open done")
         self.assertEqual(last()["body"]["session"], "s1:b", "a session the model names is one of this client's")
 
+    def test_a_route_input_left_out_as_none_is_left_out_not_sent_as_the_word_null(self):
+        node = self.node()
+        run_tool(node, TOOLS["do"], {"goal": "search HN stories", "inputs": {"q": None, "page": 2}})
+        self.assertEqual(last()["body"]["inputs"], {"page": "2"})
+
     def test_a_failed_call_is_the_tools_answer(self):
         node, do = self.node(), TOOLS["do"]
         self.assertEqual(run_tool(node, do, {"goal": "post a listing"}), {"error": "no route does that yet: give url, a page that does it, and the node learns it", "code": "not_found"})

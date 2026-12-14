@@ -76,7 +76,12 @@ def run_tool(node: UnbrowseNode, spec: Dict[str, Any], given: Optional[Dict[str,
             # Only the tool's own arguments; a model in non-strict mode may send None for one it leaves out.
             if k not in props or v is None:
                 continue
-            args[k] = {n: x if isinstance(x, str) else json.dumps(x) for n, x in v.items()} if _is_string_map(props[k]) and isinstance(v, dict) else v
+            # The same inside a string-valued map: an input left out as None is left out, never sent as "null".
+            args[k] = (
+                {n: x if isinstance(x, str) else json.dumps(x) for n, x in v.items() if x is not None}
+                if _is_string_map(props[k]) and isinstance(v, dict)
+                else v
+            )
         # As the MCP server answers a call missing an argument it needs.
         for k in spec["input_schema"].get("required", []):
             if args.get(k) in (None, ""):
