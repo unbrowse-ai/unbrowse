@@ -28,8 +28,13 @@ def owner_token(home: Union[str, Path, None] = None) -> Optional[str]:
 def node_port(home: Union[str, Path, None] = None) -> int:
     """The node's port: ``UNBROWSE_PORT``, else ``api_port`` in its settings, else ``DEFAULT_PORT``."""
     named = os.environ.get("UNBROWSE_PORT", "")
-    if named.isdigit() and 0 < int(named) < 65536:
-        return int(named)
+    if named.isascii() and named.isdigit():
+        try:
+            port = int(named)
+        except ValueError:
+            port = 0  # More digits than int() will read: no port is named.
+        if 0 < port < 65536:
+        return port
     try:
         port = json.loads((Path(home or node_home()) / "settings.json").read_text()).get("api_port")
     except (OSError, ValueError, AttributeError):
