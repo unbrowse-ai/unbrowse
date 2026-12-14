@@ -74,11 +74,17 @@ def pull_of_run(repo: str, run_id: int) -> tuple[int | None, str]:
 def latest_runs(repo: str, sha: str, names: list[str]) -> list[dict]:
     """The newest run of each named workflow on one commit."""
     runs = api(f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100").get("workflow_runs") or []
-    newest: dict[str, dict] = {}
+    newest: dict[str, tuple[tuple, dict]] = {}
     for r in runs:
-        if r["name"] in names and (r["name"] not in newest or r["run_attempt"] > newest[r["name"]]["run_attempt"] or r["id"] > newest[r["name"]]["id"]):
-            newest[r["name"]] = r
-    return [newest[n] for n in names if n in newest]
+        if r["name"] not in names:
+            continue
+        # Compare the whole key: a rerun of an older run has a higher
+        # run_attempt but an earlier created_at and a lower id, so comparing
+        # attempt or id alone would report the rerun instead of the newest run.
+        key = (r.get("created_at") or "", r["id"], r.get("run_attempt") or 1)
+        if r["name"] not in newest or key > newest[r["name"]][0]:
+            newest[r["name"]] = (key, r)
+    return [newest[n][1] for n in names if n in newest]
 
 
 def failed_jobs(repo: str, run_id: int) -> list[dict]:
@@ -100,7 +106,7 @@ def download(repo: str, run_id: int, into: pathlib.Path) -> list[str]:
     attempt) the newest is read. Returns the names of those it couldn't read. An entry that would land outside its
     folder is skipped: an artifact is data a run wrote."""
     arts = api(f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100").get("artifacts") or []
-    newest: dict[str, dict] = {}
+    newest: dict[str, tuple[tuple, dict]] = {}
     for a in arts:
         if a.get("expired") or not a["name"].startswith(READ):
             continue
