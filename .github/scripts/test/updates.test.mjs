@@ -256,6 +256,26 @@ test("root rotation requires distinct threshold root keys and disables release-k
   process.env.UNBROWSE_TARGETS_KEY = pem(4);
 });
 
+test("a rotated role names distinct keys and a whole threshold", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "updates-test-"));
+  const roots = join(dir, "roots");
+  mkdirSync(roots);
+  const opts = ["--roots", roots, "--release-key", release.id, "--now", String(NOW)];
+  const file = join(dir, "next.root.json");
+  // The same key twice can never sign twice: signedBy counts each key once, so a 2-of-2 role
+  // naming one key twice is a root no signing can ever satisfy.
+  await assert.rejects(
+    main(["root-rotate", file, "--root", `${rootA.id},${rootA.id}:2`, "--targets", `${targetsKey.id}:1`, "--timestamp", `${timestampKey.id}:1`, ...opts]),
+    /a role is/,
+  );
+  await assert.rejects(
+    main(["root-rotate", file, "--root", `${rootA.id},${rootB.id},${stranger.id}:2.5`, "--targets", `${targetsKey.id}:1`, "--timestamp", `${timestampKey.id}:1`, ...opts]),
+    /a role is/,
+  );
+  assert.equal(existsSync(file), false);
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test("a root signed by too few keys is refused", async () => {
   const { dir, opts } = await world();
   const roots = opts[1];
