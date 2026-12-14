@@ -134,7 +134,9 @@ def changed_lines(diff):
 
 def place(finding, paths, lines, tree):
     """Where the finding goes: an inline line the change touched, the file on its own, or the body only."""
-    path = str(finding.get("path") or "").strip().lstrip("./")
+    path = str(finding.get("path") or "").strip()
+    while path.startswith("./"):
+        path = path[2:]
     path = re.sub(r"^(?:pr/)+", "", path)
     severity = SEVERITIES.get(str(finding.get("severity") or "").strip().lower())
     if not severity:
