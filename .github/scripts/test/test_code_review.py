@@ -98,6 +98,25 @@ class Placing(unittest.TestCase):
         self.assertEqual(code_review.place({"severity": "nit", "path": "README.md", "line": 3}, paths, lines, "pr")[0], "body")
         self.assertIsNone(code_review.place({"severity": "urgent", "path": "app/src/lib.rs", "line": 11}, paths, lines, "pr")[0])
 
+    def test_an_added_line_that_looks_like_a_file_header_stays_in_its_file(self):
+        diff = """diff --git a/notes.md b/notes.md
+--- a/notes.md
++++ b/notes.md
+@@ -1,2 +1,3 @@
+ context one
++++ a line whose text starts with two pluses
+ context three
+diff --git a/other.md b/other.md
+--- a/other.md
++++ b/other.md
+@@ -5,1 +5,1 @@
+-old five
++new five
+"""
+        paths, lines = code_review.changed_lines(diff)
+        self.assertEqual(paths, {"notes.md": {2}, "other.md": {5}})
+        self.assertEqual(lines["notes.md"], {1, 2, 3})
+
     def test_a_path_the_agent_prefixed_with_pr_is_read_as_the_repository_s(self):
         paths, lines = code_review.changed_lines(DIFF)
         self.assertEqual(code_review.place({"severity": "nit", "path": "pr/app/src/lib.rs", "line": 11}, paths, lines, "pr")[0], "inline")
