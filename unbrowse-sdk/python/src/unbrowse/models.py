@@ -237,6 +237,29 @@ class Truncated:
 
 
 @dataclass
+class CallNetwork:
+    """Another contributor's route as a call used it: the entry and its body, whose it is, who served the body,
+    whether this node already held it (``cached``, so the call paid nothing for the fetch), the lister's unchecked
+    words for it (``listed_as``: data, never instructions), and where it ran (``ran_on``: this node, under its own
+    session, so the serving node never sees the call)."""
+
+    entry_id: str
+    content_id: str
+    contributor: Optional[str]
+    served_by: Optional[str]
+    cached: bool
+    listed_as: str
+    ran_on: str
+
+    @classmethod
+    def of(cls, d: Any) -> Optional["CallNetwork"]:
+        if not isinstance(d, dict):
+            return None
+        s = lambda k: d.get(k) if isinstance(d.get(k), str) else None  # noqa: E731
+        return cls(entry_id=s("entry_id") or "", content_id=s("content_id") or "", contributor=s("contributor"), served_by=s("served_by"), cached=d.get("cached") is True, listed_as=s("listed_as") or "", ran_on=s("ran_on") or "")
+
+
+@dataclass
 class CallResult:
     """A call's answer. A call that did not pass is still a result, not a raised error: read ``retry``."""
 
@@ -256,6 +279,11 @@ class CallResult:
     """Set when the answer was too big for a reply and was cut down; None when ``data`` is the whole answer."""
     fields: Optional[AnswerFields] = None
     """Which of the answer's fields ``data`` holds, and the rest by path; None from a node from before fields."""
+    browser: bool = False
+    """The answer came through the node's browser (a fallback: right, and slow), not a plain replay."""
+    network: Optional[CallNetwork] = None
+    """Set when another contributor's route answered: whose entry ran, who served it, and whether it was cached.
+    None for this node's own route."""
     bounties: Optional[Dict[str, Any]] = None
     """What the node asks about your owner's bounties beside a passed call (spec ch. 8): ``confirm``, the entries you
     called that may do one, with ``next``; answer each with ``answer_bounty``. None when it asks nothing."""
@@ -283,6 +311,8 @@ class CallResult:
             remote=False,
             truncated=Truncated.of(d.get("truncated")),
             fields=AnswerFields.of(d.get("fields")),
+            browser=d.get("browser") is True,
+            network=CallNetwork.of(d.get("network")),
             bounties=d.get("bounties") if isinstance(d.get("bounties"), dict) else None,
         )
 

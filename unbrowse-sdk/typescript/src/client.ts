@@ -128,6 +128,10 @@ function toCall<T>(r: W.CallResult): CallResult<T> {
     fields: r.fields
       ? { returned: r.fields.returned ?? [], more: (r.fields.more ?? []).map((f) => ({ path: f.path, kind: f.kind, ...(f.example !== undefined && { example: f.example }) })), moreTotal: r.fields.more_total ?? 0, whole: r.fields.whole === true }
       : null,
+    browser: r.browser === true,
+    network: r.network
+      ? { entryId: r.network.entry_id ?? "", contentId: r.network.content_id ?? "", contributor: str(r.network.contributor), servedBy: str(r.network.served_by), cached: r.network.cached === true, listedAs: r.network.listed_as ?? "", ranOn: r.network.ran_on ?? "" }
+      : null,
     ...(r.bounties && { bounties: r.bounties }),
   };
 }
