@@ -498,7 +498,8 @@ function option(args, name) {
 function role(spec) {
   const [keys, threshold] = (spec ?? "").split(":");
   const r = { keys: keys.split(",").filter(Boolean).map((k) => k.toLowerCase()), threshold: Number(threshold) };
-  if (!r.keys.length || !r.keys.every((k) => /^[0-9a-f]{64}$/.test(k)) || !(r.threshold >= 1 && r.threshold <= r.keys.length)) {
+  if (!r.keys.length || new Set(r.keys).size !== r.keys.length || !r.keys.every((k) => /^[0-9a-f]{64}$/.test(k)) ||
+      !(Number.isInteger(r.threshold) && r.threshold >= 1 && r.threshold <= r.keys.length)) {
     throw new Error(`a role is <hex key>,…:<how many must sign>, not ${spec}`);
   }
   return r;
