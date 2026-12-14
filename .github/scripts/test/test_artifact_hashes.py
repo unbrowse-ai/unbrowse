@@ -116,5 +116,24 @@ class PublishedArtifactsTest(unittest.TestCase):
                 module.verify_files(published, recorded)
 
 
+    def test_a_package_that_is_a_link_or_a_folder_is_not_a_recorded_package(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            outside = root / "outside.bin"
+            outside.write_bytes(b"outside")
+            packages = root / "packages"
+            packages.mkdir()
+            (packages / "unbrowse_py-13.20.0-py3-none-any.whl").write_bytes(b"wheel")
+            (packages / "unbrowse-13.20.0.tgz").symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, "not a regular file"):
+                module.artifact_hashes(packages)
+            (packages / "unbrowse-13.20.0.tgz").unlink()
+            (packages / "unbrowse-13.20.0.tgz").write_bytes(b"npm package")
+            (packages / "unbrowse_py-13.20.0-py3-none-any.whl").unlink()
+            (packages / "unbrowse_py-13.20.0-py3-none-any.whl").mkdir()
+            with self.assertRaisesRegex(ValueError, "not a regular file"):
+                module.artifact_hashes(packages)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -21,6 +21,9 @@ def artifact_hashes(directory: Path) -> dict[str, str]:
         raise ValueError(f"{directory} has no package tarballs or wheels")
     if len({file.name for file in files}) != len(files):
         raise ValueError("artifact filenames must be unique")
+    for file in files:
+        if file.is_symlink() or not file.is_file():
+            raise ValueError(f"{file} is not a regular file")
     return {
         file.name: hashlib.sha256(file.read_bytes()).hexdigest()
         for file in files
