@@ -87,6 +87,14 @@ function action(short: ToolName, spec: ToolSpec): Action {
         const content: Content = { text, actions: [name], source: message.content.source };
         await callback?.(content);
       };
+      // Settings are read as they are now, so a token taken away after validate() turns the action off here too:
+      // answered as text, before the model is asked to read parameters for a call that cannot run.
+      const service = unbrowse(runtime);
+      if (!service) {
+        const error = `${name} is off: no agent token. Set UNBROWSE_AGENT_TOKEN (\`unbrowse agent token\` prints it).`;
+        await say(error);
+        return { success: false, text: error, error };
+      }
       let values: Values;
       try {
         values = await extract(runtime, message, state, name, description, params);
@@ -101,8 +109,7 @@ function action(short: ToolName, spec: ToolSpec): Action {
         await say(error);
         return { success: false, text: error, error, data: { params: values } };
       }
-      const node = unbrowse(runtime)!.node;
-      const reply = await runTool(node, spec, values);
+      const reply = await runTool(service.node, spec, values);
       const ok = passed(reply);
       const refused = refusal(reply);
       const text = refused !== undefined ? `Unbrowse couldn't do it: ${refused}` : shown(reply);
