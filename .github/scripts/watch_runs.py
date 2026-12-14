@@ -73,22 +73,33 @@ def watch(sha, settle=90, poll=15, artifacts="/tmp", log_lines=60, call=gh, slee
           out=sys.stdout):
     watched = {}
     quiet_since = clock()
+
+    def watch_one(run):
+        call(["run", "watch", str(run["databaseId"]), "--exit-status", "--interval", "30"])
+        watched[run["databaseId"]] = run
+        print(f"ended: {run['workflowName']} {run['databaseId']}", file=out)
     while True:
         new = [run for run_id, run in sorted(runs_on(sha, call).items()) if run_id not in watched]
         for run in new:
-            call(["run", "watch", str(run["databaseId"]), "--exit-status", "--interval", "30"])
-            watched[run["databaseId"]] = run
-            print(f"ended: {run['workflowName']} {run['databaseId']}", file=out)
+            watch_one(run)
         if new:
             quiet_since = clock()
         elif clock() - quiet_since >= settle:
-            break
+            # The final listing is evidence too: a run that first appears in it
+            # started while settling, so watch it (and settle again) instead of
+            # reporting green over a run this listing just showed.
+            final = runs_on(sha, call)
+            late = [run for run_id, run in sorted(final.items()) if run_id not in watched]
+            if not late:
+                break
+            for run in late:
+                watch_one(run)
+            quiet_since = clock()
         else:
             sleep(poll)
     if not watched:
         print(f"RUNS_NONE sha={sha}", file=out)
         return 2
-    final = runs_on(sha, call)
     ended = [final.get(run_id, run) for run_id, run in sorted(watched.items())]
     red = [run for run in ended if run.get("status") != "completed" or run.get("conclusion") not in GREEN]
     for run in red:
