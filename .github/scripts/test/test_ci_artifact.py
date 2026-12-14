@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import pathlib
 import tarfile
 import tempfile
@@ -83,6 +84,51 @@ class CiArtifactTest(unittest.TestCase):
                 rc = MOD.cmd_get_prefix(Args())
             self.assertEqual(rc, 0)
             self.assertEqual(sorted(seen), [("runs/42/cov-a.tar.gz", "cov-a"), ("runs/42/cov-b.tar.gz", "cov-b")])
+
+
+    def test_an_artifact_member_outside_the_folder_is_not_extracted(self):
+        # The check used to compare paths as text, so a sibling folder
+        # whose name begins with the destination's (`dest-evil` beside
+        # `dest`) passed it, and a symlink member pointing out was never
+        # read at all: the member after it wrote through the link. Both
+        # archives must be refused whole, with nothing written outside.
+        def archive(members):
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                for name, data, link in members:
+                    info = tarfile.TarInfo(name)
+                    if link is not None:
+                        info.type = tarfile.SYMTYPE
+                        info.linkname = link
+                        tf.addfile(info)
+                    else:
+                        info.size = len(data)
+                        tf.addfile(info, io.BytesIO(data))
+            return buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            cases = [
+                ([("../dest-evil/pwn.txt", b"pwn", None)], base / "dest-evil" / "pwn.txt"),
+                ([("link", None, str(base / "outside")), ("link/pwn.txt", b"pwn", None)],
+                 base / "outside" / "pwn.txt"),
+            ]
+            for members, escaped in cases:
+                dest = base / "dest"
+                dest.mkdir(exist_ok=True)
+                with patch.object(MOD.urllib.request, "urlopen",
+                                  return_value=io.BytesIO(archive(members))):
+                    with self.assertRaises(RuntimeError):
+                        MOD.download_and_extract("https://example.test", None,
+                                                 "runs/1/x.tar.gz", dest)
+                self.assertFalse(escaped.exists(), f"{escaped} was written outside the folder")
+            # An ordinary artifact, a link inside it included, still lands.
+            dest = base / "plain"
+            good = archive([("a.txt", b"hello\n", None), ("link", None, "a.txt")])
+            with patch.object(MOD.urllib.request, "urlopen", return_value=io.BytesIO(good)):
+                self.assertTrue(MOD.download_and_extract("https://example.test", None,
+                                                         "runs/1/x.tar.gz", dest))
+            self.assertEqual((dest / "a.txt").read_text(), "hello\n")
 
 
 if __name__ == "__main__":
