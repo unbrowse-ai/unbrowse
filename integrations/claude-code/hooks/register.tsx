@@ -518,7 +518,7 @@ async function pollActivity($: EngineInterface): Promise<void> {
 
 async function serveRoute($: EngineInterface, t: RouteTool, input: J, id: string, o: Opts): Promise<string> {
   const inputs: Record<string, string> = {}
-  for (const [k, v] of Object.entries(input)) if (typeof v === 'string' || typeof v === 'number') inputs[k] = String(v)
+  for (const [k, v] of Object.entries(input)) if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') inputs[k] = String(v)
   const call = await callNode($, 'unbrowse_call', { route_id: t.routeId, inputs }, 120_000)
   if (call === null) return `The Unbrowse node did not answer route ${t.routeId} (${t.what} on ${t.site}). Try unbrowse_do with a url on ${t.site}.`
   await afterReply($, callAsReply(t.routeId, t.site, call), id, null, null, 'tool', o)
@@ -625,7 +625,7 @@ async function addWatch($: EngineInterface, input: J): Promise<string> {
   const when = parseWhen(input.when ?? { kind: 'changed' })
   if (typeof when === 'string') return `when: ${when}`
   const inputs: Record<string, string> = {}
-  for (const [k, v] of Object.entries(obj(input.inputs))) if (typeof v === 'string' || typeof v === 'number') inputs[k] = String(v)
+  for (const [k, v] of Object.entries(obj(input.inputs))) if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') inputs[k] = String(v)
   const meta = routeById.get(routeId)
   const now = await $.clock.now()
   const w: Watch = {
