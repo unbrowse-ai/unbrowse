@@ -27,7 +27,10 @@ TOOL = re.compile(r"\bunbrowse_[a-z]+(?:_[a-z]+)*\b")
 def frontmatter(text):
     if not text.startswith("---\n"):
         return {}
-    head = text[4 : text.find("\n---", 4)]
+    end = text.find("\n---", 4)
+    if end == -1:
+        return {}
+    head = text[4:end]
     out = {}
     for line in head.splitlines():
         if ":" in line and not line.startswith(" "):
