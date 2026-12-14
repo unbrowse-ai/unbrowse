@@ -15,6 +15,26 @@ ROOT = Path(__file__).resolve().parents[2]
 # here: test_pinned_actions.py holds that no workflow or action of ours calls into it.
 WORKFLOW_DIRS = (ROOT / ".github/workflows",)
 PIN = re.compile(r"^[^\s@]+@[0-9a-fA-F]{40}\s+#\s+\S.*$")
+# A `uses` entry as YAML lets it be spelled: the plain block form, a quoted key, a space before the colon, and a
+# step written as a flow mapping (`- {uses: ...}`, whose version comment sits after the closing brace). GitHub
+# runs all of them as the same entry, so all of them are checked.
+USES_BLOCK = re.compile(r"^\s*(?:-\s*)?[\"']?uses[\"']?\s*:\s*(.*?)\s*$")
+USES_FLOW = re.compile(r"(?:[{,]\s*)[\"']?uses[\"']?\s*:\s*([^,}\s]+)")
+
+
+def uses_ref(line: str) -> str | None:
+    """The reference a line's `uses` entry names, with its version comment, or None when the line names none."""
+    match = USES_BLOCK.match(line)
+    if match:
+        return match.group(1)
+    if re.match(r"^\s*-\s*\{", line):
+        match = USES_FLOW.search(line)
+        if match:
+            comment = re.search(r"\}\s*(#.*)$", line)
+            return match.group(1) + (f" {comment.group(1)}" if comment else "")
+    return None
+
+
 UPSTREAM_REPOS = {}
 atexit.register(lambda: [shutil.rmtree(path, ignore_errors=True) for path, _ in UPSTREAM_REPOS.values() if path])
 
@@ -22,10 +42,9 @@ atexit.register(lambda: [shutil.rmtree(path, ignore_errors=True) for path, _ in 
 def check(path: Path) -> list[str]:
     errors = []
     for line_number, line in enumerate(path.read_text().splitlines(), 1):
-        match = re.match(r"^\s*(?:-\s*)?uses:\s*(.*?)\s*$", line)
-        if not match:
+        ref = uses_ref(line)
+        if ref is None:
             continue
-        ref = match.group(1)
         if ref.startswith("./"):
             continue
         if not PIN.fullmatch(ref):
@@ -78,10 +97,12 @@ def upstream_has_commit(repo: str, sha: str, subpath: str) -> tuple[bool, str]:
 def check_upstream(path: Path) -> list[str]:
     errors = []
     for line_number, line in enumerate(path.read_text().splitlines(), 1):
-        match = re.match(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)", line)
-        if not match or match.group(1).startswith("./"):
+        found = uses_ref(line)
+        if found is None:
             continue
-        repo_ref = match.group(1)
+        repo_ref = found.split()[0] if found.split() else ""
+        if repo_ref.startswith("./"):
+            continue
         ref = repo_ref.rsplit("@", 1)[-1] if "@" in repo_ref else ""
         parts = repo_ref.rsplit("@", 1)[0].split("/") if "@" in repo_ref else []
         if len(parts) < 2 or not re.fullmatch(r"[0-9a-fA-F]{40}", ref):
