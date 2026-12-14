@@ -181,6 +181,10 @@ class Guard(unittest.TestCase):
             "a zig test's expectation": diff("unbrowse-node/window/src/screens/connect.zig", base=[
                 "pub fn list() void {}", 'test "rows say what happened" {', '    try std.testing.expect(t.hasText("Connected"));', "}"], removed=[3]),
             "an expected value taken out of a python test": diff(".github/qa/test_build_once.py", removed=["        self.assertEqual(unpackers, users)"]),
+            # The JavaScript suites sit in `test/` folders as `*.test.mjs`, neither of which the guard read as a
+            # test, so an assertion taken out of one went through as an ordinary edit.
+            "an expected value taken out of a javascript test": diff("unbrowse-telemetry/test/report.test.mjs", removed=["        assert.equal(report.ok, true);"]),
+            "an expected value taken out of a helper in a test folder": diff("unbrowse-rpc/test/helpers.mjs", removed=["    assert.equal(answer, 1);"]),
         }
         for name, d in cases.items():
             with self.subTest(name):
