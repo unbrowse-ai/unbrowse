@@ -204,9 +204,30 @@ function isPlainValue(v) {
   return /^[0-9]{1,3}$/.test(v) || ["true", "false", "null"].includes(v.toLowerCase());
 }
 
+// A registry's short second levels, as pairs: co.uk and com.au are part of a site's own name, where foo.ai is
+// the site itself and what stands left of it is a tenant. Length alone cannot tell those apart.
+const SHORT_SECOND = new Set((
+  "co.uk org.uk me.uk net.uk ac.uk gov.uk sch.uk nhs.uk police.uk mod.uk ltd.uk plc.uk com.au net.au org.au " +
+  "edu.au gov.au asn.au id.au co.nz org.nz net.nz ac.nz govt.nz school.nz geek.nz gen.nz co.jp or.jp ne.jp ac.jp " +
+  "go.jp ed.jp gr.jp lg.jp co.kr or.kr ne.kr ac.kr go.kr com.br org.br gov.br edu.br net.br mil.br com.mx org.mx " +
+  "gob.mx edu.mx net.mx com.ar org.ar gob.ar net.ar edu.ar co.za org.za gov.za ac.za net.za edu.za co.in firm.in " +
+  "net.in org.in gen.in ind.in ac.in edu.in gov.in res.in com.sg org.sg net.sg edu.sg gov.sg com.hk org.hk net.hk " +
+  "edu.hk gov.hk idv.hk com.tw org.tw net.tw edu.tw gov.tw idv.tw com.cn org.cn net.cn edu.cn gov.cn ac.cn co.il " +
+  "org.il net.il ac.il gov.il muni.il com.tr org.tr net.tr edu.tr gov.tr mil.tr bel.tr com.pl org.pl net.pl " +
+  "edu.pl gov.pl com.ua org.ua net.ua edu.ua gov.ua in.ua co.id or.id ac.id go.id sch.id web.id my.id com.my " +
+  "org.my net.my edu.my gov.my mil.my co.th or.th ac.th go.th net.th in.th com.vn org.vn net.vn edu.vn gov.vn " +
+  "com.ph org.ph net.ph edu.ph gov.ph mil.ph com.pk org.pk net.pk edu.pk gov.pk com.bd org.bd net.bd edu.bd " +
+  "gov.bd ac.bd com.lk org.lk net.lk edu.lk gov.lk ac.lk com.np org.np net.np edu.np gov.np co.ke or.ke ac.ke " +
+  "go.ke ne.ke com.ng org.ng gov.ng edu.ng net.ng com.eg org.eg net.eg edu.eg gov.eg com.co org.co gov.co edu.co " +
+  "net.co mil.co com.pe org.pe gob.pe edu.pe net.pe mil.pe nom.pe com.ve org.ve gob.ve edu.ve net.ve mil.ve " +
+  "com.ec org.ec gob.ec edu.ec net.ec com.py org.py gov.py edu.py net.py mil.py com.uy org.uy gub.uy edu.uy " +
+  "net.uy mil.uy com.bo org.bo gob.bo edu.bo net.bo"
+).split(" "),
+);
+
 /** A host as a report keeps it, read from the name alone: an address is `[ip]`; a single name, or a host on a port
  *  other than the web's (80, 443), is a machine's, `[internal]`; and the labels left of the site's own name (the
- *  last two, or three under a short second level such as co.uk) are `*`, since a company's or a person's name is
+ *  last two, or three under a registry's short second level such as co.uk) are `*`, since a company's or a person's name is
  *  what goes there. Masks are kept. */
 export function maskHost(host, counts = {}, withPort = true) {
   let h = host.toLowerCase().replace(/\.$/, "");
@@ -231,7 +252,7 @@ export function maskHost(host, counts = {}, withPort = true) {
     count(counts, "internal");
     return "[internal]";
   }
-  const keep = labels.length >= 3 && labels[labels.length - 2].length <= 3 ? 3 : 2;
+  const keep = labels.length >= 3 && SHORT_SECOND.has(`${labels[labels.length - 2]}.${labels[labels.length - 1]}`) ? 3 : 2;
   if (labels.length > keep) {
     if (labels[0] !== "*" || labels.length > keep + 1) count(counts, "subdomain");
     return `*.${labels.slice(-keep).join(".")}`;
