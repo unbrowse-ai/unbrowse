@@ -106,7 +106,7 @@ def download(repo: str, run_id: int, into: pathlib.Path) -> list[str]:
     attempt) the newest is read. Returns the names of those it couldn't read. An entry that would land outside its
     folder is skipped: an artifact is data a run wrote."""
     arts = api(f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100").get("artifacts") or []
-    newest: dict[str, tuple[tuple, dict]] = {}
+    newest: dict[str, dict] = {}
     for a in arts:
         if a.get("expired") or not a["name"].startswith(READ):
             continue
