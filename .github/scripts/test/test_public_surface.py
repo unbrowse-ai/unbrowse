@@ -66,6 +66,23 @@ class PublicSurface(unittest.TestCase):
                 "docs/README.md:3: links to docs/LEDGER.md, which the public tree leaves out",
             ])
 
+    def test_a_link_spelled_as_github_renders_it_still_names_the_path_it_leaves_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            top = repo(pathlib.Path(tmp) / "core", {
+                ".github/public-tree-exclude": "docs/LEDGER.md\n",
+                "docs/LEDGER.md": "rows",
+                "docs/NOTES.MD": "[ledger](LEDGER.md)\n",
+                "docs/README.md": "[plain](LEDGER.md?plain=1)\n[titled](LEDGER.md 'the ledger')\n"
+                                  "[encoded](LEDGER%2Emd)\n[ok](GUIDE.md?plain=1)\n[ref]: <LEDGER.md>\n",
+            })
+            self.assertEqual(public_tree.links_out(top, public_tree.public_files(top)), [
+                "docs/NOTES.MD:1: links to docs/LEDGER.md, which the public tree leaves out",
+                "docs/README.md:1: links to docs/LEDGER.md, which the public tree leaves out",
+                "docs/README.md:2: links to docs/LEDGER.md, which the public tree leaves out",
+                "docs/README.md:3: links to docs/LEDGER.md, which the public tree leaves out",
+                "docs/README.md:5: links to docs/LEDGER.md, which the public tree leaves out",
+            ])
+
     def test_a_forbidden_name_is_found_wherever_it_sits(self):
         with tempfile.TemporaryDirectory() as tmp:
             top = repo(pathlib.Path(tmp) / "core", {
