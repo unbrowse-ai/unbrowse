@@ -26,6 +26,16 @@ class SkillCheckTest(unittest.TestCase):
     def test_a_sound_skill_passes(self):
         self.assertEqual(self.run_on(GOOD), 0)
 
+    def test_a_tools_file_named_but_not_there_fails_instead_of_skipping_the_tool_check(self):
+        tmp = Path(tempfile.mkdtemp())
+        skill = tmp / "skills/s"
+        (skill / "references").mkdir(parents=True)
+        (skill / "scripts").mkdir()
+        (skill / "references/map.md").write_text("")
+        (skill / "scripts/run").write_text("")
+        (skill / "SKILL.md").write_text(GOOD)
+        self.assertEqual(main(["--skills", str(tmp / "skills"), "--tools", str(tmp / "gone.json"), "--out", str(tmp / "out")]), 1)
+
     def test_a_tool_the_node_no_longer_lists_fails(self):
         self.assertEqual(self.run_on(GOOD, tools=("unbrowse_walk",)), 1)
 
