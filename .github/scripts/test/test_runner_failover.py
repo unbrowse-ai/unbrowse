@@ -127,5 +127,22 @@ class FailoverDecisionTest(unittest.TestCase):
         self.assertIn("hold", why)
 
 
+class StateFileTest(unittest.TestCase):
+    def test_a_state_file_that_is_not_the_saved_shape_starts_over_not_stops_the_controller(self):
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "state.json"
+            for text in ("[]", '"streak"', "3", "null"):
+                path.write_text(text, encoding="utf-8")
+                self.assertEqual(rf.load_state(path), {}, text)
+            path.write_text(json.dumps({"boat_recovery_streak": 2}), encoding="utf-8")
+            self.assertEqual(rf.recovery_streak(rf.load_state(path)), 2)
+        for state in ({}, {"boat_recovery_streak": None}, {"boat_recovery_streak": "2"},
+                      {"boat_recovery_streak": -1}, {"boat_recovery_streak": True}):
+            self.assertEqual(rf.recovery_streak(state), 0, state)
+
+
 if __name__ == "__main__":
     unittest.main()
