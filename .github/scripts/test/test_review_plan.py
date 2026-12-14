@@ -42,5 +42,25 @@ class ThePullRequestOfARun(unittest.TestCase):
         self.assertEqual(review_plan.pull_for_run(7, "o/r", gh=gh), (None, "the run is not a pull request's"))
 
 
+class AlreadyReviewed(unittest.TestCase):
+    def check(self, pages):
+        answers = {f"repos/o/r/commits/abc/check-runs?per_page=100&page={n}": {"check_runs": runs}
+                   for n, runs in enumerate(pages, 1)}
+        gh, _ = fake_gh(answers)
+        return review_plan.already(12, "abc", "o/r", gh=gh)
+
+    def test_the_neutral_check_the_workflow_posts_is_the_review(self):
+        self.assertTrue(self.check([[{"name": "Code review", "status": "completed", "conclusion": "neutral"}]]))
+
+    def test_a_review_job_that_failed_or_was_cancelled_is_no_review_yet(self):
+        for conclusion in ("failure", "cancelled", "success"):
+            self.assertFalse(self.check([[{"name": "Code review", "status": "completed", "conclusion": conclusion}]]),
+                             conclusion)
+
+    def test_a_neutral_check_past_the_first_page_of_check_runs_is_found(self):
+        filler = [{"name": f"check {n}", "status": "completed", "conclusion": "success"} for n in range(100)]
+        self.assertTrue(self.check([filler, [{"name": "Code review", "status": "completed", "conclusion": "neutral"}]]))
+
+
 if __name__ == "__main__":
     unittest.main()

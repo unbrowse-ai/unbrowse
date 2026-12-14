@@ -66,9 +66,20 @@ def decide(pr, mode, dispatch, repo, gh=gh):
 
 
 def already(pr_number, head, repo, gh=gh):
-    """Whether a review already ran on this exact commit: a neutral `Code review` check run on the head."""
-    runs = json.loads(gh(["api", f"repos/{repo}/commits/{head}/check-runs?per_page=100"])).get("check_runs") or []
-    return any(r.get("name") == "Code review" and r.get("status") == "completed" for r in runs)
+    """Whether a review already ran on this exact commit: a neutral `Code review` check run on the head.
+
+    The review job itself is also named `Code review`, so its own check run completes with success, failure or
+    cancelled on the same head; only the neutral check the workflow posts after rendering is the review. A head
+    can carry more than a page of check runs, so every page is read."""
+    page = 1
+    while True:
+        runs = json.loads(gh(["api", f"repos/{repo}/commits/{head}/check-runs?per_page=100&page={page}"])).get("check_runs") or []
+        if any(r.get("name") == "Code review" and r.get("status") == "completed" and r.get("conclusion") == "neutral"
+               for r in runs):
+            return True
+        if len(runs) < 100:
+            return False
+        page += 1
 
 
 def main(argv=None):
