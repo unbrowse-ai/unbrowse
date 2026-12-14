@@ -68,7 +68,11 @@ def public_files(root=ROOT):
 
 
 def text_of(path):
-    if path.is_symlink() or not path.is_file():
+    if path.is_symlink():
+        # A sync copies a link as a link, so the target string is the text that goes public; git stores only
+        # that string, and what it points at is never read (secret_scan.py reads a link the same way).
+        return os.readlink(path) + "\n"
+    if not path.is_file():
         return None
     data = path.read_bytes()
     if b"\0" in data[:8192]:
