@@ -254,7 +254,9 @@ def qa_section(arts: pathlib.Path, picture) -> str:
     by_n = {c.get("n"): c.get("shot") for c in ((read_json(shots / "shots.json") or {}).get("checks") or [])}
 
     def pic_path(c):
-        name = by_n.get(c.get("n")) or pathlib.Path(str(c.get("shot") or "")).name
+        # A shot is a file name in the artifact, never a path: a name that walks out of the shots
+        # folder would put a picture the run never left there into the report.
+        name = pathlib.Path(str(by_n.get(c.get("n")) or c.get("shot") or "")).name
         for p in (shots / name if name else None, arts / c["shard"] / "shots" / name if name else None):
             if p and p.is_file():
                 return p
@@ -287,14 +289,14 @@ def mcp_section(arts: pathlib.Path, picture) -> str:
     steps = report["steps"]
     shots = arts / "qa-mcp-check" / "shots"
     if hasattr(picture, "prefetch"):
-        picture.prefetch([shots / s["shot"] for s in steps if s.get("shot")])
+        picture.prefetch([shots / pathlib.Path(str(s["shot"])).name for s in steps if s.get("shot")])
     bad = [s for s in steps if not s.get("pass")]
     good = [s for s in steps if s.get("pass")]
     head = "| Part | Step | Result | Note | Picture |\n| --- | --- | --- | --- | --- |\n"
 
     def row(s):
         why = "; ".join(str(p) for p in s.get("problems") or [])
-        pic = picture(shots / s["shot"]) if s.get("shot") else None
+        pic = picture(shots / pathlib.Path(str(s["shot"])).name) if s.get("shot") else None
         return f"| {quiet(s.get('part'))} | {quiet(s.get('id'))} | {mark(bool(s.get('pass')))} | {quiet(why or s.get('note'), 260)} | {picture_cell(pic)} |\n"
 
     out = f"**MCP check: {len(good)} of {len(steps)} steps pass**, no model in the loop.\n\n"
