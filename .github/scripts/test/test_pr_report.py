@@ -58,6 +58,14 @@ class WhatTheReportSays(unittest.TestCase):
         failed = {1: [{"job": "Gate bank (slice)", "url": "https://github.com/o/r/job/9", "steps": ["The gate's verdict"]}]}
         return R.render({"head": "fdb8890bea33"}, [("this pull request's", "fdb8890bea33", runs)], {1: self.a.root, 2: self.a.root}, failed, self.picture)
 
+    def test_the_newest_run_is_the_one_reported_whatever_order_the_runs_arrive_in(self):
+        older = {**run(100, "CI", "failure"), "run_attempt": 3,
+                 "created_at": "2026-12-14T01:00:00Z"}
+        newer = {**run(200, "CI", "success"), "run_attempt": 1,
+                 "created_at": "2026-12-14T02:00:00Z"}
+        for runs in ([older, newer], [newer, older]):
+            self.assertEqual([r["id"] for r in R.latest_runs(runs, {"CI"})], [200])
+
     def test_a_failure_comes_first_with_its_step_its_log_and_its_picture(self):
         b = self.body()
         self.assertTrue(b.startswith(R.MARKER))
