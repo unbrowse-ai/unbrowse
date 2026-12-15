@@ -195,7 +195,14 @@ class UnbrowseNode:
         # The address goes to the start only when it was named; a token only when it was given.
         self._auto: Optional[Dict[str, Any]] = None
         if auto_start:
-            self._auto = {**({"base_url": named} if named else {}), **({"token": token} if token else {}), **(dict(auto_start) if isinstance(auto_start, Mapping) else {})}
+            # The dict takes the options ``start`` takes, the client's own included: ``timeout`` and ``session``
+            # are this client's, never the start's, so they are taken out before the rest is kept for ``bring``.
+            auto = dict(auto_start) if isinstance(auto_start, Mapping) else {}
+            if "timeout" in auto:
+                self.timeout = auto.pop("timeout")
+            if "session" in auto:
+                self.session = auto.pop("session") or uuid.uuid4().hex
+            self._auto = {**({"base_url": named} if named else {}), **({"token": token} if token else {}), **auto}
 
     @classmethod
     def start(cls, **opts: Any) -> "UnbrowseNode":
