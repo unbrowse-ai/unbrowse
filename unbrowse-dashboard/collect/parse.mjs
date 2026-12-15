@@ -73,7 +73,12 @@ export function parseBankReads(text) {
 export function parseCoverage(text) {
   try {
     const all = JSON.parse(text).rust_all;
-    if (Number.isFinite(all?.pct)) return { coverage_pct: all.pct, coverage_covered: all.covered, coverage_total: all.total };
+    if (Number.isFinite(all?.pct)) {
+      const out = { coverage_pct: all.pct };
+      if (Number.isFinite(all.covered)) out.coverage_covered = all.covered;
+      if (Number.isFinite(all.total)) out.coverage_total = all.total;
+      return out;
+    }
   } catch {}
   return {};
 }
@@ -85,8 +90,8 @@ export function parseHardSites(text) {
     const j = JSON.parse(text);
     const metrics = {};
     for (const [label, key] of Object.entries(HARD_KEY)) if (Number.isFinite(j.counts?.[label])) metrics[key] = j.counts[label];
-    const sites = (j.rows ?? [])
-      .filter((r) => typeof r?.site === "string" && r.label in HARD_KEY)
+    const sites = (Array.isArray(j.rows) ? j.rows : [])
+      .filter((r) => typeof r?.site === "string" && Object.hasOwn(HARD_KEY, r.label))
       .map((r) => ({ site: r.site, label: r.label, seconds: Number.isFinite(r.seconds) ? r.seconds : null }));
     return { metrics, sites };
   } catch {
