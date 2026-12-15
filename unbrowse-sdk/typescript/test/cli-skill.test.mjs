@@ -40,6 +40,17 @@ const skillAt = () => {
 };
 const newSkill = (to) => assert.match(readFileSync(join(to, "SKILL.md"), "utf8"), /^---\nname: unbrowse\n/);
 
+test("a folder the owner added inside an installed skill is kept, not deleted", () => {
+  const to = skillAt();
+  assert.equal(spawnSync(process.execPath, [cli, "skill", to]).status, 0);
+  mkdirSync(join(to, "notes"));
+  assert.ok(!onlyOursAt(to), "a folder added");
+  assert.equal(spawnSync(process.execPath, [cli, "skill", to]).status, 0);
+  const [kept] = asides(to);
+  assert.ok(existsSync(join(keptIn(to), kept, "notes")), "the added folder is kept with the copy it was in");
+  newSkill(to);
+});
+
 test("an install replaces its own unchanged copy, and moves anything else aside, never deleting it", () => {
   const home = mkdtempSync(join(tmpdir(), "unbrowse-home-"));
   const to = join(home, ".claude", "skills", "unbrowse");
