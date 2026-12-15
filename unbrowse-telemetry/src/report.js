@@ -204,6 +204,13 @@ function isPlainValue(v) {
   return /^[0-9]{1,3}$/.test(v) || ["true", "false", "null"].includes(v.toLowerCase());
 }
 
+/** A cookie key (`cookie`, `set-cookie`): its value is every `name=value` pair that follows, split by `;`, not
+ *  the first pair alone, so a later pair's value is masked like the first. */
+function isCookieKey(name) {
+  const k = name.replace(/^-+/, "");
+  return k.length <= 40 && /^[A-Za-z0-9_.-]+$/.test(k) && k.toLowerCase().includes("cookie");
+}
+
 /** A host as a report keeps it, read from the name alone: an address is `[ip]`; a single name, or a host on a port
  *  other than the web's (80, 443), is a machine's, `[internal]`; and the labels left of the site's own name (the
  *  last two, or three under a short second level such as co.uk) are `*`, since a company's or a person's name is
@@ -256,7 +263,8 @@ export function dropQuery(core, counts = {}) {
 }
 
 /** Pieces of a word, split at `/ : & = ? |`, each classified, the value after a secret key masked. Returns the text
- *  and what the word ends on: `key` (a secret key's name), `value` (a secret key and its `=` or `:`), or null. */
+ *  and what the word ends on: `key` (a secret key's name), `value` (a secret key and its `=` or `:`), the same
+ *  for a cookie key (`cookie-key`, `cookie`), `cookie-pairs` (a cookie value masked, more pairs may follow), or null. */
 function scrubPieces(core, counts, inPath) {
   const pieces = [""];
   const delims = [];
@@ -269,6 +277,7 @@ function scrubPieces(core, counts, inPath) {
   const mask = (k) => (inPath ? `{${k}}` : `[${k}]`);
   let out = "";
   let ends = null;
+  let pending = null;
   let k = 0;
   while (k < pieces.length) {
     const p = pieces[k];
@@ -276,7 +285,8 @@ function scrubPieces(core, counts, inPath) {
     if (kind) count(counts, kind);
     out += kind ? mask(kind) : p;
     if (k === pieces.length - 1) {
-      if (!kind && isSecretKey(p)) ends = "key";
+      if (!kind && isSecretKey(p)) ends = isCookieKey(p) ? "cookie-key" : "key";
+      else ends = pending;
       break;
     }
     const d = delims[k];
@@ -289,17 +299,21 @@ function scrubPieces(core, counts, inPath) {
         m += 1;
       }
       if (!value && m === pieces.length - 1) {
-        ends = "value";
+        ends = isCookieKey(p) ? "cookie" : "value";
         break;
       }
       if (value && !isPlainValue(value)) {
         count(counts, "secret");
         out += mask("secret");
-        if (m >= delims.length) break;
+        if (m >= delims.length) {
+          if (isCookieKey(p)) ends = "cookie-pairs";
+          break;
+        }
         out += delims[m];
         k = m + 1;
         continue;
       }
+      if (isCookieKey(p) && m >= delims.length) pending = "cookie-pairs";
     }
     k += 1;
   }
@@ -361,13 +375,31 @@ function scrubWord(w, counts) {
     rest = core.slice(head.length);
   }
   const [out, ends] = scrubPieces(rest, counts, false);
-  const state = ends === "key" ? (tail.startsWith(":") ? "value" : tail ? null : "key") : ends;
+  const state =
+    ends === "key"
+      ? tail.startsWith(":")
+        ? "value"
+        : tail
+          ? null
+          : "key"
+      : ends === "cookie-key"
+        ? tail.startsWith(":")
+          ? "cookie"
+          : tail
+            ? null
+            : "cookie-key"
+        : ends;
   return [lead + out + tail, state];
 }
 
 /** Whether a separator keeps a key's value coming: spaces, tabs and quotes only. */
 function carries(sep) {
   return Array.from(sep).every((ch) => ch === " " || ch === "\t" || ch === '"' || ch === "'" || ch === "`");
+}
+
+/** Whether a separator keeps a cookie's pairs coming: those, and the `;` between pairs. */
+function carriesCookie(sep) {
+  return Array.from(sep).every((ch) => ch === ";" || ch === " " || ch === "\t" || ch === '"' || ch === "'" || ch === "`");
 }
 
 /** Text as a report keeps it: steps 1 to 4 above. */
@@ -397,9 +429,23 @@ export function scrub(text, counts = {}) {
   let state = null;
   for (const [p, isSep] of parts) {
     if (isSep) {
-      if (!carries(p)) state = null;
+      if (state === "cookie" || state === "cookie-pairs" ? !carriesCookie(p) : !carries(p)) state = null;
       out += p;
       continue;
+    }
+    if (state === "cookie" || state === "cookie-pairs") {
+      const [, core, tail] = /^(.*?)([.,:!?]*)$/s.exec(p);
+      // The first word is the value whatever it holds; after it, only a `name=value` pair is still the cookie's,
+      // so the words of the sentence after it are kept.
+      if (state === "cookie" || /^[A-Za-z0-9_.-]+=/.test(core)) {
+        state = "cookie-pairs";
+        if (core && !isPlainValue(core)) {
+          count(counts, "secret");
+          out += "[secret]" + tail;
+        } else out += p;
+        continue;
+      }
+      state = null;
     }
     if (state === "value") {
       const [, core, tail] = /^(.*?)([.,:!?]*)$/s.exec(p);
@@ -410,17 +456,24 @@ export function scrub(text, counts = {}) {
         continue;
       }
     }
-    if (state === "key" && (p[0] === ":" || p[0] === "=")) {
+    if ((state === "key" || state === "cookie-key") && (p[0] === ":" || p[0] === "=")) {
+      const cookie = state === "cookie-key";
       state = null;
       const rest = p.slice(1);
       if (!rest) {
         out += p;
-        state = "value";
+        state = cookie ? "cookie" : "value";
         continue;
       }
       if (!isPlainValue(rest)) {
         count(counts, "secret");
         out += p[0] + "[secret]";
+        if (cookie) state = "cookie-pairs";
+        continue;
+      }
+      if (cookie) {
+        out += p;
+        state = "cookie-pairs";
         continue;
       }
     }

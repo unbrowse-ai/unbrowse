@@ -61,6 +61,7 @@
       { "in": "call (415) 555-0134 or +1 415 555 0134", "out": "call ([number] or +[number]", "private": ["415", "555", "0134"] },
       { "in": "{\"password\": \"hunter2\", \"access_token\":\"abc\", \"status_code\": 200, \"auth_required\": true}", "out": "{\"password\": \"[secret]\", \"access_token\":\"[secret]\", \"status_code\": 200, \"auth_required\": true}", "private": ["hunter2", "\"abc\""] },
       { "in": "password: hunter2 and error code: 403", "out": "password: [secret] and error code: 403", "private": ["hunter2"] },
+      { "in": "sent cookie: theme=dark; cart=shortsecret and the call failed", "out": "sent cookie: [secret]; [secret] and the call failed", "private": ["theme", "cart", "shortsecret"] },
       { "in": "Authorization=Bearer_abc.def and session_id:Zx9 and pin=4821", "out": "Authorization=[secret] and session_id:[secret] and pin=[secret]", "private": ["Bearer_abc", "Zx9", "4821"] },
       { "in": "mail john.doe&#64;gmail.com or john%2540gmail.com or john\\u0040gmail.com", "out": "mail [email] or [email] or [email]", "private": ["john", "gmail"] },
       { "in": "sk_live_\u200bABCDEFGH12345678abcdefgh then \u202eevil\u2066 text\ufeff", "out": "[token] then evil text", "private": ["sk_live", "ABCDEFGH", "\u200b", "\u202e", "\u2066", "\ufeff"] },

@@ -353,6 +353,13 @@ fn is_plain_value(v: &str) -> bool {
     ((1..=3).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_digit())) || ["true", "false", "null"].contains(&v.to_lowercase().as_str())
 }
 
+/// A cookie key (`cookie`, `set-cookie`): its value is every `name=value` pair that follows, split by `;`, not
+/// the first pair alone, so a later pair's value is masked like the first.
+fn is_cookie_key(name: &str) -> bool {
+    let k = name.trim_start_matches('-');
+    k.chars().count() <= 40 && k.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)) && k.to_ascii_lowercase().contains("cookie")
+}
+
 /// A host as a report keeps it, read from the name alone: an address is `[ip]`; a single name, or a host on a port
 /// other than the web's (80, 443), is a machine's, `[internal]`; and the labels left of the site's own name (the
 /// last two, or three under a short second level such as co.uk) are `*`, since a company's or a person's name is
@@ -414,11 +421,15 @@ pub fn drop_query(core: &str, c: &mut Counts) -> String {
     core.to_string()
 }
 
-/// What a word ends on, for the word after it: a secret key's name, or a secret key and its `=` or `:`.
+/// What a word ends on, for the word after it: a secret key's name, or a secret key and its `=` or `:`; the same
+/// for a cookie key, and a cookie value masked with more pairs possibly following.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Ends {
     Key,
     Value,
+    CookieKey,
+    Cookie,
+    CookiePairs,
 }
 
 /// Pieces of a word, split at `/ : & = ? |`, each classified, the value after a secret key masked.
@@ -433,7 +444,7 @@ fn scrub_pieces(core: &str, c: &mut Counts, in_path: bool) -> (String, Option<En
         }
     }
     let mask = |k: &str| if in_path { format!("{{{k}}}") } else { format!("[{k}]") };
-    let (mut out, mut ends, mut k) = (String::new(), None, 0);
+    let (mut out, mut ends, mut pending, mut k) = (String::new(), None, None, 0);
     while k < pieces.len() {
         let p = &pieces[k];
         let kind = classify(p, in_path);
@@ -445,7 +456,9 @@ fn scrub_pieces(core: &str, c: &mut Counts, in_path: bool) -> (String, Option<En
         }
         if k == pieces.len() - 1 {
             if kind.is_none() && is_secret_key(p) {
-                ends = Some(Ends::Key);
+                ends = Some(if is_cookie_key(p) { Ends::CookieKey } else { Ends::Key });
+            } else {
+                ends = pending;
             }
             break;
         }
@@ -460,18 +473,24 @@ fn scrub_pieces(core: &str, c: &mut Counts, in_path: bool) -> (String, Option<En
                 m += 1;
             }
             if value.is_empty() && m == pieces.len() - 1 {
-                ends = Some(Ends::Value);
+                ends = Some(if is_cookie_key(p) { Ends::Cookie } else { Ends::Value });
                 break;
             }
             if !value.is_empty() && !is_plain_value(&value) {
                 count(c, "secret");
                 out.push_str(&mask("secret"));
                 if m >= delims.len() {
+                    if is_cookie_key(p) {
+                        ends = Some(Ends::CookiePairs);
+                    }
                     break;
                 }
                 out.push(delims[m]);
                 k = m + 1;
                 continue;
+            }
+            if is_cookie_key(p) && m >= delims.len() {
+                pending = Some(Ends::CookiePairs);
             }
         }
         k += 1;
@@ -555,6 +574,8 @@ fn scrub_word(w: &str, c: &mut Counts) -> (String, Option<Ends>) {
     let state = match ends {
         Some(Ends::Key) if tail.starts_with(':') => Some(Ends::Value),
         Some(Ends::Key) if !tail.is_empty() => None,
+        Some(Ends::CookieKey) if tail.starts_with(':') => Some(Ends::Cookie),
+        Some(Ends::CookieKey) if !tail.is_empty() => None,
         e => e,
     };
     (format!("{lead}{out}{tail}"), state)
@@ -563,6 +584,11 @@ fn scrub_word(w: &str, c: &mut Counts) -> (String, Option<Ends>) {
 /// Whether a separator keeps a key's value coming: spaces, tabs and quotes only.
 fn carries(sep: &str) -> bool {
     sep.chars().all(|ch| " \t\"'`".contains(ch))
+}
+
+/// Whether a separator keeps a cookie's pairs coming: those, and the `;` between pairs.
+fn carries_cookie(sep: &str) -> bool {
+    sep.chars().all(|ch| "; \t\"'`".contains(ch))
 }
 
 /// Text as a report keeps it: steps 1 to 4 above.
@@ -592,11 +618,30 @@ pub fn scrub(text: &str, c: &mut Counts) -> String {
     let (mut out, mut state) = (String::new(), None);
     for (p, is_sep) in parts {
         if is_sep {
-            if !carries(&p) {
+            let kept = if matches!(state, Some(Ends::Cookie) | Some(Ends::CookiePairs)) { carries_cookie(&p) } else { carries(&p) };
+            if !kept {
                 state = None;
             }
             out.push_str(&p);
             continue;
+        }
+        if matches!(state, Some(Ends::Cookie) | Some(Ends::CookiePairs)) {
+            let (core, tail) = split_tail(&p);
+            // The first word is the value whatever it holds; after it, only a `name=value` pair is still the
+            // cookie's, so the words of the sentence after it are kept.
+            let pair = core.split_once('=').is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|ch| ch.is_ascii_alphanumeric() || "_.-".contains(ch)));
+            if state == Some(Ends::Cookie) || pair {
+                state = Some(Ends::CookiePairs);
+                if !core.is_empty() && !is_plain_value(core) {
+                    count(c, "secret");
+                    out.push_str("[secret]");
+                    out.push_str(tail);
+                } else {
+                    out.push_str(&p);
+                }
+                continue;
+            }
+            state = None;
         }
         if state == Some(Ends::Value) {
             let (core, tail) = split_tail(&p);
@@ -608,18 +653,27 @@ pub fn scrub(text: &str, c: &mut Counts) -> String {
                 continue;
             }
         }
-        if state == Some(Ends::Key) && (p.starts_with(':') || p.starts_with('=')) {
+        if matches!(state, Some(Ends::Key) | Some(Ends::CookieKey)) && (p.starts_with(':') || p.starts_with('=')) {
+            let cookie = state == Some(Ends::CookieKey);
             state = None;
             let rest = &p[1..];
             if rest.is_empty() {
                 out.push_str(&p);
-                state = Some(Ends::Value);
+                state = Some(if cookie { Ends::Cookie } else { Ends::Value });
                 continue;
             }
             if !is_plain_value(rest) {
                 count(c, "secret");
                 out.push_str(&p[..1]);
                 out.push_str("[secret]");
+                if cookie {
+                    state = Some(Ends::CookiePairs);
+                }
+                continue;
+            }
+            if cookie {
+                out.push_str(&p);
+                state = Some(Ends::CookiePairs);
                 continue;
             }
         }
