@@ -103,6 +103,10 @@ class ARouteIsReadByShape(unittest.TestCase):
         self.assertNotIn(ONCE, said)
         self.assertNotIn('lamps', said)
 
+    def test_a_long_quoted_value_is_hidden_from_the_log_like_a_short_one(self):
+        said = G.hush('the page said "%s"' % ('the owner secret phrase ' * 12), set())
+        self.assertNotIn('secret phrase', said)
+
 
 class TheLogSaysWhyALearnBegan(unittest.TestCase):
     def setUp(self):
