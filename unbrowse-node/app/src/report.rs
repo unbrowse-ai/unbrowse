@@ -444,8 +444,10 @@ fn scrub_pieces(core: &str, c: &mut Counts, in_path: bool) -> (String, Option<En
             out.push_str(p);
         }
         if k == pieces.len() - 1 {
+            // A dashed flag (`--password …`) names the next word as its value outright; a bare key word may
+            // just be prose ("the password field"), so it waits for its `:` or `=`.
             if kind.is_none() && is_secret_key(p) {
-                ends = Some(Ends::Key);
+                ends = Some(if p.starts_with('-') { Ends::Value } else { Ends::Key });
             }
             break;
         }

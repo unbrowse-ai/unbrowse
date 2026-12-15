@@ -276,7 +276,9 @@ function scrubPieces(core, counts, inPath) {
     if (kind) count(counts, kind);
     out += kind ? mask(kind) : p;
     if (k === pieces.length - 1) {
-      if (!kind && isSecretKey(p)) ends = "key";
+      // A dashed flag (`--password …`) names the next word as its value outright; a bare key word may
+      // just be prose ("the password field"), so it waits for its `:` or `=`.
+      if (!kind && isSecretKey(p)) ends = p.startsWith("-") ? "value" : "key";
       break;
     }
     const d = delims[k];
