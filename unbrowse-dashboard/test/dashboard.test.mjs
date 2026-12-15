@@ -150,3 +150,21 @@ test("the deploy gate's made-up runs show only when asked for by branch, and go 
   await saveRun(env.DB, record, new Date(Date.now() + 2 * 86400_000).toISOString());
   assert.equal((await (await get(env, "/api/runs?branch=gate-x&days=365")).json()).runs.length, 0);
 });
+
+test("an ingest body past the cap is refused without being read whole", async () => {
+  const env = { DB: fakeD1(), INGEST_KEY: KEY };
+  let pulls = 0;
+  const body = new ReadableStream({
+    pull(controller) {
+      pulls++;
+      if (pulls > 10) controller.close();
+      else controller.enqueue(new Uint8Array(200_000).fill(97));
+    },
+  });
+  const res = await handleApi(
+    new Request("https://d/api/ingest", { method: "POST", body, duplex: "half" }),
+    env,
+  );
+  assert.equal(res.status, 413);
+  assert.ok(pulls <= 8, `the body was read whole before the cap refused it (${pulls} pulls)`);
+});
