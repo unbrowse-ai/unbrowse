@@ -469,6 +469,21 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertEqual((res["tool_use_id"], res["content"], res["is_error"]), ("call_1", "the answer is banana", False))
             self.assertEqual(events[-1]["type"], "result")
 
+    def test_the_init_names_only_the_mcp_tools_in_hand(self):
+        # A server lists two tools; the closed allow list names one, so the init the readers judge by must
+        # not claim the other is in hand. A deny list takes its tool out of the init the same way.
+        spec = importlib.util.spec_from_file_location("agent_cli", SCRIPT)
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        discovered = ["mcp__mini__echo_answer", "mcp__mini__delete_everything"]
+        allowed = {"allowed": ["Read", "mcp__mini__echo_answer"], "disallowed": None}
+        self.assertEqual(cli.init_tools(allowed, {}, [], discovered=discovered),
+                         ["Read", "mcp__mini__echo_answer"])
+        denied = {"allowed": None, "disallowed": ["mcp__mini__delete_everything"]}
+        tools = cli.init_tools(denied, {}, [], discovered=discovered)
+        self.assertIn("mcp__mini__echo_answer", tools)
+        self.assertNotIn("mcp__mini__delete_everything", tools)
+
     def test_a_bare_model_alias_is_claude_vocabulary_and_becomes_the_switchs_model(self):
         with tempfile.TemporaryDirectory() as d:
             d = pathlib.Path(d)
