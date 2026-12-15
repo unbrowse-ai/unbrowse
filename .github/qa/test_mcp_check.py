@@ -313,6 +313,26 @@ class CollectShotsTest(unittest.TestCase):
         outside.unlink()
         outside.parent.rmdir()
 
+    def test_a_check_number_used_twice_is_pictured_once_not_twice(self):
+        import collect_shots
+
+        tmp = Path(tempfile.mkdtemp())
+        first = tmp / "first.png"
+        first.write_bytes(mcp_check.PNG + b"first")
+        second = tmp / "second.png"
+        second.write_bytes(mcp_check.PNG + b"second")
+        verdict = tmp / "qa-verdict.json"
+        verdict.write_text(json.dumps({"pass": True, "checks": [
+            {"n": 1, "result": "pass", "shot": str(first)},
+            {"n": 1, "result": "pass", "shot": str(second)},
+        ]}))  # fmt: skip
+        code = collect_shots.main(["--verdict", str(verdict), "--shots", str(tmp / "shots"), "--allow", str(tmp)])
+        rows = json.loads((tmp / "shots/shots.json").read_text())["checks"]
+        self.assertEqual(code, 1, "a repeated check number has no picture of its own")
+        self.assertEqual(rows[0]["shot"], "check-01.png")
+        self.assertIsNone(rows[1]["shot"], "the second check 1 is not pictured by the first one's screenshot")
+        self.assertEqual((tmp / "shots/check-01.png").read_bytes(), first.read_bytes())
+
     def test_a_verdict_with_no_checks_fails(self):
         import collect_shots
 

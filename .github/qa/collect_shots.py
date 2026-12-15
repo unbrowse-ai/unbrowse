@@ -51,8 +51,17 @@ def main(argv=None):
         why = "the verdict lists no checks"
     roots = [args.shots, *args.allow, Path(tempfile.gettempdir()), Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir()))]
     rows = []
+    seen = set()
     for c in checks:
         n = int(c.get("n") or len(rows) + 1)
+        if n in seen:
+            # Two checks under one number share one picture file: the second would be
+            # pictured by the first check's screenshot (already at the target) and the
+            # report would count both as pictured. The verdict holds each check once,
+            # so a repeated number is a check with no picture of its own.
+            rows.append({"n": n, "result": c.get("result"), "shot": None, "source": None})
+            continue
+        seen.add(n)
         target = args.shots / f"check-{n:02d}.png"
         source = None
         shot = str(c.get("shot") or "")
