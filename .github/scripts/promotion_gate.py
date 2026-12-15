@@ -534,6 +534,7 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=No
     # which asks a person to re-read a site that was never asked about (nine tasks, "Credit balance is too low",
     # staging QA 24 Nov 2026).
     unmeasured = []
+    unknown = []
     # A task right on the baseline that the site now blocks, or that left the bank, answers nothing it answered before:
     # a regression, named, not a gap only the floor might notice. A slice reads a few tasks, so the rest are not dropped.
     blocked = []
@@ -551,6 +552,14 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=No
         out = res["outcome"]
         if warm_used_browser and out == "right":
             out = "warm_browsed"
+        if out not in ("right", "set_aside", "confidently_wrong", "honest_fail", "error", "unfinished",
+                       "warm_browsed"):
+            # As the bench counts it (top1k_counts): an outcome nobody knows is not measured, never a pass.
+            # Without this a verdict the gate has no rule for refuses nothing, and the floor misses it when
+            # another task rises.
+            unknown.append(tid)
+            stats["error"] += 1
+            continue
         if tid in known:
             if out == "right":
                 known_right.append(tid)
@@ -603,6 +612,9 @@ def check_tasks(bank_ids, results, baseline, rereads, slice_mode=False, known=No
                         f"could not be measured: the model answered nothing (its own words are in the run's log — a "
                         f"spent credential, a refused provider), so nothing is known about these sites: "
                         f"{', '.join(unmeasured)}")
+    if unknown:
+        problems.append(f"task bank: {len(unknown)} answer(s) with an outcome nobody knows, so not measured and "
+                        f"never a pass: {', '.join(unknown)}")
     if known_right:
         problems.append(f"task bank: {len(known_right)} task(s) marked expected to fail are right now: take the "
                         f"`known` mark off in bank.json, so the task counts: "
