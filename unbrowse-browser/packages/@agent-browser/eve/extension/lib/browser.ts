@@ -95,6 +95,12 @@ export async function runMcpTool<TData = unknown>(
     const text = result.content?.find((part) => part.type === "text")?.text ?? "unknown error";
     throw new Error(`agent-browser ${tool} failed: ${text}`);
   }
+  if ((raw.exitCode ?? 0) !== 0) {
+    const detail = (raw.stderr ?? "").trim();
+    throw new Error(
+      `agent-browser ${tool} failed: exit ${raw.exitCode}${detail ? `\n${detail}` : ""}`,
+    );
+  }
   return (result.structuredContent?.response?.data ?? null) as TData;
 }
 

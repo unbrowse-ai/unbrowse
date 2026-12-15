@@ -406,3 +406,14 @@ test("mount factory validates config", () => {
   assert.throws(() => extension({ maxOutputChars: -1 }));
   resetConfig();
 });
+
+test("a failed mcp call process is not a success, whatever its last line says", async () => {
+  resetConfig();
+  const sandbox = fakeSandbox({
+    respond: () => ({ exitCode: 1, stdout: OK({ title: "Example" }), stderr: "daemon died" }),
+  });
+  await assert.rejects(
+    () => tools.open.execute({ url: "https://example.com" }, fakeCtx(sandbox)),
+    /agent_browser_open failed: exit 1[\s\S]*daemon died/,
+  );
+});
