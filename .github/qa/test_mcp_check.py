@@ -40,7 +40,7 @@ for line in sys.stdin:
         name, args = msg["params"]["name"], msg["params"].get("arguments", {})
         if name == "t_read":
             if "id" not in args:
-                said = "something went wrong" if FAULT == "vague" else "t_read needs id"
+                said = "something went wrong" if FAULT == "vague" else "invalid input" if FAULT == "invalid" else "t_read needs id"
                 ok({"content": [{"type": "text", "text": json.dumps({"error": said})}], "isError": True})
             else:
                 ok({"content": [{"type": "text", "text": json.dumps({"thing": args["id"], "holds": "x"})}], "isError": False})
@@ -198,6 +198,12 @@ class McpCheckTest(unittest.TestCase):
 
     def test_a_refusal_that_names_nothing_fails(self):
         code, result, _ = self.run_check("vague")
+        self.assertEqual(code, 1)
+        self.assertIn("t_read", self.failed(result))
+
+    def test_a_refusal_that_only_holds_the_name_inside_another_word_fails(self):
+        # "invalid" holds "id" as its last two letters; it names no missing field.
+        code, result, _ = self.run_check("invalid")
         self.assertEqual(code, 1)
         self.assertIn("t_read", self.failed(result))
 
