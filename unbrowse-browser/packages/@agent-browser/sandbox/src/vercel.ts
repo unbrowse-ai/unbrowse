@@ -196,8 +196,11 @@ export async function createAgentBrowserSandbox(
   options: CreateAgentBrowserSandboxOptions = {},
 ): Promise<VercelSandboxSession> {
   const env = options.env ?? defaultEnv();
-  const snapshotId =
+  const namedSnapshot =
     options.snapshotId === null ? undefined : options.snapshotId ?? env.AGENT_BROWSER_SNAPSHOT_ID;
+  // An empty or blank id (an env var set but not filled in) names no snapshot:
+  // boot fresh and bootstrap, as the example app's truthiness check does.
+  const snapshotId = namedSnapshot?.trim() ? namedSnapshot.trim() : undefined;
   const Sandbox = options.Sandbox ?? (await loadVercelSandboxConstructor());
   const createOptions =
     snapshotId === undefined
