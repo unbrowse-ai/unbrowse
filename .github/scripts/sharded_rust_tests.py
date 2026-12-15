@@ -18,6 +18,7 @@ import sys
 import tempfile
 
 FAILED_RE = re.compile(r"^test (\S+) \.\.\. FAILED$", re.M)
+REPORTED_RE = re.compile(r"^test (\S+) \.\.\. ", re.M)
 
 
 def load_skips(skip_file: pathlib.Path | None, extra: list[str]) -> set[str]:
@@ -65,6 +66,12 @@ def parse_failures(output: str) -> list[str]:
     return seen
 
 
+def unreported(tests: list[str], output: str) -> list[str]:
+    """The tests with no result line in output: an abort mid-shard took them with it, so they never ran."""
+    reported = set(REPORTED_RE.findall(output))
+    return [name for name in tests if name not in reported]
+
+
 def run_batch(
     binary: str,
     tests: list[str],
@@ -106,29 +113,26 @@ def run_sharded(
         for idx, fut in enumerate(futs):
             code, out = fut.result()
             chunks.append(f"=== shard {idx + 1}/{len(shards)} (exit {code}, {len(shards[idx])} tests) ===\n{out}\n")
-            if code != 0:
+            # A test with no result line never ran (an abort took the rest of its shard with it): it is
+            # failed for the retry, never counted passed, even beside a test the shard did name FAILED.
+            missing = unreported(shards[idx], out)
+            if code != 0 or missing:
                 rc = 1
-                failed = parse_failures(out)
-                if failed:
-                    for name in failed:
-                        if name not in initial_failed:
-                            initial_failed.append(name)
-                else:
-                    # Process aborted/panicked without naming a single test: keep whole shard as failed.
-                    for name in shards[idx]:
-                        if name not in initial_failed:
-                            initial_failed.append(name)
+                for name in parse_failures(out) + missing:
+                    if name not in initial_failed:
+                        initial_failed.append(name)
 
     final_failed = list(initial_failed)
     if rc != 0 and retry_once and initial_failed:
         print(f"retrying {len(initial_failed)} failed test(s) once serially: {', '.join(initial_failed)}", flush=True)
         retry_code, retry_out = run_batch(binary, initial_failed, cwd=cwd)
         chunks.append(f"=== retry-once ({len(initial_failed)} tests, exit {retry_code}) ===\n{retry_out}\n")
-        if retry_code == 0:
+        missing = unreported(initial_failed, retry_out)
+        if retry_code == 0 and not missing:
             rc = 0
             final_failed = []
         else:
-            parsed = parse_failures(retry_out)
+            parsed = parse_failures(retry_out) + missing
             final_failed = parsed if parsed else initial_failed
 
     combined = "".join(chunks)
