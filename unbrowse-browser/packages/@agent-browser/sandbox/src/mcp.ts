@@ -73,6 +73,7 @@ export async function connectAgentBrowserMcp(
   const pending = new Map<number, Pending>();
   let nextId = 0;
   let closed: Error | undefined;
+  let handshakeDone = false;
 
   const failAll = (error: Error) => {
     closed ??= error;
@@ -119,7 +120,7 @@ export async function connectAgentBrowserMcp(
       reject = onReject;
     });
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const onAbort = () => fail(requestOptions.signal?.reason ?? new Error("Aborted."));
+    const onAbort = () => fail(requestOptions.signal?.reason ?? new Error("Aborted."), "aborted");
     /** Returns false when the request already settled. */
     const finish = () => {
       if (!pending.delete(id)) return false;
@@ -127,8 +128,22 @@ export async function connectAgentBrowserMcp(
       requestOptions.signal?.removeEventListener("abort", onAbort);
       return true;
     };
-    const fail = (error: unknown) => {
-      if (finish()) reject(error);
+    const fail = (error: unknown, cancelReason?: string) => {
+      if (!finish()) return;
+      // Tell the server to stop work nobody is waiting for any more (the MCP
+      // cancellation notification). Never for `initialize`, which the spec
+      // forbids cancelling, and never once the client is closing anyway.
+      if (cancelReason !== undefined && handshakeDone && closed === undefined) {
+        writer
+          .write(
+            encode({
+              method: "notifications/cancelled",
+              params: { reason: cancelReason, requestId: id },
+            }),
+          )
+          .catch(() => undefined);
+      }
+      reject(error);
     };
     pending.set(id, {
       reject: fail,
@@ -138,7 +153,8 @@ export async function connectAgentBrowserMcp(
     });
     if (timeout !== undefined) {
       timer = setTimeout(
-        () => fail(new Error(`agent-browser mcp ${method} timed out after ${timeout}ms.`)),
+        () =>
+          fail(new Error(`agent-browser mcp ${method} timed out after ${timeout}ms.`), "timed out"),
         timeout,
       );
     }
@@ -163,6 +179,7 @@ export async function connectAgentBrowserMcp(
     reader.releaseLock();
     throw error;
   }
+  handshakeDone = true;
   // Later writes queue behind this one, so it needs no await.
   writer
     .write(encode({ method: "notifications/initialized" }))
