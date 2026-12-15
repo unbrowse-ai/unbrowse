@@ -163,6 +163,22 @@ test("a node that doesn't answer within the time given is said to have timed out
   await assert.rejects(slow.whoami(), (e) => e instanceof NodeTimeoutError && e.code === "timeout" && /didn't answer within 80 ms/.test(e.message));
 });
 
+test("a node that never proves itself is said to have timed out at the proof's own wait, not the call's", async () => {
+  // The proof is given at most 30 s however long the call may take (the default here is 330 s), as the Python
+  // package names its capped wait: the timeout said is the wait that ran out.
+  const hangs = (url, init) => new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason)));
+  const limits = [];
+  const real = AbortSignal.timeout;
+  AbortSignal.timeout = (ms) => (limits.push(ms), real.call(AbortSignal, 10));
+  try {
+    const slow = new UnbrowseNode({ token: TOKEN, baseUrl: fake.base, fetch: hangs });
+    await assert.rejects(slow.whoami(), (e) => e instanceof NodeTimeoutError && e.code === "timeout" && /didn't answer within 30000 ms/.test(e.message));
+  } finally {
+    AbortSignal.timeout = real;
+  }
+  assert.ok(limits.includes(30_000), `the proof was given its capped wait, got ${limits}`);
+});
+
 test("what a node can do is asked again after a failed ask, so one bad moment doesn't keep a call off the node for good", async () => {
   answers(500, JSON.stringify({ error: "starting up" }));
   const n = node();
