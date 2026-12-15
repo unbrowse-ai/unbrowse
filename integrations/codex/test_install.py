@@ -108,6 +108,30 @@ class Install(unittest.TestCase):
         self.write_config(before)
         self.assert_replaced(before, self.run_install())
 
+    def test_a_config_written_with_crlf_line_endings_is_read_the_same(self):
+        # A config.toml saved with Windows line endings is the same TOML: the older table is still
+        # recognised and replaced, the other settings keep their values, and the kept copy is the
+        # file as it was, line endings and all.
+        before = (
+            self.OTHERS
+            + '[mcp_servers.unbrowse]\ncommand = "npx"\nargs = ["-y", "unbrowse", "mcp"]\n\n'
+            + '[mcp_servers.unbrowse.env]\nUNBROWSE_SHARED_SIGNIN = "1"\n'
+            + self.GITHUB
+        ).replace("\n", "\r\n")
+        self.codex.mkdir(parents=True, exist_ok=True)
+        self.config().write_bytes(before.encode())
+        r = self.run_install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("replaced the older Unbrowse's [mcp_servers.unbrowse]", r.stdout)
+        was, now = tomllib.loads(before), tomllib.loads(self.config().read_bytes().decode())
+        got = now["mcp_servers"].pop("unbrowse")
+        self.assertEqual(got["command"], "unbrowse")
+        self.assertEqual(got["args"], ["mcp", "--agent", "first"])
+        was["mcp_servers"].pop("unbrowse")
+        self.assertEqual(was, now, "every other setting is as it was")
+        [kept] = self.kept()
+        self.assertEqual(kept.read_bytes(), before.encode(), "the file as it was, byte for byte")
+
     def test_a_hosted_address_is_replaced_and_its_key_goes_with_it(self):
         before = (
             '[mcp_servers."unbrowse"]\nurl = "https://v3.unbrowse.ai/mcp?ref=abc"\n\n'
