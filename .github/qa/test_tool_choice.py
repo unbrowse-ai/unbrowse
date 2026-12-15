@@ -97,6 +97,15 @@ class ToolChoice(unittest.TestCase):
         self.assertEqual(cost_of(action)["turns"], 40)
         self.assertEqual(cost_of(action)["output_tokens"], 7)
 
+    def test_a_result_whose_figures_are_not_numbers_still_has_a_cost(self):
+        # One unreadable figure counts as 0; it never takes the whole cost row (or the report reading it) down.
+        odd = json.dumps({"type": "result", "total_cost_usd": "soon", "num_turns": [3], "duration_ms": "4000", "usage": "lots"})
+        cost = cost_of(odd)
+        self.assertEqual((cost["usd"], cost["turns"], cost["seconds"], cost["input_tokens"]), (0, 0, 4.0, 0))
+        nan = json.dumps({"type": "result", "total_cost_usd": float("inf"), "usage": {"input_tokens": float("nan"), "output_tokens": 5}})
+        cost = cost_of(nan)
+        self.assertEqual((cost["usd"], cost["input_tokens"], cost["output_tokens"]), (0, 0, 5))
+
 
 if __name__ == "__main__":
     unittest.main()
