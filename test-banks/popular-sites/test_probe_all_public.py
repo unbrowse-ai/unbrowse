@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 from urllib.request import Request
 
-from probe_all_public import BlockedRedirect, RedirectRecorder, classify, observed_link, probe_site, public_redirect_host, summarize
+from probe_all_public import BlockedRedirect, RedirectRecorder, classify, observed_link, origin, probe_site, public_redirect_host, safe_url, summarize
 
 
 class PublicBatchTests(unittest.TestCase):
@@ -46,6 +46,24 @@ class PublicBatchTests(unittest.TestCase):
             result = probe_site(site, 2)
         self.assertEqual(mocked.call_count, 1)
         self.assertEqual(result["route_skip_reason"], "homepage_network_error")
+
+
+def test_a_recorded_url_never_carries_the_credentials_it_was_sent_with(self):
+        self.assertEqual(
+            safe_url("https://user:secret@example.com/account?token=x#y"),
+            "https://example.com/account",
+        )
+        self.assertEqual(
+            origin("https://user:secret@example.com:8443/account"),
+            "https://example.com:8443",
+        )
+        recorder = RedirectRecorder()
+        with self.assertRaises(BlockedRedirect):
+            recorder.redirect_request(
+                Request("https://example.com/"), None, 302, "Found", {},
+                "https://user:secret@example.com/login",
+            )
+        self.assertEqual(recorder.chain[-1]["to"], "https://example.com/login")
 
 
 if __name__ == "__main__":
