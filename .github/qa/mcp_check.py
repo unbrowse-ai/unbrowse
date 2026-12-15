@@ -183,8 +183,12 @@ class Schemas:
         self.returns = {p["tool"]: p.get("returns") for p in self.doc.get("primitives", []) if p.get("returns")}
 
     def problems(self, tool, body):
-        if self.why_not or tool not in self.returns or not isinstance(body, dict):
+        if self.why_not:
             return []
+        if tool not in self.returns:
+            # Every tool the node lists publishes a `returns` schema in agent-api.json. One that doesn't
+            # (a new tool, a renamed one) went unchecked while the report said every successful reply was.
+            return [f"{tool} publishes no returns schema in agent-api.json, so its reply went unchecked"]
         import jsonschema
 
         schema = dict(self.returns[tool])
