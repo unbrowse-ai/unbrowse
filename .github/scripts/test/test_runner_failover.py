@@ -100,6 +100,20 @@ class FailoverDecisionTest(unittest.TestCase):
         d_restarting, _, _ = rf.decide_targets(False, 3, desired, 0, steam_heavy_online=0)
         self.assertEqual(d_restarting, desired)
 
+    def test_heavy_pin_survives_repo_var_formatting_while_slot_restarts(self):
+        # The CI_LINUX_* variables are free-form: the same heavy labels with
+        # different spacing, order or case still pin medium/large to heavy
+        # while the heavy slot restarts.
+        cur = {
+            "CI_LINUX_SMALL": rf.STEAM_JSON,
+            "CI_LINUX_MEDIUM": '["Steam-Machine-Heavy", "self-hosted", "Linux", "X64"]',
+            "CI_LINUX_LARGE": '[ "self-hosted" , "Linux" , "X64" , "steam-machine-heavy" ]',
+        }
+        desired, streak, _ = rf.decide_targets(False, 3, cur, 0, steam_heavy_online=0)
+        self.assertEqual(desired["CI_LINUX_MEDIUM"], rf.STEAM_HEAVY_JSON)
+        self.assertEqual(desired["CI_LINUX_LARGE"], rf.STEAM_HEAVY_JSON)
+        self.assertEqual(streak, 0)
+
     def test_boat_recovery_requires_two_consecutive_healthy_probes(self):
         cur = {"CI_LINUX_SMALL": rf.STEAM_JSON, "CI_LINUX_MEDIUM": rf.STEAM_JSON, "CI_LINUX_LARGE": rf.STEAM_JSON}
         # First healthy probe: hold heavy on Steam, streak 0 -> 1.
