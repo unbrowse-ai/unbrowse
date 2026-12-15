@@ -66,6 +66,18 @@ class BehaviourCoverage(unittest.TestCase):
         problems, _ = bc.judge(CONFIG, hits, root, "test api::tests::a ... ok\n", bc.parse_diff(DIFF))
         self.assertEqual(problems, [])
 
+    def test_a_changed_serving_path_file_the_lcov_never_mentions_is_unmeasured_not_exempt(self):
+        root, lcov = tree({1: 1, 2: 1, 3: 1})
+        other = "unbrowse-node/app/src/run.rs"
+        with open(os.path.join(root, other), "w") as f:
+            f.write("fn run() {}\n")
+        cfg = dict(CONFIG, paths=CONFIG["paths"] + [other])
+        hits = bc.read_lcov(lcov, root, cfg["paths"])
+        changed = {"unbrowse-node/app/src/api/goal.rs": {2}, other: {1}}
+        problems, report = bc.judge(cfg, hits, root, "test api::tests::a ... ok\n", changed)
+        self.assertEqual(report["changed"]["total"], 1, "only the measured file's line is counted")
+        self.assertTrue(any(p.startswith("UNMEASURED") and other in p for p in problems), problems)
+
     def test_a_listed_test_that_did_not_pass_is_refused(self):
         root, lcov = tree({1: 1})
         hits = bc.read_lcov(lcov, root, CONFIG["paths"])

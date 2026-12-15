@@ -107,7 +107,12 @@ def judge(config, hits, root, log_text=None, changed=None):
     if changed is not None:
         new = {"covered": 0, "total": 0, "files": {}}
         for rel, numbers in sorted(changed.items()):
-            if not on_path(rel, paths) or rel not in hits:
+            if not on_path(rel, paths):
+                continue
+            if rel not in hits or not hits[rel]:
+                # The lcov never mentioned a serving-path file this change touches (a cut-short report, a path
+                # the reader couldn't place): its changed lines are unmeasured, and unmeasured is never a pass.
+                problems.append(f"UNMEASURED: {rel} changed on the serving path, but the lcov holds no lines for it")
                 continue
             counted = sorted(n for n in numbers if n in hits[rel])
             if not counted:
