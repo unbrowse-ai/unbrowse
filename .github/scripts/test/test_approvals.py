@@ -37,6 +37,12 @@ def who(login, kind="human"):
 
 
 class Patterns(unittest.TestCase):
+    def test_a_double_star_segment_matches_no_folder_at_all_too(self):
+        self.assertTrue(approvals.glob("**/*.rs", "lib.rs"))
+        self.assertTrue(approvals.glob("**/.claude/**", ".claude/approvals.yml"))
+        self.assertTrue(approvals.glob("docs/**/*.md", "docs/README.md"))
+        self.assertFalse(approvals.glob("**/*.rs", "lib.py"))
+
     def test_a_double_star_crosses_folders_and_a_single_one_does_not(self):
         self.assertTrue(approvals.glob("**", "a/b/c.rs"))
         self.assertTrue(approvals.glob("**/*.rs", "a/b/c.rs"))

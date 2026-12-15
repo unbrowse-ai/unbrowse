@@ -54,7 +54,13 @@ def glob(pattern, path):
     out, i = ["^"], 0
     while i < len(pattern):
         c = pattern[i]
-        if pattern[i:i + 2] == "**":
+        if pattern[i:i + 4] == "/**/":
+            out.append("/(?:.*/)?")
+            i += 4
+        elif i == 0 and pattern[i:i + 3] == "**/":
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern[i:i + 2] == "**":
             out.append(".*")
             i += 2
         elif c == "*":
