@@ -47,6 +47,7 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(m.plan_problems({1: [1, 2], 2: [2]}, [1, 2, 3]),
                          ["check 2 is given to shard 1 and shard 2", "check 3 is given to no shard"])
         self.assertEqual(m.plan_problems({1: [1, 9]}, [1]), ["shard 1 is given check 9, which checklist.md doesn't have"])
+        self.assertEqual(m.plan_problems({1: [1, 2]}, [1, 1, 2]), ["check 1 is listed twice in checklist.md"])
 
     def test_the_plan_check_prints_its_marker_and_fails_on_a_gap(self):
         with tempfile.TemporaryDirectory() as tmp:
