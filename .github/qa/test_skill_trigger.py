@@ -54,6 +54,18 @@ class SkillTriggerTest(unittest.TestCase):
         self.assertEqual(result["tasks"]["q"], {"trials": 2, "passed": 1, "pass_at_k": True, "pass_all_k": False})
         self.assertTrue(result["pass"])
 
+    def test_a_trial_with_no_record_is_not_a_rate_over_the_rest(self):
+        tmp = Path(tempfile.mkdtemp())
+        evals = tmp / "evals.json"
+        evals.write_text(json.dumps({"trials": 2, "passes_at": 0.5, "tasks": [{"id": "q", "wants": "unbrowse", "prompt": "p"}]}))
+        skills = tmp / "skills/unbrowse"
+        skills.mkdir(parents=True)
+        (skills / "SKILL.md").write_text("")
+        out = tmp / "runs"
+        out.mkdir()
+        (out / "q.jsonl").write_text("\n".join([INIT, use("Skill", skill="unbrowse")]))
+        self.assertEqual(skill_trigger.main(["--evals", str(evals), "--skills", str(tmp / "skills"), "--score", str(out)]), 1)
+
     def test_a_session_without_the_skill_tool_says_nothing(self):
         tmp = Path(tempfile.mkdtemp())
         evals = tmp / "evals.json"

@@ -155,8 +155,9 @@ def main(argv=None):
     results, spent = [], []
     for task in plan["tasks"]:
         found = records(args.score, task["id"])
-        if not found:
-            print(f"{task['id']}: no session record", file=sys.stderr)
+        if len(found) != trials:
+            print(f"{task['id']}: {len(found)} of {trials} session records, so a rate over the rest would say "
+                  "nothing of the trials that never landed", file=sys.stderr)
             return 1
         for record in found:
             text = record.read_text(errors="replace")
