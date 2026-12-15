@@ -94,6 +94,37 @@ class ShardedRustTestsTest(unittest.TestCase):
             self.assertIn("e2e::case_4", initial)
             self.assertEqual(final, ["e2e::case_4"])
 
+    def test_a_test_the_aborted_shard_never_reported_is_retried_not_passed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            runs = root / "runs.txt"
+            fake = root / "fake-test-bin"
+            fake.write_text(
+                "#!/usr/bin/env python3\n"
+                "import pathlib, sys\n"
+                f"runs = pathlib.Path({str(runs)!r})\n"
+                "tests = [a for a in sys.argv[1:] if not a.startswith('-')]\n"
+                "with runs.open('a', encoding='utf-8') as fh:\n"
+                "    fh.write(' '.join(tests) + '\n')\n"
+                "if runs.read_text(encoding='utf-8').count('\n') == 1:\n"
+                "    print(f'test {tests[0]} ... FAILED', flush=True)\n"
+                "    sys.exit(2)\n"
+                "for name in tests:\n"
+                "    print(f'test {name} ... ok')\n",
+                encoding="utf-8",
+            )
+            fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+            tests = ["e2e::a", "e2e::b", "e2e::c"]
+            rc, initial, final = MOD.run_sharded(
+                str(fake), tests, jobs=1, retry_once=True, log_path=root / "out.log"
+            )
+            self.assertEqual(initial, tests)
+            self.assertEqual(
+                runs.read_text(encoding="utf-8").splitlines(),
+                ["e2e::a e2e::b e2e::c", "e2e::a e2e::b e2e::c"],
+            )
+            self.assertEqual((rc, final), (0, []))
+
 
 if __name__ == "__main__":
     unittest.main()
