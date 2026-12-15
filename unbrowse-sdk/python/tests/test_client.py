@@ -654,6 +654,22 @@ class ClientTest(unittest.TestCase):
         named.browser(session="other").snapshot()
         self.assertEqual(last()["body"]["session"], "other", "a browser can name its own")
 
+    def test_observe_challenge_and_walk_act_in_the_clients_own_session(self):
+        # The fake node has no observe/challenge/walk route, so each call is refused after it is sent;
+        # what was sent is the point: the client's session, not the empty one, unless another is named.
+        node = self.node()
+        for call in (
+            lambda: node.observe(site="shop.example"),
+            lambda: node.challenge("look", url="https://shop.example/verify"),
+            lambda: node.walk("https://shop.example/items"),
+        ):
+            with self.assertRaises(UnbrowseError):
+                call()
+            self.assertEqual(last()["body"]["session"], node.session)
+        with self.assertRaises(UnbrowseError):
+            node.observe(site="shop.example", session="other")
+        self.assertEqual(last()["body"]["session"], "other", "a named session still wins")
+
     def test_eval_gives_a_long_script_its_time(self):
         b = self.node().browser(site="shop.example")
         b.eval("document.title")
