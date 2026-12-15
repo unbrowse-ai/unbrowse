@@ -53,7 +53,12 @@ def latest(items: list[dict]) -> list[dict]:
     kept: dict[tuple, dict] = {}
     for item in items:
         key = (item["workflow"], item["name"])
-        if key not in kept or item["when"] >= kept[key]["when"]:
+        # A check that has not started carries no time at all. That empty
+        # time is the newest attempt, not the oldest: a queued rerun must not
+        # be hidden by the pass it reruns, or a merge during the rerun reads
+        # as all green. A completed attempt after it still replaces it by
+        # its own time, which is after the empty one.
+        if key not in kept or not item["when"] or item["when"] >= kept[key]["when"]:
             kept[key] = item
     return sorted(kept.values(), key=lambda i: (i["workflow"], i["name"]))
 
