@@ -103,6 +103,17 @@ class ARouteIsReadByShape(unittest.TestCase):
         self.assertNotIn(ONCE, said)
         self.assertNotIn('lamps', said)
 
+    def test_an_address_in_the_log_keeps_only_its_host_and_path(self):
+        said = G.hush(
+            'the walk failed at https://madeup-user:madeup-pass@www.shop.example/find?q=lamps'
+            '#access_token=madeup-secret', set())
+        self.assertIn('www.shop.example/find', said)
+        for value in ('madeup-user', 'madeup-pass', 'lamps', 'madeup-secret'):
+            self.assertNotIn(value, said)
+        said = G.hush('the walk failed at https://www.shop.example/find#access_token=madeup-secret', set())
+        self.assertIn('www.shop.example/find', said)
+        self.assertNotIn('madeup-secret', said)
+
 
 class TheLogSaysWhyALearnBegan(unittest.TestCase):
     def setUp(self):
