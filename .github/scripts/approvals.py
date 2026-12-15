@@ -486,7 +486,10 @@ def nested_policy(files):
 
 def gather(gh, repo, number):
     pr = gh.api(f"repos/{repo}/pulls/{number}")
-    files = [f for f in gh.pages(f"repos/{repo}/pulls/{number}/files") if f.get("status") != "removed"]
+    files = gh.pages(f"repos/{repo}/pulls/{number}/files")
+    # A deleted file, and the old name of a renamed one, are changes too: deleting a workflow, or moving it out of
+    # .github, asks that rule's seats like editing it does.
+    paths = [name for f in files for name in (f.get("previous_filename"), f.get("filename")) if name]
     reviews = gh.pages(f"repos/{repo}/pulls/{number}/reviews")
     latest = {}
     for review in sorted(reviews, key=lambda r: r.get("submitted_at") or ""):
@@ -502,7 +505,7 @@ def gather(gh, repo, number):
     author = {"login": opener, "kind": "human", "author": True} if _human(pr.get("user")) and \
         str(head_author).lower() == str(opener).lower() else None
     return {
-        "files": [f.get("filename") for f in files],
+        "files": paths,
         "facts": {
             "pr/files_changed": len(files),
             "pr/diff_lines": sum(int(f.get("additions") or 0) + int(f.get("deletions") or 0) for f in files),
@@ -513,7 +516,7 @@ def gather(gh, repo, number):
         },
         "approvers": approvers,
         "author": author,
-        "compiled": any(CODE.search(f.get("filename", "")) for f in files),
+        "compiled": any(CODE.search(name) for name in paths),
     }
 
 
