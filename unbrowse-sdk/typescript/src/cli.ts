@@ -322,6 +322,26 @@ function hashes(dir: string): Record<string, string> {
   return out;
 }
 
+/** Whether `to` holds nothing but the files `names` and their folders: no added folder, symlink or other entry the file hashes cannot see. */
+function nothingButTheFiles(to: string, names: string[]): boolean {
+  const folders = new Set<string>();
+  for (const name of names) {
+    const parts = name.split(/[\\/]/).slice(0, -1);
+    for (let i = 1; i <= parts.length; i++) folders.add(parts.slice(0, i).join(sep));
+  }
+  const walk = (d: string): boolean => {
+    for (const e of readdirSync(d, { withFileTypes: true })) {
+      const p = join(d, e.name);
+      if (e.isSymbolicLink()) return false;
+      if (e.isDirectory()) {
+        if (!folders.has(relative(to, p)) || !walk(p)) return false;
+      } else if (!e.isFile()) return false;
+    }
+    return true;
+  };
+  return walk(to);
+}
+
 /**
  * Whether `to` holds nothing, or exactly the skill an install wrote there: a real folder (no link to the owner's own
  * copy), with the record that install left, every file it wrote unchanged and none added.
@@ -333,7 +353,7 @@ export function onlyOursAt(to: string): boolean {
     const written = JSON.parse(readFileSync(join(to, WRITTEN), "utf8")) as Record<string, string>;
     const now = hashes(to);
     const names = Object.keys(written);
-    return names.length === Object.keys(now).length && names.every((n) => now[n] === written[n]);
+    return names.length === Object.keys(now).length && names.every((n) => now[n] === written[n]) && nothingButTheFiles(to, names);
   } catch {
     return false;
   }
@@ -358,7 +378,7 @@ export function oldCopyAt(to: string): boolean {
   try {
     if (!lstatSync(to).isDirectory()) return false;
     const now = Object.entries(hashes(to)).map(([n, h]) => [n.split(sep).join("/"), h] as const);
-    return now.some(([n]) => n === "SKILL.md") && now.every(([n, h]) => OLD_SKILL_FILES[n]?.includes(h) ?? false);
+    return now.some(([n]) => n === "SKILL.md") && now.every(([n, h]) => OLD_SKILL_FILES[n]?.includes(h) ?? false) && nothingButTheFiles(to, now.map(([n]) => n));
   } catch {
     return false;
   }
