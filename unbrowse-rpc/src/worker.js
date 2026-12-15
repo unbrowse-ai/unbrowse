@@ -17,7 +17,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { NETWORKS, MAX_BATCH, privyUser, readPass, refusal, cachedMember, withinRate } from "./gate.js";
 import { CLEF_SCOPE, CLEF_MODEL, readClefInput } from "./clef.js";
-import { day, dripCost, feeCap, send, withheld } from "./drip.js";
+import { DRIP_WEI, day, dripCost, feeCap, send, withheld } from "./drip.js";
 import { SOLVER, CALLS, MAX_BODY_BYTES, taskRefusal, taskIdOf, forSolver, overCap, solverError } from "./captcha.js";
 
 /** How many nodes one Privy user may have as members. */
