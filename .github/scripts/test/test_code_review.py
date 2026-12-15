@@ -98,6 +98,19 @@ class Placing(unittest.TestCase):
         self.assertEqual(code_review.place({"severity": "nit", "path": "README.md", "line": 3}, paths, lines, "pr")[0], "body")
         self.assertIsNone(code_review.place({"severity": "urgent", "path": "app/src/lib.rs", "line": 11}, paths, lines, "pr")[0])
 
+    def test_a_file_the_change_only_renames_is_a_file_the_change_touches(self):
+        # The workflow diffs with --find-renames, and a rename with no edit has no +++ header or hunk:
+        # the rename-to line is the only place the new path is named.
+        diff = ("diff --git a/docs/old-name.md b/docs/new-name.md\n"
+                "similarity index 100%\n"
+                "rename from docs/old-name.md\n"
+                "rename to docs/new-name.md\n")
+        paths, lines = code_review.changed_lines(diff)
+        self.assertIn("docs/new-name.md", paths)
+        where, _, _, _, why = code_review.place(
+            {"severity": "nit", "path": "docs/new-name.md", "line": 1}, paths, lines, "pr")
+        self.assertEqual((where, why), ("file", None))
+
     def test_a_path_the_agent_prefixed_with_pr_is_read_as_the_repository_s(self):
         paths, lines = code_review.changed_lines(DIFF)
         self.assertEqual(code_review.place({"severity": "nit", "path": "pr/app/src/lib.rs", "line": 11}, paths, lines, "pr")[0], "inline")
