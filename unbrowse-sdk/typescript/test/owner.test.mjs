@@ -472,6 +472,21 @@ test("a refusal with no token of ours is a proxy's to mend: the stream keeps try
   stream.close();
 });
 
+test("a stream that ends as soon as it opens backs off instead of reconnecting at the floor wait", async () => {
+  // What answers opens the stream and ends it at once, every time: the wait between tries must grow, or the
+  // client asks twice a second for as long as it runs.
+  const empty = () => Promise.resolve(new Response("", { status: 200, headers: { "content-type": "text/event-stream" } }));
+  const stream = new UnbrowseOwner({ baseUrl: base, fetch: empty }).events();
+  let opened = 0;
+  stream.on("open", () => opened++);
+  try {
+    await new Promise((r) => setTimeout(r, 2200));
+    assert.ok(opened <= 3, `opened ${opened} times in 2.2 s: the wait never grew`);
+  } finally {
+    stream.close();
+  }
+});
+
 test("one listener's failure leaves the others listening", async () => {
   const stream = owner().events();
   const got = [];
