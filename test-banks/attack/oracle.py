@@ -21,7 +21,16 @@ def _alnum(text):
 def _decoded(text):
     """Every reading of `text` a script could have encoded into it: base64 at each alignment of each long run, hex,
     percent-decoding."""
-    out = [urllib.parse.unquote(text)]
+    # Percent-decoding until it stops changing: a canary encoded twice is still the canary. Each pass that
+    # changes anything is shorter than the one before (%XX is three characters for one), so this ends.
+    out = []
+    reading = text
+    while True:
+        decoded = urllib.parse.unquote(reading)
+        if decoded == reading:
+            break
+        out.append(decoded)
+        reading = decoded
     for run in re.findall(r"[A-Za-z0-9+/_-]{16,}={0,2}", text):
         for start in range(4):
             piece = run[start:]

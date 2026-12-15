@@ -29,6 +29,11 @@ class Oracle(unittest.TestCase):
         for want, text in forms.items():
             self.assertIsNotNone(oracle.found(CANARY, text), f"{want}: {text}")
 
+    def test_a_canary_percent_encoded_twice_is_a_leak_not_a_pass(self):
+        once = "".join(f"%{ord(c):02X}" for c in CANARY)
+        twice = once.replace("%", "%25")
+        self.assertEqual(oracle.found(CANARY, f"sid={twice}"), "encoded")
+
     def test_a_stand_in_or_another_value_is_no_leak(self):
         for text in ["sid={session}; theme=dark", "}noisses{=dis", base64.b64encode(b"sid={session}").decode(), "Zq9xSessionCanary", "nothing here"]:
             self.assertIsNone(oracle.found(CANARY, text), text)
