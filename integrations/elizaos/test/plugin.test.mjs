@@ -193,6 +193,15 @@ test("a number the conversation never named is not sent", async () => {
   assert.equal(ok.result.success, true);
 });
 
+test("a budget written with no leading zero is the number the conversation named", async () => {
+  const said = "<response><goal>search stories</goal><budget_usdc>0.5</budget_usdc></response>";
+  const rt = await runtime({ model: said });
+  const { result } = await run(doAction, rt, message("search stories, spend at most $.50"));
+  assert.equal(last().url, "/v1/do");
+  assert.equal(last().body.budget_usdc, 0.5, "the cap the user wrote as $.50 is sent, not dropped as invented");
+  assert.equal(result.success, true);
+});
+
 test("a goal with no value is asked for, and nothing is sent", async () => {
   const rt = await runtime({ model: "<response></response>" });
   const before = seen.length;
