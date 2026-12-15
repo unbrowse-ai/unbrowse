@@ -140,7 +140,7 @@ def claude_bin() -> str:
 
 def parse(argv: list[str]) -> dict:
     """The argv as the few things this script needs, and the refusal for anything it cannot honour."""
-    out = {"prompt": "", "stream": False, "mcp": None, "tools": None, "allowed": None, "disallowed": None,
+    out = {"prompt": "", "stream": False, "output_format": None, "mcp": None, "tools": None, "allowed": None, "disallowed": None,
            "max_turns": None, "tokens": None, "system": None, "model": None, "passive": []}
     i = 0
     while i < len(argv):
@@ -154,7 +154,8 @@ def parse(argv: list[str]) -> dict:
             if key in ("-p", "--print"):
                 out["prompt"] = value
             elif key == "--output-format":
-                out["stream"] = value == "stream-json"
+                out["output_format"] = value
+            out["stream"] = value == "stream-json"
             elif key == "--mcp-config":
                 out["mcp"] = value
             elif key == "--tools":
@@ -185,6 +186,11 @@ def parse(argv: list[str]) -> dict:
         i += 1
     if not out["prompt"]:
         raise SystemExit("agent_cli: no prompt (-p)")
+    # This answers a result object, or its stream: a caller that names Claude's text format asks for the
+    # answer in plain words, and answering it as json would hand it a shape it never asked for. Refused
+    # by name, like any flag that cannot be honoured exactly.
+    if out["output_format"] is not None and out["output_format"] not in ("json", "stream-json"):
+        raise SystemExit(f"agent_cli: --output-format {out['output_format']} is not carried over to opencode; only json and stream-json are")
     return out
 
 
