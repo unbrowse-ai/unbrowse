@@ -367,7 +367,18 @@ class ClientTest(unittest.TestCase):
         whole = node.do("list the items slowly", url="https://shop.example/items")
         self.assertEqual(whole.how, "learned")
         self.assertNotIn("wait_ms", SEEN[before]["body"])
-        self.assertEqual(SEEN[-1]["body"], {"ask": "ask_1", "session": node.session})
+        self.assertEqual((SEEN[-1]["body"]["ask"], SEEN[-1]["body"]["session"]), ("ask_1", node.session))
+        self.assertTrue(0 < SEEN[-1]["body"]["wait_ms"] <= 300_000)
+
+    def test_collecting_a_still_working_do_waits_no_longer_than_the_clients_own_wait(self):
+        # A two-second client collecting an ask: the collect tells the node to wait at most what is left of
+        # those two seconds, not the node's own 45 s default, so the call ends inside the wait that was set.
+        node = UnbrowseNode(token=TOKEN, base_url=self.base + "/", timeout=2)
+        whole = node.do("list the items slowly", url="https://shop.example/items")
+        self.assertEqual(whole.how, "learned")
+        collect = last()["body"]
+        self.assertEqual(collect["ask"], "ask_1")
+        self.assertTrue(0 < collect["wait_ms"] <= 2000, collect)
 
     def test_an_older_callers_payment_words_are_dropped_and_said(self):
         with warnings.catch_warnings(record=True) as said:
