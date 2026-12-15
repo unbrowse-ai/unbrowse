@@ -175,10 +175,21 @@ def changed(base, where="."):
     """The files the agent changed against `base` in the work tree `where`: each one's text at `base` (empty for a new
     file) and its diff with no context, leaving out the agent's own notes."""
     git = lambda *a: subprocess.run(["git", "-C", where, *a], capture_output=True, text=True)
-    names = git("diff", "--name-only", base).stdout.split()
+    # A rename is named by both its paths: --name-only gives only the new one, so a workflow
+    # moved out of .github/ would read as a new file nobody guards.
+    entries = []
+    for line in git("diff", "--name-status", "-M", base).stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 3 and parts[0][:1] in "RC":
+            entries.append((parts[1], parts[2]))
+        elif len(parts) >= 2:
+            entries.append((parts[1], parts[1]))
     untracked = git("ls-files", "--others", "--exclude-standard").stdout.split()
+    entries += [(n, n) for n in untracked]
     out = {}
-    for f in [n for n in names + untracked if not n.startswith(".autofix/")]:
+    for was, f in entries:
+        if f.startswith(".autofix/") and was.startswith(".autofix/"):
+            continue
         if f in untracked:
             try:
                 with open(os.path.join(where, f), errors="replace") as fh:
@@ -187,9 +198,11 @@ def changed(base, where="."):
                 text = ""
             out[f] = {"base": "", "diff": f"@@ -0,0 +1,{len(text.splitlines())} @@\n" + "".join(f"+{line}\n" for line in text.splitlines())}
             continue
-        was = git("show", f"{base}:{f}")
-        diff = git("diff", "-U0", base, "--", f).stdout
-        out[f] = {"base": was.stdout if was.returncode == 0 else "", "diff": diff}
+        shown = git("show", f"{base}:{was}")
+        diff = git("diff", "-U0", "-M", base, "--", was, f).stdout
+        out[f] = {"base": shown.stdout if shown.returncode == 0 else "", "diff": diff}
+        if was != f:
+            out[f]["was"] = was
     return out
 
 
@@ -234,8 +247,9 @@ def refusals(changes):
     out = []
     for path, c in changes.items():
         for rule, what in PERSON_ONLY:
-            if rule.search(path):
-                out.append(f"{path}: {what} is changed only by a person")
+            named = next((n for n in (path, c.get("was", path)) if rule.search(n)), None)
+            if named:
+                out.append(f"{named}: {what} is changed only by a person")
                 break
         diff = c["diff"]
         added = [l[1:] for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++")]
