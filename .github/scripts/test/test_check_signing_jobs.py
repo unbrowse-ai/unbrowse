@@ -140,5 +140,25 @@ class SigningJobs(unittest.TestCase):
         self.assertIn("release.yml: job npm-next can publish by OIDC with no ref check", found)
 
 
+    def test_a_script_run_by_another_interpreter_beside_a_key_is_caught(self):
+        folder = pathlib.Path(tempfile.mkdtemp(prefix="signing-jobs-"))
+        (folder / "release.yml").write_text((WORKFLOWS / "release.yml").read_text())
+        cases = {
+            "ruby.yml": "ruby .github/scripts/evil.rb",
+            "perl.yml": "perl .github/scripts/evil.pl",
+            "php.yml": "php .github/scripts/evil.php",
+            "deno.yml": "deno run .github/scripts/evil.ts",
+            "pwsh.yml": "pwsh .github/scripts/evil.ps1",
+            "path.yml": "env /usr/bin/python3 .github/scripts/evil.py",
+        }
+        for name, run in cases.items():
+            (folder / name).write_text(
+                "on: push\njobs:\n  sign:\n    runs-on: ubuntu-24.04\n    environment: release\n    steps:\n"                 + f"      - run: {run}\n        env:\n          K: ${{{{ secrets.UNBROWSE_RELEASE_KEY }}}}}\n"
+            )
+        found = "\n".join(check_signing_jobs.problems(folder))
+        for name in cases:
+            self.assertIn(f"{name}: job sign runs .github/scripts/evil.", found)
+
+
 if __name__ == "__main__":
     unittest.main()
