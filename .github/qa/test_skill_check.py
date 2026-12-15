@@ -18,6 +18,7 @@ class SkillCheckTest(unittest.TestCase):
         (skill / "references").mkdir(parents=True)
         (skill / "scripts").mkdir()
         (skill / "references/map.md").write_text("")
+        (tmp / "skills/outside.md").write_text("")
         (skill / "scripts/run").write_text("")
         (skill / "SKILL.md").write_text(text)
         (tmp / "tools.json").write_text(json.dumps([{"name": t} for t in tools]))
@@ -31,6 +32,11 @@ class SkillCheckTest(unittest.TestCase):
 
     def test_a_missing_file_fails(self):
         self.assertEqual(self.run_on(GOOD.replace("references/map.md", "references/gone.md")), 1)
+
+    def test_a_file_outside_the_skill_folder_fails(self):
+        # The skill ships as its folder alone: a link that resolves in this repository but leaves the folder
+        # names a file the installing agent never gets, so it fails like a missing one.
+        self.assertEqual(self.run_on(GOOD.replace("[the map](references/map.md)", "[the map](../outside.md)")), 1)
 
     def test_a_name_unlike_the_folder_fails(self):
         self.assertEqual(self.run_on(GOOD.replace("name: s", "name: other")), 1)
