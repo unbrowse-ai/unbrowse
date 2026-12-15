@@ -208,6 +208,22 @@ class Guard(unittest.TestCase):
             self.assertIn("+fn fixed() {}", changes["src/fix.rs"]["diff"])
             self.assertEqual(autofix.refusals(changes), ["src/lib.rs: takes assertions out of a test (assert_eq!(1, 1);)"])
 
+    def test_a_workflow_moved_out_of_github_is_still_a_workflow(self):
+        # git diff --name-only names a rename by its new path alone, so moving
+        # .github/workflows/ci.yml to moved.yml read as an unguarded new file.
+        with tempfile.TemporaryDirectory() as d:
+            run = lambda *a: subprocess.run(a, cwd=d, check=True, capture_output=True)
+            run("git", "init", "-q")
+            pathlib.Path(d, ".github/workflows").mkdir(parents=True)
+            pathlib.Path(d, ".github/workflows/ci.yml").write_text("name: ci\njobs: {}\n")
+            run("git", "add", "-A")
+            run("git", "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "-m", "base")
+            run("git", "mv", ".github/workflows/ci.yml", "moved.yml")
+            changes = autofix.changed("HEAD", d)
+            self.assertEqual(autofix.refusals(changes),
+                             [".github/workflows/ci.yml: a workflow or CI script is changed only by a person"])
+
+
 class Steer(unittest.TestCase):
     """PR Steward's asks that are not a failed run: a review's findings, and a person's dispatch."""
 
