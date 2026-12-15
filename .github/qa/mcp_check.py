@@ -139,6 +139,10 @@ def expect_problems(expect, is_error, body, text, protocol_error):
     """What a reply got wrong against a step's `expect`: an empty list is a pass."""
     problems = []
     want = expect.get("result", "ok")
+    if want not in ("ok", "refused", "any"):
+        # A misspelt result ("refuse") matched neither check below, so the step passed whatever the tool
+        # answered: a refuse step whose expect is only its result checked nothing at all.
+        problems.append(f"expect.result is {want!r}, not 'ok', 'refused' or 'any': the step checks neither")
     if want == "ok" and (is_error or protocol_error):
         problems.append(f"wanted an answer, got a refusal: {(protocol_error or text)[:300]}")
     if want == "refused" and not (is_error or protocol_error):
