@@ -124,6 +124,27 @@ class MergeTest(unittest.TestCase):
         self.assertFalse(verdict["pass"])
         self.assertIn("shard 1 wrote no verdict", verdict["problems"])
 
+    def test_a_linked_shots_folder_is_not_followed(self):
+        # The shots are copied by globbing the folder, and a file under a
+        # linked folder is not itself a link: without checking the folder,
+        # pictures from wherever it points land in the merged report.
+        def build(root):
+            elsewhere = root / "elsewhere"
+            (elsewhere / "steps").mkdir(parents=True)
+            (elsewhere / "secret.png").write_bytes(b"\x89PNG")
+            (elsewhere / "steps" / "secret-step.png").write_bytes(b"\x89PNG")
+            folder = shard(root, 1, {"pass": True, "checks": [{"n": 1, "result": "pass"}, {"n": 2, "result": "pass"}]})
+            (folder / "shots").rename(root / "moved-shots")
+            os.symlink(elsewhere, folder / "shots")
+            folder2 = shard(root, 2, {"pass": True, "checks": [{"n": 3, "result": "pass"}]})
+            (folder2 / "shots" / "steps").rename(root / "moved-steps")
+            os.symlink(elsewhere / "steps", folder2 / "shots" / "steps")
+        verdict, files, _ = self.run_merge(build)
+        self.assertTrue(verdict["pass"], verdict["problems"])
+        self.assertNotIn("shots/secret.png", files)
+        self.assertNotIn("shots/steps/secret-step.png", files)
+        self.assertIn("shots/check-02.png", files)
+
 
 if __name__ == "__main__":
     unittest.main()
