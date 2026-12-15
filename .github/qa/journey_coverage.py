@@ -156,7 +156,11 @@ def step_results(verdict, mcp, bank, jobs):
         except (TypeError, ValueError):
             continue
         result = str(c.get("result") or "not run").lower()
-        got[f"check {n}"] = (result if result in ("pass", "fail", "blocked", "not run") else "fail", str(c.get("note") or ""), f"check-{n:02d}.png")
+        if f"check {n}" in got:
+            # A check listed twice has no one result to report: a later pass must not replace an earlier fail.
+            got[f"check {n}"] = ("fail", f"check {n} is listed twice in the verdict", f"check-{n:02d}.png")
+        else:
+            got[f"check {n}"] = (result if result in ("pass", "fail", "blocked", "not run") else "fail", str(c.get("note") or ""), f"check-{n:02d}.png")
     for s in (mcp or {}).get("steps") or []:
         if s.get("part") == "journey":
             got[f"mcp {s['id']}"] = ("pass" if s.get("pass") else "fail", "; ".join(s.get("problems") or []) or s.get("note", ""), s.get("shot"))

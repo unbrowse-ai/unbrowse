@@ -155,6 +155,14 @@ class ReportTest(unittest.TestCase):
         self.assertIn("| b | cli | **fail** |", md)
         self.assertIn("[04-do-learns.png]", md)
 
+    def test_a_check_listed_twice_fails_instead_of_the_later_pass_replacing_the_fail(self):
+        rows = [{"id": "a", "surface": "mcp", "walked_by": ["check 1"], "waived": None}]
+        got = jc.step_results({"checks": [{"n": 1, "result": "fail", "note": "exit 1"}, {"n": 1, "result": "pass"}]}, None, [], {})
+        md, tally = jc.journey_report(rows, got)
+        self.assertEqual(tally["fail"], 1)
+        self.assertEqual(tally["pass"], 0)
+        self.assertIn("listed twice", md)
+
     def test_a_step_with_no_result_is_not_run_never_pass(self):
         rows = [{"id": "a", "surface": "mcp", "walked_by": ["check 9"], "waived": None}]
         md, tally = jc.journey_report(rows, jc.step_results(None, None, [], {}))
