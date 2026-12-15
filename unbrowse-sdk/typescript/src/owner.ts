@@ -78,10 +78,11 @@ export class EventStream {
   private async loop() {
     let wait = 500;
     while (!this.closed) {
+      let openedAt = 0;
       try {
         const res: Response = await send(this.line, "GET", "/owner/events", { raw: true, accept: "text/event-stream", signal: this.stop.signal, timeoutMs: 0 });
         if (!res.body) throw errorFor("the node's event stream had no body", 0, "unreachable");
-        wait = 500;
+        openedAt = Date.now();
         this.emit("open", null);
         await this.read(res.body, signedNonce.get(res));
       } catch (e) {
@@ -97,6 +98,10 @@ export class EventStream {
         this.onError?.(e instanceof UnbrowseError ? e : errorFor(`the node's event stream broke: ${(e as Error).message}`, 0, "unreachable"));
       }
       if (this.closed) return;
+      // Only a stream that stayed open earns the floor wait again: one that ends as soon as it opens (a proxy
+      // answering an empty stream, a node restarting in a loop) backs off like a refusal does, instead of
+      // reconnecting twice a second for as long as it runs.
+      if (openedAt && Date.now() - openedAt >= 1000) wait = 500;
       await new Promise((r) => setTimeout(r, wait));
       wait = Math.min(wait * 2, 10_000);
     }
