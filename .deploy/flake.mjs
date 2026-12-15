@@ -83,8 +83,8 @@ export function judge({ runs, ledger = [], quarantine = {}, today, maxFlakes = 3
 
 /** `prove`: the command must pass `runs` times in a row; the first failure ends it. */
 function prove(argv) {
-  const cut = argv.indexOf("--"), opts = cut >= 0 ? argv.slice(0, cut) : argv, command = cut >= 0 ? argv.slice(cut + 1) : [], i = opts.indexOf("--runs"), runs = Math.max(20, Number(i >= 0 ? opts[i + 1] : 20));
-  if (!command.length) { console.error("usage: flake.mjs prove [--runs 20] -- <test command>"); process.exit(2); }
+  const cut = argv.indexOf("--"), opts = cut >= 0 ? argv.slice(0, cut) : argv, command = cut >= 0 ? argv.slice(cut + 1) : [], i = opts.indexOf("--runs"), asked = Number(i >= 0 ? opts[i + 1] : 20), runs = Math.max(20, asked);
+  if (!command.length || !Number.isInteger(asked)) { console.error("usage: flake.mjs prove [--runs 20] -- <test command>"); process.exit(2); }
   for (let n = 1; n <= runs; n++) {
     const r = spawnSync(command.length === 1 ? "sh" : command[0], command.length === 1 ? ["-c", command[0]] : command.slice(1), { encoding: "utf8", maxBuffer: 256 << 20, env: { ...process.env, FLAKE_RUN: String(n) } });
     if (r.status !== 0) { console.log(`${`${r.stdout ?? ""}${r.stderr ?? ""}`.slice(-2000)}\nFLAKE_NOT_FIXED failed on run ${n} of ${runs}: ${failingTests(`${r.stdout}${r.stderr}`).join("; ") || "no test named"}`); process.exit(1); }
