@@ -216,6 +216,10 @@ def main(argv=None):
     else:
         try:
             said = object_in(text)
+            if not isinstance(said.get("findings") or [], list) or not all(isinstance(raw, dict) for raw in said.get("findings") or []):
+                raise ValueError("findings is not a list of objects")
+            if said.get("summary") is not None and not isinstance(said["summary"], str):
+                raise ValueError("summary is not text")
             paths, lines = changed_lines(diff)
             findings, unplaced = [], []
             for raw in said.get("findings") or []:
