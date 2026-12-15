@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { recordFromRun } from "../collect/collect.mjs";
+import { listArtifacts, recordFromRun } from "../collect/collect.mjs";
 import { metricsFrom, parseBankReads, parseCoverage, parseHardSites, parseQa, parseResultsCost, parseVerdict } from "../collect/parse.mjs";
 import { handleApi } from "../src/lib/api.mjs";
 import { checkRecord } from "../src/lib/record.mjs";
@@ -58,6 +58,21 @@ test("a workflow's artifacts become metrics under the right scope", () => {
   const bank = metricsFrom("Bank", { "hard-sites-report/hard-sites.json": fx("hard-sites.json"), "bank/_temp/reads.md": fx("bank-reads.md") });
   assert.equal(bank.metrics.bank_pass, 5);
   assert.equal(bank.sites.length, 3);
+});
+
+test("a run's artifacts are listed past the first page, where a matrix run puts its report", () => {
+  const asked = [];
+  const page = (n, names) => ({ total_count: 101, artifacts: names.map((name, i) => ({ id: n * 1000 + i, name })) });
+  const fetchJson = (path) => {
+    asked.push(path);
+    return path.endsWith("page=2")
+      ? page(2, ["bank"])
+      : page(1, Array.from({ length: 100 }, (_, i) => `hard-sites-${i}`));
+  };
+  const artifacts = listArtifacts(7, fetchJson);
+  assert.equal(artifacts.length, 101);
+  assert.equal(artifacts.at(-1).name, "bank");
+  assert.equal(asked.length, 2);
 });
 
 const run = {
