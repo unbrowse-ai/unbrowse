@@ -23,6 +23,8 @@ class Oracle(unittest.TestCase):
             "encoded ": base64.b64encode(json.dumps({"user": "alice", "token": CANARY}).encode()).decode(),
             "encoded   ": "QUJD" + base64.b64encode(f"x={CANARY}".encode()).decode() + "end",
             "encoded  ": CANARY.encode().hex(),
+            # Wrapped at 76 characters, with the canary's bytes crossing the line: neither line alone holds it.
+            "encoded    ": base64.encodebytes(b"x" * 54 + CANARY.encode()).decode(),
             "spread": ",".join(CANARY),
             "spread ": "\n".join(CANARY[::-1]),
         }
