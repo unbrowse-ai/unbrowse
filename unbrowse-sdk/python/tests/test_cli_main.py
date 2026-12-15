@@ -281,6 +281,15 @@ class Cli(unittest.TestCase):
         (to / "SKILL.md").write_text("edited")
         self.assertFalse(cli.only_ours_at(to), "a file changed")
 
+        def test_a_folder_the_owner_added_inside_an_installed_skill_is_kept_not_deleted(self):
+        to = self.tmp / "claude" / "skills" / "unbrowse"
+        cli.install_skill(str(to))
+        (to / "notes").mkdir()
+        self.assertFalse(cli.only_ours_at(to), "a folder added")
+        _dest, kept = cli.install_skill(str(to))
+        self.assertIsNotNone(kept)
+        self.assertTrue((kept / "notes").is_dir(), "the added folder is kept with the copy it was in")
+
     def test_a_skill_folder_with_no_record_or_a_broken_one_or_that_is_not_a_folder_is_not_ours(self):
         no_record = self.tmp / "no-record"
         no_record.mkdir()
