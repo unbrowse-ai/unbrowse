@@ -81,7 +81,7 @@ def _labels(spec):
     value = json.loads(spec)
     if isinstance(value, str):
         value = [value]
-    if not isinstance(value, list) or not value or not all(isinstance(v, str) for v in value):
+    if not isinstance(value, list) or not value or not all(isinstance(v, str) and v and v == v.strip() for v in value):
         raise ValueError(f"not a runs-on label list: {spec!r}")
     return value
 
