@@ -104,6 +104,17 @@ class ARouteIsReadByShape(unittest.TestCase):
         self.assertNotIn('lamps', said)
 
 
+    def test_a_bearer_token_is_hidden_from_the_log(self):
+        # A JWT's dots keep each segment from the token rules; unquoted in a header or a reset path it was shown
+        # whole, a credential that can be replayed until it expires. Built from pieces so no token-shaped value
+        # is written in this file.
+        jwt = '.'.join(['eyJ' + 'aB3' * 8, 'cD4' * 10, 'eF5' * 9])
+        said = G.hush('the call sent Bearer %s to www.shop.example/reset/%s' % (jwt, jwt), {'lamps'})
+        self.assertNotIn(jwt, said)
+        for segment in jwt.split('.'):
+            self.assertNotIn(segment, said)
+
+
 class TheLogSaysWhyALearnBegan(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
