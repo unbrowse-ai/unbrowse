@@ -87,7 +87,9 @@ def merge(shard_dirs, numbers, shards, out):
                     results[n] = check
         if folder:
             report = folder / "qa-report.md"
-            text = report.read_text() if report.is_file() and not report.is_symlink() else "No report from this shard."
+            # The report is the agent's file, read as data: bytes that are not UTF-8 are shown damaged,
+            # never a crash that loses the merged verdict (the verdict JSON above is read the same way).
+            text = report.read_text(errors="replace") if report.is_file() and not report.is_symlink() else "No report from this shard."
             reports.append(f"### Shard {shard}: checks {', '.join(map(str, shards[shard]))}\n\n{text.strip()}\n")
             cost = folder / "qa-cost.json"
             if cost.is_file() and not cost.is_symlink():
