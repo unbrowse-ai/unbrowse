@@ -165,8 +165,8 @@ def main(argv=None):
             for record in records(args.out, task["id"], trials):
                 session(args.claude.split(), task["prompt"], args.mcp_config.resolve(), record)
         found = records(args.out, task["id"])
-        if not found:
-            print(f"{task['id']}: no session record was produced", file=sys.stderr)
+        if len(found) != trials:
+            print(f"{task['id']}: {len(found)} of {trials} planned trial records landed, so the rate would be over the rest, not the plan", file=sys.stderr)
             return 1
         for n, record in enumerate(found, 1):
             text = record.read_text(errors="replace")

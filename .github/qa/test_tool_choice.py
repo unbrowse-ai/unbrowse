@@ -81,7 +81,7 @@ class ToolChoice(unittest.TestCase):
     def test_scoring_reads_every_trial_and_what_it_cost(self):
         folder = Path(tempfile.mkdtemp())
         tasks = folder / "tasks.json"
-        tasks.write_text(json.dumps({"passes_at": 0.5, "tasks": [{"id": "t", "wants": "unbrowse", "prompt": "p"}]}))
+        tasks.write_text(json.dumps({"passes_at": 0.5, "trials": 2, "tasks": [{"id": "t", "wants": "unbrowse", "prompt": "p"}]}))
         result = json.dumps({"type": "result", "total_cost_usd": 0.25, "num_turns": 3, "duration_ms": 4000, "usage": {"input_tokens": 10, "output_tokens": 5}})
         (folder / "t.jsonl").write_text("\n".join([init(NODE), called(NODE), result]))
         (folder / "t.t2.jsonl").write_text("\n".join([init(NODE), called("WebFetch"), result]))
@@ -90,6 +90,14 @@ class ToolChoice(unittest.TestCase):
         self.assertEqual(scored["tasks"]["t"]["passed"], 1)
         self.assertEqual(scored["cost"]["usd"], 0.5)
         self.assertEqual(scored["cost"]["input_tokens"], 20)
+
+    def test_a_trial_with_no_record_is_not_a_rate_over_the_rest(self):
+        folder = Path(tempfile.mkdtemp())
+        tasks = folder / "tasks.json"
+        tasks.write_text(json.dumps({"passes_at": 0.5, "trials": 2, "tasks": [{"id": "t", "wants": "unbrowse", "prompt": "p"}]}))
+        (folder / "t.jsonl").write_text("\n".join([init(NODE), called(NODE)]))
+        self.assertEqual(main(["--mcp-config", "x", "--out", str(folder), "--tasks", str(tasks), "--score-only"]), 1)
+        self.assertFalse((folder / "tool-choice.json").exists(), "one landed trial of two planned says nothing of the rate")
 
     def test_a_run_with_no_result_has_no_cost_and_an_action_file_is_read(self):
         self.assertIsNone(cost_of(called(NODE)))
