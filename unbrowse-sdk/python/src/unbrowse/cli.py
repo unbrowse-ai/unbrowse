@@ -242,6 +242,20 @@ def _hashes(d: Path) -> Dict[str, str]:
     return out
 
 
+def _nothing_but_the_files(to: Path, names) -> bool:
+    """Whether `to` holds nothing but the files `names` and their folders: no added folder, symlink or other entry the file hashes cannot see."""
+    folders = {str(Path(name).parent) for name in names} - {"."}
+    for entry in to.rglob("*"):
+        if entry.is_symlink():
+            return False
+        if entry.is_dir():
+            if entry.relative_to(to).as_posix() not in folders:
+                return False
+        elif not entry.is_file():
+            return False
+    return True
+
+
 def only_ours_at(to: Path) -> bool:
     """Whether `to` holds nothing, or exactly the skill an install wrote there: a real folder with that install's record,
     every file it wrote unchanged and none added."""
@@ -250,7 +264,8 @@ def only_ours_at(to: Path) -> bool:
     try:
         if to.is_symlink() or not to.is_dir():
             return False
-        return json.loads((to / WRITTEN).read_text()) == _hashes(to)
+        record = json.loads((to / WRITTEN).read_text())
+        return isinstance(record, dict) and record == _hashes(to) and _nothing_but_the_files(to, record)
     except (OSError, ValueError):
         return False
 
@@ -265,7 +280,7 @@ def old_copy_at(to: Path) -> bool:
         now = _hashes(to)
     except OSError:
         return False
-    return "SKILL.md" in now and all(h in OLD_SKILL_FILES.get(n, ()) for n, h in now.items())
+    return "SKILL.md" in now and all(h in OLD_SKILL_FILES.get(n, ()) for n, h in now.items()) and _nothing_but_the_files(to, now)
 
 
 def kept_dir(to: Path) -> Path:
