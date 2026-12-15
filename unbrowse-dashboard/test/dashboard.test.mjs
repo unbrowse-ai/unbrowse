@@ -46,6 +46,21 @@ test("the hard-site report reads as counts and sites", () => {
   assert.deepEqual(sites[1], { site: "g2.com", label: "wrong", seconds: 164 });
 });
 
+test("an artifact value that isn't a number or a known label is left out, not carried into the record", () => {
+  // The collector hands these metrics to checkRecord before posting: a covered count that isn't a number, or a
+  // site whose label only looks known through Object.prototype, refuses the whole run instead of the one value.
+  assert.deepEqual(parseCoverage(JSON.stringify({ rust_all: { pct: 81.12, covered: "many" } })), { coverage_pct: 81.12 });
+  const hs = parseHardSites(JSON.stringify({
+    counts: { right: 1 },
+    rows: [
+      { site: "a.example", label: "constructor", seconds: 1 },
+      { site: "b.example", label: "right", seconds: 2 },
+    ],
+  }));
+  assert.deepEqual(hs.sites, [{ site: "b.example", label: "right", seconds: 2 }]);
+  assert.deepEqual(parseHardSites(JSON.stringify({ counts: { right: 1 }, rows: {} })), { metrics: { hard_right: 1 }, sites: [] });
+});
+
 test("a workflow's artifacts become metrics under the right scope", () => {
   const gb = metricsFrom("Gate bank", {
     "gate-bank-full-abc/verdict.md": fx("full-verdict.md"),
