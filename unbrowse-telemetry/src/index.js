@@ -29,9 +29,10 @@ function answer(status, body) {
   });
 }
 
-/** Whether the request says its body is JSON. */
+/** Whether the request says its body is JSON: the media type itself, parameters aside — a type that merely
+ * starts with the same letters (`application/jsonx`) is another type, not JSON. */
 function isJson(request) {
-  return (request.headers.get("content-type") || "").toLowerCase().startsWith("application/json");
+  return (request.headers.get("content-type") || "").split(";", 1)[0].trim().toLowerCase() === "application/json";
 }
 
 /** The request's body as text, or null when it is longer than `limit` bytes. */
