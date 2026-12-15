@@ -141,6 +141,18 @@ function parseJson<TJson>(value: string): TJson | null {
   try {
     return JSON.parse(value) as TJson;
   } catch {
+    // A warning line before the JSON (an update notice, a daemon note) must not
+    // lose the result: retry from each line that could start the JSON value.
+    const lines = value.split("\n");
+    for (let i = 1; i < lines.length; i += 1) {
+      const rest = lines.slice(i).join("\n").trim();
+      if (!rest.startsWith("{") && !rest.startsWith("[")) continue;
+      try {
+        return JSON.parse(rest) as TJson;
+      } catch {
+        // Keep looking: a later line may be where the JSON actually starts.
+      }
+    }
     return null;
   }
 }
