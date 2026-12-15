@@ -107,11 +107,20 @@ export async function privyUser(token, jwks, appId, nowS) {
   } catch {
     return { why: "not a token" };
   }
+  // A header or claims piece that parses as JSON but is no object (`null`, a number) is not a token either:
+  // reading `.alg` off it would throw, and a malformed token is refused, never a 500.
+  if (!header || typeof header !== "object" || !claims || typeof claims !== "object") return { why: "not a token" };
   if (header.alg !== "ES256") return { why: "not a Privy token" };
   const jwk = (jwks.keys || []).find((k) => k.kid === header.kid) || ((jwks.keys || []).length === 1 ? jwks.keys[0] : null);
   if (!jwk) return { why: "signed by a key Privy doesn't publish" };
-  const key = await crypto.subtle.importKey("jwk", { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y }, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
-  const ok = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, b64url(parts[2]), new TextEncoder().encode(`${parts[0]}.${parts[1]}`));
+  let ok;
+  try {
+    const key = await crypto.subtle.importKey("jwk", { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y }, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+    ok = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, b64url(parts[2]), new TextEncoder().encode(`${parts[0]}.${parts[1]}`));
+  } catch {
+    // A signature piece that is not base64url at all makes the decoder throw; that signature does not hold.
+    return { why: "the token's signature doesn't hold" };
+  }
   if (!ok) return { why: "the token's signature doesn't hold" };
   if (claims.iss !== "privy.io") return { why: "not issued by Privy" };
   const aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
