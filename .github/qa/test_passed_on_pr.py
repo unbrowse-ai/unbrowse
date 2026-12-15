@@ -39,12 +39,15 @@ class Api:
 
     def __call__(self, path):
         self.asked.append(path)
+        page = int(path.split("&page=", 1)[1]) if "&page=" in path else 1
+        def paged(items):
+            return items[(page - 1) * 100:page * 100]
         if "/actions/artifacts?" in path:
-            return {"total_count": len(self.artifacts), "artifacts": self.artifacts}
+            return {"total_count": len(self.artifacts), "artifacts": paged(self.artifacts)}
         if "/actions/runs?" in path:
             sha = path.split("head_sha=", 1)[1].split("&", 1)[0]
             found = [c for c in self.checks if c.get("head_sha") == sha]
-            return {"total_count": len(found), "workflow_runs": found}
+            return {"total_count": len(found), "workflow_runs": paged(found)}
         return self.runs[int(path.rsplit("/", 1)[1])]
 
 
@@ -68,6 +71,16 @@ class Find(unittest.TestCase):
                 self.assertFalse(hit)
                 self.assertIn("MCP check", why)
         self.assertTrue(self.hit(Api([artifact(7)], [run(7)], [check(conclusion="failure"), check()]))[0])
+
+    def test_a_successful_run_past_the_first_hundred_artifacts_is_still_a_hit(self):
+        # A tree many runs kept results for: the first hundred artifacts are expired, the run that passed
+        # is the hundred-and-first. Reading one page only reruns every check on the push.
+        artifacts = [artifact(1000 + i, expired=True) for i in range(100)] + [artifact(7)]
+        self.assertTrue(self.hit(Api(artifacts, [run(7)]))[0])
+        # The same for the MCP check's runs on that commit: a hundred that failed, then the one that passed.
+        checks = [run(2000 + i, path=".github/workflows/pr-check.yml", conclusion="failure") for i in range(100)]
+        checks.append(run(907, path=".github/workflows/pr-check.yml"))
+        self.assertTrue(self.hit(Api([artifact(7)], [run(7)], checks))[0])
 
     def test_only_a_push_to_staging_is_looked_up(self):
         for event, ref in (("schedule", "refs/heads/staging"), ("workflow_dispatch", "refs/heads/staging"), ("push", "refs/heads/main"), ("pull_request", "refs/pull/1/merge")):
