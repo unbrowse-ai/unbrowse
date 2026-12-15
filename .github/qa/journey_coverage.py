@@ -31,16 +31,24 @@ MIN_WAIVER = 40
 
 
 def checklist_checks(text):
-    """{check number: [journey ids]} from checklist.md's `## Checks` list."""
-    checks = {}
+    """({check number: [journey ids]}, [numbers listed twice]) from checklist.md's `## Checks` list."""
+    checks, twice = {}, []
     body = text.split("\n## Checks", 1)[-1].split("\n## ", 1)[0]
     for block in re.split(r"(?m)^(?=\d+\. \*\*)", body):
         start = re.match(r"(\d+)\. \*\*", block)
         if not start:
             continue
+        n = int(start.group(1))
+        if n in checks:
+            # A number is a check's identity everywhere downstream (the verdict's `n`,
+            # check-NN.png, "check N" in the journey report): a second check under it
+            # would silently replace the first one's journeys here and share its
+            # picture and result there, so it is a problem, like a journey listed twice.
+            twice.append(n)
+            continue
         named = re.search(r"(?m)^\s*Journeys:\s*([^\n]+?)\.?\s*$", block)
-        checks[int(start.group(1))] = [j.strip() for j in named.group(1).split(",") if j.strip()] if named else []
-    return checks
+        checks[n] = [j.strip() for j in named.group(1).split(",") if j.strip()] if named else []
+    return checks, twice
 
 
 def workflow_jobs(path):
@@ -67,7 +75,7 @@ def coverage(root=ROOT, qa=None):
     """(rows, problems): one row per journey, with the QA steps that walk it."""
     qa = qa or root / ".github/qa"
     journeys = json.loads((qa / "journeys.json").read_text())["journeys"]
-    checks = checklist_checks((qa / "checklist.md").read_text())
+    checks, twice = checklist_checks((qa / "checklist.md").read_text())
     steps = json.loads((qa / "mcp-journey.json").read_text())["steps"]
     in_bank, in_slice = bank_ids(root)
     problems = []
@@ -75,6 +83,7 @@ def coverage(root=ROOT, qa=None):
     known = set(ids)
     for dup in sorted({i for i in ids if ids.count(i) > 1}):
         problems.append(f"journey {dup} is listed twice")
+    problems += [f"checklist.md check {n} is listed twice" for n in sorted(set(twice))]
     walks = {i: [] for i in ids}
     for n, named in sorted(checks.items()):
         if not named:
