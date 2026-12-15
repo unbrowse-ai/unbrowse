@@ -308,6 +308,14 @@ class Main(unittest.TestCase):
         with self.assertRaises(ValueError):
             pj._labels("[1]")
 
+    def test_a_blank_label_is_not_a_runner_the_slice_can_wait_for(self):
+        for spec in ['["self-hosted","linux",""]', '["self-hosted"," linux"]', '" "']:
+            with self.subTest(spec=spec), self.assertRaises(ValueError):
+                pj._labels(spec)
+        placed, out, _ = self.run_main(["slice=linux-only"], {"GITHUB_REPOSITORY": PUBLIC, "OWN_LINUX": '["self-hosted","linux",""]'})
+        self.assertIsNone(placed["slice"])
+        self.assertIn("slice=\n", out)
+
     def test_fallback_linux_override_routes_overflow_when_boat_capped_but_never_for_forks(self):
         steam = ["self-hosted", "Linux", "X64", "steam-machine"]
         placed, _, _ = self.run_main(
