@@ -109,6 +109,13 @@ def changed_lines(diff):
     under a `-` line. A deleted file has no lines to put a comment on."""
     paths, lines, path, new = {}, {}, None, 0
     for raw in diff.splitlines():
+        if raw.startswith(("rename to ", "copy to ")):
+            # A rename or copy with no edit has no +++ header or hunk; this line names the new path,
+            # and a finding on it is file-level, not left out as a file the change never touches.
+            path = raw.split(" to ", 1)[1].strip()
+            paths.setdefault(path, set())
+            lines.setdefault(path, set())
+            continue
         if raw.startswith("+++ "):
             name = raw[4:].strip()
             path = None if name == "/dev/null" else re.sub(r"^b/", "", name)
