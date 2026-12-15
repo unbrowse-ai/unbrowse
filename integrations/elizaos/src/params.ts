@@ -49,6 +49,9 @@ function read(p: Param, raw: unknown): Values[string] {
   if (raw === undefined || raw === null) return undefined;
   switch (p.kind) {
     case "string": {
+      // An object or a list holds no text to read: String() of one invents "[object Object]" or joins its items
+      // with commas, and that invented text would go to the node as the value. It is no value, like a blank.
+      if (typeof raw === "object") return undefined;
       const s = String(raw).trim();
       return s ? s : undefined;
     }

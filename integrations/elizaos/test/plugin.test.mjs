@@ -179,6 +179,17 @@ test("parameters the planner gives are used as they are, with no model call", as
   assert.equal(result.data.reply.how, "learned");
 });
 
+test("a goal the planner gives as an object is no goal, not the words [object Object]", async () => {
+  const rt = await runtime();
+  const before = seen.length;
+  for (const goal of [{ text: "search stories" }, ["search", "stories"]]) {
+    const { result, said } = await run(doAction, rt, message("x", { actionParams: { goal, url: "https://news.example/" } }));
+    assert.equal(result.success, false);
+    assert.match(said[0].text, /UNBROWSE_DO needs goal/);
+  }
+  assert.equal(seen.length, before, "nothing was sent to the node");
+});
+
 test("a number the conversation never named is not sent", async () => {
   const judge = plugin.actions.find((a) => a.name === "UNBROWSE_JUDGE");
   const said = "<response><route_id>r1</route_id><verdict>right</verdict><bounty>4</bounty><entry>e1</entry></response>";
