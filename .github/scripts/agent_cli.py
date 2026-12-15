@@ -343,6 +343,7 @@ def mcp_tools(servers: dict, said: list[str], base_env: dict[str, str] | None = 
     for name, d in servers.items():
         found: list[str] = []
         last_err = None
+        last_why = None
         for attempt in range(5):
             if attempt:
                 time.sleep(0.5 * attempt)
@@ -352,16 +353,30 @@ def mcp_tools(servers: dict, said: list[str], base_env: dict[str, str] | None = 
             except (OSError, subprocess.TimeoutExpired) as e:
                 last_err = e
                 continue
+            answered = None
             for line in p.stdout.splitlines():
                 try:
                     msg = json.loads(line)
                 except ValueError:
                     continue
-                if msg.get("id") == 2:
+                if isinstance(msg, dict) and msg.get("id") == 2:
+                    answered = msg
                     for tool in (msg.get("result") or {}).get("tools") or []:
-                        found.append(f"mcp__{name}__{tool['name']}")
+                        if isinstance(tool, dict) and tool.get("name"):
+                            found.append(f"mcp__{name}__{tool['name']}")
             if found:
                 break
+            # A server that answers with an error, or dies before answering, has still not answered: say
+            # which, as a timeout or a missing binary is said, instead of leaving the run tool-less in silence.
+            error = (answered or {}).get("error") or {}
+            if error.get("message"):
+                last_why = str(error["message"])[:160]
+            elif p.returncode:
+                last_why = f"exited {p.returncode} without answering tools/list"
+            elif answered is not None:
+                last_why = "listed no tools"
+            else:
+                last_why = "answered no tools/list"
         if found:
             names.extend(found)
         elif last_err is not None:
@@ -370,6 +385,10 @@ def mcp_tools(servers: dict, said: list[str], base_env: dict[str, str] | None = 
             else:
                 reason = last_err.strerror or type(last_err).__name__
             line = f"agent_cli: MCP server {name} did not answer tools/list ({reason})"
+            said.append(line)
+            print(line, file=sys.stderr, flush=True)
+        elif last_why is not None:
+            line = f"agent_cli: MCP server {name} did not answer tools/list ({last_why})"
             said.append(line)
             print(line, file=sys.stderr, flush=True)
     return names
