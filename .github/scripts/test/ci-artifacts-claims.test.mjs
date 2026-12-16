@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import worker from "../src/worker.js";
+import worker from "../../../unbrowse-ci-artifacts/src/worker.js";
 
 const b64url = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
 const at = (token) =>
