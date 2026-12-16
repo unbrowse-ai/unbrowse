@@ -209,6 +209,13 @@ class OpenAIAgentsTest(Server, unittest.TestCase):
         self.assertEqual(self.invoke(self.tools()["unbrowse_do"], {"goal": "post a listing"})["code"], "not_found")
         bad = json.loads(asyncio.run(self.tools()["unbrowse_do"].on_invoke_tool(None, "{not json")))
         self.assertEqual(bad["code"], "bad_request")
+        # JSON that parses to a non-object is answered the same way, not run as no arguments: a search
+        # sent "[]" or a whoami sent '"hn"' must not reach the node as an empty call.
+        for name, args in (("unbrowse_search", "[]"), ("unbrowse_whoami", '"hn"')):
+            before = len(SEEN)
+            r = json.loads(asyncio.run(self.tools()[name].on_invoke_tool(None, args)))
+            self.assertEqual(r["code"], "bad_request", (name, args))
+            self.assertEqual(len(SEEN), before, (name, args))
 
     def test_runner_calls_unbrowse_do_with_a_scripted_model(self):
         from agents import Agent, Runner, set_tracing_disabled
