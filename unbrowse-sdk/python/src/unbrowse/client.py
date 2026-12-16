@@ -364,6 +364,13 @@ class UnbrowseNode:
         """
         return self._primitive("unbrowse_walk", {"url": url, "goal": goal, "pick": pick, "what": what, "session": session})
 
+    def _never_holds(self) -> None:
+        # A node from before the option reads past it and may open its browser: "never" isn't sent where it can't hold.
+        if self._caps is None:
+            self._caps = self.capabilities()
+        if not self._caps.browser_option:
+            raise error_for("this node is from before do's browser option, so it can't keep a call off its browser: update the node, or leave browser unset", 0, "unsupported")
+
     def do(
         self,
         goal: str,
@@ -425,13 +432,6 @@ class UnbrowseNode:
         if wait_ms is not None:
             args["wait_ms"] = int(wait_ms)  # type: ignore[typeddict-item]
         return self._collected(self._primitive("unbrowse_do", dict(args)), wait_ms)
-
-    def _never_holds(self) -> None:
-        # A node from before the option reads past it and may open its browser: "never" isn't sent where it can't hold.
-        if self._caps is None:
-            self._caps = self.capabilities()
-        if not self._caps.browser_option:
-            raise error_for("this node is from before do's browser option, so it can't keep a call off its browser: update the node, or leave browser unset", 0, "unsupported")
 
     def _collected(self, r: Any, wait_ms: Optional[int]) -> DoResult:
         """A do's answer: as the node gave it when the caller said how long to wait; else, while the node is still
