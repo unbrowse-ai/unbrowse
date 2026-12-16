@@ -60,6 +60,16 @@ def paged_runners(calls):
 
 
 class PoolState(unittest.TestCase):
+    def test_paginated_inventory_must_not_count_a_runner_twice(self):
+        first = [{"id": i} for i in range(100)]
+        pages = iter([first, [first[0]]])
+        with self.assertRaises(ValueError):
+            pj._collect_runners(lambda _: {"total_count": 101, "runners": next(pages)}, REPO)
+
+    def test_boolean_is_not_a_runner_count(self):
+        with self.assertRaises(ValueError):
+            pj._collect_runners(lambda _: {"total_count": True, "runners": [{"id": 1}]}, REPO)
+
     def test_a_free_mac_beyond_the_first_hundred_is_counted(self):
         calls = []
         inventory = paged_runners(calls)

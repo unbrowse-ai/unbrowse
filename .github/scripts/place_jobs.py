@@ -140,11 +140,14 @@ def _collect_runners(get, repo):
     """Count both pools from the same inventory. Fall back if a page is incomplete."""
     path = f"/repos/{repo}/actions/runners?per_page=100"
     data = get(path)
-    runners = list(data["runners"])
+    runners = data["runners"]
+    if not isinstance(runners, list) or len(runners) > 100:
+        raise ValueError("invalid runner page")
+    runners = runners.copy()
     total = data.get("total_count")
     if total is None and len(runners) < 100:
-        return runners
-    if not isinstance(total, int):
+        total = len(runners)
+    if type(total) is not int:
         raise ValueError("missing runner count")
     page = 1
     while len(runners) < total:
@@ -152,11 +155,17 @@ def _collect_runners(get, repo):
             raise ValueError("incomplete runner list")
         page += 1
         data = get(f"{path}&page={page}")
-        if data.get("total_count") != total:
+        if type(data.get("total_count")) is not int or data["total_count"] != total:
             raise ValueError("runner count changed during pagination")
-        runners.extend(data["runners"])
+        batch = data["runners"]
+        if not isinstance(batch, list) or len(batch) > 100:
+            raise ValueError("invalid runner page")
+        runners.extend(batch)
     if len(runners) != total:
         raise ValueError("unexpected runner list length")
+    ids = [runner["id"] for runner in runners if "id" in runner]
+    if len(set(ids)) != len(ids):
+        raise ValueError("duplicate runner in inventory")
     return runners
 
 
