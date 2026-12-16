@@ -76,8 +76,13 @@ def run_tool(node: UnbrowseNode, spec: Dict[str, Any], given: Optional[Dict[str,
             # Only the tool's own arguments; a model in non-strict mode may send None for one it leaves out.
             if k not in props or v is None:
                 continue
-            # An input left out as None inside the map is left out too, never sent as the word "null".
-            args[k] = {n: x if isinstance(x, str) else json.dumps(x) for n, x in v.items() if x is not None} if _is_string_map(props[k]) and isinstance(v, dict) else v
+            if _is_string_map(props[k]) and isinstance(v, dict):
+                # Omit missing inputs so the route can use its defaults. Keep nulls within JSON values.
+                v = {
+                    name: value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+                    for name, value in v.items() if value is not None
+                }
+            args[k] = v
         # As the MCP server answers a call missing an argument it needs.
         for k in spec["input_schema"].get("required", []):
             if args.get(k) in (None, ""):

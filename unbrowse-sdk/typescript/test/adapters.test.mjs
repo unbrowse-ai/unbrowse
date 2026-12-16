@@ -171,6 +171,16 @@ for (const [fw, a] of Object.entries(ADAPTERS)) {
   });
 }
 
+test("route inputs keep nested JSON and leave omitted values to the route", async () => {
+  const sdk = ADAPTERS["ai-sdk"];
+  const inputs = { q: null, sort: undefined, filter: { tags: ["café", null] }, ids: [1, 2], page: 0, exact: false, text: "null", empty: "" };
+  const result = await sdk.run(sdk.tools(), "unbrowse_do", { goal: "search HN stories", inputs });
+  assert.deepEqual(last().body.inputs, {
+    filter: '{"tags":["café",null]}', ids: "[1,2]", page: "0", exact: "false", text: "null", empty: "",
+  });
+  assert.equal(result.result.data.hits[0].title, "rust");
+});
+
 test("an input left out as null is not sent as the word null", async () => {
   const t = aiSdk.unbrowseTools(node());
   const r = await t.unbrowse_do.execute({ goal: "search HN stories", url: "https://hn.algolia.com/?q=rust", inputs: { q: null, page: undefined, sort: "new" } }, { toolCallId: "c1", messages: [] });

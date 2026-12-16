@@ -107,6 +107,14 @@ class CoreTest(Server, unittest.TestCase):
         self.assertEqual(run_tool(node, spec["unbrowse_browse"], {"do": ["open", "https://chat.example.com"], "session": "b"})["output"], "open done")
         self.assertEqual(last()["body"]["session"], "s1:b", "a session the model names is one of this client's")
 
+    def test_route_inputs_keep_nested_json_and_leave_omitted_values_to_the_route(self):
+        inputs = {"q": None, "filter": {"tags": ["café", None]}, "ids": [1, 2], "page": 0, "exact": False, "text": "null", "empty": ""}
+        result = run_tool(self.node(), TOOLS["do"], {"goal": "search HN stories", "inputs": inputs})
+        self.assertEqual(last()["body"]["inputs"], {
+            "filter": '{"tags":["café",null]}', "ids": "[1,2]", "page": "0", "exact": "false", "text": "null", "empty": "",
+        })
+        self.assertEqual(result["result"]["data"]["hits"][0]["title"], "rust")
+
     def test_an_input_left_out_as_null_is_not_sent_as_the_word_null(self):
         node = self.node()
         r = run_tool(node, TOOLS["do"], {"goal": "search HN stories", "url": "https://hn.algolia.com/?q=rust", "inputs": {"q": None, "page": "2"}})
