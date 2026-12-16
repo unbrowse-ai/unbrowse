@@ -2,7 +2,7 @@
 
 Version 2026-10-29. Effective 29 October 2026.
 
-This policy is from Unbrowse AI Pte. Ltd. (UEN 202425961N, Singapore) ("Unbrowse", "we") and covers the Unbrowse
+This policy is from Unbrowse AI Pte. Ltd. (UEN 202611997G, Singapore) ("Unbrowse", "we") and covers the Unbrowse
 node, its window, CLI and SDK (the "Software"). The unbrowse.ai website and hosted services have their own policy at
 [unbrowse.ai/privacy](https://unbrowse.ai/privacy).
 
