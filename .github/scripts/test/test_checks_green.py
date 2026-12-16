@@ -97,10 +97,11 @@ class ARedMergeIsSeen(unittest.TestCase):
         p = pr(909)
         check = next(c for c in p["statusCheckRollup"] if c.get("conclusion") == "SUCCESS")
         queued = dict(check, status="QUEUED", conclusion="", startedAt=None, completedAt=None)
-        p["statusCheckRollup"].append(queued)
-        got = cg.red_merge(p, "", OWN)
-        self.assertTrue(got["red"], "a queued rerun is still running at the merge")
-        self.assertTrue(any("still running" in b for b in got["bad"]), got["bad"])
+        for rows in ([queued, check], [check, queued]):
+            with self.subTest(first=rows[0]["status"]):
+                got = cg.red_merge(dict(p, statusCheckRollup=rows), "", OWN)
+                self.assertTrue(got["red"], "a queued rerun is still running at the merge")
+                self.assertTrue(any("still running" in b for b in got["bad"]), got["bad"])
 
     def test_only_a_merge_into_staging_that_is_not_a_revert_is_read(self):
         p = copy.deepcopy(pr(884))
