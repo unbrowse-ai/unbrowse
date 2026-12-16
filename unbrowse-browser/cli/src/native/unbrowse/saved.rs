@@ -9,7 +9,7 @@
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-use crate::native::state::{get_sessions_dir, state_show};
+use crate::native::state::{get_sessions_dir, state_rename, state_show};
 
 /// The answer to a state command that names a saved state, or `None` for upstream's dispatch to answer.
 pub fn by_name(cmd: &Value) -> Option<Result<Value, String>> {
@@ -57,17 +57,7 @@ fn clear_session(dir: &Path, session: &str) -> Value {
 /// of meeting ciphertext in a plain `.json` file.
 fn rename_saved(dir: &Path, old: &str, new: &str) -> Result<Value, String> {
     let old_path = saved_file(dir, old).unwrap_or_else(|| dir.join(format!("{old}.json")));
-    if !old_path.exists() {
-        return Err(format!("State file not found: {}", old_path.display()));
-    }
-    let ending = if old_path.to_string_lossy().ends_with(".json.enc") { ".json.enc" } else { ".json" };
-    let new_path = dir.join(format!("{new}{ending}"));
-    std::fs::rename(&old_path, &new_path).map_err(|e| format!("Failed to rename state: {e}"))?;
-    Ok(json!({
-        "renamed": true,
-        "from": old_path.to_string_lossy(),
-        "to": new_path.to_string_lossy(),
-    }))
+    state_rename(&old_path.to_string_lossy(), new)
 }
 
 #[cfg(test)]
