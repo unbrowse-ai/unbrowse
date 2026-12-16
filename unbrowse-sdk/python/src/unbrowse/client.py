@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import socket
 import threading
@@ -374,6 +375,7 @@ class UnbrowseNode:
         fields: Optional[Sequence[str]] = None,
         wait_ms: Optional[int] = None,
         ask: Optional[str] = None,
+        budget_usdc: Optional[float] = None,
         pays_usd: Optional[float] = None,
         pays: bool = False,
     ) -> DoResult:
@@ -405,6 +407,10 @@ class UnbrowseNode:
         "working"``) with its ``ask``, and the work goes on: ``do("", ask=r.ask)`` collects it, waiting again. Without
         ``wait_ms`` the client collects it itself, within its own wait, so a caller sees the answer as before.
 
+        ``budget_usdc`` is the most this task pays to fetch one network route (0: only free routes and the node's
+        own). It only lowers the owner's per-fetch maximum, never raises it; a fee over it is passed over and
+        ``network_skipped`` says so. Left out, the owner's maximum alone applies.
+
         ``pays_usd`` and ``pays`` are accepted from older code and ignored: nothing is sent for them.
         """
         _ignored(pays_usd, pays)
@@ -422,6 +428,8 @@ class UnbrowseNode:
             if not self._caps.browser_option:
                 raise error_for("this node is from before do's browser option, so it can't keep a call off its browser: update the node, or leave browser unset", 0, "unsupported")
         args: wire.DoArgs = {"goal": goal, "url": url or "", "inputs": {k: _str(v) for k, v in (inputs or {}).items()}, "session": self.session}
+        if budget_usdc is not None:
+            args["budget_usdc"] = _budget(budget_usdc)
         if browser in ("if_present", "never"):
             args["browser"] = browser  # type: ignore[typeddict-item]
         if fields:
@@ -448,6 +456,7 @@ class UnbrowseNode:
         fields: Optional[Sequence[str]] = None,
         wait_ms: Optional[int] = None,
         ask: Optional[str] = None,
+        budget_usdc: Optional[float] = None,
     ) -> PagesResult:
         """Several pages at once, each done as ``do`` does one url, side by side on the node.
 
@@ -460,7 +469,8 @@ class UnbrowseNode:
         The batch is one ask (``ask``) and each page an ask of its own (each page's ``ask``). Answered within ``wait_ms``
         (the node's 40 s unsaid) while pages are still being learned, it says ``still_working``, with the pages answered
         so far and the rest ``how == "working"``, listed in ``pending``: ``do_pages("", [], ask=r.ask)`` collects the
-        whole batch, and ``do("", ask=page.ask)`` that page alone.
+        whole batch, and ``do("", ask=page.ask)`` that page alone. ``budget_usdc`` is as for ``do``: the most
+        this task pays to fetch one network route, for every page.
         """
         if ask:
             collect: Dict[str, Any] = {"ask": ask, "session": self.session}
@@ -484,6 +494,8 @@ class UnbrowseNode:
                     page["inputs"] = {k: _str(v) for k, v in p["inputs"].items()}
                 asked.append(page)
         args: Dict[str, Any] = {"goal": goal, "pages": asked, "inputs": {k: _str(v) for k, v in (inputs or {}).items()}, "session": self.session}
+        if budget_usdc is not None:
+            args["budget_usdc"] = _budget(budget_usdc)
         if browser in ("if_present", "never"):
             args["browser"] = browser
         if fields:
@@ -762,6 +774,12 @@ def unsigned_refusal(status: int) -> str:
         503: "the node isn't ready for this (starting, paused, or waiting for its key, or it couldn't record the request): try again shortly",
     }.get(status, "the node refused this request")
     return f"{said} (status {status}; the answer wasn't signed, so nothing it said is shown)"
+
+
+def _budget(value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ValueError("budget_usdc must be a finite non-negative number")
+    return value
 
 
 def _json(text: str) -> Any:

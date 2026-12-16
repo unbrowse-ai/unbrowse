@@ -82,7 +82,7 @@ function toRoute(r: W.Route): Route {
 
 function toSkipped(s: W.NetworkSkipped | undefined): NetworkSkipped | null {
   if (!s || !Array.isArray(s.entries)) return null;
-  return { entries: s.entries.map((e) => ({ entryId: String(e.entry_id), feeUsdc: Number(e.fee_usdc) })), maxFetchUsdc: Number(s.max_fetch_usdc), why: str(s.why) ?? "" };
+  return { entries: s.entries.map((e) => ({ entryId: String(e.entry_id), feeUsdc: Number(e.fee_usdc) })), maxFetchUsdc: Number(s.max_fetch_usdc), budgetUsdc: typeof s.budget_usdc === "number" ? s.budget_usdc : null, why: str(s.why) ?? "" };
 }
 
 function toOffers(o: W.NetworkOffers | undefined): NetworkOffers | null {
@@ -130,6 +130,13 @@ function toCall<T>(r: W.CallResult): CallResult<T> {
       : null,
     ...(r.bounties && { bounties: r.bounties }),
   };
+}
+
+function taskBudget(value?: number): { budget_usdc?: number } {
+  if (value === undefined) return {};
+  // JSON encodes non-finite numbers as null, which would silently remove the task's cap.
+  if (!Number.isFinite(value) || value < 0) throw new RangeError("budgetUsdc must be a finite non-negative number");
+  return { budget_usdc: value };
 }
 
 const inputStrings = (inputs: Record<string, string | number | boolean>) => Object.fromEntries(Object.entries(inputs).map(([k, v]) => [k, String(v)]));
@@ -399,7 +406,7 @@ export class UnbrowseNode {
       ? await this.primitive("unbrowse_do", { ask: opts.ask, session: this.session, ...waitMs }, opts.signal)
       : await this.primitive(
           "unbrowse_do",
-          { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }), ...waitMs },
+          { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }), ...taskBudget(opts.budgetUsdc), ...waitMs },
           opts.signal,
         );
     // A caller that said no wait is answered as before: the ask is collected while the node still works on it, within
@@ -439,7 +446,7 @@ export class UnbrowseNode {
       ? await this.primitive("unbrowse_do", { ask: opts.ask, session: this.session, ...waitMs }, opts.signal)
       : await this.primitive(
           "unbrowse_do",
-          { goal, pages: asked, inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }), ...waitMs },
+          { goal, pages: asked, inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }), ...taskBudget(opts.budgetUsdc), ...waitMs },
           opts.signal,
         );
     if (r.how !== "pages") throw errorFor("this node is from before do's pages: update it, or ask for each page with do", 0, "unsupported");
