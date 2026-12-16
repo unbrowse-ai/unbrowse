@@ -13,6 +13,7 @@ import time
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
@@ -164,6 +165,15 @@ class StartTest(unittest.TestCase):
                 else:
                     os.environ[name] = value
 
+    @mock.patch("unbrowse.start._answers", return_value=False)
+    def test_start_rejects_an_address_the_local_listener_cannot_serve_before_launch(self, _answers):
+        port = free_port()
+        for url in (f"http://[::1]:{port}", f"https://127.0.0.1:{port}", "http://127.0.0.1:0", "http://localhost"):
+            h = self.home("no-launch")
+            with self.subTest(url=url), self.assertRaisesRegex(NodeConnectionError, "to start a local node"):
+                Unbrowse.start(program=self.program, home=h, base_url=url, ready_timeout=1, env={"STUB_TOKEN": TOKEN})
+            self.assertFalse((h / "stub.log").exists())
+
     def test_start_rejects_a_conflicting_child_port(self):
         port = free_port()
         other = free_port()
@@ -177,6 +187,14 @@ class StartTest(unittest.TestCase):
                     env={"STUB_TOKEN": TOKEN, "UNBROWSE_PORT": str(other)},
                 )
             self.assertFalse(answers(other))
+
+    def test_start_rejects_a_port_that_disagrees_with_the_address(self):
+        port = free_port()
+        other = port + 1 if port < 65535 else port - 1
+        h = self.home("named-conflict")
+        with self.assertRaisesRegex(NodeConnectionError, f"port {other}.*address uses {port}"):
+            Unbrowse.start(program=self.program, home=h, port=other, base_url=f"http://127.0.0.1:{port}", ready_timeout=1)
+        self.assertFalse((h / "stub.log").exists())
 
     def test_a_matching_child_port_is_accepted(self):
         port = free_port()

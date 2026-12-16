@@ -162,3 +162,27 @@ test("start at a named loopback address starts the node on that address's port",
   await node.close();
   assert.equal(await answers(port), false, "close stopped the node it started");
 });
+
+test("start rejects an address the local listener cannot serve before launch", async () => {
+  const port = await freePort();
+  const offline = async () => { throw new Error("no listener"); };
+  for (const baseUrl of [`http://[::1]:${port}`, `https://127.0.0.1:${port}`, "http://127.0.0.1:0", "http://localhost"]) {
+    const h = home("no-launch");
+    await assert.rejects(
+      Unbrowse.start({ program, home: h, baseUrl, fetch: offline, readyTimeoutMs: 1000, env: { STUB_TOKEN: TOKEN } }),
+      (e) => e instanceof NodeConnectionError && /to start a local node/.test(e.message),
+    );
+    assert.equal(existsSync(join(h, "stub.log")), false);
+  }
+});
+
+test("start rejects a port that disagrees with the address", async () => {
+  const port = await freePort();
+  const other = port < 65535 ? port + 1 : port - 1;
+  const h = home("named-conflict");
+  await assert.rejects(
+    Unbrowse.start({ program, home: h, port: other, baseUrl: `http://127.0.0.1:${port}`, readyTimeoutMs: 1000 }),
+    (e) => e instanceof NodeConnectionError && e.message.includes(`port ${other}, but the address uses ${port}`),
+  );
+  assert.equal(existsSync(join(h, "stub.log")), false);
+});

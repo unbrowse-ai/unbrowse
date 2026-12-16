@@ -34,13 +34,23 @@ export function nodeProgram(program?: string): string | undefined {
 
 /** The port a loopback address names, when it names one: a node started for that address listens there. */
 function loopbackPort(base: string): number | undefined {
+  let url: URL;
   try {
-    const url = new URL(base);
-    if (!["127.0.0.1", "localhost", "::1", "[::1]"].includes(url.hostname)) return undefined;
-    return url.port ? Number(url.port) : undefined;
+    url = new URL(base);
   } catch {
     return undefined;
   }
+  if (!["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)) return undefined;
+  // The local listener binds IPv4 and checks the HTTP Host including its port.
+  // URL normalizes the default HTTP port to an empty string.
+  if (url.hostname === "[::1]" || url.protocol !== "http:" || !Number(url.port)) {
+    throw errorFor(
+      "to start a local node, use http://127.0.0.1 or http://localhost with an explicit port such as 7788",
+      0,
+      "unreachable",
+    );
+  }
+  return Number(url.port);
 }
 
 /** Whether anything answers HTTP at `base`. */

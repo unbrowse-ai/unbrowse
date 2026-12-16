@@ -13,8 +13,8 @@ import urllib.error
 import urllib.request
 from collections import deque
 from pathlib import Path
-from urllib.parse import urlsplit
 from typing import Deque, Dict, Mapping, Optional, Tuple, Union
+from urllib.parse import urlsplit
 
 from .cli import bin_dir, exe
 from .client import error_for
@@ -34,11 +34,19 @@ def _loopback_port(base_url: str) -> Optional[int]:
     """The port a loopback address names, when it names one: a node started for that address listens there."""
     try:
         parts = urlsplit(base_url)
-        if parts.hostname not in ("127.0.0.1", "localhost", "::1"):
-            return None
-        return parts.port
+        host, port = parts.hostname, parts.port
     except ValueError:
         return None
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        return None
+    # The local listener binds IPv4 and checks the HTTP Host including its port.
+    if host == "::1" or parts.scheme != "http" or not port:
+        raise error_for(
+            "to start a local node, use http://127.0.0.1 or http://localhost with an explicit port such as 7788",
+            0,
+            "unreachable",
+        )
+    return port
 
 
 def _answers(base_url: str) -> bool:
