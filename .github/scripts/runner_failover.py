@@ -118,33 +118,28 @@ def count_online_steam(
     return online, idle
 
 
-def _labels(value: str | None) -> set[str] | None:
-    """The runner labels a CI_LINUX_* variable names, lower-cased, or None when
-    the value is empty or not a JSON list. The variables are free-form, so the
-    same labels may be written with any spacing, order or case."""
+def _labels(value: str | None) -> set[str]:
+    """A runs-on value may be one JSON string or a list of exact labels."""
     if not value:
-        return None
+        return set()
     try:
         parsed = json.loads(value)
-    except (ValueError, TypeError):
-        return None
-    if not isinstance(parsed, list):
-        return None
-    return {str(x).lower() for x in parsed}
+    except (TypeError, ValueError):
+        # Older state may contain an unquoted runner name.
+        parsed = value
+    if isinstance(parsed, str):
+        parsed = [parsed]
+    if not isinstance(parsed, list) or not all(isinstance(label, str) for label in parsed):
+        return set()
+    return {label.lower() for label in parsed}
 
 
 def _is_steam(value: str | None) -> bool:
-    labels = _labels(value)
-    if labels is None:
-        return bool(value) and ("steam-machine" in str(value) or "self-hosted" in str(value))
-    return bool(labels & {"self-hosted", "steam-machine", "steam-machine-heavy"})
+    return bool(_labels(value) & {"self-hosted", "steam-machine", "steam-machine-heavy"})
 
 
 def _is_steam_heavy(value: str | None) -> bool:
-    labels = _labels(value)
-    if labels is None:
-        return bool(value) and "steam-machine-heavy" in str(value)
-    return "steam-machine-heavy" in labels
+    return "steam-machine-heavy" in _labels(value)
 
 
 def decide_targets(
