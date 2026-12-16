@@ -201,9 +201,31 @@ export default {
       if (!validKey(key) || !canWrite(claims, key) || !uploadId) {
         return json({ error: "bad request" }, 400);
       }
-      const body = await request.json();
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ error: "bad request" }, 400);
+      }
+      // R2 completes from the parts as listed, in order: a list that is not
+      // numbered etags, ascending, is refused here rather than thrown there.
+      const parts = body && typeof body === "object" ? body.parts : null;
+      const numbered =
+        Array.isArray(parts) &&
+        parts.length > 0 &&
+        parts.every(
+          (p, i) =>
+            p &&
+            typeof p === "object" &&
+            Number.isSafeInteger(p.partNumber) &&
+            p.partNumber > 0 &&
+            (i === 0 || p.partNumber > parts[i - 1].partNumber) &&
+            typeof p.etag === "string" &&
+            p.etag.length > 0,
+        );
+      if (!numbered) return json({ error: "bad request" }, 400);
       const mp = bucket.resumeMultipartUpload(key, uploadId);
-      await mp.complete(body.parts || []);
+      await mp.complete(parts.map((p) => ({ partNumber: p.partNumber, etag: p.etag })));
       return json({ ok: true, key });
     }
 
