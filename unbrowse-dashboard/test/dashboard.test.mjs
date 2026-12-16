@@ -137,6 +137,24 @@ test("an older attempt never overwrites a newer one, and hard sites are kept per
   assert.equal(await get(env, "/nope"), null);
 });
 
+test("an older attempt's sites never replace a newer attempt's, and a newer attempt with none clears them", async () => {
+  const env = { DB: fakeD1(), INGEST_KEY: KEY };
+  const bank = { ...run, id: 8, name: "Bank", run_attempt: 2 };
+  const rec = recordFromRun(bank, { "hard-sites-report/hard-sites.json": fx("hard-sites.json") });
+  assert.equal((await post(env, rec)).status, 200);
+  // The first attempt, replayed after the second, carries its own sites: the run row refuses it
+  // (attempt 1 < 2), and its sites must be refused with it, not left under the newer run.
+  const stale = { ...rec, attempt: 1, sites: [{ site: "stale.example", label: "wrong", seconds: 1 }] };
+  assert.equal((await post(env, stale)).status, 200);
+  let sites = (await (await get(env, "/api/sites?run=8")).json()).sites;
+  assert.equal(sites.length, 3);
+  assert.ok(!sites.some((s) => s.site === "stale.example"));
+  // A third attempt with no hard sites of its own clears the second attempt's.
+  assert.equal((await post(env, { ...rec, attempt: 3, sites: [] })).status, 200);
+  sites = (await (await get(env, "/api/sites?run=8")).json()).sites;
+  assert.deepEqual(sites, []);
+});
+
 test("the deploy gate's made-up runs show only when asked for by branch, and go a day later", async () => {
   const env = { DB: fakeD1(), INGEST_KEY: KEY };
   const gate = { ...recordFromRun({ ...run, id: 9, head_branch: "gate-x" }, {}) };
