@@ -13,6 +13,7 @@ import urllib.error
 import urllib.request
 from collections import deque
 from pathlib import Path
+from urllib.parse import urlsplit
 from typing import Deque, Dict, Mapping, Optional, Tuple, Union
 
 from .cli import bin_dir, exe
@@ -27,6 +28,17 @@ def node_program(program: Union[str, Path, None] = None) -> Optional[Path]:
         if p is not None and p.exists():
             return p
     return None
+
+
+def _loopback_port(base_url: str) -> Optional[int]:
+    """The port a loopback address names, when it names one: a node started for that address listens there."""
+    try:
+        parts = urlsplit(base_url)
+        if parts.hostname not in ("127.0.0.1", "localhost", "::1"):
+            return None
+        return parts.port
+    except ValueError:
+        return None
 
 
 def _answers(base_url: str) -> bool:
@@ -136,6 +148,21 @@ def bring(
                 0,
                 "unreachable",
             )
+        # A node this starts must listen at the address being waited on: when that address is
+        # loopback and names a port (a named base_url / UNBROWSE_NODE) and no port was named
+        # separately, the started node takes that port instead of the home's default, which
+        # nothing here would ever answer on. A separately named port that disagrees can
+        # never come up at the address, so it is said now rather than after the timeout.
+        named_port = _loopback_port(url)
+        if named_port is not None:
+            if port and port != named_port:
+                raise error_for(
+                    f"the node would listen on port {port}, but the address to wait on is {url}: name one port, not two",
+                    0,
+                    "unreachable",
+                )
+            if not port and (env or {}).get("UNBROWSE_PORT") is None:
+                node_env["UNBROWSE_PORT"] = str(named_port)
         started = _launch(found, node_env, output)
         while not _answers(url):
             gone = started.exited

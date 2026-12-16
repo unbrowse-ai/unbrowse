@@ -111,3 +111,20 @@ test("a node that exits before it answers is said, with what it wrote", async ()
   chmodSync(broken, 0o755);
   await assert.rejects(Unbrowse.start({ program: broken, home: home("broken"), port, readyTimeoutMs: 10_000 }), (e) => e instanceof NodeConnectionError && /newer node/.test(e.message));
 });
+
+test("start at a named loopback address starts the node on that address's port", async () => {
+  const port = await freePort();
+  const h = home("named-address");
+  // No port named separately: the node this starts must listen where the client
+  // waits, not on the home's default port.
+  const node = await Unbrowse.start({
+    program,
+    home: h,
+    baseUrl: `http://127.0.0.1:${port}`,
+    readyTimeoutMs: 15_000,
+    env: { STUB_TOKEN: TOKEN },
+  });
+  assert.equal((await node.whoami()).node, "stub");
+  await node.close();
+  assert.equal(await answers(port), false, "close stopped the node it started");
+});

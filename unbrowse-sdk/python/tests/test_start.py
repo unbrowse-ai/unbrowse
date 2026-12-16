@@ -163,6 +163,18 @@ class StartTest(unittest.TestCase):
                     os.environ.pop(name, None)
                 else:
                     os.environ[name] = value
+    def test_start_at_a_named_loopback_address_starts_the_node_on_that_addresss_port(self):
+        port, h = free_port(), self.home("named-address")
+        # No port named separately: the node this starts must listen where the client
+        # waits, not on the home's default port.
+        node = Unbrowse.start(
+            program=self.program, home=h, base_url=f"http://127.0.0.1:{port}",
+            ready_timeout=15, env={"STUB_TOKEN": TOKEN},
+        )
+        self.assertEqual(node.whoami().node, "stub")
+        node.close()
+        self.assertFalse(answers(port), "close stopped the node it started")
+
     def test_start_uses_a_node_that_is_running_already_and_close_leaves_it(self):
         port, h = free_port(), self.home("running")
         first = Unbrowse.start(program=self.program, home=h, port=port, env={"STUB_TOKEN": TOKEN})

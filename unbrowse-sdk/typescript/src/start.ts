@@ -32,6 +32,17 @@ export function nodeProgram(program?: string): string | undefined {
   return [program, dir && join(dir, name)].find((p): p is string => !!p && existsSync(p));
 }
 
+/** The port a loopback address names, when it names one: a node started for that address listens there. */
+function loopbackPort(base: string): number | undefined {
+  try {
+    const url = new URL(base);
+    if (!["127.0.0.1", "localhost", "::1", "[::1]"].includes(url.hostname)) return undefined;
+    return url.port ? Number(url.port) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Whether anything answers HTTP at `base`. */
 async function answers(base: string, f: typeof fetch): Promise<boolean> {
   try {
@@ -126,6 +137,22 @@ export async function bring(opts: StartOptions = {}): Promise<{ baseUrl: string;
         0,
         "unreachable",
       );
+    }
+    // A node this starts must listen at the address being waited on: when that address is
+    // loopback and names a port (a named baseUrl / UNBROWSE_NODE) and no port was named
+    // separately, the started node takes that port instead of the home's default, which
+    // nothing here would ever answer on. A separately named port that disagrees can
+    // never come up at the address, so it is said now rather than after the timeout.
+    const namedPort = loopbackPort(baseUrl);
+    if (namedPort !== undefined) {
+      if (opts.port && opts.port !== namedPort) {
+        throw errorFor(
+          `the node would listen on port ${opts.port}, but the address to wait on is ${baseUrl}: name one port, not two`,
+          0,
+          "unreachable",
+        );
+      }
+      if (!opts.port && opts.env?.UNBROWSE_PORT === undefined) nodeEnv.UNBROWSE_PORT = String(namedPort);
     }
     const l = launch(program, nodeEnv, opts.output ?? "ignore");
     started = l.started;
