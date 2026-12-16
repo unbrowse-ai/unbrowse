@@ -42,5 +42,16 @@ class ThePullRequestOfARun(unittest.TestCase):
         self.assertEqual(review_plan.pull_for_run(7, "o/r", gh=gh), (None, "the run is not a pull request's"))
 
 
+class AlreadyReviewed(unittest.TestCase):
+    def test_only_the_neutral_check_a_finished_review_posts_counts(self):
+        # The review job itself is also a check named "Code review" on the head: one that failed or was
+        # cancelled posted no review, and one that left a draft alone succeeds without reviewing: a later signal
+        # on the same commit (ready for review, a label) may still ask.
+        for conclusion, counts in [("neutral", True), ("failure", False), ("cancelled", False), ("success", False)]:
+            runs = {"check_runs": [{"name": "Code review", "status": "completed", "conclusion": conclusion}]}
+            gh, _ = fake_gh({"repos/o/r/commits/0be336bf47ad/check-runs?per_page=100": runs})
+            self.assertEqual(review_plan.already(12, "0be336bf47ad", "o/r", gh=gh), counts, conclusion)
+
+
 if __name__ == "__main__":
     unittest.main()
