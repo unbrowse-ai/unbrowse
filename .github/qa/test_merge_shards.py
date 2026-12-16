@@ -93,6 +93,19 @@ class MergeTest(unittest.TestCase):
         self.assertIn("qa-cost-1.json", files)
         self.assertIn("Shard 1: checks 1, 2", report)
 
+    def test_an_invalid_result_reaches_the_journey_report_as_a_failed_check(self):
+        for answer in ({"result": "PASS"}, {"result": {}}, {}):
+            with self.subTest(answer=answer):
+                def build(root):
+                    shard(root, 1, {"pass": True, "checks": [{"n": 1, **answer}, {"n": 2, "result": "pass"}]})
+                    shard(root, 2, {"pass": True, "checks": [{"n": 3, "result": "pass"}]})
+                verdict, _, report = self.run_merge(build)
+                self.assertFalse(verdict["pass"])
+                check = verdict["checks"][0]
+                self.assertEqual(check["result"], "fail")
+                self.assertIn("shard 1 gave check 1 no valid result", check["note"])
+                self.assertIn(check["note"], report)
+
     def test_a_missing_shard_a_missing_check_or_a_failed_check_fails(self):
         cases = {
             "no artifact": lambda root: shard(root, 1, {"pass": True, "checks": [{"n": 1, "result": "pass"}, {"n": 2, "result": "pass"}]}),
