@@ -1,4 +1,3 @@
-use std::io::Read as _;
 use std::io::Write as _;
 use std::process::exit;
 
