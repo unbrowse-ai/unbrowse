@@ -83,3 +83,14 @@ test("reads the json result after a warning line on stdout", () => {
   });
   assert.equal(plain.json, null);
 });
+
+test("accepts a BOM and warning lines before JSON without accepting trailing output", () => {
+  const parsed = (stdout) => createAgentBrowserCommandResult({ command: "test", stdout }).json;
+  const value = [{ title: "a [bracket] and a }" }];
+  const pretty = JSON.stringify(value, null, 2);
+  assert.deepEqual(parsed(`\uFEFF${pretty}`), value);
+  assert.deepEqual(parsed(`[warn] notice\r\n  ${pretty}\r\n`), value);
+  assert.equal(parsed(`warning\n${pretty}\nmore output`), null);
+  assert.equal(parsed("warning\n[not json]"), null);
+  assert.equal(parsed("false"), false);
+});
