@@ -15,7 +15,7 @@
 // is logged.
 
 import { DurableObject } from "cloudflare:workers";
-import { NETWORKS, MAX_BATCH, privyUser, readPass, refusal, cachedMember, withinRate } from "./gate.js";
+import { NETWORKS, MAX_BATCH, MAX_RPC_BODY_BYTES, privyUser, readPass, refusal, cachedMember, withinRate } from "./gate.js";
 import { CLEF_SCOPE, CLEF_MODEL, readClefInput } from "./clef.js";
 import { day, dripCost, feeCap, send, withheld } from "./drip.js";
 import { SOLVER, CALLS, MAX_BODY_BYTES, taskRefusal, taskIdOf, forSolver, overCap, solverError } from "./captcha.js";
@@ -166,6 +166,33 @@ async function join(request, env) {
   return json({ member: node }, 200, headers);
 }
 
+/** The request's body as text, or null when it is longer than `limit` bytes: counted as it arrives, so a
+ * body that declares no length (or a false one) is held to the same cap. */
+async function readCapped(request, limit) {
+  if (Number(request.headers.get("content-length") || 0) > limit) return null;
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(size);
+  let at = 0;
+  for (const c of chunks) {
+    all.set(c, at);
+    at += c.byteLength;
+  }
+  return new TextDecoder().decode(all);
+}
+
 async function relay(request, env, ctx, network, pass) {
   const net = NETWORKS[network];
   if (!net) return rpcError(null, -32601, `no network ${network}: arc-mainnet or arc-testnet`, 404);
@@ -182,7 +209,9 @@ async function relay(request, env, ctx, network, pass) {
   if (env.PER_NODE && !(await withinRate(env.PER_NODE, p.node, [null]))) return rpcError(null, -32005, "rate limit exceeded", 429);
   let body;
   try {
-    body = await request.json();
+    const text = await readCapped(request, MAX_RPC_BODY_BYTES);
+    if (text === null) return rpcError(null, -32600, `a JSON-RPC body is at most ${MAX_RPC_BODY_BYTES} bytes`, 413);
+    body = JSON.parse(text);
   } catch {
     return rpcError(null, -32700, "parse error", 400);
   }

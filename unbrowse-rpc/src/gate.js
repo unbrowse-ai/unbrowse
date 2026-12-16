@@ -28,6 +28,9 @@ export const METHODS = new Set([
 export const MAX_LOG_SPAN = 10_000n;
 /** The most calls one request may batch. */
 export const MAX_BATCH = 50;
+/** The largest JSON-RPC body relayed: a node's calls are small (a batch of reads, a signed write), and the
+ * provider is paid for what is forwarded, so a body past this is refused here rather than read whole. */
+export const MAX_RPC_BODY_BYTES = 1_000_000;
 /** How far ahead a pass may run out: a node signs one a day (`rpc::gateway_pass`). */
 export const MAX_PASS_AHEAD_S = 2 * 24 * 3600;
 
