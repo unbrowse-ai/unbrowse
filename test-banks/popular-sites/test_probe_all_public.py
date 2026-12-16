@@ -48,7 +48,7 @@ class PublicBatchTests(unittest.TestCase):
         self.assertEqual(result["route_skip_reason"], "homepage_network_error")
 
 
-def test_a_recorded_url_never_carries_the_credentials_it_was_sent_with(self):
+    def test_a_recorded_url_never_carries_the_credentials_it_was_sent_with(self):
         self.assertEqual(
             safe_url("https://user:secret@example.com/account?token=x#y"),
             "https://example.com/account",
