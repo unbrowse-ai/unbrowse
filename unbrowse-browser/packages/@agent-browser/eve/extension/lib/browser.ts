@@ -45,7 +45,10 @@ interface McpCallResult {
   readonly content?: readonly { readonly text?: string; readonly type: string }[];
   readonly error?: { readonly message: string };
   readonly isError?: boolean;
-  readonly structuredContent?: { readonly response?: { readonly data?: unknown } | null };
+  readonly structuredContent?: {
+    readonly exitCode?: number;
+    readonly response?: { readonly data?: unknown; readonly success?: boolean } | null;
+  } | null;
 }
 
 /**
@@ -80,10 +83,13 @@ export async function runMcpTool<TData = unknown>(
   let result: McpCallResult;
   try {
     result = JSON.parse((raw.stdout ?? "").trim().split("\n").at(-1) ?? "") as McpCallResult;
+    if (result === null || typeof result !== "object" || Array.isArray(result)) {
+      throw new Error("Expected an MCP result object");
+    }
   } catch {
     throw new Error(
       `agent-browser in the sandbox does not support \`mcp call\`. Install agent-browser@${AGENT_BROWSER_SANDBOX_VERSION} or set installSpec to it.\n${
-        (raw.stderr ?? "").trim() || (raw.stdout ?? "").trim()
+        (raw.stderr ?? "").trim()
       }`,
     );
   }
@@ -95,11 +101,15 @@ export async function runMcpTool<TData = unknown>(
     const text = result.content?.find((part) => part.type === "text")?.text ?? "unknown error";
     throw new Error(`agent-browser ${tool} failed: ${text}`);
   }
-  if ((raw.exitCode ?? 0) !== 0) {
+  const exitCode = raw.exitCode || result.structuredContent?.exitCode;
+  if (exitCode !== undefined && exitCode !== 0) {
     const detail = (raw.stderr ?? "").trim();
     throw new Error(
-      `agent-browser ${tool} failed: exit ${raw.exitCode}${detail ? `\n${detail}` : ""}`,
+      `agent-browser ${tool} failed: exit ${exitCode}${detail ? `\n${detail}` : ""}`,
     );
+  }
+  if (result.structuredContent?.response?.success === false) {
+    throw new Error(`agent-browser ${tool} failed: unsuccessful CLI response`);
   }
   return (result.structuredContent?.response?.data ?? null) as TData;
 }
