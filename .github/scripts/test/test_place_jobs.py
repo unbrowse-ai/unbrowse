@@ -308,6 +308,19 @@ class Main(unittest.TestCase):
         with self.assertRaises(ValueError):
             pj._labels("[1]")
 
+    def test_linux_fallback_refuses_padded_labels_and_preserves_valid_values(self):
+        for value, expected in (
+            (" boat", pj.FALLBACK["linux"]),
+            (["self-hosted", "linux "], pj.FALLBACK["linux"]),
+            ("boat", "boat"),
+            (["self-hosted", "linux"], ["self-hosted", "linux"]),
+        ):
+            with self.subTest(value=value):
+                placed, _, _ = self.run_main(
+                    ["job=linux"], {"GITHUB_REPOSITORY": CORE, "FALLBACK_LINUX": json.dumps(value)}
+                )
+                self.assertEqual(placed["job"], expected)
+
     def test_a_blank_label_is_not_a_runner_the_slice_can_wait_for(self):
         for spec in ['["self-hosted","linux",""]', '["self-hosted"," linux"]', '" "']:
             with self.subTest(spec=spec), self.assertRaises(ValueError):

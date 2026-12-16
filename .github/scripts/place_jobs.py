@@ -74,16 +74,23 @@ HOSTED_ONLY_WORKFLOWS = frozenset({
 })
 
 
-def _labels(spec):
-    """A pool's label set from its variable: a JSON list, a JSON string, or empty for no pool."""
+def _label_spec(spec):
+    """Read a runs-on string or list without changing its shape or label spelling."""
     if not spec or not spec.strip():
         return None
     value = json.loads(spec)
-    if isinstance(value, str):
-        value = [value]
-    if not isinstance(value, list) or not value or not all(isinstance(v, str) and v and v == v.strip() for v in value):
+    labels = [value] if isinstance(value, str) else value
+    if not isinstance(labels, list) or not labels or not all(
+        isinstance(v, str) and v and v == v.strip() for v in labels
+    ):
         raise ValueError(f"not a runs-on label list: {spec!r}")
     return value
+
+
+def _labels(spec):
+    """Pool matching needs a list even for a single runner label."""
+    value = _label_spec(spec)
+    return [value] if isinstance(value, str) else value
 
 
 def _wants(job_labels, pool):
@@ -163,18 +170,6 @@ def pool_state(pool, get, repo, this_run, now, runner_token_get=None, slots=None
         return 0, f"a job has waited {oldest_wait:.0f} min for it (asleep, offline or full)"
     free = max(0, slots - running - waiting)
     return free, f"{slots} slots, {running} running, {waiting} waiting (no runner token: online not known)"
-
-
-def _fallback_spec(spec):
-    """Optional override for the Linux fallback (a JSON string like '\"boat\"' or a JSON label list)."""
-    if not spec or not spec.strip():
-        return None
-    value = json.loads(spec)
-    if isinstance(value, str) and value.strip():
-        return value
-    if isinstance(value, list) and value and all(isinstance(v, str) and v.strip() for v in value):
-        return value
-    raise ValueError(f"not a runs-on fallback value: {spec!r}")
 
 
 def place(requests, pools, states, fork, repo=GATED_IN, fallbacks=None):
@@ -301,7 +296,7 @@ def main(argv, env):
         print(f"::warning::Could not read the local runners ({type(error).__name__}: {error}); every job goes to its hosted fallback")
         pools, states = {}, {}
     try:
-        fb_linux = _fallback_spec(env.get("FALLBACK_LINUX", ""))
+        fb_linux = _label_spec(env.get("FALLBACK_LINUX", ""))
     except ValueError as error:
         fb_linux = None
         print(f"::warning::FALLBACK_LINUX is invalid ({error}); using default hosted fallback")
