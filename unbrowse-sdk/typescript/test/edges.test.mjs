@@ -226,3 +226,13 @@ test("a CRLF stream cut between its CR and its LF is read event by event (UNB-18
     server.close();
   }
 });
+
+test("a malformed proof without cancellation is a refusal and no call follows", async () => {
+  const sent = [];
+  const n = new UnbrowseNode({ token: TOKEN, baseUrl: fake.base, fetch: async (url) => {
+    sent.push(new URL(url).pathname);
+    return new Response("{");
+  } });
+  await assert.rejects(n.call("hn-search"), (e) => e.status === 401 && e.code === "unauthorized");
+  assert.deepEqual(sent, ["/v1/node/proof"]);
+});
