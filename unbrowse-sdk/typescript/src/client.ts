@@ -424,11 +424,14 @@ export class UnbrowseNode {
     // the client's own wait. Work that hurried its caller (a profile another walk holds) answers a collect at once,
     // still working, for as long as it goes on: collects are paced half a second apart, so that answer is never
     // asked again in a tight loop. The first collect goes at once: the answer may already be there.
-    const until = Date.now() + this.line.timeoutMs;
-    let collectedAt = 0;
-    while (opts.waitMs === undefined && r.how === "working" && r.ask && Date.now() < until) {
-      if (collectedAt) await pace(Math.min(collectedAt + 500 - Date.now(), until - Date.now()), opts.signal);
-      collectedAt = Date.now();
+    const until = performance.now() + this.line.timeoutMs;
+    let nextCollect = 0;
+    while (opts.waitMs === undefined && r.how === "working" && r.ask) {
+      const delay = Math.min(nextCollect, until) - performance.now();
+      if (delay > 0) await pace(Math.ceil(delay), opts.signal);
+      const now = performance.now();
+      if (nextCollect >= until || now >= until) break;
+      nextCollect = now + 500;
       r = await this.primitive("unbrowse_do", { ask: r.ask, session: this.session }, opts.signal);
     }
     if (r.how === "working") return { how: "working", ask: r.ask ?? "", phase: r.phase ?? "" };

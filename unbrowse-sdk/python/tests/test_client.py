@@ -372,6 +372,17 @@ class ClientTest(unittest.TestCase):
         self.assertNotIn("wait_ms", SEEN[before]["body"])
         self.assertEqual(SEEN[-1]["body"], {"ask": "ask_1", "session": node.session})
 
+    def test_pacing_does_not_send_a_collect_when_the_wait_has_ended(self):
+        from unittest.mock import Mock, patch
+
+        node = UnbrowseNode(token=TOKEN, base_url=self.base, timeout=0.2)
+        clock = Mock()
+        clock.monotonic.return_value = 10.0
+        clock.sleep.side_effect = lambda seconds: setattr(clock.monotonic, "return_value", 10.0 + seconds)
+        with patch("unbrowse.client.time", clock), patch.object(node, "_primitive", return_value={"how": "working", "ask": "pending"}) as send:
+            self.assertTrue(node.do("", ask="pending").still_working)
+        self.assertEqual(send.call_count, 2, "one request and one immediate collect")
+
     def test_collecting_a_still_working_answer_that_comes_back_at_once_never_tight_loops_on_the_node(self):
         node = UnbrowseNode(token=TOKEN, base_url=self.base, timeout=1.6)
         before = sum(1 for r in SEEN if (r["body"] or {}).get("ask") == "ask_endless")

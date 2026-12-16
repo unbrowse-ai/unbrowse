@@ -250,6 +250,18 @@ test("do says still working with its ask, and the ask collects the answer", asyn
   assert.deepEqual(last().body, { ask: "ask_1", session: n.session });
 });
 
+test("pacing stops at the deadline without another collect", async () => {
+  const n = new UnbrowseNode({ token: TOKEN, baseUrl: base, timeoutMs: 80 });
+  let calls = 0;
+  n.primitive = async () => {
+    calls++;
+    return { how: "working", ask: "pending" };
+  };
+  const r = await n.do("", { ask: "pending" });
+  assert.equal(r.how, "working");
+  assert.equal(calls, 2, "one request and one immediate collect");
+});
+
 test("collecting a still-working answer that comes back at once never tight-loops on the node", async () => {
   const n = new UnbrowseNode({ token: TOKEN, baseUrl: base, timeoutMs: 1600 });
   const before = seen.filter((r) => r.body?.ask === "ask_endless").length;
