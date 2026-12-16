@@ -483,6 +483,16 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
         tools = cli.init_tools(denied, {}, [], discovered=discovered)
         self.assertIn("mcp__mini__echo_answer", tools)
         self.assertNotIn("mcp__mini__delete_everything", tools)
+        # A tool name can itself contain a double underscore. Only the server is a prefix.
+        nested = "mcp__mini__echo_answer__detail"
+        tools = [*discovered, nested, nested, "mcp__other__echo_answer"]
+        filters = {"allowed": ["mcp__mini"], "disallowed": [discovered[0]]}
+        self.assertEqual(cli.init_tools(filters, {}, [], discovered=tools), [discovered[1], nested])
+        filters["disallowed"] = ["mcp__mini"]
+        self.assertEqual(cli.init_tools(filters, {}, [], discovered=tools), [])
+        filters["allowed"] = []
+        filters["disallowed"] = None
+        self.assertEqual(cli.init_tools(filters, {}, [], discovered=tools), [])
 
     def test_a_bare_model_alias_is_claude_vocabulary_and_becomes_the_switchs_model(self):
         with tempfile.TemporaryDirectory() as d:

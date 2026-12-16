@@ -377,30 +377,31 @@ def mcp_tools(servers: dict, said: list[str], base_env: dict[str, str] | None = 
 
 def init_tools(args: dict, servers: dict, said: list[str], discovered: list[str] | None = None) -> list[str]:
     """The tools in hand, in Claude's vocabulary, for the `system/init` every stream reader expects."""
-    def bare(tool: str) -> str:
-        return tool.partition("(")[0].strip().lower()
-
-    def named(tool: str, names: list[str]) -> bool:
-        # An exact name, or a server prefix (`mcp__mini`) naming every tool that server lists.
-        return any(bare(name) == tool.lower()
-                   or (bare(name).startswith("mcp__") and len(bare(name).split("__")) == 2
-                       and tool.lower().startswith(bare(name) + "__")) for name in names)
-
     if args["allowed"] is not None:
         base = []
         for t in args["allowed"]:
-            name = t.partition("(")[0].strip()
-            if name and not name.lower().startswith("mcp__") and name not in base:
-                base.append(name)
+            bare = t.partition("(")[0].strip()
+            if bare and not bare.lower().startswith("mcp__") and bare not in base:
+                base.append(bare)
     else:
         base = list(DEFAULT_TOOLS)
-    denied = args["disallowed"] or []
+    denied = {t.partition("(")[0].strip().lower() for t in args["disallowed"] or []}
     extra = discovered if discovered is not None else mcp_tools(servers, said)
-    # The init names the tools in hand, not every tool a server lists: a closed allow list naming one MCP
-    # tool, or a deny list taking one away, leaves the rest out of the readers' sight too.
-    extra = [t for t in dict.fromkeys(extra)
-             if (args["allowed"] is None or named(t, args["allowed"])) and not named(t, denied)]
-    return [t for t in base if not named(t, denied)] + extra
+    return [t for t in base if t.lower() not in denied] + visible_mcp_tools(extra, args["allowed"], denied)
+
+
+def visible_mcp_tools(discovered: list[str], allowed: list[str] | None, denied: set[str]) -> list[str]:
+    """Report each discovered tool once. A selector names an exact tool or a whole MCP server."""
+    permitted = None if allowed is None else {t.partition("(")[0].strip().lower() for t in allowed}
+    visible = []
+    for tool in dict.fromkeys(discovered):
+        name = tool.lower()
+        server = "__".join(name.split("__", 2)[:2])
+        if name in denied or server in denied:
+            continue
+        if permitted is None or name in permitted or server in permitted:
+            visible.append(tool)
+    return visible
 
 
 def claude_name(tool: str, servers: dict) -> str:
