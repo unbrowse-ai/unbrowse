@@ -376,11 +376,11 @@ export type ReportResult = {
   /** The report as it was (or would be) filed. */
   contents: Json;
   /** That a report becomes a public issue, and that `contents` is what it holds as it would be filed. */
-  public: string;
+  public?: string;
   /** What to do now: carry on, and report each distinct problem once. */
-  next: string;
+  next?: string;
   /** On `sent`: how many reports the relay holds for this problem. Null until the relay has counted it. */
-  reports: number | null;
+  reports?: number | null;
 };
 
 /** What you saw in a route's answer, for `judge()`: the node keeps it rather than guess it from words. */
