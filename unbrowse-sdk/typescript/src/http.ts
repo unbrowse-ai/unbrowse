@@ -199,7 +199,7 @@ export async function send(line: Line, method: "GET" | "POST", path: string, opt
       redirect: "manual",
     });
   } catch (e) {
-    failed(e);
+    return failed(e);
   }
   if (redirected(res)) {
     await res.body?.cancel().catch(() => undefined);
@@ -214,11 +214,11 @@ export async function send(line: Line, method: "GET" | "POST", path: string, opt
     if (signedBy) signedNonce.set(res, signedBy.nonce);
     return res;
   }
-  let body: Uint8Array;
+  let body: Uint8Array<ArrayBuffer>;
   try {
     body = new Uint8Array(await res.arrayBuffer());
   } catch (e) {
-    failed(e);
+    return failed(e);
   }
   const text = new TextDecoder().decode(body);
   const verified = !token || !signedBy || (await answerIsTheNodes(token, res.status, res.headers, await bodyHash(body), signedBy.nonce));
