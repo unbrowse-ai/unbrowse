@@ -250,6 +250,21 @@ test("do says still working with its ask, and the ask collects the answer", asyn
   assert.deepEqual(last().body, { ask: "ask_1", session: n.session });
 });
 
+test("aborting during the gap after an immediate collect stops the next one", async () => {
+  const n = new UnbrowseNode({ token: TOKEN, baseUrl: base, timeoutMs: 2000 });
+  const stop = new AbortController();
+  const reason = new Error("no longer waiting");
+  let calls = 0;
+  n.primitive = async () => {
+    calls++;
+    if (calls === 2) setImmediate(() => stop.abort(reason));
+    if (calls > 2) throw new Error("collected after cancellation");
+    return { how: "working", ask: "pending" };
+  };
+  await assert.rejects(n.do("", { ask: "pending", signal: stop.signal }), (e) => e === reason);
+  assert.equal(calls, 2);
+});
+
 test("pacing stops at the deadline without another collect", async () => {
   const n = new UnbrowseNode({ token: TOKEN, baseUrl: base, timeoutMs: 80 });
   let calls = 0;
@@ -816,19 +831,4 @@ test("an unsigned refusal's words never reach the caller", async () => {
   } finally {
     impostor.close();
   }
-});
-
-test("aborting during the gap after an immediate collect stops the next one", async () => {
-  const n = new UnbrowseNode({ token: TOKEN, baseUrl: base, timeoutMs: 2000 });
-  const stop = new AbortController();
-  const reason = new Error("no longer waiting");
-  let calls = 0;
-  n.primitive = async () => {
-    calls++;
-    if (calls === 2) setImmediate(() => stop.abort(reason));
-    if (calls > 2) throw new Error("collected after cancellation");
-    return { how: "working", ask: "pending" };
-  };
-  await assert.rejects(n.do("", { ask: "pending", signal: stop.signal }), (e) => e === reason);
-  assert.equal(calls, 2);
 });
