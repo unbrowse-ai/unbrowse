@@ -7,6 +7,7 @@ import pathlib
 import stat
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 SPEC = importlib.util.spec_from_file_location("sharded_rust_tests", ROOT / ".github/scripts/sharded_rust_tests.py")
@@ -93,6 +94,27 @@ class ShardedRustTestsTest(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("e2e::case_4", initial)
             self.assertEqual(final, ["e2e::case_4"])
+
+    def test_a_started_test_that_aborts_is_retried_and_cannot_pass_on_a_partial_line(self):
+        names = ["a", "b", "c"]
+        outputs = [(-6, "test a ... ok\ntest b ... "), (-6, "test b ... ")]
+        with patch.object(MOD, "run_batch", side_effect=outputs) as run:
+            result = MOD.run_sharded("fake", names, jobs=1, retry_once=True)
+        self.assertEqual(run.call_args.args[1], ["b", "c"])
+        self.assertEqual(result, (1, ["b", "c"], ["b", "c"]))
+
+    def test_retry_requires_every_result_even_when_the_process_exits_zero(self):
+        outputs = [(1, "test a ... FAILED\n"), (0, "test a ... ok\ntest b ... ")]
+        with patch.object(MOD, "run_batch", side_effect=outputs):
+            result = MOD.run_sharded("fake", ["a", "b"], jobs=1, retry_once=True)
+        self.assertEqual(result, (1, ["a", "b"], ["b"]))
+
+    def test_a_nonzero_exit_with_only_ok_lines_cannot_be_cleared_by_another_shard(self):
+        def batch(binary, tests, *, cwd):
+            return (1, "test a ... ok\n") if tests == ["a"] else (1, "test b ... FAILED\n")
+        with patch.object(MOD, "run_batch", side_effect=batch):
+            result = MOD.run_sharded("fake", ["a", "b"], jobs=2)
+        self.assertEqual(result, (1, ["a", "b"], ["a", "b"]))
 
     def test_a_test_the_aborted_shard_never_reported_is_retried_not_passed(self):
         with tempfile.TemporaryDirectory() as tmp:
