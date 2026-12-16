@@ -65,6 +65,10 @@ class SkillTriggerTest(unittest.TestCase):
         out.mkdir()
         (out / "q.jsonl").write_text("\n".join([INIT, use("Skill", skill="unbrowse")]))
         self.assertEqual(skill_trigger.main(["--evals", str(evals), "--skills", str(tmp / "skills"), "--score", str(out)]), 1)
+        # A stale third trial cannot stand in for the planned second trial.
+        (out / "q.t3.jsonl").write_bytes((out / "q.jsonl").read_bytes())
+        self.assertEqual(skill_trigger.main(["--evals", str(evals), "--skills", str(tmp / "skills"), "--score", str(out)]), 1)
+        self.assertFalse((out / "skill-trigger.json").exists())
 
     def test_a_session_without_the_skill_tool_says_nothing(self):
         tmp = Path(tempfile.mkdtemp())
