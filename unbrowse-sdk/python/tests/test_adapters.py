@@ -113,14 +113,14 @@ class CoreTest(Server, unittest.TestCase):
         node = self.node()
         run_tool(node, TOOLS["do"], {
             "goal": "search HN stories",
-            "inputs": {"one": 1.0, "big": 1e16, "flag": True, "shape": {"a": 1}},
-            "pages": [{"url": "https://hn.algolia.com/?q=rust", "inputs": {"page": 2.0}, "extra": "x"}],
+            "inputs": {"one": 1.0, "big": 1e16, "flag": True, "shape": {"a": None}, "missing": None},
+            "pages": [{"url": "https://hn.algolia.com/?q=rust", "inputs": {"page": 2.0, "blank": None, "flag": False}, "extra": "x"}],
             "pays": 5,
         })
         self.assertEqual(last()["body"], {
             "goal": "search HN stories",
-            "inputs": {"one": "1", "big": "10000000000000000", "flag": "true", "shape": '{"a":1}'},
-            "pages": [{"url": "https://hn.algolia.com/?q=rust", "inputs": {"page": "2"}}],
+            "inputs": {"one": "1", "big": "10000000000000000", "flag": "true", "shape": '{"a":null}'},
+            "pages": [{"url": "https://hn.algolia.com/?q=rust", "inputs": {"page": "2", "flag": "false"}}],
             "session": "s1",
         })
 

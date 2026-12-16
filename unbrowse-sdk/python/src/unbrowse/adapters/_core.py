@@ -4,10 +4,10 @@
 from __future__ import annotations
 
 import json
-import math
 import re
 from typing import Any, Dict, Iterable, List, Optional
 
+from .._inputs import float_string
 from ..client import UnbrowseError, UnbrowseNode
 from ._tools import TOOLS
 
@@ -67,37 +67,6 @@ def _is_string_map(s: Optional[Dict[str, Any]]) -> bool:
     return bool(s) and s.get("type") == "object" and (s.get("additionalProperties") or {}).get("type") == "string"
 
 
-def _float_str(v: float) -> str:
-    """A float as JavaScript's Number::toString writes it, as the TypeScript adapter's String() does: Python
-    writes 1.0 as "1.0" and 1e16 as "1e+16", JavaScript as "1" and "10000000000000000", and a site reading the
-    input sees two different values. The shortest digits that read back as the same float (Python's repr gives
-    those same digits), laid out JavaScript's way: plain from 1e-6 up to (not including) 1e21, exponential
-    outside it, "0" for both zeroes."""
-    if math.isnan(v):
-        return "NaN"
-    if math.isinf(v):
-        return "-Infinity" if v < 0 else "Infinity"
-    if v == 0:
-        return "0"
-    sign = "-" if v < 0 else ""
-    mantissa, _, exponent = repr(abs(v)).partition("e")
-    whole, _, fraction = mantissa.partition(".")
-    digits = (whole + fraction).lstrip("0")
-    power = (int(exponent) if exponent else 0) - len(fraction)
-    trimmed = digits.rstrip("0")
-    power += len(digits) - len(trimmed)
-    digits = trimmed
-    k, n = len(digits), power + len(digits)
-    if k <= n <= 21:
-        return sign + digits + "0" * (n - k)
-    if 0 < n <= 21:
-        return sign + digits[:n] + "." + digits[n:]
-    if -6 < n <= 0:
-        return sign + "0." + "0" * (-n) + digits
-    laid = digits if k == 1 else digits[0] + "." + digits[1:]
-    return f"{sign}{laid}e{'+' if n - 1 >= 0 else '-'}{abs(n - 1)}"
-
-
 def _string_value(v: Any) -> str:
     """One value of a string-valued map (a route's inputs) as the string both SDKs send for it: a float as
     JavaScript writes it, anything else that isn't a string as its JSON, as the node itself reads a bare
@@ -105,7 +74,7 @@ def _string_value(v: Any) -> str:
     if isinstance(v, str):
         return v
     if isinstance(v, float):
-        return _float_str(v)
+        return float_string(v)
     return json.dumps(v, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -114,7 +83,8 @@ def _as_schema(s: Optional[Dict[str, Any]], v: Any) -> Any:
     batch's pages) with only each record's own arguments, theirs read the same way, so a page's own inputs
     are strings as the call's are."""
     if _is_string_map(s) and isinstance(v, dict):
-        return {n: _string_value(x) for n, x in v.items()}
+        # Missing inputs use the route defaults. Nulls inside a JSON value remain part of that value.
+        return {n: _string_value(x) for n, x in v.items() if x is not None}
     items = (s or {}).get("items") or {}
     props = items.get("properties") if isinstance(items, dict) else None
     if props and isinstance(v, list):

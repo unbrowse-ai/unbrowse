@@ -69,19 +69,18 @@ const isStringMap = (s: Record<string, unknown> | undefined) =>
   s?.type === "object" && (s.additionalProperties as { type?: string } | undefined)?.type === "string";
 
 /**
- * One value of a string-valued map as the string both SDKs send for it: a value of its own shape as its JSON, as
- * the node itself reads a bare value in such a map, never "[object Object]".
- */
-const stringValue = (v: unknown): string => (typeof v === "object" && v !== null ? JSON.stringify(v) : String(v));
-
-/**
  * An argument as its schema says: a string-valued map's values as strings, and a list of records (a batch's
  * pages) with only each record's own arguments, theirs read the same way, so a page's own inputs are strings as
  * the call's are.
  */
 function asSchema(s: Record<string, unknown> | undefined, v: unknown): unknown {
   if (isStringMap(s) && typeof v === "object" && v !== null && !Array.isArray(v)) {
-    return Object.fromEntries(Object.entries(v as object).map(([n, x]) => [n, stringValue(x)]));
+    // Missing inputs use the route defaults. Nulls inside a JSON value remain part of that value.
+    return Object.fromEntries(
+      Object.entries(v)
+        .filter(([, x]) => x !== null && x !== undefined)
+        .map(([n, x]) => [n, asText(x)]),
+    );
   }
   const props = (s?.items as { properties?: Record<string, Record<string, unknown>> } | undefined)?.properties;
   if (props && Array.isArray(v)) {
@@ -89,7 +88,7 @@ function asSchema(s: Record<string, unknown> | undefined, v: unknown): unknown {
       typeof page === "object" && page !== null && !Array.isArray(page)
         ? Object.fromEntries(
             Object.entries(page as object)
-              .filter(([n, x]) => n in props && x !== null && x !== undefined)
+              .filter(([n, x]) => Object.hasOwn(props, n) && x !== null && x !== undefined)
               .map(([n, x]) => [n, asSchema(props[n], x)]),
           )
         : page,
@@ -107,7 +106,7 @@ export async function runTool(node: UnbrowseNode, spec: ToolSpec, input: unknown
     const args: Record<string, unknown> = {};
     for (const [k, v] of Object.entries((input ?? {}) as Record<string, unknown>)) {
       // A model in non-strict mode may send null for an argument it leaves out.
-      if (v === null || v === undefined) continue;
+      if (!Object.hasOwn(spec.inputSchema.properties, k) || v === null || v === undefined) continue;
       args[k] = asSchema(spec.inputSchema.properties[k], v);
     }
     // As the MCP server answers a call missing an argument it needs.

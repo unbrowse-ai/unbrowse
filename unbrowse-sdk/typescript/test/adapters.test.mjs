@@ -133,7 +133,7 @@ for (const [fw, a] of Object.entries(ADAPTERS)) {
     const t = a.tools({ include: ["do", "search", "call", "logins", "whoami", "browse"] });
 
     const r = await a.run(t, "unbrowse_do", { goal: "search HN stories", url: "https://hn.algolia.com/?q=rust", inputs: { q: "42" } });
-      assert.equal(r.result.data.hits[0].title, "42");
+    assert.equal(r.result.data.hits[0].title, "42");
     assert.equal(last().url, "/v1/do");
     assert.deepEqual(last().body, { goal: "search HN stories", url: "https://hn.algolia.com/?q=rust", inputs: { q: "42" }, session: "s1" });
 
@@ -177,14 +177,14 @@ test("a tool's arguments go as its schema says", async () => {
   const { runTool, TOOLS } = await import("../dist/adapters/core.js");
   await runTool(node(), TOOLS.do, {
     goal: "search HN stories",
-    inputs: { one: 1, big: 1e16, flag: true, shape: { a: 1 } },
-    pages: [{ url: "https://hn.algolia.com/?q=rust", inputs: { page: 2 }, extra: "x" }],
+    inputs: { one: 1, big: 1e16, flag: true, shape: { a: null }, missing: null },
+    pages: [{ url: "https://hn.algolia.com/?q=rust", inputs: { page: 2, blank: null, flag: false }, extra: "x", constructor: "unknown" }],
     pays: 5,
   });
   assert.deepEqual(last().body, {
     goal: "search HN stories",
-    inputs: { one: "1", big: "10000000000000000", flag: "true", shape: '{"a":1}' },
-    pages: [{ url: "https://hn.algolia.com/?q=rust", inputs: { page: "2" } }],
+    inputs: { one: "1", big: "10000000000000000", flag: "true", shape: '{"a":null}' },
+    pages: [{ url: "https://hn.algolia.com/?q=rust", inputs: { page: "2", flag: "false" } }],
     session: "s1",
   });
 });
