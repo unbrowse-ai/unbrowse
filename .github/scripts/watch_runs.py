@@ -5,7 +5,8 @@
 
 Lists every run on the commit (`gh run list --commit`): the push's, its pull request's, and any run another workflow
 starts from them. Waits on each with `gh run watch --exit-status`, then lists again, so a run that starts later is
-watched too; it stops once a listing taken `--settle` seconds after the last run ended shows nothing new. For every
+watched too. After `--settle` seconds it also checks the commit's check suites for runs missing from the listing,
+and stops only when neither source has a new run. For every
 run that did not end green it prints the failed jobs and steps and the end of `gh run view --log-failed`, and
 downloads the run's artifacts (the MCP check's step report and a picture per step, the QA screenshots and report,
 coverage files) to <artifacts>/run-<id>.
@@ -40,6 +41,42 @@ def runs_on(sha, call):
     if code != 0:
         raise SystemExit(f"gh run list failed: {out.strip()}")
     return {run["databaseId"]: run for run in json.loads(out or "[]")}
+
+
+SUITES = """
+query($owner:String!,$repo:String!,$sha:String!,$endCursor:String) {
+  repository(owner:$owner,name:$repo) {
+    object(expression:$sha) {
+      ... on Commit {
+        checkSuites(first:100,after:$endCursor) {
+          pageInfo { hasNextPage endCursor }
+          nodes { workflowRun { databaseId } }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+def settled_runs(sha, call):
+    """The Actions listing can omit runs even below its limit. Check the commit independently before stopping."""
+    runs = runs_on(sha, call)
+    code, pages = call(["api", "graphql", "--paginate", "-F", "owner={owner}", "-F", "repo={repo}",
+                        "-f", f"sha={sha}", "-f", f"query={SUITES}",
+                        "--jq", ".data.repository.object.checkSuites.nodes | map(.workflowRun.databaseId // empty) | @json"])
+    if code or not pages.strip():
+        raise SystemExit(f"could not read check suites for {sha}: {pages.strip()}")
+    ids = {run_id for page in pages.splitlines() for run_id in json.loads(page)}
+    for run_id in sorted(ids - runs.keys()):
+        code, out = call(["run", "view", str(run_id), "--json", FIELDS])
+        if code:
+            raise SystemExit(f"could not read run {run_id}: {out.strip()}")
+        run = json.loads(out)
+        if run["databaseId"] != run_id:
+            raise SystemExit(f"wrong run returned for {run_id}")
+        runs[run_id] = run
+    return runs
 
 
 def failed_steps(run_id, call):
@@ -88,7 +125,7 @@ def watch(sha, settle=90, poll=15, artifacts="/tmp", log_lines=60, call=gh, slee
             # The final listing is evidence too: a run that first appears in it
             # started while settling, so watch it (and settle again) instead of
             # reporting green over a run this listing just showed.
-            final = runs_on(sha, call)
+            final = settled_runs(sha, call)
             late = [run for run_id, run in sorted(final.items()) if run_id not in watched]
             if not late:
                 break
