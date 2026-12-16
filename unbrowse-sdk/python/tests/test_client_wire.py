@@ -145,6 +145,14 @@ class Shapes(unittest.TestCase):
         self.assertIsNone(self.stub(lambda *a: (200, reply)).call("r").fields)
         self.assertIsNone(self.stub(lambda *a: (200, dict(reply, fields="all of them"))).call("r").fields)
 
+    def test_route_keeps_positional_listing_details(self):
+        from unbrowse import Route
+
+        route = Route("id", "", "", True, None, None, None, None, None, [], None, None, None,
+                      "shop.example", "read", None, "unbrowse://example")
+        self.assertEqual((route.listed_site, route.listed_what, route.link), ("shop.example", "read", "unbrowse://example"))
+        self.assertEqual((route.site_policy, route.unverified), (None, None))
+
     def test_a_route_a_node_lists_carries_its_standing_among_the_entries_of_its_route(self):
         rep = {"default": True, "unverified": False, "counted_uses": 41, "pass_rate": 0.93, "unavailable": True, "version": 2}
         route = {"id": "0x" + "a" * 64, "site": "", "what": "", "remote": True, "fee": 0.01, "reputation": rep}

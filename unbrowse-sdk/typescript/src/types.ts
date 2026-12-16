@@ -72,7 +72,7 @@ export type LinkPreview = {
  * floor (30), which a small share of read picks still tries; `unavailable` marks one no node served lately, which isn't
  * called. `version` is the pass rate's function and `rankVersion` the ranking's, the one a pick follows.
  */
-export type Reputation = { default: boolean; unverified: boolean; countedUses: number; passRate: number; unavailable: boolean; version: number; rankVersion: number };
+export type Reputation = { default: boolean; unverified: boolean; countedUses: number; passRate: number; unavailable: boolean; version: number; rankVersion?: number };
 
 /** What the caller may do with a call that did not pass. */
 export type Retry =
