@@ -412,7 +412,7 @@ class UnbrowseNode:
             collect: Dict[str, Any] = {"ask": ask, "session": self.session}
             if wait_ms is not None:
                 collect["wait_ms"] = int(wait_ms)
-            return self._collected(self._primitive("unbrowse_do", collect), wait_ms)
+            return self._collected(collect, wait_ms)
         if browser not in (None, "auto", "if_present", "never"):
             raise ValueError(f"browser is auto, if_present or never, not {browser!r}")
         if browser == "never":
@@ -428,12 +428,13 @@ class UnbrowseNode:
             args["fields"] = list(fields)  # type: ignore[typeddict-item]
         if wait_ms is not None:
             args["wait_ms"] = int(wait_ms)  # type: ignore[typeddict-item]
-        return self._collected(self._primitive("unbrowse_do", dict(args)), wait_ms)
+        return self._collected(dict(args), wait_ms)
 
-    def _collected(self, r: Any, wait_ms: Optional[int]) -> DoResult:
+    def _collected(self, args: Dict[str, Any], wait_ms: Optional[int]) -> DoResult:
         """A do's answer: as the node gave it when the caller said how long to wait; else, while the node is still
         working on it, collected by its ask until the work ends or the client's own wait runs out."""
         until = time.monotonic() + self.timeout
+        r = self._primitive("unbrowse_do", args)
         while wait_ms is None and isinstance(r, dict) and r.get("how") == "working" and r.get("ask"):
             remaining = until - time.monotonic()
             if remaining <= 0:
