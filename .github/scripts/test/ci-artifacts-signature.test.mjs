@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import worker from "../src/worker.js";
+import worker from "../../../unbrowse-ci-artifacts/src/worker.js";
 
 // A made-up RSA public key, private half thrown away: the worker only needs a key it can
 // import from the JWKS, so the request reaches the signature decode.
