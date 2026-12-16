@@ -155,7 +155,7 @@ def parse(argv: list[str]) -> dict:
                 out["prompt"] = value
             elif key == "--output-format":
                 out["output_format"] = value
-            out["stream"] = value == "stream-json"
+                out["stream"] = value == "stream-json"
             elif key == "--mcp-config":
                 out["mcp"] = value
             elif key == "--tools":
