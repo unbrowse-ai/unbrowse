@@ -125,19 +125,19 @@ export type CallResult<T = Json> = {
    * Inputs the caller gave that the route has no place for: the call ran without them, so an answer that looks
    * unfiltered may be. Empty when every input was used, or from a node from before it said so.
    */
-  ignoredInputs: string[];
+  ignoredInputs?: string[];
   /**
    * What the call came to, as the node stamps it (`answered`, `answered_empty`, `answered_cut`, `challenge`,
    * `call_failed`, ...); null from an older node, or inside a `do` result the node left unstamped.
    */
-  outcome: string | null;
+  outcome?: string | null;
   /** The reader that decided `outcome` (`call.ok`, `call.truncated`, `call.asks_a_person`, ...). */
-  outcomeFrom: string | null;
+  outcomeFrom?: string | null;
   /**
    * The call the node says to make next, when there is one: a call whose answer asks for a person names the
    * challenge to look at.
    */
-  next: { tool: string; args: Record<string, unknown> } | null;
+  next?: { tool: string; args: Record<string, unknown> } | null;
 };
 
 /** What a call's result asks about bounties (spec ch. 8), as the node sends it. */
