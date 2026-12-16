@@ -332,15 +332,15 @@ export type BrowseReply = {
   url: string | null;
   /** The step didn't do what was asked and the page needs the owner: a click that changed nothing, or a page that
    * landed on a sign-in instead of the one asked for. `next` is the command to send (`["ask_owner", …]`). */
-  /** On `askOwner`: how long the owner was waited on, in seconds. */
-  waitedS: number | null;
-  /** How the step came out, as the node names it (`answered`, `gone`, `challenge`, `needs_hands`…): `challenge`
-   * is a person check to try, `gone` a page that never landed. Null from an older node. */
-  outcome: string | null;
-  /** Which check read that outcome (`browse.landed.check`…), so a reader can tell one `gone` from another. */
-  outcomeFrom: string | null;
   needsOwner: boolean;
   next: string[] | null;
+  /** On `askOwner`: how long the owner was waited on, in seconds. */
+  waitedS?: number | null;
+  /** How the step came out, as the node names it (`answered`, `gone`, `challenge`, `needs_hands`…): `challenge`
+   * is a person check to try, `gone` a page that never landed. Null from an older node. */
+  outcome?: string | null;
+  /** Which check read that outcome (`browse.landed.check`…), so a reader can tell one `gone` from another. */
+  outcomeFrom?: string | null;
 };
 
 /** What went wrong, for `report()`. */

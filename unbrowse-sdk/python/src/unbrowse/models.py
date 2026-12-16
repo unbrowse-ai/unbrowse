@@ -551,6 +551,10 @@ class BrowseReply:
     """On ``ask_owner``: ``done`` (the owner did it and gave the page back), ``declined`` or ``no_answer``."""
     url: Optional[str] = None
     """On ``ask_owner``: the page's address once the owner gave it back."""
+    needs_owner: bool = False
+    """The step didn't do what was asked and the page needs the owner: a click that changed nothing, or a page that
+    landed on a sign-in instead of the one asked for. ``next`` is the command to send (``["ask_owner", …]``)."""
+    next: Optional[List[str]] = None
     waited_s: Optional[int] = None
     """On ``ask_owner``: how long the owner was waited on, in seconds."""
     outcome: Optional[str] = None
@@ -558,10 +562,6 @@ class BrowseReply:
     ``challenge`` is a person check to try, ``gone`` a page that never landed. None from an older node."""
     outcome_from: Optional[str] = None
     """Which check read that outcome (``browse.landed.check``…), so a reader can tell one ``gone`` from another."""
-    needs_owner: bool = False
-    """The step didn't do what was asked and the page needs the owner: a click that changed nothing, or a page that
-    landed on a sign-in instead of the one asked for. ``next`` is the command to send (``["ask_owner", …]``)."""
-    next: Optional[List[str]] = None
 
     @classmethod
     def of(cls, d: wire.BrowseReply) -> "BrowseReply":
