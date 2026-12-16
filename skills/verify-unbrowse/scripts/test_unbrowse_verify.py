@@ -108,6 +108,26 @@ class Cli(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(ev, "proof.json")))
         self.assertTrue(body["cleaned"][0]["evidence_still_there"])
 
+    def test_a_corrupt_record_is_answered_as_json_and_cleanup_still_removes_it(self):
+        os.makedirs(os.path.join(self.state, "nodes"), exist_ok=True)
+        os.makedirs(self.scratch, exist_ok=True)
+        record = os.path.join(self.state, "nodes", f"{PORT}.json")
+        with open(record, "w") as f:
+            f.write('{"port": %d, "dir":' % PORT)  # truncated, as a killed save_state leaves it
+        code, body, r = self.run_cli("doctor", "--port", str(PORT))
+        self.assertEqual(code, 1, f"{r.stdout} {r.stderr}")
+        self.assertIsNotNone(body, f"no JSON answer: {r.stdout} {r.stderr}")
+        self.assertFalse(body["pass"])
+        self.assertIn("cleanup", body["fix"])
+        code, body, r = self.run_cli("list")
+        self.assertEqual(code, 0, f"{r.stdout} {r.stderr}")
+        self.assertIn("unreadable", body["nodes"][0]["error"])
+        code, body, r = self.run_cli("cleanup", "--port", str(PORT))
+        self.assertEqual(code, 0, f"{r.stdout} {r.stderr}")
+        self.assertTrue(body["ok"])
+        self.assertFalse(os.path.exists(self.scratch))
+        self.assertFalse(os.path.exists(record))
+
     def test_start_dry_run_starts_nothing(self):
         code, body, _ = self.run_cli("start", "--port", str(PORT), "--dry-run")
         self.assertFalse(os.path.exists(self.scratch))
