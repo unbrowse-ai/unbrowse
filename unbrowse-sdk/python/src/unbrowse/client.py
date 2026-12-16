@@ -441,7 +441,7 @@ class UnbrowseNode:
     def do_pages(
         self,
         goal: str,
-        pages: Sequence[Union[str, Mapping[str, Any]]],
+        pages: Union[str, Mapping[str, Any], Sequence[Union[str, Mapping[str, Any]]]],
         inputs: Optional[Mapping[str, Value]] = None,
         *,
         browser: Optional[str] = None,
@@ -452,7 +452,7 @@ class UnbrowseNode:
         """Several pages at once, each done as ``do`` does one url, side by side on the node.
 
         ``pages`` are urls, or ``{"url": ..., "goal": ..., "inputs": {...}}`` for a page with a goal or inputs of its
-        own (they win over the call's). Within a site its first page goes first, so a route learned there answers the
+        own (they win over the call's); one page may be given bare, as its url or its dict. Within a site its first page goes first, so a route learned there answers the
         site's other pages (another coin's, item's or user's) in one call each. Each answer is cut to how it went, its
         time and its data; a page that needs clicks or typing says so (``how == "browse"``) and isn't opened: ask
         ``do`` for it alone. At most 100 pages. ``browser`` and ``fields`` are as for ``do``.
@@ -473,7 +473,9 @@ class UnbrowseNode:
         if browser not in (None, "auto", "if_present", "never"):
             raise ValueError(f"browser is auto, if_present or never, not {browser!r}")
         asked: List[Dict[str, Any]] = []
-        for p in pages:
+        # One page given bare is that page: a url is a sequence of its letters, and a page dict a sequence of its
+        # keys, and the node would be asked to do each letter or key as a page of its own.
+        for p in [pages] if isinstance(pages, (str, Mapping)) else pages:
             if isinstance(p, str):
                 asked.append({"url": p})
             else:
