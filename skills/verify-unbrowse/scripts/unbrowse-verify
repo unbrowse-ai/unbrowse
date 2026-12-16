@@ -81,10 +81,17 @@ def evidence_dir(port):
 def load_state(port):
     try:
         with open(state_file(port)) as f:
-            return json.load(f)
+            st = json.load(f)
     except FileNotFoundError:
         raise Fail(f"no scratch node recorded on port {port}",
                    f"start one: unbrowse-verify start --port {port} (or list them: unbrowse-verify list)")
+    except (OSError, ValueError) as e:
+        raise Fail(f"the scratch node record on port {port} is unreadable: {e}",
+                   f"remove it and its folder: unbrowse-verify cleanup --port {port}")
+    if not isinstance(st, dict):
+        raise Fail(f"the scratch node record on port {port} is unreadable: it is not a record object",
+                   f"remove it and its folder: unbrowse-verify cleanup --port {port}")
+    return st
 
 
 def save_state(port, st):
@@ -749,7 +756,7 @@ def cmd_cleanup(a):
     ports = []
     if a.all:
         nd = os.path.join(STATE, "nodes")
-        ports = [int(f[:-5]) for f in os.listdir(nd) if f.endswith(".json")] if os.path.isdir(nd) else []
+        ports = [int(f[:-5]) for f in os.listdir(nd) if f[:-5].isdigit() and f.endswith(".json")] if os.path.isdir(nd) else []
     else:
         ports = [a.port]
     report = []
@@ -761,7 +768,7 @@ def cmd_cleanup(a):
             try:
                 _, stopped = stop_node(port, a.dry_run)
             except Fail as e:
-                if not a.dry_run and "no longer this scratch node" not in e.error:
+                if not a.dry_run and "no longer this scratch node" not in e.error and "record on port" not in e.error:
                     raise
         if not d.startswith("/tmp/ubv-"):
             raise Fail(f"refusing to remove {d}", "this tool only removes its own /tmp/ubv-<port> folders")
@@ -780,9 +787,19 @@ def cmd_list(a):
     nd = os.path.join(STATE, "nodes")
     nodes = []
     for f in sorted(os.listdir(nd)) if os.path.isdir(nd) else []:
-        st = json.load(open(os.path.join(nd, f)))
+        try:
+            with open(os.path.join(nd, f)) as fh:
+                st = json.load(fh)
+            if not isinstance(st, dict) or "port" not in st or "dir" not in st:
+                raise ValueError("it is not a record object")
+        except (OSError, ValueError) as e:
+            stem = f[:-5] if f.endswith(".json") else f
+            nodes.append({"port": int(stem) if stem.isdigit() else stem,
+                          "error": f"the scratch node record {f} is unreadable: {e}",
+                          "fix": f"remove it and its folder: unbrowse-verify cleanup --port {stem}"})
+            continue
         nodes.append({"port": st["port"], "pid": st.get("pid"), "alive": bool(st.get("pid")) and alive(st["pid"]),
-                      "dir": st["dir"], "started_at": st.get("started_at"), "git_rev": st.get("git_rev", "")[:12]})
+                      "dir": st["dir"], "started_at": st.get("started_at"), "git_rev": str(st.get("git_rev", ""))[:12]})
     out({"ok": True, "nodes": nodes, "binaries": {k: (p, os.path.exists(p)) for k, p in binaries().items()},
          "signing_program": find_signing(), "chrome": find_chrome(), "state": STATE})
 
