@@ -74,6 +74,16 @@ test("an answer that points elsewhere is never followed, and the request that go
   await assert.rejects(node().whoami(), (e) => e instanceof NodeConnectionError && /pointed elsewhere \(status 302\)/.test(e.message));
 });
 
+test("a malformed proof without cancellation is a refusal and no call follows", async () => {
+  const sent = [];
+  const n = new UnbrowseNode({ token: TOKEN, baseUrl: fake.base, fetch: async (url) => {
+    sent.push(new URL(url).pathname);
+    return new Response("{");
+  } });
+  await assert.rejects(n.call("hn-search"), (e) => e.status === 401 && e.code === "unauthorized");
+  assert.deepEqual(sent, ["/v1/node/proof"]);
+});
+
 test("an already aborted call makes no proof request", async () => {
   let requests = 0;
   const n = new UnbrowseNode({ token: TOKEN, baseUrl: fake.base, fetch: async (_url, init) => {
@@ -225,14 +235,4 @@ test("a CRLF stream cut between its CR and its LF is read event by event (UNB-18
     server.closeAllConnections();
     server.close();
   }
-});
-
-test("a malformed proof without cancellation is a refusal and no call follows", async () => {
-  const sent = [];
-  const n = new UnbrowseNode({ token: TOKEN, baseUrl: fake.base, fetch: async (url) => {
-    sent.push(new URL(url).pathname);
-    return new Response("{");
-  } });
-  await assert.rejects(n.call("hn-search"), (e) => e.status === 401 && e.code === "unauthorized");
-  assert.deepEqual(sent, ["/v1/node/proof"]);
 });
