@@ -73,7 +73,7 @@ export type LinkPreview = {
    */
   notAsked?: string;
   /** What to do next, in the node's words: nothing was called or paid, and a route is used by calling its id. */
-  next: string;
+  next?: string;
 };
 
 /**
