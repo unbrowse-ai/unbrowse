@@ -63,7 +63,7 @@ pub fn resets_in(ex: &Exchange) -> Option<Duration> {
 pub fn place_of(address: &str) -> Option<String> {
     let url = url::Url::parse(address.split(['?', '#']).next().unwrap_or(address)).ok()?;
     let path = url.path().trim_end_matches('/');
-    Some(match url.port() {
+    Some(match url.port_or_known_default() {
         Some(port) => format!("{}:{port}{path}", url.host_str()?),
         None => format!("{}{path}", url.host_str()?),
     })
@@ -120,6 +120,21 @@ mod tests {
     /// The walk that exposed it: a video search that allows twenty asks and says how many are left in each answer.
     /// The learn spent twelve on its own questions and the second look spent the rest, so the caller's first real
     /// search was told to try again later. A site that says how few it has left is spared the optional questions.
+    /// The same path at another port is another call, with a count of its own: the few asks one port has left do not
+    /// hold back the questions the other port can spare.
+    #[test]
+    fn a_count_is_the_call_at_its_own_port() {
+        let key = |url: &str| place_of(url).unwrap();
+        assert_eq!(key("https://ports.example/v1"), key("https://ports.example:443/v1?q=1"));
+        assert_ne!(key("https://ports.example/v1"), key("http://ports.example/v1"));
+        let mut limited = answer("ports.example", &[("x-ratelimit-remaining", "1")]);
+        limited.url = "https://ports.example:8443/v1/search".parse().unwrap();
+        note(&limited);
+        assert_eq!(left(&place_of("https://ports.example:8443/v1/search?q=lamp").unwrap()), Some(1));
+        assert_eq!(left(&place_of("https://ports.example/v1/search").unwrap()), None, "the same path at the usual port was told nothing");
+        assert!(spares(&place_of("https://ports.example:9443/v1/search").unwrap(), 8, 8), "nor was the same path at another port");
+    }
+
     #[test]
     fn a_site_that_says_how_few_asks_it_has_left_is_spared_the_optional_ones() {
         assert_eq!(said(&answer("a.example", &[("X-RateLimit-Remaining", "16")])), Some(16));
@@ -160,17 +175,5 @@ mod tests {
         assert_eq!(left_at(&place, Instant::now() + Duration::from_secs(41)), None, "past its reset it says nothing");
         // An old count is not believed.
         assert_eq!(left_at("counts.example", start + BELIEVED + Duration::from_secs(1)), None);
-    }
-
-    /// The same path at another port is another call, with a count of its own: the few asks one port has left do not
-    /// hold back the questions the other port can spare.
-    #[test]
-    fn a_count_is_the_call_at_its_own_port() {
-        let mut limited = answer("ports.example", &[("x-ratelimit-remaining", "1")]);
-        limited.url = "https://ports.example:8443/v1/search".parse().unwrap();
-        note(&limited);
-        assert_eq!(left(&place_of("https://ports.example:8443/v1/search?q=lamp").unwrap()), Some(1));
-        assert_eq!(left(&place_of("https://ports.example/v1/search").unwrap()), None, "the same path at the usual port was told nothing");
-        assert!(spares(&place_of("https://ports.example:9443/v1/search").unwrap(), 8, 8), "nor was the same path at another port");
     }
 }
