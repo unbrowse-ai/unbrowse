@@ -34,6 +34,9 @@ export function checkRecord(input) {
   const sites = [];
   for (const s of r.sites ?? []) {
     if (typeof s?.site !== "string" || !s.site || s.site.length > 200) return { error: "site" };
+    // One row per site in a run is all the store keeps (sites' primary key): a second listing of the same
+    // site is refused here, where every other malformed field is, not by the store mid-ingest.
+    if (sites.some((kept) => kept.site === s.site)) return { error: "site" };
     if (!HARD_LABELS.includes(s.label)) return { error: "site label" };
     sites.push({ site: s.site, label: s.label, seconds: Number.isFinite(s.seconds) ? s.seconds : null });
   }

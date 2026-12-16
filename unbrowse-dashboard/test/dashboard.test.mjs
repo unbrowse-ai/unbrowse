@@ -86,6 +86,12 @@ test("a record with junk is refused", () => {
   assert.equal(checkRecord({ ...ok, metrics: { cost_usd: "1" } }).error, "metric cost_usd");
   assert.equal(checkRecord({ ...ok, conclusion: "great" }).error, "conclusion");
   assert.equal(checkRecord({ ...ok, sites: [{ site: "x.com", label: "fine" }] }).error, "site label");
+  // The store keeps one row per site in a run (sites' primary key), so a site listed twice is refused here
+  // rather than kept and crashing the ingest on the store's UNIQUE constraint.
+  assert.equal(
+    checkRecord({ ...ok, sites: [{ site: "x.com", label: "wrong" }, { site: "x.com", label: "right" }] }).error,
+    "site",
+  );
 });
 
 test("a signature checks out only with the key, the body and a fresh time", async () => {
