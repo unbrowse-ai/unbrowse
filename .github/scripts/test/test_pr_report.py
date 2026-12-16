@@ -69,6 +69,17 @@ class WhatTheReportSays(unittest.TestCase):
                 self.assertEqual(
                     [r["id"] for r in R.latest_runs("o/r", "sha", ["CI"])], [200])
 
+    def test_a_workflow_on_the_second_page_and_a_rerun_do_not_get_lost(self):
+        recent = {**run(200, "CI"), "run_attempt": 1}
+        older = {**run(100, "CI", "failure"), "run_attempt": 4}
+        first = [recent] + [run(i, "Other") for i in range(101, 200)]
+        pages = [{"workflow_runs": first, "total_count": 102},
+                 {"workflow_runs": [older, run(90, "Coverage")], "total_count": 102}]
+        with mock.patch.object(R, "api", side_effect=pages) as api:
+            self.assertEqual([r["id"] for r in R.latest_runs("o/r", "sha", ["Coverage", "CI"])], [90, 200])
+            self.assertEqual([c.args[0] for c in api.call_args_list],
+                             [f"repos/o/r/actions/runs?head_sha=sha&per_page=100&page={n}" for n in (1, 2)])
+
     def test_a_failure_comes_first_with_its_step_its_log_and_its_picture(self):
         b = self.body()
         self.assertTrue(b.startswith(R.MARKER))

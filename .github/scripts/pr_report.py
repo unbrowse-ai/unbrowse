@@ -73,7 +73,16 @@ def pull_of_run(repo: str, run_id: int) -> tuple[int | None, str]:
 
 def latest_runs(repo: str, sha: str, names: list[str]) -> list[dict]:
     """The newest run of each named workflow on one commit."""
-    runs = api(f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100").get("workflow_runs") or []
+    # A less frequent workflow may have its newest run beyond the first page.
+    runs = []
+    page = 1
+    while True:
+        data = api(f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100&page={page}")
+        batch = data.get("workflow_runs") or []
+        runs.extend(batch)
+        if len(batch) < 100 or len(runs) >= data.get("total_count", float("inf")):
+            break
+        page += 1
     newest: dict[str, tuple[tuple, dict]] = {}
     for r in runs:
         if r["name"] not in names:
