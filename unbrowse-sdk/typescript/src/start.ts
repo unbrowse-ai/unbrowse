@@ -38,7 +38,7 @@ function loopbackPort(base: string): number | undefined {
   try {
     url = new URL(base);
   } catch {
-    return undefined;
+    throw errorFor("invalid node address: check the host and port", 0, "unreachable");
   }
   if (!["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)) return undefined;
   // The local listener binds IPv4 and checks the HTTP Host including its port.

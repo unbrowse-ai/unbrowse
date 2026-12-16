@@ -208,6 +208,18 @@ class StartTest(unittest.TestCase):
             node.close()
         self.assertFalse(answers(port))
 
+    def test_a_remote_address_does_not_select_the_local_listener(self):
+        from unbrowse.start import _loopback_port
+
+        self.assertIsNone(_loopback_port("http://remote.example:9999"))
+
+    def test_an_invalid_loopback_port_does_not_start_a_child(self):
+        for value in ("65536", "invalid"):
+            h = self.home("bad-port-" + value)
+            with self.subTest(value=value), self.assertRaisesRegex(NodeConnectionError, "invalid node address"):
+                Unbrowse.start(program=self.program, home=h, base_url="http://127.0.0.1:" + value, ready_timeout=1)
+            self.assertFalse((h / "stub.log").exists())
+
     def test_start_at_a_named_loopback_address_starts_the_node_on_that_addresss_port(self):
         port, h = free_port(), self.home("named-address")
         # No port named separately: the node this starts must listen where the client

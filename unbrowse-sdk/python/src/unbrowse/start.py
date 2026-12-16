@@ -5,6 +5,7 @@ and fetches its browser only when a goal needs it (or never, when its owner says
 from __future__ import annotations
 
 import atexit
+import http.client
 import os
 import subprocess
 import threading
@@ -36,7 +37,7 @@ def _loopback_port(base_url: str) -> Optional[int]:
         parts = urlsplit(base_url)
         host, port = parts.hostname, parts.port
     except ValueError:
-        return None
+        raise error_for("invalid node address: check the host and port", 0, "unreachable") from None
     if host not in ("127.0.0.1", "localhost", "::1"):
         return None
     # The local listener binds IPv4 and checks the HTTP Host including its port.
@@ -56,7 +57,7 @@ def _answers(base_url: str) -> bool:
             return True
     except urllib.error.HTTPError:
         return True
-    except (urllib.error.URLError, OSError):
+    except (urllib.error.URLError, OSError, ValueError, OverflowError, http.client.InvalidURL):
         return False
 
 

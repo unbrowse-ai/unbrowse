@@ -186,3 +186,14 @@ test("start rejects a port that disagrees with the address", async () => {
   );
   assert.equal(existsSync(join(h, "stub.log")), false);
 });
+
+test("an invalid loopback port does not start a child", async () => {
+  for (const value of ["65536", "invalid"]) {
+    const h = home("bad-port-" + value);
+    await assert.rejects(
+      Unbrowse.start({ program, home: h, baseUrl: "http://127.0.0.1:" + value, readyTimeoutMs: 1000 }),
+      (e) => e instanceof NodeConnectionError && /invalid node address/.test(e.message),
+    );
+    assert.equal(existsSync(join(h, "stub.log")), false);
+  }
+});
