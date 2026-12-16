@@ -110,6 +110,10 @@ class ARouteIsReadByShape(unittest.TestCase):
         # is written in this file.
         jwt = '.'.join(['eyJ' + 'aB3' * 8, 'cD4' * 10, 'eF5' * 9])
         said = G.hush('the call sent Bearer %s to www.shop.example/reset/%s' % (jwt, jwt), {'lamps'})
+        # Neither a word inside one segment nor a short payload may expose the other segments.
+        for payload in ('cD4' * 10, 'e30'):
+            token = '.'.join([jwt.split('.')[0], payload, jwt.split('.')[2]])
+            self.assertEqual(G.hush('Bearer ' + token, {'cD4'}), 'Bearer ‹token›')
         self.assertNotIn(jwt, said)
         for segment in jwt.split('.'):
             self.assertNotIn(segment, said)
