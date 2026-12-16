@@ -73,7 +73,8 @@ function engine(on: On) {
   const toasts: string[] = []
   const prompts: string[] = []
   const suggested: string[] = []
-  const calls: unknown[] = []
+  const calls: { tool: string; args: unknown }[] = []
+  const schemas: Record<string, unknown> = {}
   on('mcp.connect', () => ({ value: { isConnected: true, server: 'plugin:unbrowse:unbrowse' } }))
   on('mcp.call', (_, e) => {
     const x = e as unknown as { tool: string; args: unknown }
@@ -113,12 +114,16 @@ function engine(on: On) {
   })
   on('process.run', () => ({ value: { exitCode: 0, stdout: '/Users/me\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
   on('command.register', () => ({ value: { command: 'unb' } }))
-  on('tool.register', (_, e) => ({ value: { tool: `mcp__unbrowse__${(e as unknown as { name: string }).name}` } }))
+  on('tool.register', (_, e) => {
+    const { name, inputSchema } = e as unknown as { name: string; inputSchema: unknown }
+    schemas[name] = inputSchema
+    return { value: { tool: `mcp__unbrowse__${name}` } }
+  })
   on('session.id', () => ({ value: 'session-a' }))
   on('fs.stat', () => ({ value: { size: 0 } as never }))
   on('fs.read', () => ({ value: '' }))
   on('session.start', (_, e) => ({ cwd: (e as unknown as { cwd: string }).cwd }))
-  return { state, store, toasts, prompts, suggested, calls }
+  return { state, store, toasts, prompts, suggested, calls, schemas }
 }
 
 test('a watch set by Claude takes a baseline, then fires on new items with a toast and a woken turn', async ($, on) => {
@@ -195,9 +200,18 @@ test('a watch keeps a boolean route input, replayed as the string the node takes
   await settle()
   await $.tool.call({
     tool: 'mcp__unbrowse__watch', route_id: 'r1', every: '1m', when: { kind: 'changed', path: 'hits' },
-    inputs: { in_stock: false, page: 2, q: 'rust' },
+    inputs: { in_stock: false, open: true, page: 0, q: 'rust', empty: null, list: [], nested: {} },
   } as never)
   const watches = x.store.watches as Watch[]
   expect(watches.length).toBe(1)
-  expect(watches[0]?.inputs).toEqual({ in_stock: 'false', page: '2', q: 'rust' })
+  const inputs = { in_stock: 'false', open: 'true', page: '0', q: 'rust' }
+  expect(watches[0]?.inputs).toEqual(inputs)
+  x.state.now += 61_000
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await settle(60)
+  const args = x.calls.filter(c => c.tool === 'unbrowse_call').map(c => c.args)
+  const expected = { route_id: 'r1', inputs }
+  expect(args).toEqual([expected, expected])
+  const watch = x.schemas.watch as { properties: { inputs: { additionalProperties: unknown } } }
+  expect(watch.properties.inputs.additionalProperties).toEqual({ type: ['string', 'number', 'boolean'] })
 })

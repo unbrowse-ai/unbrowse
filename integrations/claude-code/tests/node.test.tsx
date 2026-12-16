@@ -23,7 +23,7 @@ const FAILED = { how: 'called', route: { id: 'r' }, result: { ok: false, ms: 50,
 // unbrowse_search '' as the node lists it today, "{session}" key and all
 const SEARCH = { routes: [
   { id: 'b468d21e9149c17e', '{session}': 'www.lazada.sg', what: '{session} products', method: 'GET', path: '/tag/?q={q}', write: false,
-    inputs: [{ name: 'q', default: 'airpods', secret: false, kind: 'text' }] },
+    inputs: [{ name: 'q', default: 'airpods', secret: false, kind: 'text' }, { name: 'in_stock', secret: false, kind: 'boolean' }] },
   { id: '77dc8a518575df33', '{session}': 'www.opentable.com', what: '{session} restaurants with availability', method: 'GET', path: '/s', write: false,
     inputs: [{ name: 'term', default: 'sushi', secret: false, kind: 'text' }, { name: 'token', default: 'x', secret: true, kind: 'text' }] },
   { id: 'w1', site: 'example.com', what: 'send a message', method: 'POST', path: '/m', write: true, inputs: [] },
@@ -79,6 +79,8 @@ test('local read routes become tools with their own inputs; writes, remote and s
   expect(t.map(x => x.name)).toEqual(['route_lazada_sg_search_products', 'route_opentable_com_search_restaurants_with_avai'])
   expect(t[0]?.routeId).toBe('b468d21e9149c17e')
   expect(Object.keys((t[1]?.inputSchema.properties ?? {}) as object)).toEqual(['term'])
+  const props = t[0]?.inputSchema.properties as Record<string, { type: string[] }>
+  expect(props.in_stock?.type).toEqual(['string', 'number', 'boolean'])
   const idx = routeIndex(SEARCH)
   expect(idx.count).toBe(3)
   expect(idx.sites.map(s => s.site)).toContain('www.lazada.sg')
@@ -178,10 +180,10 @@ test('a route tool calls the route by id with its inputs', async ($, on) => {
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: false })
   await settle()
   expect(registered).toContain('route_lazada_sg_search_products')
-  const out = await $.tool.call({ tool: 'mcp__unbrowse__route_lazada_sg_search_products', q: 'ipad' } as never)
+  const out = await $.tool.call({ tool: 'mcp__unbrowse__route_lazada_sg_search_products', q: 'ipad', in_stock: false } as never)
   expect(JSON.stringify(out)).toContain('ipad')
   const call = asked.find(a => a.tool === 'unbrowse_call')
-  expect(JSON.stringify(call?.args)).toBe('{"route_id":"b468d21e9149c17e","inputs":{"q":"ipad"}}')
+  expect(JSON.stringify(call?.args)).toBe('{"route_id":"b468d21e9149c17e","inputs":{"q":"ipad","in_stock":"false"}}')
 })
 
 test('a receipt card sits under Claude\'s own unbrowse_do call', async ($, on) => {
