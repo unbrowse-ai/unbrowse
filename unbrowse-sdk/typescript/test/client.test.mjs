@@ -77,6 +77,8 @@ function answer(req, body) {
       if (body.pages) return [200, batch(false)];
       // Collected: still working while a collect says a short wait, else the answer.
       if (body.ask === "ask_1") return [200, body.wait_ms === 10 ? working : learned];
+      // A node whose work hurried its caller answers a collect at once, still working, for as long as the work goes on.
+      if (body.ask === "ask_endless" || body.goal === "list the items endlessly") return [200, { ...working, ask: "ask_endless" }];
       if (body.goal === "list the items slowly") return [200, working];
       if (!body.goal) return [400, { error: "say what you want in goal, e.g. 'search Hacker News stories'" }];
       const hn = { id: "hn-search", site: "hn.algolia.com", what: "search HN stories", method: "GET", path: "/api/v1/search", write: false, listed: false, yours: true, inputs: [{ name: "q", default: "rust", secret: false }] };
@@ -246,6 +248,42 @@ test("do says still working with its ask, and the ask collects the answer", asyn
   assert.equal(whole.how, "learned");
   assert.ok(!("wait_ms" in seen[before].body));
   assert.deepEqual(last().body, { ask: "ask_1", session: n.session });
+});
+
+test("aborting during the gap after an immediate collect stops the next one", async () => {
+  const n = new UnbrowseNode({ token: TOKEN, baseUrl: base, timeoutMs: 2000 });
+  const stop = new AbortController();
+  const reason = new Error("no longer waiting");
+  let calls = 0;
+  n.primitive = async () => {
+    calls++;
+    if (calls === 2) setImmediate(() => stop.abort(reason));
+    if (calls > 2) throw new Error("collected after cancellation");
+    return { how: "working", ask: "pending" };
+  };
+  await assert.rejects(n.do("", { ask: "pending", signal: stop.signal }), (e) => e === reason);
+  assert.equal(calls, 2);
+});
+
+test("pacing stops at the deadline without another collect", async () => {
+  const n = new UnbrowseNode({ token: TOKEN, baseUrl: base, timeoutMs: 80 });
+  let calls = 0;
+  n.primitive = async () => {
+    calls++;
+    return { how: "working", ask: "pending" };
+  };
+  const r = await n.do("", { ask: "pending" });
+  assert.equal(r.how, "working");
+  assert.equal(calls, 2, "one request and one immediate collect");
+});
+
+test("collecting a still-working answer that comes back at once never tight-loops on the node", async () => {
+  const n = new UnbrowseNode({ token: TOKEN, baseUrl: base, timeoutMs: 1600 });
+  const before = seen.filter((r) => r.body?.ask === "ask_endless").length;
+  const r = await n.do("list the items endlessly", { url: "https://shop.example/items" });
+  assert.equal(r.how, "working");
+  const collects = seen.filter((x) => x.body?.ask === "ask_endless").length - before;
+  assert.ok(collects >= 2 && collects <= 5, `${collects} collects in the client's own wait: a collect answered at once is asked again at a pace, not in a tight loop`);
 });
 
 test("doPages names the batch's ask and each page's own, and the batch's ask collects the whole batch", async () => {
