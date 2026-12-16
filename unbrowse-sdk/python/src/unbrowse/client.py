@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import socket
 import threading
@@ -427,14 +428,14 @@ class UnbrowseNode:
             if not self._caps.browser_option:
                 raise error_for("this node is from before do's browser option, so it can't keep a call off its browser: update the node, or leave browser unset", 0, "unsupported")
         args: wire.DoArgs = {"goal": goal, "url": url or "", "inputs": {k: _str(v) for k, v in (inputs or {}).items()}, "session": self.session}
+        if budget_usdc is not None:
+            args["budget_usdc"] = _budget(budget_usdc)
         if browser in ("if_present", "never"):
             args["browser"] = browser  # type: ignore[typeddict-item]
         if fields:
             args["fields"] = list(fields)  # type: ignore[typeddict-item]
         if wait_ms is not None:
             args["wait_ms"] = int(wait_ms)  # type: ignore[typeddict-item]
-        if budget_usdc is not None:
-            args["budget_usdc"] = budget_usdc  # type: ignore[typeddict-item]
         return self._collected(self._primitive("unbrowse_do", dict(args)), wait_ms)
 
     def _collected(self, r: Any, wait_ms: Optional[int]) -> DoResult:
@@ -493,14 +494,14 @@ class UnbrowseNode:
                     page["inputs"] = {k: _str(v) for k, v in p["inputs"].items()}
                 asked.append(page)
         args: Dict[str, Any] = {"goal": goal, "pages": asked, "inputs": {k: _str(v) for k, v in (inputs or {}).items()}, "session": self.session}
+        if budget_usdc is not None:
+            args["budget_usdc"] = _budget(budget_usdc)
         if browser in ("if_present", "never"):
             args["browser"] = browser
         if fields:
             args["fields"] = list(fields)
         if wait_ms is not None:
             args["wait_ms"] = int(wait_ms)
-        if budget_usdc is not None:
-            args["budget_usdc"] = budget_usdc
         r = self._primitive("unbrowse_do", args)
         if (r or {}).get("how") != "pages":
             raise error_for("this node is from before do's pages: update it, or ask for each page with do", 0, "unsupported")
@@ -773,6 +774,12 @@ def unsigned_refusal(status: int) -> str:
         503: "the node isn't ready for this (starting, paused, or waiting for its key, or it couldn't record the request): try again shortly",
     }.get(status, "the node refused this request")
     return f"{said} (status {status}; the answer wasn't signed, so nothing it said is shown)"
+
+
+def _budget(value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ValueError("budget_usdc must be a finite non-negative number")
+    return value
 
 
 def _json(text: str) -> Any:

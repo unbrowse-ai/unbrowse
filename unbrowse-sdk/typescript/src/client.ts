@@ -132,6 +132,13 @@ function toCall<T>(r: W.CallResult): CallResult<T> {
   };
 }
 
+function taskBudget(value?: number): { budget_usdc?: number } {
+  if (value === undefined) return {};
+  // JSON encodes non-finite numbers as null, which would silently remove the task's cap.
+  if (!Number.isFinite(value) || value < 0) throw new RangeError("budgetUsdc must be a finite non-negative number");
+  return { budget_usdc: value };
+}
+
 const inputStrings = (inputs: Record<string, string | number | boolean>) => Object.fromEntries(Object.entries(inputs).map(([k, v]) => [k, String(v)]));
 
 /** The browse command a reply's `next` names (`{tool: "unbrowse_browse", args: {do: [...]}}`); a node from before `next`
@@ -399,7 +406,7 @@ export class UnbrowseNode {
       ? await this.primitive("unbrowse_do", { ask: opts.ask, session: this.session, ...waitMs }, opts.signal)
       : await this.primitive(
           "unbrowse_do",
-          { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }), ...(opts.budgetUsdc !== undefined && { budget_usdc: opts.budgetUsdc }), ...waitMs },
+          { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }), ...taskBudget(opts.budgetUsdc), ...waitMs },
           opts.signal,
         );
     // A caller that said no wait is answered as before: the ask is collected while the node still works on it, within
@@ -439,7 +446,7 @@ export class UnbrowseNode {
       ? await this.primitive("unbrowse_do", { ask: opts.ask, session: this.session, ...waitMs }, opts.signal)
       : await this.primitive(
           "unbrowse_do",
-          { goal, pages: asked, inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }), ...(opts.budgetUsdc !== undefined && { budget_usdc: opts.budgetUsdc }), ...waitMs },
+          { goal, pages: asked, inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }), ...taskBudget(opts.budgetUsdc), ...waitMs },
           opts.signal,
         );
     if (r.how !== "pages") throw errorFor("this node is from before do's pages: update it, or ask for each page with do", 0, "unsupported");

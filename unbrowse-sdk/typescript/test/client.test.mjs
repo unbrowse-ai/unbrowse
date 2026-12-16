@@ -290,12 +290,26 @@ test("do says which routes it passed over for costing more than the owner's maxi
   assert.match(r.networkSkipped.why, /over the owner's maximum/);
 });
 
+test("an invalid budget cannot become an uncapped task", async () => {
+  const n = node();
+  const before = seen.length;
+  for (const budgetUsdc of [NaN, Infinity, -1, true, "0.01"]) {
+    await assert.rejects(n.do("search hotels", { url: "https://hotels.example/", budgetUsdc }), /budgetUsdc/);
+    await assert.rejects(n.doPages("list the items", ["https://shop.example/items/1"], { budgetUsdc }), /budgetUsdc/);
+  }
+  assert.equal(seen.length, before);
+});
+
 test("do sends a budget for this task alone, including zero", async () => {
   const n = node();
   await n.do("search hotels", { url: "https://hotels.example/", budgetUsdc: 0.01 });
   assert.equal(last().body.budget_usdc, 0.01);
   await n.doPages("list the items", ["https://shop.example/items/1"], { budgetUsdc: 0 });
   assert.equal(last().body.budget_usdc, 0);
+  await n.do("", { ask: "ask_1", waitMs: 10, budgetUsdc: 0.01 });
+  assert.ok(!("budget_usdc" in last().body));
+  await n.doPages("", [], { ask: "ask_batch", budgetUsdc: 0.01 });
+  assert.ok(!("budget_usdc" in last().body));
 });
 
 test("do says when it learned the route, and which route failed first", async () => {

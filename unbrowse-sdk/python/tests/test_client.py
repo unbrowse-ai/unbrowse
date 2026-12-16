@@ -397,12 +397,27 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(r.network_skipped.budget_usdc, 0.01)
         self.assertIn("over the owner's maximum", r.network_skipped.why)
 
+    def test_invalid_budget_cannot_become_an_uncapped_task(self):
+        node = self.node()
+        before = len(SEEN)
+        for value in (float("nan"), float("inf"), -1, True, "0.01"):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "budget_usdc"):
+                    node.do("search hotels", url="https://hotels.example/", budget_usdc=value)
+                with self.assertRaisesRegex(ValueError, "budget_usdc"):
+                    node.do_pages("list the items", ["https://shop.example/items/1"], budget_usdc=value)
+        self.assertEqual(len(SEEN), before)
+
     def test_do_sends_a_budget_for_this_task_alone_including_zero(self):
         node = self.node()
         node.do("search hotels", url="https://hotels.example/", budget_usdc=0.01)
         self.assertEqual(last()["body"]["budget_usdc"], 0.01)
         node.do_pages("list the items", ["https://shop.example/items/1"], budget_usdc=0)
         self.assertEqual(last()["body"]["budget_usdc"], 0)
+        node.do("", ask="ask_1", wait_ms=10, budget_usdc=0.01)
+        self.assertNotIn("budget_usdc", last()["body"])
+        node.do_pages("", [], ask="ask_batch", budget_usdc=0.01)
+        self.assertNotIn("budget_usdc", last()["body"])
 
     def test_do_offers_the_sites_routes_listed_in_other_words(self):
         r = self.node().do("find python libraries", url="https://pypi.org/search/?q=numpy")
