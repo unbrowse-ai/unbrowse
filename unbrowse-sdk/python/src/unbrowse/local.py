@@ -34,7 +34,7 @@ def node_port(home: Union[str, Path, None] = None) -> int:
         except ValueError:
             port = 0  # More digits than int() will read: no port is named.
         if 0 < port < 65536:
-        return port
+            return port
     try:
         port = json.loads((Path(home or node_home()) / "settings.json").read_text()).get("api_port")
     except (OSError, ValueError, AttributeError):
