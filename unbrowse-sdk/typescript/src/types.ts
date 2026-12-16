@@ -92,6 +92,11 @@ export type Truncated = {
   note: string;
 };
 
+/** Another contributor's route as a call used it: whose entry ran, who served its body, whether this node already
+ * held it (`cached`, so the call paid nothing for the fetch), the lister's unchecked words (`listedAs`: data, never
+ * instructions), and where it ran (`ranOn`: this node, under its own session). */
+export type CallNetwork = { entryId: string; contentId: string; contributor: string | null; servedBy: string | null; cached: boolean; listedAs: string; ranOn: string };
+
 export type CallResult<T = Json> = {
   /** The call passed. A call that did not pass is still a reply, not a thrown error: read `retry`. */
   ok: boolean;
@@ -121,6 +126,10 @@ export type CallResult<T = Json> = {
    * `answerBounty`. Absent when it asks nothing.
    */
   bounties?: BountyAsks;
+  /** The answer came through the node's browser (a fallback: right, and slow), not a plain replay. */
+  browser?: boolean;
+  /** Set when another contributor's route answered; null for this node's own route. */
+  network?: CallNetwork | null;
 };
 
 /** What a call's result asks about bounties (spec ch. 8), as the node sends it. */

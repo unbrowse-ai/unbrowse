@@ -118,7 +118,7 @@ def answer(method, path, query, headers, body):
             return 200, {"how": "learned", "picked_by": "judge", "route": dict(HN, id="hn-comments", what=goal), "result": call, "route_failed": failed}
         if goal == "search flights":
             entry = {"id": "0x" + "b" * 64, "contributor": "0xfed", "fee": 0.02, "listed_as": {"site": "example-air.com", "what": "Search flights"}}
-            return 200, {"how": "network", "entry": entry, "result": dict(call, paid_unb=0.02, network={"entry_id": entry["id"], "cached": False})}
+            return 200, {"how": "network", "entry": entry, "result": dict(call, paid_unb=0.02, browser=True, network={"entry_id": entry["id"], "content_id": "0xabc", "contributor": "0xfed", "served_by": "0x5eed", "cached": False, "listed_as": "example-air.com: Search flights", "ran_on": "this node, under its own session"})}
         if goal == "search hotels":
             skipped = {"entries": [{"entry_id": "0x" + "c" * 64, "fee_usdc": 0.4}], "max_fetch_usdc": 0.05, "why": "the cheapest costs 0.4 USDC to fetch, over the owner's maximum of 0.05 USDC a fetch"}
             return 200, {"how": "browse", "site": "hotels.example", "page": "- searchbox [ref=e1]", "why": "no call on the page answers the goal", "network_skipped": skipped}
@@ -385,6 +385,8 @@ class ClientTest(unittest.TestCase):
         self.assertEqual((r.entry.id, r.entry.contributor, r.entry.fee, r.entry.listed_what), ("0x" + "b" * 64, "0xfed", 0.02, "Search flights"))
         self.assertTrue(r.result.ok)
         self.assertEqual(r.result.paid_usdc, 0.02)
+        self.assertTrue(r.result.browser, "the call fell back on the browser")
+        self.assertEqual((r.result.network.entry_id, r.result.network.content_id, r.result.network.contributor, r.result.network.served_by, r.result.network.cached, r.result.network.listed_as, r.result.network.ran_on), (entry_id := "0x" + "b" * 64, "0xabc", "0xfed", "0x5eed", False, "example-air.com: Search flights", "this node, under its own session"))
         with self.assertWarns(DeprecationWarning):
             self.assertEqual(r.result.paid_unb, 0.02, "the old name still reads the same amount")
         self.assertIsNone(r.route)
