@@ -18,6 +18,7 @@ review that failed is not a pull request that failed.
     code_review.py --events events.jsonl --diff review.diff --pr 12 --head <sha> --tree pr --out /tmp/review
 """
 import argparse
+import codecs
 import json
 import os
 import re
@@ -104,17 +105,33 @@ def object_in(text):
     return json.loads(text[start:end + 1])
 
 
+def git_path(name):
+    """Git quotes unusual names and spells non-ASCII UTF-8 bytes as octal escapes."""
+    if len(name) >= 2 and name[0] == name[-1] == '"':
+        try:
+            return codecs.escape_decode(name[1:-1].encode())[0].decode("utf-8")
+        except ValueError:
+            return name
+    return name
+
+
 def changed_lines(diff):
     """Every path the diff touches, and the lines of the new file a finding may sit on: `+` lines and context, not
     under a `-` line. A deleted file has no lines to put a comment on."""
     paths, lines, path, new = {}, {}, None, 0
     for raw in diff.splitlines():
         if raw.startswith("+++ "):
-            name = raw[4:].strip()
+            name = git_path(raw[4:].strip())
             path = None if name == "/dev/null" else re.sub(r"^b/", "", name)
             if path:
                 paths.setdefault(path, set())
                 lines.setdefault(path, set())
+            continue
+        if raw.startswith(("rename to ", "copy to ")):
+            # Pure renames and copies have no +++ header or hunks.
+            path = git_path(raw.split(" to ", 1)[1])
+            paths.setdefault(path, set())
+            lines.setdefault(path, set())
             continue
         hunk = HUNK.match(raw)
         if hunk:
