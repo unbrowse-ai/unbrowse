@@ -129,11 +129,10 @@ def red_merge(pr: dict, message: str, ignore_workflows: set[str]) -> dict:
     if (pr.get("headRefName") or "").startswith("revert/"):
         return {"red": False, "why": f"#{number} is a revert; a revert is not reverted"}
     items = from_rollup(pr.get("statusCheckRollup") or [], ignore_workflows)
-    # No check reported is not every check green: a check that did not run is not a pass, as the sha reading
-    # already holds for a commit no run passed. A merge made before any check reported (or whose rollup holds
-    # only the closing workflow's own jobs) is read the same way.
-    bad = not_green(items) or ([] if items else
-                               [{"workflow": "", "name": "checks", "url": "", "state": "missing"}])
+    bad = not_green(items)
+    if not items:
+        # An empty rollup or only ignored jobs provide no evidence that a check ran.
+        bad = [{"workflow": "", "name": "checks", "url": "", "state": "missing"}]
     if not bad:
         return {"red": False, "why": f"#{number} merged with all {len(items)} checks green", "checks": len(items)}
     who = ((pr.get("mergedBy") or {}).get("login")) or "an unknown account"
