@@ -72,7 +72,7 @@ class CiArtifactTest(unittest.TestCase):
             def read(self, size=-1):
                 return self._io.read(size)
 
-        with patch.object(MOD, "urlopen", return_value=Resp(payload)):
+        with patch.object(MOD.urllib.request, "urlopen", return_value=Resp(payload)):
             return MOD.download_and_extract("https://example.test", "tok", "runs/1/x.tar.gz", dest)
 
     def test_download_refuses_a_member_that_escapes_into_a_sibling_folder(self):
