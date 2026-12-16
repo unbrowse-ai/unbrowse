@@ -53,12 +53,15 @@ def main(argv=None):
         checks = verdict.get("checks") if isinstance(verdict, dict) else None
         if not isinstance(checks, list) or not all(isinstance(c, dict) for c in checks):
             checks, why = [], "the verdict is not an object listing checks"
+        elif any(type(c.get("n")) is not int or c["n"] <= 0 for c in checks):
+            # Match the shard merger. Do not assign a different check's picture by coercing or inventing an ID.
+            checks, why = [], "the verdict has an invalid check number"
         else:
             why = "the verdict lists no checks"
     roots = [args.shots, *args.allow, Path(tempfile.gettempdir()), Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir()))]
     rows = []
     for c in checks:
-        n = int(c.get("n") or len(rows) + 1)
+        n = c["n"]
         target = args.shots / f"check-{n:02d}.png"
         source = None
         shot = str(c.get("shot") or "")
