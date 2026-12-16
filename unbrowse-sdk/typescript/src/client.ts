@@ -373,6 +373,17 @@ export class UnbrowseNode {
     });
   }
 
+  private async neverHolds(): Promise<void> {
+    // A node from before the option reads past it and may open its browser: "never" isn't sent where it can't hold.
+    this.caps ??= this.capabilities().catch((e) => {
+      this.caps = null;
+      throw e;
+    });
+    if (!(await this.caps).browserOption) {
+      throw errorFor("this node is from before do's browser option, so it can't keep a call off its browser: update the node, or leave browser unset", 0, "unsupported");
+    }
+  }
+
   /**
    * What you want, done: the route that does `goal` is called. When none does yet and you give `url` (a page that
    * does it), the node's browser walks the page once, keeps the call that answers the goal, and calls that; the
@@ -384,16 +395,7 @@ export class UnbrowseNode {
    * answered as it failed, never retried another way: read `result.retry`.
    */
   async do<T = Json>(goal: string, opts: DoOptions = {}): Promise<DoResult<T>> {
-    if (opts.browser === "never") {
-      // A node from before the option reads past it and may open its browser: "never" isn't sent where it can't hold.
-      this.caps ??= this.capabilities().catch((e) => {
-        this.caps = null;
-        throw e;
-      });
-      if (!(await this.caps).browserOption) {
-        throw errorFor("this node is from before do's browser option, so it can't keep a call off its browser: update the node, or leave browser unset", 0, "unsupported");
-      }
-    }
+    if (opts.browser === "never") await this.neverHolds();
     const waitMs = opts.waitMs === undefined ? {} : { wait_ms: Math.trunc(opts.waitMs) };
     let r = opts.ask
       ? await this.primitive("unbrowse_do", { ask: opts.ask, session: this.session, ...waitMs }, opts.signal)
@@ -433,6 +435,7 @@ export class UnbrowseNode {
    * `do("", { ask: page.ask })` that page alone.
    */
   async doPages<T = Json>(goal: string, pages: PageAsk[], opts: DoPagesOptions = {}): Promise<PagesResult<T>> {
+    if (!opts.ask && opts.browser === "never") await this.neverHolds();
     const asked = pages.map((p) => (typeof p === "string" ? { url: p } : { url: p.url, ...(p.goal && { goal: p.goal }), ...(p.inputs && { inputs: inputStrings(p.inputs) }) }));
     const waitMs = opts.waitMs === undefined ? {} : { wait_ms: Math.trunc(opts.waitMs) };
     const r = opts.ask

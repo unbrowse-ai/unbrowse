@@ -263,6 +263,14 @@ test("doPages names the batch's ask and each page's own, and the batch's ask col
   assert.deepEqual(whole.pending, []);
 });
 
+test("doPages with browser never stops before sending to a node that can't keep it off the browser", async () => {
+  await assert.rejects(
+    new UnbrowseNode({ token: OLD_TOKEN, baseUrl: base }).doPages("read", ["https://shop.example/items/1"], { browser: "never" }),
+    (e) => e.code === "unsupported" && /from before/.test(e.message),
+  );
+  assert.equal(last().url, "/v1/whoami");
+});
+
 test("do answers with another contributor's route the node paid for itself", async () => {
   const r = await node().do("search flights", { url: "https://example-air.com/?from=SIN" });
   assert.equal(r.how, "network");

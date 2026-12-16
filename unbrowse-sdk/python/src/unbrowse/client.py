@@ -416,11 +416,7 @@ class UnbrowseNode:
         if browser not in (None, "auto", "if_present", "never"):
             raise ValueError(f"browser is auto, if_present or never, not {browser!r}")
         if browser == "never":
-            # A node from before the option reads past it and may open its browser: "never" isn't sent where it can't hold.
-            if self._caps is None:
-                self._caps = self.capabilities()
-            if not self._caps.browser_option:
-                raise error_for("this node is from before do's browser option, so it can't keep a call off its browser: update the node, or leave browser unset", 0, "unsupported")
+            self._never_holds()
         args: wire.DoArgs = {"goal": goal, "url": url or "", "inputs": {k: _str(v) for k, v in (inputs or {}).items()}, "session": self.session}
         if browser in ("if_present", "never"):
             args["browser"] = browser  # type: ignore[typeddict-item]
@@ -429,6 +425,13 @@ class UnbrowseNode:
         if wait_ms is not None:
             args["wait_ms"] = int(wait_ms)  # type: ignore[typeddict-item]
         return self._collected(self._primitive("unbrowse_do", dict(args)), wait_ms)
+
+    def _never_holds(self) -> None:
+        # A node from before the option reads past it and may open its browser: "never" isn't sent where it can't hold.
+        if self._caps is None:
+            self._caps = self.capabilities()
+        if not self._caps.browser_option:
+            raise error_for("this node is from before do's browser option, so it can't keep a call off its browser: update the node, or leave browser unset", 0, "unsupported")
 
     def _collected(self, r: Any, wait_ms: Optional[int]) -> DoResult:
         """A do's answer: as the node gave it when the caller said how long to wait; else, while the node is still
@@ -472,6 +475,8 @@ class UnbrowseNode:
             return PagesResult.of(r)
         if browser not in (None, "auto", "if_present", "never"):
             raise ValueError(f"browser is auto, if_present or never, not {browser!r}")
+        if browser == "never":
+            self._never_holds()
         asked: List[Dict[str, Any]] = []
         for p in pages:
             if isinstance(p, str):
