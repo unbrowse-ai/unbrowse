@@ -105,6 +105,12 @@ class StartEdges(unittest.TestCase):
         self.assertIn("keystore locked", e.exception.message)
         wait_for("the node it started is stopped", lambda: not answers(port))
 
+    def test_an_exhausted_start_budget_runs_no_token_command(self):
+        with mock.patch.object(subprocess, "run") as run:
+            with self.assertRaisesRegex(UnbrowseError, "before the ready timeout"):
+                start_module._agent_token(self.dir / "unbrowse-node", {}, time.monotonic() - 1)
+            run.assert_not_called()
+
     def test_a_node_whose_agent_token_never_answers_is_given_up_on_at_the_ready_timeout_and_stopped(self):
         self.no_token_in_the_environment()
         port = free_port()

@@ -83,3 +83,31 @@ test("a client disposed with `await using` stops the node it started, as close()
   assert.equal(await answers(port), false, "disposing stopped it");
   assert.match(readFileSync(join(home, "stub.log"), "utf8"), /stopped/);
 });
+
+test("a node answering at the deadline leaves no time for an agent token", async () => {
+  let probes = 0;
+  const fetch = async () => {
+    if (++probes === 1) throw new Error("offline");
+    return new Response("{}");
+  };
+  await assert.rejects(
+    Unbrowse.start({ program, home: join(dir, "budget"), port: await freePort(), readyTimeoutMs: 0, fetch }),
+    (e) => e.status === 401 && /before the ready timeout/.test(e.message),
+  );
+  assert.equal(probes, 2);
+});
+
+test("a token command that cannot start reports the process error", async () => {
+  const copy = join(dir, "temporary-node");
+  writeFileSync(copy, STUB);
+  chmodSync(copy, 0o755);
+  const fetch = async (url, init) => {
+    const response = await globalThis.fetch(url, init);
+    rmSync(copy);
+    return response;
+  };
+  await assert.rejects(
+    Unbrowse.start({ program: copy, home: join(dir, "gone"), port: await freePort(), readyTimeoutMs: 5000, fetch }),
+    (e) => e.status === 401 && /ENOENT/.test(e.message),
+  );
+});
