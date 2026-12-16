@@ -75,6 +75,14 @@ class BehaviourCoverage(unittest.TestCase):
         hits = bc.read_lcov(lcov, root, CONFIG["paths"])
         self.assertEqual(hits, {"unbrowse-node/app/src/api/goal.rs": {1: True, 2: True, 3: False}})
 
+    def test_raw_literals_and_unicode_separators_do_not_move_the_end_of_a_test_module(self):
+        for literal in ('r"ends with a backslash\\"', 'br"trailing\\"', 'cr#"a " }"#', '"a\u2028b"'):
+            with self.subTest(literal=literal):
+                src = ('const S: &str = "regular";\n#[cfg(test)]\nmod tests {\n'
+                       f'    fn check() {{ let _ = {literal}; }}\n'
+                       '}\nfn serve() {}\n')
+                self.assertEqual(bc.test_module_ranges(src), [(2, 5)])
+
     def test_production_after_a_test_module_is_still_the_serving_path(self):
         root, lcov = tree({1: 1, 2: 1, 3: 1, 5: 1, 6: 1, 7: 1, 8: 1, 9: 1, 11: 1, 12: 1, 13: 1, 15: 1, 16: 1, 17: 1, 19: 1, 20: 1, 21: 1}, src=SRC_AFTER)
         hits = bc.read_lcov(lcov, root, CONFIG["paths"])

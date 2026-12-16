@@ -34,6 +34,7 @@ from promotion_gate import parse_diff, _read_lines, _ranges  # noqa: E402
 
 TEST_MODULE = re.compile(r"^\s*#\[cfg\(test\)\]\s*$")
 MOD_LINE = re.compile(r"^\s*(pub(\([^)]*\))?\s+)?mod\s+\w+")
+RAW_STRING = re.compile(r'(?<!\w)[bc]?r(#*)"')
 
 
 def _module_end(text, at):
@@ -57,10 +58,10 @@ def _module_end(text, at):
                 else:
                     i += 1
             continue
-        raw = re.match(r'(?:b)?r(#+)"', text[i:]) if i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_") else None
+        raw = RAW_STRING.match(text, i)
         if raw:
             close = '"' + raw.group(1)
-            end = text.find(close, i + raw.end())
+            end = text.find(close, raw.end())
             i = len(text) if end < 0 else end + len(close)
             continue
         if text[i] == '"' or pair == 'b"':
@@ -97,11 +98,12 @@ def test_module_ranges(text):
     """(first, last) line of each in-file `#[cfg(test)]` module, 1-based and inclusive. Only the
     module itself is a test: production code after it is still the serving path, so a file whose
     tests sit in the middle keeps the lines below them."""
-    lines = text.splitlines(keepends=True)
+    # LCOV numbers source lines by LF. Unicode separators in a Rust string are data.
+    lines = text.split("\n")
     offsets, at = [], 0
     for line in lines:
         offsets.append(at)
-        at += len(line)
+        at += len(line) + 1
     ranges = []
     for i, line in enumerate(lines):
         if not TEST_MODULE.match(line):
@@ -113,6 +115,8 @@ def test_module_ranges(text):
             end = _module_end(text, offsets[j])
             ranges.append((i + 1, text.count(chr(10), 0, end) + 1))
     return ranges
+
+
 def relative(name, root):
     name = name.replace("\\", "/")
     root = os.path.abspath(root).replace("\\", "/").rstrip("/") + "/"
