@@ -2,7 +2,7 @@
 // word, and the browser keeps its site, goal and what it learned between steps.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { UnbrowseNode } from "../dist/index.js";
+import { NodeTimeoutError, UnbrowseNode } from "../dist/index.js";
 import { fakeNode, json } from "./fake-node.mjs";
 
 const TOKEN = "browser-test-token";
@@ -128,4 +128,26 @@ test("asking the owner waits within the call and collects a still-working ask", 
   assert.equal(sent[1].url, "/v1/do");
   assert.equal(sent[1].body.ask, "ask_owner_1");
   assert.ok(sent[1].body.wait_ms > 0);
+});
+
+test("browse collects only with the time left after the first request", async (t) => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  for (const timeoutMs of [undefined, 1000]) {
+    const n = new UnbrowseNode({ timeoutMs: 2000 });
+    const waits = [];
+    n.primitive = async (tool, args, signal, timeout) => {
+      if (tool === "unbrowse_do") waits.push([args.wait_ms, timeout]);
+      now += 750;
+      return waits.length < 2 ? { outcome: "still_working", ask: "pending" } : { owner: "done" };
+    };
+    const reply = n.browse(["ask_owner", "sign in"], { timeoutMs });
+    if (timeoutMs === undefined) {
+      assert.equal((await reply).owner, "done");
+      assert.deepEqual(waits, [[1250, 1250], [500, 500]]);
+    } else {
+      await assert.rejects(reply, NodeTimeoutError);
+      assert.deepEqual(waits, [[250, 250]]);
+    }
+  }
 });

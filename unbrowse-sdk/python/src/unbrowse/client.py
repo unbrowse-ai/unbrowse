@@ -629,10 +629,14 @@ class UnbrowseNode:
         browse: wire.BrowseArgs = {"do": list(args), "site": site, "goal": goal, "session": session or self.session}
         if wait_ms is not None:
             browse["wait_ms"] = int(wait_ms)
+        # The initial request and all collections share the caller's deadline.
+        limit = timeout or self.timeout
+        until = time.monotonic() + limit
         r = self._primitive("unbrowse_browse", dict(browse), timeout=timeout)
-        until = time.monotonic() + (timeout or self.timeout)
-        while isinstance(r, dict) and r.get("outcome") == "still_working" and r.get("ask") and time.monotonic() < until:
-            left_ms = max(1, int((until - time.monotonic()) * 1000))
+        while isinstance(r, dict) and r.get("outcome") == "still_working" and r.get("ask"):
+            left_ms = int((until - time.monotonic()) * 1000)
+            if left_ms < 1:
+                raise error_for(f"the node didn't answer within {limit} s", 0, "timeout")
             r = self._primitive(
                 "unbrowse_do",
                 {"ask": r["ask"], "session": session or self.session, "wait_ms": min(300000, left_ms)},

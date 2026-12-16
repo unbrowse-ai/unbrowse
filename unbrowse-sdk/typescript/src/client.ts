@@ -591,15 +591,18 @@ export class UnbrowseNode {
     // waitMs is how long the node waits before answering still_working (ask_owner only; 45 s unsaid, 300 s at
     // most): a still-working answer is collected by its ask, within timeoutMs, so the caller hears how the
     // owner answered instead of a reply with no owner in it.
+    // The initial request and all collections share the caller's deadline.
+    const limit = opts.timeoutMs ?? this.line.timeoutMs;
+    const until = performance.now() + limit;
     let r: W.BrowseReply = await this.primitive(
       "unbrowse_browse",
       { do: args, site: opts.site ?? "", goal: opts.goal ?? "", session: opts.session ?? this.session, ...(opts.waitMs === undefined ? {} : { wait_ms: Math.trunc(opts.waitMs) }) },
       opts.signal,
       opts.timeoutMs,
     );
-    const until = Date.now() + (opts.timeoutMs ?? CALL_WAIT_MS);
-    while (r.outcome === "still_working" && r.ask && Date.now() < until) {
-      const leftMs = Math.max(1, until - Date.now());
+    while (r.outcome === "still_working" && r.ask) {
+      const leftMs = Math.floor(until - performance.now());
+      if (leftMs < 1) throw errorFor(`the node didn't answer within ${limit} ms`, 0, "timeout");
       r = (await this.primitive(
         "unbrowse_do",
         { ask: r.ask, session: opts.session ?? this.session, wait_ms: Math.min(300_000, leftMs) },

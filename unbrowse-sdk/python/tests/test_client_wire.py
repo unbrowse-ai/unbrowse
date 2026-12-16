@@ -192,6 +192,29 @@ class Shapes(unittest.TestCase):
         self.assertEqual(seen[1][1]["ask"], "ask_owner_1")
         self.assertGreater(seen[1][1]["wait_ms"], 0)
 
+    def test_browse_collects_only_with_the_time_left_after_the_first_request(self):
+        from unittest.mock import patch
+
+        node = UnbrowseNode(token=TOKEN, timeout=2)
+        for timeout, limit in ((None, 2), (1, 1)):
+            with self.subTest(timeout=timeout), patch("unbrowse.client.time") as clock:
+                clock.monotonic.return_value = 10
+                calls = []
+
+                def send(tool, args, timeout=None):
+                    calls.append((tool, args, timeout))
+                    clock.monotonic.return_value += 0.75
+                    return {"outcome": "still_working", "ask": "pending"} if len(calls) < 3 else {"owner": "done"}
+
+                with patch.object(node, "_primitive", send):
+                    if limit == 1:
+                        with self.assertRaises(NodeTimeoutError):
+                            node.browse(["ask_owner", "sign in"], timeout=timeout)
+                    else:
+                        self.assertEqual(node.browse(["ask_owner", "sign in"]).owner, "done")
+                waits = [(args["wait_ms"], wait) for _, args, wait in calls[1:]]
+                self.assertEqual(waits, [(250, 0.25)] if limit == 1 else [(1250, 1.25), (500, 0.5)])
+
     def test_a_browse_reply_names_the_next_command_as_a_tool_call_or_bare(self):
         step = lambda nxt: self.stub(lambda *a: (200, {"site": "shop.example", "output": "clicked", "next": nxt})).browse(["click", "@e1"]).next
         self.assertEqual(step({"tool": "unbrowse_browse", "args": {"do": ["ask_owner", "a code", 3]}}), ["ask_owner", "a code"])
