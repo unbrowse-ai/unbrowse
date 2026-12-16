@@ -74,6 +74,32 @@ test("an answer that points elsewhere is never followed, and the request that go
   await assert.rejects(node().whoami(), (e) => e instanceof NodeConnectionError && /pointed elsewhere \(status 302\)/.test(e.message));
 });
 
+test("an already aborted call makes no proof request", async () => {
+  let requests = 0;
+  const n = new UnbrowseNode({ token: TOKEN, baseUrl: fake.base, fetch: async (_url, init) => {
+    requests++;
+    throw init.signal.reason;
+  } });
+  await assert.rejects(n.call("hn-search", {}, { signal: AbortSignal.abort() }), (e) => e.name === "AbortError");
+  assert.equal(requests, 0);
+});
+
+test("a caller can abort while waiting for proof headers or body", { timeout: 2000 }, async () => {
+  for (const body of [false, true]) {
+    const stop = new AbortController();
+    const reason = new Error("caller stopped");
+    const hangs = (_url, init) => {
+      const wait = () => new Promise((_, reject) => {
+        init.signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+        stop.abort(reason);
+      });
+      return body ? Promise.resolve({ status: 200, json: wait }) : wait();
+    };
+    const n = new UnbrowseNode({ token: TOKEN, baseUrl: fake.base, fetch: hangs });
+    await assert.rejects(n.call("hn-search", {}, { signal: stop.signal }), (e) => e === reason);
+  }
+});
+
 test("a node that proves itself but doesn't sign its event stream is never listened to", async () => {
   // An address that answers the proof as the node does and then streams without the node's signature.
   const server = http.createServer((req, res) => {
@@ -161,27 +187,6 @@ test("a node that doesn't answer within the time given is said to have timed out
   const hangs = (url, init) => new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason)));
   const slow = new UnbrowseNode({ token: TOKEN, baseUrl: fake.base, timeoutMs: 80, fetch: afterProof(hangs) });
   await assert.rejects(slow.whoami(), (e) => e instanceof NodeTimeoutError && e.code === "timeout" && /didn't answer within 80 ms/.test(e.message));
-});
-
-test("a caller who aborts while the node is proving itself is let go at once, not after the proof's own wait", async () => {
-  // A proof that never answers: only its signal ends it, as a real fetch's would.
-  const hangs = (url, init) => new Promise((_, reject) => {
-    if (init.signal.aborted) return reject(init.signal.reason);
-    init.signal.addEventListener("abort", () => reject(init.signal.reason));
-  });
-  const n = new UnbrowseNode({ token: TOKEN, baseUrl: fake.base, fetch: hangs });
-  const stop = new AbortController();
-  const call = n.call("hn-search", {}, { signal: stop.signal });
-  setTimeout(() => stop.abort(), 50);
-  const outcome = await Promise.race([
-    call.then(() => "answered", (e) => e),
-    new Promise((r) => setTimeout(() => r("still waiting"), 2000)),
-  ]);
-  assert.equal(outcome?.name, "AbortError", `aborting during the node proof ends the call at once, got ${outcome}`);
-  // A signal already aborted sends nothing at all.
-  const gone = new AbortController();
-  gone.abort();
-  await assert.rejects(n.call("hn-search", {}, { signal: gone.signal }), (e) => e.name === "AbortError");
 });
 
 test("what a node can do is asked again after a failed ask, so one bad moment doesn't keep a call off the node for good", async () => {

@@ -132,6 +132,7 @@ export function trimBase(url: string): string {
  * from a listener that took the node's port while it was away and can't reach the node.
  */
 export async function proveNode(line: Line, token: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
   const port = portOf(line.baseUrl);
   // From here the token isn't accepted, as a 401 says: the listener isn't the node it is for, or the node no longer
   // holds it (revoked, expired, an owner token from before a restart). Which, a client can't tell, and needn't.
@@ -151,7 +152,7 @@ export async function proveNode(line: Line, token: string, timeoutMs: number, si
       return undefined;
     });
   } catch (e) {
-    if (signal?.aborted) throw e;
+    signal?.throwIfAborted();
     if (timeout.aborted) throw errorFor(`the node didn't answer within ${timeoutMs} ms`, 0, "timeout");
     throw errorFor(`couldn't reach the node at ${line.baseUrl}: is the Unbrowse app running? (${(e as Error).message})`, 0, "unreachable");
   }
