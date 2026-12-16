@@ -57,7 +57,7 @@ def app_version(app: Path) -> list:
     try:
         m = re.search(r"<key>CFBundleShortVersionString</key>\s*<string>([^<]*)</string>",
                       (app / "Contents" / "Info.plist").read_text())
-    except OSError:
+    except (OSError, ValueError):  # no plist, or one that isn't UTF-8 text (a binary plist): no version, as in the TypeScript SDK
         return []
     return [int(x) for x in re.findall(r"\d+", m.group(1))[:3]] if m else []
 
