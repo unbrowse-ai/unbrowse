@@ -2,7 +2,7 @@
 
 Version 2026-11-01. Effective 1 November 2026.
 
-These terms are between you and Unbrowse AI Pte. Ltd. (UEN 202425961N, Singapore) ("Unbrowse", "we"). They cover
+These terms are between you and Unbrowse AI Pte. Ltd. (UEN 202611997G, Singapore) ("Unbrowse", "we"). They cover
 your use of the Unbrowse node, its window, CLI and SDK (the "Software"), and the peer network and settlement contracts
 the Software takes part in (the "Network"). The Software's source code is also licensed to you under the Apache
 License 2.0 ([LICENSE](LICENSE)); nothing here takes away a right that license gives you over the code. These terms
