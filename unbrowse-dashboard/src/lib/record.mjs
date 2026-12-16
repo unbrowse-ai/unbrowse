@@ -28,14 +28,25 @@ export function checkRecord(input) {
   const metrics = {};
   for (const [k, v] of Object.entries(r.metrics ?? {})) {
     if (!METRICS.includes(k)) return { error: `metric ${k}` };
-    if (typeof v !== "number" || !Number.isFinite(v)) return { error: `metric ${k}` };
+    // A count is a whole number of things, a pass is 0 or 1, a percentage is in 0..100 and a cost is not
+    // negative: a value no run could have is junk, however well-formed a number it is.
+    const fits =
+      k === "cost_usd"
+        ? Number.isFinite(v) && v >= 0
+        : k === "coverage_pct"
+          ? Number.isFinite(v) && v >= 0 && v <= 100
+          : Number.isSafeInteger(v) && v >= 0 && (k !== "qa_pass" || v <= 1);
+    if (typeof v !== "number" || !fits) return { error: `metric ${k}` };
     metrics[k] = v;
+  }
+  for (const [part, whole] of [["qa_checks_pass", "qa_checks_total"], ["bank_pass", "bank_total"], ["coverage_covered", "coverage_total"]]) {
+    if (metrics[part] !== undefined && metrics[whole] !== undefined && metrics[part] > metrics[whole]) return { error: `metric ${part}` };
   }
   const sites = [];
   for (const s of r.sites ?? []) {
     if (typeof s?.site !== "string" || !s.site || s.site.length > 200) return { error: "site" };
     if (!HARD_LABELS.includes(s.label)) return { error: "site label" };
-    sites.push({ site: s.site, label: s.label, seconds: Number.isFinite(s.seconds) ? s.seconds : null });
+    sites.push({ site: s.site, label: s.label, seconds: Number.isFinite(s.seconds) && s.seconds >= 0 ? s.seconds : null });
   }
   if (sites.length > 100) return { error: "sites" };
   const wall = (Date.parse(r.finished_at) - Date.parse(r.started_at)) / 1000;
