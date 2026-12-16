@@ -98,6 +98,10 @@ class ToolChoice(unittest.TestCase):
         (folder / "t.jsonl").write_text("\n".join([init(NODE), called(NODE)]))
         self.assertEqual(main(["--mcp-config", "x", "--out", str(folder), "--tasks", str(tasks), "--score-only"]), 1)
         self.assertFalse((folder / "tool-choice.json").exists(), "one landed trial of two planned says nothing of the rate")
+        # A stale third trial cannot stand in for the planned second trial.
+        (folder / "t.t3.jsonl").write_bytes((folder / "t.jsonl").read_bytes())
+        self.assertEqual(main(["--mcp-config", "x", "--out", str(folder), "--tasks", str(tasks), "--score-only"]), 1)
+        self.assertFalse((folder / "tool-choice.json").exists())
 
     def test_a_run_with_no_result_has_no_cost_and_an_action_file_is_read(self):
         self.assertIsNone(cost_of(called(NODE)))
