@@ -103,6 +103,11 @@ class ARouteIsReadByShape(unittest.TestCase):
         self.assertNotIn(ONCE, said)
         self.assertNotIn('lamps', said)
 
+    def test_an_at_sign_in_a_fragment_is_not_userinfo(self):
+        for scheme in ('https', 'HTTPS', 'Http'):
+            said = G.hush(scheme + '://www.shop.example#owner@private.example', set())
+            self.assertEqual(said, 'www.shop.example#…')
+
     def test_an_address_in_the_log_keeps_only_its_host_and_path(self):
         said = G.hush(
             'the walk failed at https://madeup-user:madeup-pass@www.shop.example/find?q=lamps'

@@ -28,8 +28,8 @@ def written(word):
 def hush(text, words):
     """`text` with no value in it."""
     t = re.sub(r'(answered \d{3}):.*', r'\1', text)
-    t = re.sub(r'https?://(?:[^/\s?")]+@)?([^/\s?")#]+)([^\s?")#]*)(\?[^\s")#]*)?(#[^\s")]*)?',
-               lambda m: m.group(1) + m.group(2) + ('?…' if m.group(3) else '') + ('#…' if m.group(4) else ''), t)
+    t = re.sub(r'https?://(?:[^/\s?")#]+@)?([^/\s?")#]+)([^\s?")#]*)(\?[^\s")#]*)?(#[^\s")]*)?',
+               lambda m: m.group(1) + m.group(2) + ('?…' if m.group(3) else '') + ('#…' if m.group(4) else ''), t, flags=re.I)
     t = re.sub(r'\?[A-Za-z0-9_.~%=&+-]{2,}', '?…', t)
     for w in sorted({v for word in words for v in written(word)}, key=len, reverse=True):
         if len(w) >= 3: t = re.sub(re.escape(w), '‹word›', t, flags=re.I)
