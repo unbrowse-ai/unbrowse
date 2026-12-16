@@ -98,6 +98,10 @@ class Placing(unittest.TestCase):
         self.assertEqual(code_review.place({"severity": "nit", "path": "README.md", "line": 3}, paths, lines, "pr")[0], "body")
         self.assertIsNone(code_review.place({"severity": "urgent", "path": "app/src/lib.rs", "line": 11}, paths, lines, "pr")[0])
 
+    def test_a_path_the_agent_prefixed_with_pr_is_read_as_the_repository_s(self):
+        paths, lines = code_review.changed_lines(DIFF)
+        self.assertEqual(code_review.place({"severity": "nit", "path": "pr/app/src/lib.rs", "line": 11}, paths, lines, "pr")[0], "inline")
+
     def test_a_file_the_change_only_renames_is_a_file_the_change_touches(self):
         # The workflow diffs with --find-renames, and a rename with no edit has no +++ header or hunk:
         # the rename-to line is the only place the new path is named.
@@ -111,9 +115,12 @@ class Placing(unittest.TestCase):
             {"severity": "nit", "path": "docs/new-name.md", "line": 1}, paths, lines, "pr")
         self.assertEqual((where, why), ("file", None))
 
-    def test_a_path_the_agent_prefixed_with_pr_is_read_as_the_repository_s(self):
-        paths, lines = code_review.changed_lines(DIFF)
-        self.assertEqual(code_review.place({"severity": "nit", "path": "pr/app/src/lib.rs", "line": 11}, paths, lines, "pr")[0], "inline")
+    def test_git_quoted_rename_with_an_edit_keeps_its_utf8_name(self):
+        diff = ('rename from cafe.md\nrename to "caf\\303\\251.md"\n'
+                '--- a/cafe.md\n+++ "b/caf\\303\\251.md"\n@@ -1 +1 @@\n-old\n+new\n')
+        paths, lines = code_review.changed_lines(diff)
+        self.assertEqual(paths, {"café.md": {1}})
+        self.assertEqual(lines, paths)
 
 
 class TheReview(unittest.TestCase):
