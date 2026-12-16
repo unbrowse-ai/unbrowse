@@ -236,3 +236,19 @@ test("tells the server to cancel a request the caller aborted or let time out", 
   );
   await client.close();
 });
+
+test("never cancels initialize or a completed request", async () => {
+  let initialized = false;
+  const server = fakeServer((message) => {
+    if (message.initialize && initialized) return undefined;
+    initialized = true;
+    return { result: {} };
+  });
+  const client = await connectAgentBrowserMcp(server.process);
+  const controller = new AbortController();
+  await client.request("ping", {}, { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(client.request("initialize", {}, { timeout: 20 }), /timed out/);
+  await client.close();
+  assert.equal(server.received.some((message) => message.method === "notifications/cancelled"), false);
+});

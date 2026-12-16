@@ -73,7 +73,6 @@ export async function connectAgentBrowserMcp(
   const pending = new Map<number, Pending>();
   let nextId = 0;
   let closed: Error | undefined;
-  let handshakeDone = false;
 
   const failAll = (error: Error) => {
     closed ??= error;
@@ -133,7 +132,7 @@ export async function connectAgentBrowserMcp(
       // Tell the server to stop work nobody is waiting for any more (the MCP
       // cancellation notification). Never for `initialize`, which the spec
       // forbids cancelling, and never once the client is closing anyway.
-      if (cancelReason !== undefined && handshakeDone && closed === undefined) {
+      if (cancelReason !== undefined && method !== "initialize" && closed === undefined) {
         writer
           .write(
             encode({
@@ -179,7 +178,6 @@ export async function connectAgentBrowserMcp(
     reader.releaseLock();
     throw error;
   }
-  handshakeDone = true;
   // Later writes queue behind this one, so it needs no await.
   writer
     .write(encode({ method: "notifications/initialized" }))
