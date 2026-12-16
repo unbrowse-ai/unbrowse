@@ -249,7 +249,7 @@ export type NetworkSkipped = {
   maxFetchUsdc: number;
   /** The budget this task set (`budgetUsdc`), when it set one: the lower of it and `maxFetchUsdc` is what a fee had
    * to fit. Null when the task set none, or from an older node. */
-  budgetUsdc: number | null;
+  budgetUsdc?: number | null;
   why: string;
 };
 /**
