@@ -33,7 +33,7 @@ test("a node that can't give an agent key is stopped, and start says what it sai
   const port = await freePort();
   const home = join(dir, "keyless-home");
   await assert.rejects(
-    Unbrowse.start({ program, home, port, env: { STUB_TOKEN: TOKEN, STUB_TOKEN_MODE: "keyless" } }),
+    Unbrowse.start({ program, home, port, env: { STUB_TOKEN: TOKEN, STUB_KEYLESS: "1" } }),
     (e) => e instanceof UnbrowseError && e.status === 401 && e.code === "unauthorized" && /couldn't get an agent token from the node: no live agent key yet/.test(e.message),
   );
   await until(async () => !(await answers(port)));
@@ -48,6 +48,7 @@ test("a node whose agent token never answers is given up on at the ready timeout
     Unbrowse.start({ program, home, port, readyTimeoutMs: 3000, env: { STUB_TOKEN: TOKEN, STUB_TOKEN_MODE: "hanging" } }),
     (e) => e instanceof UnbrowseError && e.status === 401 && e.code === "unauthorized" && /didn't answer before the ready timeout/.test(e.message),
   );
+  assert.match(readFileSync(join(home, "stub.log"), "utf8"), /token stalled/, "the token command actually hung");
   assert.ok(Date.now() - began < 15_000, "start gave up near its ready timeout instead of waiting on the hung command");
   await until(async () => !(await answers(port)));
   assert.match(readFileSync(join(home, "stub.log"), "utf8"), /stopped/, "the node this start began did not keep running");
