@@ -11,22 +11,12 @@ import { STUB, TOKEN, answers, freePort } from "./stub-node.mjs";
 
 let dir;
 let program;
-let keyless;
-let hanging;
 
 before(() => {
   dir = mkdtempSync(join(tmpdir(), "unbrowse-start-fails-"));
   program = join(dir, "unbrowse-node");
   writeFileSync(program, STUB);
   chmodSync(program, 0o755);
-  // A node whose `agent token` fails for good: exit 2, not the 3 that means "try again, the key isn't made yet".
-  keyless = join(dir, "keyless-node");
-  writeFileSync(keyless, STUB.replace("process.exit(3)", "process.exit(2)"));
-  chmodSync(keyless, 0o755);
-  // A node whose `agent token` never answers at all.
-  hanging = join(dir, "hanging-node");
-  writeFileSync(hanging, STUB.replace('console.error("no live agent key yet"); process.exit(3);', "setInterval(() => {}, 1000); return;"));
-  chmodSync(hanging, 0o755);
 });
 
 after(() => rmSync(dir, { recursive: true, force: true }));
@@ -43,7 +33,7 @@ test("a node that can't give an agent key is stopped, and start says what it sai
   const port = await freePort();
   const home = join(dir, "keyless-home");
   await assert.rejects(
-    Unbrowse.start({ program: keyless, home, port, env: { STUB_TOKEN: TOKEN } }),
+    Unbrowse.start({ program, home, port, env: { STUB_TOKEN: TOKEN, STUB_TOKEN_MODE: "keyless" } }),
     (e) => e instanceof UnbrowseError && e.status === 401 && e.code === "unauthorized" && /couldn't get an agent token from the node: no live agent key yet/.test(e.message),
   );
   await until(async () => !(await answers(port)));
@@ -55,7 +45,7 @@ test("a node whose agent token never answers is given up on at the ready timeout
   const home = join(dir, "hanging-home");
   const began = Date.now();
   await assert.rejects(
-    Unbrowse.start({ program: hanging, home, port, readyTimeoutMs: 3000, env: { STUB_TOKEN: TOKEN } }),
+    Unbrowse.start({ program, home, port, readyTimeoutMs: 3000, env: { STUB_TOKEN: TOKEN, STUB_TOKEN_MODE: "hanging" } }),
     (e) => e instanceof UnbrowseError && e.status === 401 && e.code === "unauthorized" && /didn't answer before the ready timeout/.test(e.message),
   );
   assert.ok(Date.now() - began < 15_000, "start gave up near its ready timeout instead of waiting on the hung command");
