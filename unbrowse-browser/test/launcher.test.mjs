@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmod, copyFile, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -284,4 +284,44 @@ test('linkNative leaves a pnpm shim for another target untouched', { skip: !posi
 
   linkNative({ packageRoot, binary, target, entries: [join(packageRoot, 'bin', 'agent-browser.js')] });
   assert.equal(await readFile(shim, 'utf8'), original);
+});
+
+// Run the actual installer with local streams. No release asset is fetched.
+test('postinstall publishes only a complete, nonempty download', async (t) => {
+  for (const mode of ['empty', 'missing', 'dropped', 'redirect']) {
+    const root = await createPackage(t);
+    await copyFile(join(repositoryRoot, 'scripts', 'postinstall.js'), join(root, 'scripts', 'postinstall.js'));
+    const run = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import https from 'node:https';
+      import { syncBuiltinESMExports } from 'node:module';
+      import { Readable } from 'node:stream';
+      import { EventEmitter } from 'node:events';
+      const mode = process.env.DOWNLOAD_CASE;
+      let first = true;
+      https.get = (url, callback) => {
+        const redirect = mode === 'redirect' && first;
+        first = false;
+        const response = Readable.from((async function* () {
+          if (mode === 'empty' || redirect) return;
+          yield Buffer.from('fixture');
+          if (mode === 'dropped') throw new Error('connection dropped');
+        })());
+        response.statusCode = redirect ? 302 : mode === 'missing' ? 404 : 200;
+        response.headers = { location: 'https://example.invalid/file' };
+        queueMicrotask(() => callback(response));
+        return new EventEmitter();
+      };
+      syncBuiltinESMExports();
+      await import('./scripts/postinstall.js');
+    `], { cwd: root, encoding: 'utf8', env: { ...process.env, DOWNLOAD_CASE: mode }, timeout: 10000 });
+    assert.equal(run.status, 0, run.stderr);
+    const files = (await readdir(join(root, 'bin'))).filter((file) => file.startsWith('agent-browser-'));
+    if (mode === 'redirect') {
+      assert.equal(files.length, 1);
+      assert.equal(await readFile(join(root, 'bin', files[0]), 'utf8'), 'fixture');
+    } else {
+      assert.deepEqual(files, [], mode);
+      assert.match(run.stdout, /Could not download native binary/);
+    }
+  }
 });

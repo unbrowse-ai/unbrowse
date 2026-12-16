@@ -18,6 +18,8 @@ import { basename, dirname, isAbsolute, join, sep } from 'path';
 import { fileURLToPath } from 'url';
 import { platform, arch, tmpdir } from 'os';
 import { get } from 'https';
+import { randomUUID } from 'node:crypto';
+import { pipeline } from 'node:stream/promises';
 import { execSync } from 'child_process';
 import { findNativeBinary, nativeTarget } from './native.js';
 import { linkNative } from './link-native.js';
@@ -43,57 +45,33 @@ const GITHUB_REPO = 'vercel-labs/agent-browser';
 const DOWNLOAD_URL = `https://github.com/${GITHUB_REPO}/releases/download/v${version}/${binaryName}`;
 
 async function downloadFile(url, dest) {
-  // Staged beside the destination and renamed only once whole: a download
-  // that fails (a release asset not there yet, a dropped connection) must
-  // leave no file at dest, or the empty or partial file left behind is
-  // taken for the binary by every later run.
-  const staged = `${dest}.download-${process.pid}`;
-  return new Promise((resolve, reject) => {
-    const fail = (err) => {
-      try {
-        rmSync(staged, { force: true });
-      } catch {
-        // A staged leftover is never taken for the binary; the name is ours.
+  // Publish only after the response and file have both closed successfully.
+  const staged = `${dest}.download-${randomUUID()}`;
+  try {
+    for (let redirects = 0; redirects <= 5; redirects++) {
+      const response = await new Promise((resolve, reject) => {
+        get(url, resolve).on('error', reject);
+      });
+      if (response.statusCode === 301 || response.statusCode === 302) {
+        response.destroy();
+        if (!response.headers.location) throw new Error('Missing download redirect location');
+        url = new URL(response.headers.location, url).href;
+        continue;
       }
-      reject(err);
-    };
-    const request = (url) => {
-      get(url, (response) => {
-        // Handle redirects
-        if (response.statusCode === 301 || response.statusCode === 302) {
-          response.destroy();
-          request(response.headers.location);
-          return;
-        }
-
-        if (response.statusCode !== 200) {
-          response.destroy();
-          fail(new Error(`Failed to download: HTTP ${response.statusCode}`));
-          return;
-        }
-
-        const file = createWriteStream(staged);
-        file.on('error', fail);
-        response.on('error', (err) => {
-          file.destroy();
-          fail(err);
-        });
-        response.pipe(file);
-        file.on('finish', () => {
-          file.close(() => {
-            try {
-              renameSync(staged, dest);
-              resolve();
-            } catch (err) {
-              fail(err);
-            }
-          });
-        });
-      }).on('error', fail);
-    };
-
-    request(url);
-  });
+      if (response.statusCode !== 200) {
+        response.destroy();
+        throw new Error(`Failed to download: HTTP ${response.statusCode}`);
+      }
+      const file = createWriteStream(staged, { flags: 'wx' });
+      await pipeline(response, file);
+      if (file.bytesWritten === 0) throw new Error('Downloaded an empty native binary');
+      renameSync(staged, dest);
+      return;
+    }
+    throw new Error('Too many download redirects');
+  } finally {
+    rmSync(staged, { force: true });
+  }
 }
 
 /**
