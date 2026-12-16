@@ -138,17 +138,16 @@ export async function proveNode(line: Line, token: string, timeoutMs: number): P
   const refused = (why: string) => errorFor(`${why}; the token wasn't sent`, 401, "unauthorized");
   if (port === undefined) throw refused(`the node's address (${line.baseUrl || "this page's origin"}) names no port to prove`);
   const challenge = globalThis.crypto.getRandomValues(new Uint8Array(32));
-  // The proof's own wait, capped however long the call may take: the timeout said below is this wait, as the
-  // Python package names it, not the call's whole limit.
-  const wait = timeoutMs > 0 ? Math.min(timeoutMs, 30_000) : 30_000;
-  const timeout = AbortSignal.timeout(wait);
+  // Use the proof's own capped wait for both its timer and its timeout message.
+  timeoutMs = timeoutMs > 0 ? Math.min(timeoutMs, 30_000) : 30_000;
+  const timeout = AbortSignal.timeout(timeoutMs);
   let answer: unknown;
   try {
     // A redirect is never followed: whatever answers here proves itself here, or not at all.
     const res = await line.fetch(`${line.baseUrl}/v1/node/proof?challenge=${hex(challenge)}&key=${tokenKey(token)}`, { signal: timeout, redirect: "manual" });
     answer = redirected(res) ? undefined : await res.json().catch(() => undefined);
   } catch (e) {
-    if (timeout.aborted) throw errorFor(`the node didn't answer within ${wait} ms`, 0, "timeout");
+    if (timeout.aborted) throw errorFor(`the node didn't answer within ${timeoutMs} ms`, 0, "timeout");
     throw errorFor(`couldn't reach the node at ${line.baseUrl}: is the Unbrowse app running? (${(e as Error).message})`, 0, "unreachable");
   }
   if (!answerHolds(answer, nodeProof(token, port, challenge))) {

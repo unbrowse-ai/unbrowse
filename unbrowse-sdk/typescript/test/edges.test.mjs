@@ -157,26 +157,29 @@ test("a node that goes quiet after it proved itself is said to be unreachable, w
   await assert.rejects(gone.whoami(), (e) => e instanceof NodeConnectionError && e.status === 0 && e.code === "unreachable" && e.message === `couldn't reach the node at ${fake.base}: is the Unbrowse app running? (connection reset)`);
 });
 
+test("the proof timeout names its own wait for default, unlimited and shorter calls", async (t) => {
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  const limits = [];
+  t.mock.method(AbortSignal, "timeout", (ms) => {
+    limits.push(ms);
+    return timeout(10);
+  });
+  const hangs = (_url, init) => new Promise((_, reject) => {
+    init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
+  });
+  for (const [timeoutMs, wait] of [[undefined, 30_000], [0, 30_000], [80, 80]]) {
+    limits.length = 0;
+    const slow = new UnbrowseNode({ token: TOKEN, baseUrl: fake.base, timeoutMs, fetch: hangs });
+    await assert.rejects(slow.whoami(), (e) => e instanceof NodeTimeoutError && e.code === "timeout"
+      && e.message.includes(`didn't answer within ${wait} ms`));
+    assert.equal(limits.at(-1), wait);
+  }
+});
+
 test("a node that doesn't answer within the time given is said to have timed out, and not as unreachable", async () => {
   const hangs = (url, init) => new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason)));
   const slow = new UnbrowseNode({ token: TOKEN, baseUrl: fake.base, timeoutMs: 80, fetch: afterProof(hangs) });
   await assert.rejects(slow.whoami(), (e) => e instanceof NodeTimeoutError && e.code === "timeout" && /didn't answer within 80 ms/.test(e.message));
-});
-
-test("a node that never proves itself is said to have timed out at the proof's own wait, not the call's", async () => {
-  // The proof is given at most 30 s however long the call may take (the default here is 330 s), as the Python
-  // package names its capped wait: the timeout said is the wait that ran out.
-  const hangs = (url, init) => new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason)));
-  const limits = [];
-  const real = AbortSignal.timeout;
-  AbortSignal.timeout = (ms) => (limits.push(ms), real.call(AbortSignal, 10));
-  try {
-    const slow = new UnbrowseNode({ token: TOKEN, baseUrl: fake.base, fetch: hangs });
-    await assert.rejects(slow.whoami(), (e) => e instanceof NodeTimeoutError && e.code === "timeout" && /didn't answer within 30000 ms/.test(e.message));
-  } finally {
-    AbortSignal.timeout = real;
-  }
-  assert.ok(limits.includes(30_000), `the proof was given its capped wait, got ${limits}`);
 });
 
 test("what a node can do is asked again after a failed ask, so one bad moment doesn't keep a call off the node for good", async () => {
