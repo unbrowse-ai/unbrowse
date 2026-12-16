@@ -51,6 +51,24 @@ test("a folder the owner added inside an installed skill is kept, not deleted", 
   newSkill(to);
 });
 
+test("an added file named __proto__ is kept on reinstall", () => {
+  const to = skillAt();
+  assert.equal(spawnSync(process.execPath, [cli, "skill", to]).status, 0);
+  writeFileSync(join(to, "__proto__"), "mine");
+  assert.ok(!onlyOursAt(to));
+  assert.equal(spawnSync(process.execPath, [cli, "skill", to]).status, 0);
+  const [kept] = asides(to);
+  assert.equal(readFileSync(join(keptIn(to), kept, "__proto__"), "utf8"), "mine");
+  newSkill(to);
+});
+
+test("an empty record cannot identify an installed skill", () => {
+  const to = skillAt();
+  mkdirSync(to);
+  writeFileSync(join(to, ".unbrowse-installed.json"), "{}");
+  assert.ok(!onlyOursAt(to));
+});
+
 test("an install replaces its own unchanged copy, and moves anything else aside, never deleting it", () => {
   const home = mkdtempSync(join(tmpdir(), "unbrowse-home-"));
   const to = join(home, ".claude", "skills", "unbrowse");

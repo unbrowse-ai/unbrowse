@@ -236,24 +236,23 @@ WRITTEN = ".unbrowse-installed.json"
 def _hashes(d: Path) -> Dict[str, str]:
     """Every file under `d` but `WRITTEN`, by its path there (with `/`), with its SHA-256."""
     out = {}
-    for f in sorted(d.rglob("*")):
-        if f.is_file() and f != d / WRITTEN:
-            out[f.relative_to(d).as_posix()] = hashlib.sha256(f.read_bytes()).hexdigest()
-    return out
 
+    def walk(folder: Path) -> None:
+        # A recorded file accounts for its parent folders. An empty subfolder is always an addition.
+        entries = sorted(folder.iterdir())
+        if folder != d and not entries:
+            raise OSError("empty folder in skill")
+        for entry in entries:
+            mode = entry.lstat().st_mode
+            if stat.S_ISDIR(mode):
+                walk(entry)
+            elif not stat.S_ISREG(mode):
+                raise OSError("unexpected entry in skill")
+            elif entry != d / WRITTEN:
+                out[entry.relative_to(d).as_posix()] = hashlib.sha256(entry.read_bytes()).hexdigest()
 
-def _nothing_but_the_files(to: Path, names) -> bool:
-    """Whether `to` holds nothing but the files `names` and their folders: no added folder, symlink or other entry the file hashes cannot see."""
-    folders = {parent.as_posix() for name in names for parent in Path(name).parents} - {"."}
-    for entry in to.rglob("*"):
-        if entry.is_symlink():
-            return False
-        if entry.is_dir():
-            if entry.relative_to(to).as_posix() not in folders:
-                return False
-        elif not entry.is_file():
-            return False
-    return True
+    walk(d)
+    return dict(sorted(out.items()))
 
 
 def only_ours_at(to: Path) -> bool:
@@ -264,8 +263,11 @@ def only_ours_at(to: Path) -> bool:
     try:
         if to.is_symlink() or not to.is_dir():
             return False
-        record = json.loads((to / WRITTEN).read_text())
-        return isinstance(record, dict) and record == _hashes(to) and _nothing_but_the_files(to, record)
+        marker = to / WRITTEN
+        if not stat.S_ISREG(marker.lstat().st_mode):
+            return False
+        record = json.loads(marker.read_text())
+        return isinstance(record, dict) and bool(record) and record == _hashes(to)
     except (OSError, ValueError):
         return False
 
@@ -277,10 +279,12 @@ def old_copy_at(to: Path) -> bool:
     try:
         if to.is_symlink() or not to.is_dir():
             return False
+        if os.path.lexists(to / WRITTEN):
+            return False
         now = _hashes(to)
     except OSError:
         return False
-    return "SKILL.md" in now and all(h in OLD_SKILL_FILES.get(n, ()) for n, h in now.items()) and _nothing_but_the_files(to, now)
+    return "SKILL.md" in now and all(h in OLD_SKILL_FILES.get(n, ()) for n, h in now.items())
 
 
 def kept_dir(to: Path) -> Path:

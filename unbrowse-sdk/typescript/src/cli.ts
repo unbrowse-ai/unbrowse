@@ -310,36 +310,21 @@ const WRITTEN = ".unbrowse-installed.json";
 
 /** Every file under `dir` but `WRITTEN`, by its path there, with its SHA-256. */
 function hashes(dir: string): Record<string, string> {
-  const out: Record<string, string> = {};
+  // Every file name counts, including names inherited by plain objects.
+  const out: Record<string, string> = Object.create(null);
   const walk = (d: string) => {
-    for (const e of readdirSync(d, { withFileTypes: true })) {
+    const entries = readdirSync(d, { withFileTypes: true });
+    // A recorded file accounts for its parent folders. An empty subfolder is always an addition.
+    if (d !== dir && !entries.length) throw new Error("empty folder in skill");
+    for (const e of entries) {
       const p = join(d, e.name);
       if (e.isDirectory()) walk(p);
+      else if (!e.isFile()) throw new Error("unexpected entry in skill");
       else if (e.name !== WRITTEN || d !== dir) out[relative(dir, p)] = createHash("sha256").update(readFileSync(p)).digest("hex");
     }
   };
   walk(dir);
   return out;
-}
-
-/** Whether `to` holds nothing but the files `names` and their folders: no added folder, symlink or other entry the file hashes cannot see. */
-function nothingButTheFiles(to: string, names: string[]): boolean {
-  const folders = new Set<string>();
-  for (const name of names) {
-    const parts = name.split(/[\\/]/).slice(0, -1);
-    for (let i = 1; i <= parts.length; i++) folders.add(parts.slice(0, i).join(sep));
-  }
-  const walk = (d: string): boolean => {
-    for (const e of readdirSync(d, { withFileTypes: true })) {
-      const p = join(d, e.name);
-      if (e.isSymbolicLink()) return false;
-      if (e.isDirectory()) {
-        if (!folders.has(relative(to, p)) || !walk(p)) return false;
-      } else if (!e.isFile()) return false;
-    }
-    return true;
-  };
-  return walk(to);
 }
 
 /**
@@ -350,10 +335,13 @@ export function onlyOursAt(to: string): boolean {
   if (!there(to)) return true;
   try {
     if (!lstatSync(to).isDirectory()) return false;
-    const written = JSON.parse(readFileSync(join(to, WRITTEN), "utf8")) as Record<string, string>;
+    const marker = join(to, WRITTEN);
+    if (!lstatSync(marker).isFile()) return false;
+    const written = JSON.parse(readFileSync(marker, "utf8"));
+    if (!written || typeof written !== "object" || Array.isArray(written)) return false;
     const now = hashes(to);
     const names = Object.keys(written);
-    return names.length === Object.keys(now).length && names.every((n) => now[n] === written[n]) && nothingButTheFiles(to, names);
+    return names.length > 0 && names.length === Object.keys(now).length && names.every((n) => now[n] === written[n]);
   } catch {
     return false;
   }
@@ -377,8 +365,9 @@ function there(p: string): boolean {
 export function oldCopyAt(to: string): boolean {
   try {
     if (!lstatSync(to).isDirectory()) return false;
+    if (there(join(to, WRITTEN))) return false;
     const now = Object.entries(hashes(to)).map(([n, h]) => [n.split(sep).join("/"), h] as const);
-    return now.some(([n]) => n === "SKILL.md") && now.every(([n, h]) => OLD_SKILL_FILES[n]?.includes(h) ?? false) && nothingButTheFiles(to, now.map(([n]) => n));
+    return now.some(([n]) => n === "SKILL.md") && now.every(([n, h]) => OLD_SKILL_FILES[n]?.includes(h) ?? false);
   } catch {
     return false;
   }

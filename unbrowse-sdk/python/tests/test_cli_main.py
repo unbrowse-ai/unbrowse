@@ -300,6 +300,22 @@ class Cli(unittest.TestCase):
         self.assertIsNotNone(kept)
         self.assertTrue((kept / "notes").is_dir(), "the added folder is kept with the copy it was in")
 
+    def test_a_link_in_place_of_the_record_is_not_an_installs_copy(self):
+        to = self.tmp / "skills" / "unbrowse"
+        cli.install_skill(str(to))
+        marker = to / cli.WRITTEN
+        saved = self.tmp / "saved.json"
+        marker.rename(saved)
+        marker.symlink_to(saved)
+        with mock.patch.object(Path, "read_text", side_effect=AssertionError("read through a link")):
+            self.assertFalse(cli.only_ours_at(to))
+
+    def test_an_empty_record_cannot_identify_an_installed_skill(self):
+        to = self.tmp / "empty"
+        to.mkdir()
+        (to / cli.WRITTEN).write_text("{}")
+        self.assertFalse(cli.only_ours_at(to))
+
     def test_a_skill_folder_with_no_record_or_a_broken_one_or_that_is_not_a_folder_is_not_ours(self):
         no_record = self.tmp / "no-record"
         no_record.mkdir()
