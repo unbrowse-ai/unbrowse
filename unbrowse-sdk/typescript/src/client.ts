@@ -72,6 +72,7 @@ function toRoute(r: W.Route): Route {
       ...(r.reputation && { reputation: toReputation(r.reputation) }),
     };
   }
+  const alsoSends = toAlsoSends(r.also_sends);
   return {
     id: String(r.id),
     site: r.site ?? "",
@@ -83,7 +84,7 @@ function toRoute(r: W.Route): Route {
     ...(r.listed !== undefined && { listed: r.listed }),
     ...(r.yours !== undefined && { yours: r.yours }),
     ...(Array.isArray(r.inputs) && { inputs: r.inputs }),
-    ...(toAlsoSends(r.also_sends) && { alsoSends: toAlsoSends(r.also_sends) }),
+    ...(alsoSends && { alsoSends }),
   };
 }
 
@@ -119,6 +120,7 @@ function toFailure(f: W.RouteFailure | undefined): RouteFailure | null {
 function toCall<T>(r: W.CallResult): CallResult<T> {
   // A node from before the field was named for its currency sends only `paid_unb`; the amount is USDC either way.
   const paid = typeof r.paid_usdc === "number" ? r.paid_usdc : typeof r.paid_unb === "number" ? r.paid_unb : null;
+  const alsoSends = toAlsoSends(r.also_sends);
   return {
     ok: r.ok === true,
     ms: r.ms ?? 0,
@@ -136,7 +138,7 @@ function toCall<T>(r: W.CallResult): CallResult<T> {
       ? { returned: r.fields.returned ?? [], more: (r.fields.more ?? []).map((f) => ({ path: f.path, kind: f.kind, ...(f.example !== undefined && { example: f.example }) })), moreTotal: r.fields.more_total ?? 0, whole: r.fields.whole === true }
       : null,
     ...(r.bounties && { bounties: r.bounties }),
-    ...(toAlsoSends(r.also_sends) && { alsoSends: toAlsoSends(r.also_sends) }),
+    ...(alsoSends && { alsoSends }),
   };
 }
 

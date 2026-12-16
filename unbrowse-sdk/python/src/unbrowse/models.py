@@ -276,11 +276,11 @@ class CallResult:
     """Set when the answer was too big for a reply and was cut down; None when ``data`` is the whole answer."""
     fields: Optional[AnswerFields] = None
     """Which of the answer's fields ``data`` holds, and the rest by path; None from a node from before fields."""
-    also_sends: List[RouteStep] = field(default_factory=list)
-    """Steps this call sent that aren't plain reads, beside the call that answered, as on the route (``also_sends``)."""
     bounties: Optional[Dict[str, Any]] = None
     """What the node asks about your owner's bounties beside a passed call (spec ch. 8): ``confirm``, the entries you
     called that may do one, with ``next``; answer each with ``answer_bounty``. None when it asks nothing."""
+    also_sends: List[RouteStep] = field(default_factory=list)
+    """Steps this call sent that aren't plain reads, beside the call that answered, as on the route (``also_sends``)."""
 
     @property
     def paid_unb(self) -> Optional[float]:
