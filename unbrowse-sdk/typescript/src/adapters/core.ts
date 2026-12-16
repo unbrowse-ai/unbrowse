@@ -78,7 +78,8 @@ export async function runTool(node: UnbrowseNode, spec: ToolSpec, input: unknown
     for (const [k, v] of Object.entries((input ?? {}) as Record<string, unknown>)) {
       // A model in non-strict mode may send null for an argument it leaves out.
       if (v === null || v === undefined) continue;
-      args[k] = isStringMap(spec.inputSchema.properties[k]) && typeof v === "object" ? Object.fromEntries(Object.entries(v as object).map(([n, x]) => [n, String(x)])) : v;
+      // An input left out as null inside the map is left out too, never sent as the word "null".
+      args[k] = isStringMap(spec.inputSchema.properties[k]) && typeof v === "object" ? Object.fromEntries(Object.entries(v as object).filter(([, x]) => x !== null && x !== undefined).map(([n, x]) => [n, String(x)])) : v;
     }
     // As the MCP server answers a call missing an argument it needs.
     const absent = (k: string) => args[k] === undefined || args[k] === "";

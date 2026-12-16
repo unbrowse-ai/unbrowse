@@ -171,6 +171,13 @@ for (const [fw, a] of Object.entries(ADAPTERS)) {
   });
 }
 
+test("an input left out as null is not sent as the word null", async () => {
+  const t = aiSdk.unbrowseTools(node());
+  const r = await t.unbrowse_do.execute({ goal: "search HN stories", url: "https://hn.algolia.com/?q=rust", inputs: { q: null, page: undefined, sort: "new" } }, { toolCallId: "c1", messages: [] });
+  assert.equal(r.result.data.hits[0].title, "rust");
+  assert.deepEqual(last().body.inputs, { sort: "new" });
+});
+
 // ---- each framework's own tool-calling path, with a scripted model ----
 
 test("ai-sdk: generateText calls unbrowse_do through the tool set", async () => {
