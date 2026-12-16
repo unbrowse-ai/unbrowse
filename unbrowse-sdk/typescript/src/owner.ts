@@ -110,12 +110,18 @@ export class EventStream {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
+    let afterCR = false;
     const seq = { next: 0 };
     try {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) return;
-        buf += decoder.decode(value, { stream: true }).replace(/\r\n?/g, "\n");
+        let chunk = decoder.decode(value, { stream: true });
+        if (!chunk) continue;
+        // Emit a bare CR immediately. A following LF belongs to the same line ending.
+        if (afterCR && chunk.startsWith("\n")) chunk = chunk.slice(1);
+        afterCR = chunk.endsWith("\r");
+        buf += chunk.replace(/\r\n?/g, "\n");
         let end: number;
         while ((end = buf.indexOf("\n\n")) >= 0) {
           await this.dispatch(buf.slice(0, end), nonce, seq);

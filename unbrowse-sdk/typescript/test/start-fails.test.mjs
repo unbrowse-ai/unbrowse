@@ -11,17 +11,12 @@ import { STUB, TOKEN, answers, freePort } from "./stub-node.mjs";
 
 let dir;
 let program;
-let keyless;
 
 before(() => {
   dir = mkdtempSync(join(tmpdir(), "unbrowse-start-fails-"));
   program = join(dir, "unbrowse-node");
   writeFileSync(program, STUB);
   chmodSync(program, 0o755);
-  // A node whose `agent token` fails for good: exit 2, not the 3 that means "try again, the key isn't made yet".
-  keyless = join(dir, "keyless-node");
-  writeFileSync(keyless, STUB.replace("process.exit(3)", "process.exit(2)"));
-  chmodSync(keyless, 0o755);
 });
 
 after(() => rmSync(dir, { recursive: true, force: true }));
@@ -38,7 +33,7 @@ test("a node that can't give an agent key is stopped, and start says what it sai
   const port = await freePort();
   const home = join(dir, "keyless-home");
   await assert.rejects(
-    Unbrowse.start({ program: keyless, home, port, env: { STUB_TOKEN: TOKEN } }),
+    Unbrowse.start({ program, home, port, env: { STUB_TOKEN: TOKEN, STUB_KEYLESS: "1" } }),
     (e) => e instanceof UnbrowseError && e.status === 401 && e.code === "unauthorized" && /couldn't get an agent token from the node: no live agent key yet/.test(e.message),
   );
   await until(async () => !(await answers(port)));
