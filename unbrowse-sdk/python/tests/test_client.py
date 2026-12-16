@@ -367,7 +367,43 @@ class ClientTest(unittest.TestCase):
         whole = node.do("list the items slowly", url="https://shop.example/items")
         self.assertEqual(whole.how, "learned")
         self.assertNotIn("wait_ms", SEEN[before]["body"])
-        self.assertEqual(SEEN[-1]["body"], {"ask": "ask_1", "session": node.session})
+        self.assertEqual((SEEN[-1]["body"]["ask"], SEEN[-1]["body"]["session"]), ("ask_1", node.session))
+        self.assertTrue(0 < SEEN[-1]["body"]["wait_ms"] <= 300_000)
+
+    def test_collects_share_the_first_requests_wait(self):
+        from unittest.mock import patch
+
+        for initial in ({"ask": "pending"}, {"url": "https://shop.example/items"}):
+            for elapsed in (1.5, 2.0):
+                with self.subTest(initial=initial, elapsed=elapsed), patch("unbrowse.client.time") as clock:
+                    clock.monotonic.return_value = 10.0
+                    node = UnbrowseNode(token=TOKEN, base_url=self.base, timeout=2)
+                    requests = []
+
+                    def send(tool, args, timeout=None):
+                        requests.append((args, timeout))
+                        clock.monotonic.return_value += elapsed
+                        return {"how": "working", "ask": "pending"}
+
+                    with patch.object(node, "_primitive", send):
+                        self.assertTrue(node.do("read", **initial).still_working)
+                    self.assertNotIn("wait_ms", requests[0][0])
+                    if elapsed == 2.0:
+                        self.assertEqual(len(requests), 1)
+                    else:
+                        self.assertEqual(len(requests), 2)
+                        self.assertEqual(requests[1][0]["wait_ms"], 500)
+                        self.assertEqual(requests[1][1], 0.5)
+
+    def test_collecting_a_still_working_do_waits_no_longer_than_the_clients_own_wait(self):
+        # A two-second client collecting an ask: the collect tells the node to wait at most what is left of
+        # those two seconds, not the node's own 45 s default, so the call ends inside the wait that was set.
+        node = UnbrowseNode(token=TOKEN, base_url=self.base + "/", timeout=2)
+        whole = node.do("list the items slowly", url="https://shop.example/items")
+        self.assertEqual(whole.how, "learned")
+        collect = last()["body"]
+        self.assertEqual(collect["ask"], "ask_1")
+        self.assertTrue(0 < collect["wait_ms"] <= 2000, collect)
 
     def test_an_older_callers_payment_words_are_dropped_and_said(self):
         with warnings.catch_warnings(record=True) as said:
