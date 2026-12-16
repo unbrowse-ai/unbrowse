@@ -316,3 +316,21 @@ class NewestApp(unittest.TestCase):
             self.assertEqual(newest_app([none, old]), old)
             self.assertEqual(newest_app([old, Path(d) / "no-such" / "Unbrowse.app"]), old)
             self.assertIsNone(newest_app([]))
+
+    def test_a_plist_that_is_not_utf8_text_is_no_version_not_a_crash(self):
+        from unbrowse.cli import newest_app, app_version
+        with tempfile.TemporaryDirectory() as d:
+            def app(name, version=None, plist=None):
+                a = Path(d) / name / "Unbrowse.app"
+                (a / "Contents" / "MacOS").mkdir(parents=True)
+                (a / "Contents" / "MacOS" / "unbrowse-window").write_text("")
+                if plist is not None:
+                    (a / "Contents" / "Info.plist").write_bytes(plist)
+                elif version:
+                    (a / "Contents" / "Info.plist").write_text(
+                        f"<plist><dict><key>CFBundleShortVersionString</key><string>{version}</string></dict></plist>")
+                return a
+            binary = app("binary", plist=b"bplist00\xd0\x01\x02\xff\xfe")
+            cur = app("cur", "13.9.0")
+            self.assertEqual(app_version(binary), [])
+            self.assertEqual(newest_app([binary, cur]), cur)
