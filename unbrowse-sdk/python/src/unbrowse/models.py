@@ -279,14 +279,14 @@ class CallResult:
     """Set when the answer was too big for a reply and was cut down; None when ``data`` is the whole answer."""
     fields: Optional[AnswerFields] = None
     """Which of the answer's fields ``data`` holds, and the rest by path; None from a node from before fields."""
+    bounties: Optional[Dict[str, Any]] = None
+    """What the node asks about your owner's bounties beside a passed call (spec ch. 8): ``confirm``, the entries you
+    called that may do one, with ``next``; answer each with ``answer_bounty``. None when it asks nothing."""
     browser: bool = False
     """The answer came through the node's browser (a fallback: right, and slow), not a plain replay."""
     network: Optional[CallNetwork] = None
     """Set when another contributor's route answered: whose entry ran, who served it, and whether it was cached.
     None for this node's own route."""
-    bounties: Optional[Dict[str, Any]] = None
-    """What the node asks about your owner's bounties beside a passed call (spec ch. 8): ``confirm``, the entries you
-    called that may do one, with ``next``; answer each with ``answer_bounty``. None when it asks nothing."""
 
     @property
     def paid_unb(self) -> Optional[float]:

@@ -127,9 +127,9 @@ export type CallResult<T = Json> = {
    */
   bounties?: BountyAsks;
   /** The answer came through the node's browser (a fallback: right, and slow), not a plain replay. */
-  browser: boolean;
+  browser?: boolean;
   /** Set when another contributor's route answered; null for this node's own route. */
-  network: CallNetwork | null;
+  network?: CallNetwork | null;
 };
 
 /** What a call's result asks about bounties (spec ch. 8), as the node sends it. */
