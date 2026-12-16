@@ -163,6 +163,33 @@ class StartTest(unittest.TestCase):
                     os.environ.pop(name, None)
                 else:
                     os.environ[name] = value
+
+    def test_start_rejects_a_conflicting_child_port(self):
+        port = free_port()
+        other = free_port()
+        while other == port:
+            other = free_port()
+        for supplied in (port, None):
+            with self.subTest(port=supplied), self.assertRaisesRegex(NodeConnectionError, "name one port"):
+                Unbrowse.start(
+                    program=self.program, home=self.home("conflict" + str(supplied)), port=supplied,
+                    base_url=f"http://127.0.0.1:{port}", ready_timeout=1,
+                    env={"STUB_TOKEN": TOKEN, "UNBROWSE_PORT": str(other)},
+                )
+            self.assertFalse(answers(other))
+
+    def test_a_matching_child_port_is_accepted(self):
+        port = free_port()
+        node = Unbrowse.start(
+            program=self.program, home=self.home("matching"), port=port, base_url=f"http://127.0.0.1:{port}",
+            ready_timeout=15, env={"STUB_TOKEN": TOKEN, "UNBROWSE_PORT": str(port)},
+        )
+        try:
+            self.assertEqual(node.whoami().node, "stub")
+        finally:
+            node.close()
+        self.assertFalse(answers(port))
+
     def test_start_at_a_named_loopback_address_starts_the_node_on_that_addresss_port(self):
         port, h = free_port(), self.home("named-address")
         # No port named separately: the node this starts must listen where the client

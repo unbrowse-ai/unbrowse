@@ -155,14 +155,20 @@ def bring(
         # never come up at the address, so it is said now rather than after the timeout.
         named_port = _loopback_port(url)
         if named_port is not None:
-            if port and port != named_port:
+            child_port = (env or {}).get("UNBROWSE_PORT")
+            if child_port is not None and (child_port.lstrip("0") != str(named_port)):
                 raise error_for(
-                    f"the node would listen on port {port}, but the address to wait on is {url}: name one port, not two",
+                    f"UNBROWSE_PORT must match the loopback address's port {named_port}: name one port, not two",
                     0,
                     "unreachable",
                 )
-            if not port and (env or {}).get("UNBROWSE_PORT") is None:
-                node_env["UNBROWSE_PORT"] = str(named_port)
+            if port and port != named_port:
+                raise error_for(
+                    f"the node would listen on port {port}, but the address uses {named_port}: name one port, not two",
+                    0,
+                    "unreachable",
+                )
+            node_env["UNBROWSE_PORT"] = str(named_port)
         started = _launch(found, node_env, output)
         while not _answers(url):
             gone = started.exited

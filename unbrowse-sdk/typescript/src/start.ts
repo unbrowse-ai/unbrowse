@@ -145,14 +145,22 @@ export async function bring(opts: StartOptions = {}): Promise<{ baseUrl: string;
     // never come up at the address, so it is said now rather than after the timeout.
     const namedPort = loopbackPort(baseUrl);
     if (namedPort !== undefined) {
-      if (opts.port && opts.port !== namedPort) {
+      const childPort = opts.env?.UNBROWSE_PORT;
+      if (childPort !== undefined && childPort.replace(/^0+/, "") !== String(namedPort)) {
         throw errorFor(
-          `the node would listen on port ${opts.port}, but the address to wait on is ${baseUrl}: name one port, not two`,
+          `UNBROWSE_PORT must match the loopback address's port ${namedPort}: name one port, not two`,
           0,
           "unreachable",
         );
       }
-      if (!opts.port && opts.env?.UNBROWSE_PORT === undefined) nodeEnv.UNBROWSE_PORT = String(namedPort);
+      if (opts.port && opts.port !== namedPort) {
+        throw errorFor(
+          `the node would listen on port ${opts.port}, but the address uses ${namedPort}: name one port, not two`,
+          0,
+          "unreachable",
+        );
+      }
+      nodeEnv.UNBROWSE_PORT = String(namedPort);
     }
     const l = launch(program, nodeEnv, opts.output ?? "ignore");
     started = l.started;

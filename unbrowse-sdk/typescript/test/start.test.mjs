@@ -112,6 +112,40 @@ test("a node that exits before it answers is said, with what it wrote", async ()
   await assert.rejects(Unbrowse.start({ program: broken, home: home("broken"), port, readyTimeoutMs: 10_000 }), (e) => e instanceof NodeConnectionError && /newer node/.test(e.message));
 });
 
+test("start rejects a conflicting child port", async () => {
+  const port = await freePort();
+  let other = await freePort();
+  while (other === port) other = await freePort();
+  for (const supplied of [port, undefined]) {
+    await assert.rejects(
+      Unbrowse.start({
+        program,
+        home: home(`conflict-${supplied}`),
+        port: supplied,
+        baseUrl: `http://127.0.0.1:${port}`,
+        readyTimeoutMs: 1000,
+        env: { STUB_TOKEN: TOKEN, UNBROWSE_PORT: String(other) },
+      }),
+      (e) => e instanceof NodeConnectionError && /name one port/.test(e.message),
+    );
+    assert.equal(await answers(other), false);
+  }
+});
+
+test("start accepts a matching child port", async () => {
+  const port = await freePort();
+  const node = await Unbrowse.start({
+    program, home: home("matching"), port, baseUrl: `http://127.0.0.1:${port}`,
+    readyTimeoutMs: 15_000, env: { STUB_TOKEN: TOKEN, UNBROWSE_PORT: String(port) },
+  });
+  try {
+    assert.equal((await node.whoami()).node, "stub");
+  } finally {
+    await node.close();
+  }
+  assert.equal(await answers(port), false);
+});
+
 test("start at a named loopback address starts the node on that address's port", async () => {
   const port = await freePort();
   const h = home("named-address");
