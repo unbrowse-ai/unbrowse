@@ -310,6 +310,25 @@ class Cli(unittest.TestCase):
         with mock.patch.object(Path, "read_text", side_effect=AssertionError("read through a link")):
             self.assertFalse(cli.only_ours_at(to))
 
+    def test_a_link_added_inside_an_install_is_not_read_or_removed(self):
+        to = self.tmp / "skills" / "unbrowse"
+        cli.install_skill(str(to))
+        note = self.tmp / "note"
+        note.write_text("mine")
+        (to / "note").symlink_to(note)
+        read = Path.read_bytes
+
+        def regular_file(path):
+            self.assertFalse(path.is_symlink(), "followed the owner's link")
+            return read(path)
+
+        with mock.patch.object(Path, "read_bytes", regular_file):
+            self.assertFalse(cli.only_ours_at(to))
+        _dest, kept = cli.install_skill(str(to))
+        self.assertIsNotNone(kept)
+        self.assertTrue((kept / "note").is_symlink())
+        self.assertEqual(note.read_text(), "mine")
+
     def test_an_empty_record_cannot_identify_an_installed_skill(self):
         to = self.tmp / "empty"
         to.mkdir()
