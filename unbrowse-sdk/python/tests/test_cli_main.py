@@ -281,7 +281,17 @@ class Cli(unittest.TestCase):
         (to / "SKILL.md").write_text("edited")
         self.assertFalse(cli.only_ours_at(to), "a file changed")
 
-        def test_a_folder_the_owner_added_inside_an_installed_skill_is_kept_not_deleted(self):
+    def test_an_installed_files_ancestor_folders_are_also_ours(self):
+        to = self.tmp / "nested"
+        folder = to / "examples" / "python"
+        folder.mkdir(parents=True)
+        (folder / "guide.md").write_text("as installed")
+        (to / cli.WRITTEN).write_text(json.dumps(cli._hashes(to)))
+        self.assertTrue(cli.only_ours_at(to))
+        (folder / "notes").mkdir()
+        self.assertFalse(cli.only_ours_at(to))
+
+    def test_a_folder_the_owner_added_inside_an_installed_skill_is_kept_not_deleted(self):
         to = self.tmp / "claude" / "skills" / "unbrowse"
         cli.install_skill(str(to))
         (to / "notes").mkdir()

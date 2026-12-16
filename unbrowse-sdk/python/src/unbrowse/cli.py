@@ -244,7 +244,7 @@ def _hashes(d: Path) -> Dict[str, str]:
 
 def _nothing_but_the_files(to: Path, names) -> bool:
     """Whether `to` holds nothing but the files `names` and their folders: no added folder, symlink or other entry the file hashes cannot see."""
-    folders = {str(Path(name).parent) for name in names} - {"."}
+    folders = {parent.as_posix() for name in names for parent in Path(name).parents} - {"."}
     for entry in to.rglob("*"):
         if entry.is_symlink():
             return False
