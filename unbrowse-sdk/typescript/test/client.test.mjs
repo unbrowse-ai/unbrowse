@@ -801,3 +801,21 @@ test("an unsigned refusal's words never reach the caller", async () => {
     impostor.close();
   }
 });
+
+test("do, doPages and call send the field as first read and omit empty selections", async () => {
+  const n = node();
+  for (const request of [
+    (opts) => n.do("search HN stories", opts),
+    (opts) => n.doPages("list the items", ["https://shop.example/items/1"], opts),
+    (opts) => n.call("list-rows", {}, opts),
+  ]) {
+    let reads = 0;
+    await request({ get fields() { return ++reads === 1 ? "items[].price" : "*"; } });
+    assert.deepEqual(last().body.fields, ["items[].price"]);
+    assert.equal(reads, 1);
+    for (const fields of ["", []]) {
+      await request({ fields });
+      assert.ok(!("fields" in last().body));
+    }
+  }
+});
