@@ -81,6 +81,19 @@ class MergeTest(unittest.TestCase):
             files = sorted(str(p.relative_to(out)) for p in out.rglob("*") if p.is_file())
             return verdict, files, (out / "qa-report.md").read_text()
 
+    def test_duplicate_answers_fail_the_check_in_the_merged_verdict_in_either_order(self):
+        for answers in (["pass", "fail"], ["fail", "pass"], ["pass", "pass"]):
+            with self.subTest(answers=answers):
+                def build(root):
+                    checks = [{"n": 1, "result": result} for result in answers]
+                    shard(root, 1, {"pass": True, "checks": checks + [{"n": 2, "result": "pass"}]})
+                    shard(root, 2, {"pass": True, "checks": [{"n": 3, "result": "pass"}]})
+                verdict, _, _ = self.run_merge(build)
+                self.assertFalse(verdict["pass"])
+                self.assertEqual([c["n"] for c in verdict["checks"]], [1, 2, 3])
+                self.assertEqual(verdict["checks"][0]["result"], "fail")
+                self.assertIn("answered check 1 twice", verdict["checks"][0]["note"])
+
     def test_all_shards_passing_is_a_pass_with_every_check_in_order(self):
         def build(root):
             shard(root, 2, {"pass": True, "checks": [{"n": 3, "result": "pass"}]})
