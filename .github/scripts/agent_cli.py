@@ -187,6 +187,9 @@ def parse(argv: list[str]) -> dict:
         else:
             out["prompt"] = (out["prompt"] + " " + a).strip()
         i += 1
+    # A standalone --tools list is closed. Use it for both permissions and discovery.
+    if out["allowed"] is None and out["tools"] is not None:
+        out["allowed"] = out["tools"].copy()
     if not out["prompt"]:
         raise SystemExit("agent_cli: no prompt (-p)")
     return out
@@ -220,15 +223,14 @@ def rules(args: dict) -> list[dict]:
     # is a closed set too. It says nothing of MCP tools, which the allow list alone governs.
     tools = args.get("tools")
     named = None if tools is None else {bare(t) for t in tools}
-    opens = args["allowed"] if args["allowed"] is not None else tools
     allowed = []
-    for t in opens or []:
-        if named is not None and args["allowed"] is not None and not bare(t).startswith("mcp__") and bare(t) not in named:
+    for t in args["allowed"] or []:
+        if named is not None and not bare(t).startswith("mcp__") and bare(t) not in named:
             continue
         action, resource = target(t)
         allowed.append((action, resource, bare(t)))
     out: list[dict] = []
-    if opens is not None:
+    if args["allowed"] is not None:
         # Claude's allow list is a closed set and 2.x's base policy allows everything: deny first, then allow.
         out.append({"action": "*", "resource": "*", "effect": "deny"})
         # The wildcard does not take Code Mode away (2.4.1 still offers `execute`, and it has run JS under a
@@ -400,8 +402,21 @@ def init_tools(args: dict, servers: dict, said: list[str], discovered: list[str]
         base = list(DEFAULT_TOOLS)
     denied = {t.partition("(")[0].strip().lower() for t in args["disallowed"] or []}
     extra = discovered if discovered is not None else mcp_tools(servers, said)
-    extra = [t for t in extra if t.lower() not in denied and not any(t.lower().startswith(f"{d}__") for d in denied)]
-    return [t for t in base if t.lower() not in denied] + extra
+    return [t for t in base if t.lower() not in denied] + visible_mcp_tools(extra, args["allowed"], denied)
+
+
+def visible_mcp_tools(discovered: list[str], allowed: list[str] | None, denied: set[str]) -> list[str]:
+    """Report each discovered tool once. A selector names an exact tool or a whole MCP server."""
+    permitted = None if allowed is None else {t.partition("(")[0].strip().lower() for t in allowed}
+    visible = []
+    for tool in dict.fromkeys(discovered):
+        name = tool.lower()
+        server = "__".join(name.split("__", 2)[:2])
+        if name in denied or server in denied:
+            continue
+        if permitted is None or name in permitted or server in permitted:
+            visible.append(tool)
+    return visible
 
 
 def claude_name(tool: str, servers: dict) -> str:
