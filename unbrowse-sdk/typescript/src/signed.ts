@@ -80,7 +80,5 @@ export function addressOf(url: string): { authority: string; target: string } {
   const base = (globalThis as { location?: { href?: string } }).location?.href ?? "http://localhost/";
   const u = new URL(url, base);
   const port = u.port || (u.protocol === "https:" ? "443" : "80");
-  const host = u.hostname.toLowerCase();
-  // An IPv6 host is bracketed in the authority a request is sent to (`[::1]:7788`); `URL.hostname` drops the brackets.
-  return { authority: `${host.includes(":") ? `[${host}]` : host}:${port}`, target: u.pathname + u.search };
+  return { authority: `${u.hostname.toLowerCase()}:${port}`, target: u.pathname + u.search };
 }
