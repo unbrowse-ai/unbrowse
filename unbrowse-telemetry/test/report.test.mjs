@@ -234,9 +234,9 @@ test("a problem whose issue was closed, past the day's new-issue cap, is told to
   const { send, gh } = setup();
   assert.equal((await send(wrongRepo(), NOW - DAY)).status, 201);
   gh.closed.add(101);
-  // The same signer spends the day's new issues on other problems.
+  // Numeric path segments collapse to the same fingerprint. Use distinct route names.
   for (let i = 0; i < report.NEW_ISSUES_PER_SIGNER_PER_DAY; i++) {
-    const r = await send(wrongRepo({ route: { method: "GET", host: "api.github.com", path: `/repos/other/${i}`, inputs: [], write: false, steps: 1 } }));
+    const r = await send(wrongRepo({ route: { method: "GET", host: "api.github.com", path: `/repos/other/${String.fromCharCode(97 + i)}`, inputs: [], write: false, steps: 1 } }));
     assert.equal(r.status, 201);
   }
   const r = await send(wrongRepo());
