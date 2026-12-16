@@ -80,24 +80,6 @@ class Reading(unittest.TestCase):
 
 
 class Placing(unittest.TestCase):
-    def test_a_line_the_change_added_or_the_context_of_one_is_where_a_comment_may_go(self):
-        paths, lines = code_review.changed_lines(DIFF)
-        self.assertIn("app/src/lib.rs", paths)
-        self.assertEqual(paths["app/src/lib.rs"], {11, 12, 42})
-        self.assertIn(13, lines["app/src/lib.rs"])       # context, so a comment on a hunk's neighbour is accepted
-        self.assertNotIn(10, paths["app/src/lib.rs"])    # context is not an added line
-        self.assertNotIn("docs/old.md", lines)          # a deleted file has nowhere to put a comment
-
-    def test_a_finding_is_placed_inline_at_a_touched_line_file_level_elsewhere_or_left_out(self):
-        paths, lines = code_review.changed_lines(DIFF)
-        where, path, number, severity, why = code_review.place({"severity": "important", "path": "app/src/lib.rs", "line": 11}, paths, lines, "pr")
-        self.assertEqual((where, number, severity, why), ("inline", 11, "normal", None))
-        where, _, number, _, _ = code_review.place({"severity": "nit", "path": "app/src/lib.rs", "line": 12}, paths, lines, "pr")
-        self.assertEqual(where, "inline")
-        self.assertEqual(code_review.place({"severity": "nit", "path": "app/src/lib.rs", "line": 99}, paths, lines, "pr")[0], "file")
-        self.assertEqual(code_review.place({"severity": "nit", "path": "README.md", "line": 3}, paths, lines, "pr")[0], "body")
-        self.assertIsNone(code_review.place({"severity": "urgent", "path": "app/src/lib.rs", "line": 11}, paths, lines, "pr")[0])
-
     def test_an_added_line_that_looks_like_a_file_header_stays_in_its_file(self):
         diff = """diff --git a/notes.md b/notes.md
 --- a/notes.md
@@ -116,6 +98,34 @@ diff --git a/other.md b/other.md
         paths, lines = code_review.changed_lines(diff)
         self.assertEqual(paths, {"notes.md": {2}, "other.md": {5}})
         self.assertEqual(lines["notes.md"], {1, 2, 3})
+
+    def test_unicode_separators_in_the_added_text_do_not_end_a_hunk(self):
+        diff = "+++ b/notes.md\n@@ -0,0 +1,2 @@\n+two\u2028parts\n+++ still content\n"
+        paths, lines = code_review.changed_lines(diff)
+        self.assertEqual(paths, {"notes.md": {1, 2}})
+        self.assertEqual(lines, paths)
+
+    def test_a_truncated_hunk_has_no_extra_line_after_its_final_newline(self):
+        _, lines = code_review.changed_lines("+++ b/a\n@@ -0,0 +1,2 @@\n+one\n")
+        self.assertEqual(lines, {"a": {1}})
+
+    def test_a_line_the_change_added_or_the_context_of_one_is_where_a_comment_may_go(self):
+        paths, lines = code_review.changed_lines(DIFF)
+        self.assertIn("app/src/lib.rs", paths)
+        self.assertEqual(paths["app/src/lib.rs"], {11, 12, 42})
+        self.assertIn(13, lines["app/src/lib.rs"])       # context, so a comment on a hunk's neighbour is accepted
+        self.assertNotIn(10, paths["app/src/lib.rs"])    # context is not an added line
+        self.assertNotIn("docs/old.md", lines)          # a deleted file has nowhere to put a comment
+
+    def test_a_finding_is_placed_inline_at_a_touched_line_file_level_elsewhere_or_left_out(self):
+        paths, lines = code_review.changed_lines(DIFF)
+        where, path, number, severity, why = code_review.place({"severity": "important", "path": "app/src/lib.rs", "line": 11}, paths, lines, "pr")
+        self.assertEqual((where, number, severity, why), ("inline", 11, "normal", None))
+        where, _, number, _, _ = code_review.place({"severity": "nit", "path": "app/src/lib.rs", "line": 12}, paths, lines, "pr")
+        self.assertEqual(where, "inline")
+        self.assertEqual(code_review.place({"severity": "nit", "path": "app/src/lib.rs", "line": 99}, paths, lines, "pr")[0], "file")
+        self.assertEqual(code_review.place({"severity": "nit", "path": "README.md", "line": 3}, paths, lines, "pr")[0], "body")
+        self.assertIsNone(code_review.place({"severity": "urgent", "path": "app/src/lib.rs", "line": 11}, paths, lines, "pr")[0])
 
     def test_a_path_the_agent_prefixed_with_pr_is_read_as_the_repository_s(self):
         paths, lines = code_review.changed_lines(DIFF)

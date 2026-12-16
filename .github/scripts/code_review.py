@@ -109,7 +109,8 @@ def changed_lines(diff):
     under a `-` line. A deleted file has no lines to put a comment on."""
     paths, lines, path, new = {}, {}, None, 0
     old_left = new_left = 0
-    for raw in diff.splitlines():
+    # Git counts LF-delimited records. Unicode text separators belong to the file.
+    for raw in diff.removesuffix("\n").split("\n"):
         if old_left or new_left:
             # Inside a hunk (its header said how many lines each side holds) every line is body, even an added
             # line whose own text starts with "++ ", which otherwise reads as the next file's "+++ " header.
@@ -222,7 +223,7 @@ def main(argv=None):
     p.add_argument("--out", required=True)
     a = p.parse_args(argv)
 
-    with open(a.diff, encoding="utf-8", errors="replace") as f:
+    with open(a.diff, encoding="utf-8", errors="replace", newline="\n") as f:
         diff = f.read()
     with open(a.events, encoding="utf-8", errors="replace") as f:
         events = f.readlines()
