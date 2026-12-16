@@ -70,7 +70,7 @@ class Find(unittest.TestCase):
                 hit, why = self.hit(Api([artifact(7)], [run(7)], checks))
                 self.assertFalse(hit)
                 self.assertIn("MCP check", why)
-        self.assertTrue(self.hit(Api([artifact(7)], [run(7)], [check(conclusion="failure"), check()]))[0])
+        self.assertTrue(self.hit(Api([artifact(7)], [run(7)], [check(conclusion="failure"), {**check(), "id": 908}]))[0])
 
     def test_a_successful_run_past_the_first_hundred_artifacts_is_still_a_hit(self):
         # A tree many runs kept results for: the first hundred artifacts are expired, the run that passed
@@ -81,6 +81,30 @@ class Find(unittest.TestCase):
         checks = [run(2000 + i, path=".github/workflows/pr-check.yml", conclusion="failure") for i in range(100)]
         checks.append(run(907, path=".github/workflows/pr-check.yml"))
         self.assertTrue(self.hit(Api([artifact(7)], [run(7)], checks))[0])
+
+    def test_incomplete_pages_never_skip_checks_even_when_the_first_page_has_a_pass(self):
+        for key in ("artifacts", "workflow_runs"):
+            for fault in ("missing count", "bad count", "empty page", "repeated page", "changed count"):
+                api = Api([artifact(7)], [run(7)])
+
+                def partial(path):
+                    answer = api(path)
+                    if key not in answer:
+                        return answer
+                    if fault == "missing count":
+                        del answer["total_count"]
+                    elif fault == "bad count":
+                        answer["total_count"] = True
+                    elif "&page=2" not in path:
+                        answer["total_count"] = 2
+                    elif fault == "repeated page":
+                        return {"total_count": 2, key: api(path.split("&page=")[0])[key]}
+                    elif fault == "empty page":
+                        answer["total_count"] = 2
+                    return answer
+
+                with self.subTest(key=key, fault=fault):
+                    self.assertFalse(self.hit(partial)[0])
 
     def test_only_a_push_to_staging_is_looked_up(self):
         for event, ref in (("schedule", "refs/heads/staging"), ("workflow_dispatch", "refs/heads/staging"), ("push", "refs/heads/main"), ("pull_request", "refs/pull/1/merge")):

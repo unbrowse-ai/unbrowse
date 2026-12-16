@@ -47,17 +47,27 @@ def listed_all(get, path, key):
     """Every entry of a paged list answer, or None when an answer is not that shape. The first page is the
     path as asked; a successful run past the first hundred artifacts (or MCP check runs) is still the hit
     this looks for, not a reason to run every check again."""
-    items = []
+    items = {}
+    expected = None
     page = 1
     while True:
-        listed = get(path if page == 1 else f"{path}&page={page}") or {}
-        batch = listed.get(key)
-        if not isinstance(batch, list):
+        listed = get(path if page == 1 else f"{path}&page={page}")
+        if not isinstance(listed, dict) or not isinstance(listed.get(key), list):
             return None
-        items += batch
         total = listed.get("total_count")
-        if not batch or not isinstance(total, int) or isinstance(total, bool) or len(items) >= total:
-            return items
+        if not isinstance(total, int) or isinstance(total, bool) or total < 0 or (expected is not None and total != expected):
+            return None
+        expected = total
+        # A changing list or a repeated page cannot establish that we saw every entry.
+        for item in listed[key]:
+            ident = item.get("id") if isinstance(item, dict) else None
+            if not isinstance(ident, int) or isinstance(ident, bool) or ident <= 0 or ident in items:
+                return None
+            items[ident] = item
+        if len(items) == expected:
+            return list(items.values())
+        if not listed[key] or len(items) > expected:
+            return None
         page += 1
 
 
