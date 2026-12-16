@@ -106,6 +106,20 @@ class CoreTest(Server, unittest.TestCase):
         self.assertEqual(run_tool(node, spec["unbrowse_browse"], {"do": ["open", "https://chat.example.com"], "session": "b"})["output"], "open done")
         self.assertEqual(last()["body"]["session"], "s1:b", "a session the model names is one of this client's")
 
+    def test_tool_input_numbers_follow_the_node_string_format_at_the_boundaries(self):
+        node = self.node()
+        run_tool(node, TOOLS["do"], {
+            "goal": "filter prices",
+            "inputs": {
+                "zero": -0.0, "fraction": -10.125, "small": 1e-6, "tiny": 1.25e-7, "large": 1e21,
+                "nan": float("nan"), "low": float("-inf"), "high": float("inf"),
+            },
+        })
+        self.assertEqual(last()["body"]["inputs"], {
+            "zero": "0", "fraction": "-10.125", "small": "0.000001", "tiny": "1.25e-7", "large": "1e+21",
+            "nan": "NaN", "low": "-Infinity", "high": "Infinity",
+        })
+
     def test_a_tools_arguments_go_as_its_schema_says(self):
         # A model in non-strict mode may name an argument the tool hasn't, and may give a route input as a number
         # or a value of its own shape: only the tool's own arguments go, and an input's value goes as the string
