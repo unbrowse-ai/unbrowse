@@ -213,6 +213,7 @@ export default {
       const numbered =
         Array.isArray(parts) &&
         parts.length > 0 &&
+        parts.length <= 10_000 && // R2 maximum upload parts per object.
         parts.every(
           (p, i) =>
             p &&
@@ -221,7 +222,7 @@ export default {
             p.partNumber > 0 &&
             (i === 0 || p.partNumber > parts[i - 1].partNumber) &&
             typeof p.etag === "string" &&
-            p.etag.length > 0,
+            p.etag.trim().length > 0,
         );
       if (!numbered) return json({ error: "bad request" }, 400);
       const mp = bucket.resumeMultipartUpload(key, uploadId);
