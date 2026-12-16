@@ -143,7 +143,7 @@ export default {
         if (!obj) return json({ error: "not found" }, 404);
         return new Response(obj.body, {
           status: 200,
-         headers: { "content-type": "application/octet-stream" },
+          headers: { "content-type": "application/octet-stream" },
         });
       }
     }
@@ -166,7 +166,7 @@ export default {
     // Single-shot GET / PUT: /v1/objects/<key>
     if (url.pathname.startsWith("/v1/objects/")) {
       const key = objectKey(url.pathname);
-      if (key === null || !validKey(key)) return json({ error: "invalid key" }, 400);
+      if (!validKey(key)) return json({ error: "invalid key" }, 400);
 
       if (request.method === "PUT") {
         if (!canWrite(claims, key)) return json({ error: "forbidden write" }, 403);
@@ -178,8 +178,8 @@ export default {
         const obj = await bucket.get(key);
         if (!obj) return json({ error: "not found" }, 404);
         return new Response(obj.body, {
-      status: 200,
-        headers: { "content-type": "application/octet-stream" },
+          status: 200,
+          headers: { "content-type": "application/octet-stream" },
         });
       }
       return json({ error: "method not allowed" }, 405);
