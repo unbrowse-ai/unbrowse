@@ -85,3 +85,26 @@ test('an exchange answer with no token in it does not replace the session', asyn
   }
   assert.equal(renew.mock.callCount(), 2);
 });
+
+test('an incomplete seed never replaces a stored session or issues a grant', async () => {
+  const prior = { generation: 'one', clientID: 'public-id', access: 'old', refresh: 'old-refresh',
+    expiresAt: Date.now() + 3600_000 };
+  for (const invalid of [{ access: '' }, { refresh: '   ' }, { access: 1 }, { clientID: ' ' }]) {
+    const seed = { ...prior, generation: 'two', ...invalid };
+    const state = storage(prior);
+    const object = new ChatGPTSession({ storage: state }, { OPENAI_OAUTH_SEED: JSON.stringify(seed) });
+    const refused = await object.fetch();
+    assert.equal(refused.status, 503);
+    assert.deepEqual(await refused.json(), { error: 'chatgpt_authorization_unavailable' });
+    assert.deepEqual(await state.get('oauth'), prior);
+  }
+});
+
+test('an exchange failure cannot fall back to a grant with unknown expiry', async (t) => {
+  const session = { clientID: 'public-id', access: 'old', refresh: 'old-refresh' };
+  const state = storage(session);
+  t.mock.method(globalThis, 'fetch', async () => Response.json({}));
+  const object = new ChatGPTSession({ storage: state }, {});
+  assert.equal((await object.fetch()).status, 503);
+  assert.deepEqual(await state.get('oauth'), session);
+});
