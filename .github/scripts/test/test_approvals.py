@@ -234,6 +234,14 @@ class People(unittest.TestCase):
         self.assertTrue(approvals.admits("bot:claude", who("claude", "bot"), FACTS))
         self.assertFalse(approvals.admits("nobody", who("ana"), FACTS))
 
+    def test_an_exclusion_excludes_the_group_it_names_not_only_a_login(self):
+        self.assertFalse(approvals.admits(["everyone", "!bots"], who("dependabot", "bot"), FACTS))
+        self.assertTrue(approvals.admits(["everyone", "!bots"], who("ana"), FACTS))
+        self.assertFalse(approvals.admits(["everyone", "!humans"], who("ana"), FACTS))
+        self.assertFalse(approvals.admits(["humans", "!pr/opened_by"], who("lewis"), FACTS))
+        self.assertFalse(approvals.admits(["bots", "!bot:claude"], who("claude", "bot"), FACTS))
+        self.assertTrue(approvals.admits(["bots", "!bot:claude"], who("dependabot", "bot"), FACTS))
+
     def test_decode_pages_parses_concatenated_gh_paginate_arrays(self):
         self.assertEqual(approvals._decode_pages('[{"a":1}][{"a":2}]\n[{"a":3}]'), [{"a": 1}, {"a": 2}, {"a": 3}])
         self.assertEqual(approvals._decode_pages(""), [])

@@ -291,28 +291,29 @@ def admits(them, who, facts):
     items = [str(i) for i in (them if isinstance(them, list) else [them])]
     if "nobody" in items:
         return False
-    allowed = False
-    for bare in (i for i in items if not i.startswith("!")):
+    def member(bare):
+        """Whether `who` is one of the people `bare` names: a group, a role, or a login."""
         if bare == "everyone":
-            allowed = True
-        elif bare == "humans":
-            allowed |= who["kind"] == "human"
-        elif bare == "bots":
-            allowed |= who["kind"] == "bot"
-        elif bare == "pr/authors":
-            allowed |= who["login"].lower() in {a.lower() for a in facts.get("pr/authors") or []}
-        elif bare == "pr/opened_by":
-            allowed |= who["login"].lower() == str(facts.get("pr/opened_by") or "").lower()
-        elif bare.startswith("bot:"):
-            allowed |= who["kind"] == "bot" and who["login"].lower() == bare[4:].lower()
-        else:
-            allowed |= who["login"].lower() == bare.lower()
-    for bare in (i[1:] for i in items if i.startswith("!")):
-        if bare == "pr/authors" and who["login"].lower() in {a.lower() for a in facts.get("pr/authors") or []}:
-            allowed = False
-        elif who["login"].lower() == bare.lower():
-            allowed = False
-    return allowed
+            return True
+        if bare == "humans":
+            return who["kind"] == "human"
+        if bare == "bots":
+            return who["kind"] == "bot"
+        if bare == "pr/authors":
+            return who["login"].lower() in {a.lower() for a in facts.get("pr/authors") or []}
+        if bare == "pr/opened_by":
+            return who["login"].lower() == str(facts.get("pr/opened_by") or "").lower()
+        if bare.startswith("bot:"):
+            return who["kind"] == "bot" and who["login"].lower() == bare[4:].lower()
+        if bare == "nobody":
+            return False
+        return who["login"].lower() == bare.lower()
+
+    # An exclusion excludes the group it names, read the same way as an inclusion: "!bots" beside
+    # "everyone" keeps every bot out, not only a login literally called bots.
+    if any(member(i[1:]) for i in items if i.startswith("!")):
+        return False
+    return any(member(i) for i in items if not i.startswith("!"))
 
 
 def verdict_of(rule, facts):
