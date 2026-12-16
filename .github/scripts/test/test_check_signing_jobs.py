@@ -153,7 +153,8 @@ class SigningJobs(unittest.TestCase):
         }
         for name, run in cases.items():
             (folder / name).write_text(
-                "on: push\njobs:\n  sign:\n    runs-on: ubuntu-24.04\n    environment: release\n    steps:\n"                 + f"      - run: {run}\n        env:\n          K: ${{{{ secrets.UNBROWSE_RELEASE_KEY }}}}}\n"
+                "on: push\njobs:\n  sign:\n    runs-on: ubuntu-24.04\n    environment: release\n    steps:\n"
+                f"      - run: {run}\n        env:\n          K: ${{{{ secrets.UNBROWSE_RELEASE_KEY }}}}\n"
             )
         found = "\n".join(check_signing_jobs.problems(folder))
         for name in cases:
