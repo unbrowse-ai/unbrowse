@@ -186,5 +186,20 @@ class ReportTest(unittest.TestCase):
         self.assertIn("no result in this run", md)
 
 
+    def test_a_journey_with_a_step_not_run_or_blocked_is_not_a_pass(self):
+        rows = [
+            {"id": "a", "surface": "mcp", "walked_by": ["check 1", "check 2"], "waived": None},
+            {"id": "b", "surface": "cli", "walked_by": ["check 3", "check 4"], "waived": None},
+        ]
+        got = jc.step_results(
+            {"checks": [{"n": 1, "result": "pass"}, {"n": 3, "result": "pass"}, {"n": 4, "result": "blocked"}]},
+            None, [], {},
+        )
+        md, tally = jc.journey_report(rows, got)
+        self.assertEqual(tally["pass"], 0, md)
+        self.assertEqual(tally["not run"], 1, md)
+        self.assertEqual(tally["blocked"], 1, md)
+
+
 if __name__ == "__main__":
     unittest.main()
