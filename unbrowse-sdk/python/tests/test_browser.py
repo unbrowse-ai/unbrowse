@@ -152,6 +152,18 @@ class BrowserState(unittest.TestCase):
             b.click("@e1")
         self.assertEqual(self.stub.last()["body"]["do"], ["close"])
 
+    def test_a_wait_is_waited_on_longer_than_the_wait_asked_for(self):
+        # The request carrying a wait must outlast the wait itself (as ask_owner's does), or a wait longer than the
+        # client's own timeout is cut off before the page can answer it.
+        node = UnbrowseNode(token=TOKEN, base_url=self.stub.base, session="s1")
+        waits = []
+        real = node.browse
+        node.browse = lambda *a, **k: (waits.append(k.get("timeout")), real(*a, **k))[1]
+        b = node.browser(site="shop.example")
+        b.wait(text="Export ready", timeout_ms=600_000)
+        b.wait(600_000)
+        self.assertEqual(waits, [630.0, 630.0])
+
     def test_ask_owner_sends_what_it_needs_and_the_timeout_only_when_one_is_given(self):
         self.browser.ask_owner("a code", timeout_s=120)
         self.assertEqual(self.stub.last()["body"]["do"], ["ask_owner", "a code", "--timeout", "120"])
