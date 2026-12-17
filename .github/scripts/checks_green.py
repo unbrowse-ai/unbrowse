@@ -63,22 +63,32 @@ def latest(items: list[dict]) -> list[dict]:
     return sorted(kept.values(), key=lambda i: (i["workflow"], i["name"]))
 
 
-def from_rollup(rollup: list[dict], ignore_workflows: set[str]) -> list[dict]:
-    """A pull request's `statusCheckRollup`, check runs and commit statuses alike."""
+def from_rollup(rollup: list[dict], ignore_workflows: set[str], merged_at: str | None = None) -> list[dict]:
+    """A pull request's `statusCheckRollup`, check runs and commit statuses alike, read as they stood at
+    `merged_at` when it is given: the rollup is fetched after the merge, so a check that only started
+    after it was never a check on the merge, and one that only finished after it was still running at it,
+    whatever it went on to conclude. Both are settled before `latest`, so a rerun after the merge cannot
+    replace the attempt the merge was made under."""
     items = []
     for c in rollup or []:
         if c.get("__typename") == "StatusContext":
+            when = c.get("startedAt") or c.get("createdAt") or ""
+            if merged_at and when > merged_at:
+                continue
             items.append({"workflow": "", "name": c.get("context") or "", "url": c.get("targetUrl") or "",
                           "state": reading("COMPLETED" if c.get("state") not in RUNNING else c.get("state"),
                                            c.get("state")),
-                          "when": c.get("startedAt") or c.get("createdAt") or ""})
+                          "when": when})
             continue
         workflow = c.get("workflowName") or ""
         if workflow in ignore_workflows:
             continue
+        started, completed = c.get("startedAt") or "", c.get("completedAt") or ""
+        if merged_at and started > merged_at:
+            continue
+        state = "running" if merged_at and completed > merged_at else reading(c.get("status"), c.get("conclusion"))
         items.append({"workflow": workflow, "name": c.get("name") or "", "url": c.get("detailsUrl") or "",
-                      "state": reading(c.get("status"), c.get("conclusion")),
-                      "when": c.get("startedAt") or c.get("completedAt") or ""})
+                      "state": state, "when": started or completed})
     return latest(items)
 
 
@@ -133,7 +143,7 @@ def red_merge(pr: dict, message: str, ignore_workflows: set[str]) -> dict:
         return {"red": False, "why": f"#{number} merged into {pr.get('baseRefName')}, not staging"}
     if (pr.get("headRefName") or "").startswith("revert/"):
         return {"red": False, "why": f"#{number} is a revert; a revert is not reverted"}
-    items = from_rollup(pr.get("statusCheckRollup") or [], ignore_workflows)
+    items = from_rollup(pr.get("statusCheckRollup") or [], ignore_workflows, pr.get("mergedAt"))
     bad = not_green(items)
     if not items:
         # An empty rollup or only ignored jobs provide no evidence that a check ran.
