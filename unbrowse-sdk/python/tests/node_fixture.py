@@ -57,7 +57,7 @@ class StubNode:
                 self.send_response(status)
                 if kind:
                     self.send_header("content-type", kind)
-                if kind != "text/event-stream":
+                if (kind or "").split(";")[0].strip().lower() != "text/event-stream":
                     self.send_header("content-length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
