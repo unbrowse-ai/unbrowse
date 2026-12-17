@@ -42,7 +42,7 @@ def node_port(home: Union[str, Path, None] = None) -> int:
         port = json.loads((Path(home or node_home()) / "settings.json").read_text()).get("api_port")
     except (OSError, ValueError, AttributeError):
         return DEFAULT_PORT
-    return port if isinstance(port, int) and not isinstance(port, bool) and port > 0 else DEFAULT_PORT
+    return port if isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536 else DEFAULT_PORT
 
 
 def node_address(home: Union[str, Path, None] = None) -> str:

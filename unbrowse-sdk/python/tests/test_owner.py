@@ -400,6 +400,10 @@ class OwnerTest(unittest.TestCase):
             self.assertEqual(node_address(home), os.environ.get("UNBROWSE_NODE") or "http://127.0.0.1:7790")
             Path(home, "owner.token").write_bytes(b"\xff\xfe")
             self.assertIsNone(owner_token(home), "a token file that is not UTF-8 names no usable token")
+            # A port no listener can hold is no port: the settings file is read the way UNBROWSE_PORT is, and
+            # the default stands instead of an address nothing can answer at.
+            Path(home, "settings.json").write_text(json.dumps({"api_port": 65536}))
+            self.assertEqual(node_port(home), 7788)
 
 
     def test_a_named_port_that_is_not_a_port_falls_back_instead_of_raising(self):
@@ -420,6 +424,7 @@ class OwnerTest(unittest.TestCase):
                     os.environ.pop("UNBROWSE_PORT", None)
                 else:
                     os.environ["UNBROWSE_PORT"] = was
+
 
 
 if __name__ == "__main__":
