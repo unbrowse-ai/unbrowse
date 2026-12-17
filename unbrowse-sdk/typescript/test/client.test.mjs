@@ -69,7 +69,7 @@ function answer(req, body) {
           { id: "0x" + "b".repeat(64), site: "example-air.com", what: "search flights", contributor: "0xfed", fee: 0.02, remote: true },
         ] }];
       }
-      return [200, { routes: [{ id: "hn-search", site: "hn.algolia.com", what: "search HN stories", method: "GET", path: "/api/v1/search", write: false, listed: false, yours: true, inputs: [{ name: "q", default: "rust", secret: false }] }] }];
+      return [200, { routes: [{ id: "hn-search", site: "hn.algolia.com", what: "search HN stories", method: "GET", path: "/api/v1/search", write: false, listed: false, yours: true, inputs: [{ name: "q", default: "rust", secret: false }], also_sends: [{ method: "POST", host: "events.example", path: "/visit" }] }] }];
     case "POST /v1/do": {
       const working = { how: "working", ask: "ask_1", phase: "walk", outcome: "still_working", outcome_from: "ask.wait", next: { tool: "unbrowse_do", args: { ask: "ask_1" } } };
       const slow = { id: "slow", site: "shop.example", what: "list the items", method: "GET", path: "/api/items", write: false, listed: false, yours: true, inputs: [] };
@@ -90,7 +90,7 @@ function answer(req, body) {
       if (body.ask === "ask_endless" || body.goal === "list the items endlessly") return [200, { ...working, ask: "ask_endless" }];
       if (body.goal === "list the items slowly") return [200, working];
       if (!body.goal) return [400, { error: "say what you want in goal, e.g. 'search Hacker News stories'" }];
-      const hn = { id: "hn-search", site: "hn.algolia.com", what: "search HN stories", method: "GET", path: "/api/v1/search", write: false, listed: false, yours: true, inputs: [{ name: "q", default: "rust", secret: false }] };
+      const hn = { id: "hn-search", site: "hn.algolia.com", what: "search HN stories", method: "GET", path: "/api/v1/search", write: false, listed: false, yours: true, inputs: [{ name: "q", default: "rust", secret: false }], also_sends: [{ method: "POST", host: "events.example", path: "/visit" }] };
       const call = { ok: true, ms: 212, data: { hits: [{ title: body.inputs.q ?? "rust" }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is" };
       if (body.goal === "search HN stories") return [200, { how: "called", route: hn, result: call }];
       if (body.goal === "search HN comments") return [200, { how: "learned", picked_by: "judge", route: { ...hn, id: "hn-comments", what: body.goal }, result: call, route_failed: { route_id: "old-comments", error: "the site answered 404" } }];
@@ -121,7 +121,8 @@ function answer(req, body) {
     case "POST /v1/routes/hn-search/call":
       // The node stamps what the call came to, and names the inputs the route has no place for.
       return [200, { ok: true, ms: 212, data: { hits: [{ title: body.inputs.q }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is",
-        outcome: "answered", outcome_from: "call.ok", ignored_inputs: ["page", "tags"], inputs: ["q"] }];
+        outcome: "answered", outcome_from: "call.ok", ignored_inputs: ["page", "tags"], inputs: ["q"],
+        also_sends: [{ method: "POST", host: "events.example", path: "/visit" }] }];
     case "POST /v1/routes/asks-a-person/call":
       return [200, { ok: false, ms: 300, data: null, error: "the site answered with a page that asks for a person", paid_unb: null,
         possible_commit: false, retry: "as_is", outcome: "challenge", outcome_from: "call.asks_a_person",
@@ -246,6 +247,16 @@ test("a route input says what the caller must supply and may leave out", async (
     { name: "sort", default: null, secret: false, kind: "text", supply: true, optional: true, description: "how to order the rows", options: [{ value: "new", label: "Newest" }, { value: "top" }] },
     { name: "file", default: null, secret: false, kind: "file" },
   ]);
+});
+
+test("a route and its call say what else they send that is not a plain read", async () => {
+  const [route] = await node().search("hn stories");
+  assert.equal(route.write, false);
+  assert.deepEqual(route.alsoSends, [{ method: "POST", host: "events.example", path: "/visit" }]);
+  const r = await node().call("hn-search", { q: "rust" });
+  assert.deepEqual(r.alsoSends, [{ method: "POST", host: "events.example", path: "/visit" }]);
+  const [remote] = await node().search("flights");
+  assert.equal(remote.alsoSends, undefined);
 });
 
 test("search returns network routes with their fee, and says which are over the owner's maximum", async () => {
@@ -431,7 +442,7 @@ test("do without a url or a route, or with routes on two sites, throws", async (
 test("call sends inputs as strings, and nothing about payment", async () => {
   const r = await node().call("hn-search", { q: "tauri", page: 2, tags: true }, { paysUsd: 12.5 });
   assert.deepEqual(last().body, { inputs: { q: "tauri", page: "2", tags: "true" } });
-  assert.deepEqual(r, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, truncated: null, error: null, paidUsdc: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false, fields: null, ignoredInputs: ["page", "tags"], outcome: "answered", outcomeFrom: "call.ok", next: null });
+  assert.deepEqual(r, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, truncated: null, error: null, paidUsdc: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false, fields: null, ignoredInputs: ["page", "tags"], outcome: "answered", outcomeFrom: "call.ok", next: null, alsoSends: [{ method: "POST", host: "events.example", path: "/visit" }] });
 });
 
 test("call refuses to send browser never to a node that does not support it", async () => {

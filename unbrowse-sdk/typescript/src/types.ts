@@ -31,6 +31,9 @@ export type RouteInput = {
   options?: RouteInputOption[];
 };
 
+/** A step a route sends besides the call that answers: its method, host and path. */
+export type RouteStep = { method: string; host: string; path: string };
+
 /**
  * A route: a website's own API call, learned once and replayed without a browser.
  * Local routes are this node's; network routes (`remote: true`) are other contributors', fetched once for a fee the
@@ -68,6 +71,12 @@ export type Route = {
   reputation?: Reputation;
   /** The route's `unbrowse://` link, to share: only a listed route has one. */
   link?: string;
+  /**
+   * Steps this route sends that aren't plain reads, beside the call that answers (a POST to a metrics host, a
+   * visit recorded): `write` speaks for the answering call, so read these before calling. Absent when every
+   * other step is a plain read, and on network routes, whose steps the node doesn't show.
+   */
+  alsoSends?: RouteStep[];
 };
 
 /**
@@ -197,6 +206,8 @@ export type CallResult<T = Json> = {
    * challenge to look at.
    */
   next?: { tool: string; args: Record<string, unknown> } | null;
+  /** Steps this call sent that aren't plain reads, beside the call that answered, as on the route (`alsoSends`). */
+  alsoSends?: RouteStep[];
 };
 
 /** What a call's result asks about bounties (spec ch. 8), as the node sends it. */

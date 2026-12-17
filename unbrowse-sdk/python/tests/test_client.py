@@ -38,7 +38,7 @@ TOKEN = "agent-token"
 SEEN = []
 LAST_SITE = {}
 
-HN = {"id": "hn-search", "site": "hn.algolia.com", "what": "search HN stories", "method": "GET", "path": "/api/v1/search", "write": False, "listed": False, "yours": True, "inputs": [{"name": "q", "default": "rust", "secret": False}]}
+HN = {"id": "hn-search", "site": "hn.algolia.com", "what": "search HN stories", "method": "GET", "path": "/api/v1/search", "write": False, "listed": False, "yours": True, "inputs": [{"name": "q", "default": "rust", "secret": False}], "also_sends": [{"method": "POST", "host": "events.example", "path": "/visit"}]}
 SEND = {"route_id": "send-message", "what": "send a message", "inputs": ["text"], "write": True}
 
 # What a node without its browser answers a goal that needs one (app/src/browsers.rs, `Missing::body`), at the status a
@@ -146,7 +146,8 @@ def answer(method, path, query, headers, body):
     if route == "POST /v1/routes/hn-search/call":
         # The node stamps what the call came to, and names the inputs the route has no place for.
         return 200, {"ok": True, "ms": 212, "data": {"hits": [{"title": body["inputs"]["q"]}]}, "error": None, "paid_unb": None, "possible_commit": False, "retry": "as_is",
-                     "outcome": "answered", "outcome_from": "call.ok", "ignored_inputs": ["page", "tags"], "inputs": ["q"]}
+                     "outcome": "answered", "outcome_from": "call.ok", "ignored_inputs": ["page", "tags"], "inputs": ["q"],
+                     "also_sends": [{"method": "POST", "host": "events.example", "path": "/visit"}]}
     if route == "POST /v1/routes/asks-a-person/call":
         return 200, {"ok": False, "ms": 300, "data": None, "error": "the site answered with a page that asks for a person", "paid_unb": None,
                      "possible_commit": False, "retry": "as_is", "outcome": "challenge", "outcome_from": "call.asks_a_person",
@@ -348,6 +349,13 @@ class ClientTest(unittest.TestCase):
         self.assertFalse(plain.optional)
         self.assertIsNone(plain.description)
         self.assertEqual(plain.options, [])
+    def test_a_route_and_its_call_say_what_else_they_send_that_is_not_a_plain_read(self):
+        route = self.node().search("hn stories")[0]
+        self.assertFalse(route.write)
+        self.assertEqual([(s.method, s.host, s.path) for s in route.also_sends], [("POST", "events.example", "/visit")])
+        r = self.node().call("hn-search", {"q": "rust"})
+        self.assertEqual([(s.method, s.host, s.path) for s in r.also_sends], [("POST", "events.example", "/visit")])
+        self.assertEqual(self.node().search("flights")[0].also_sends, [])
 
     def test_search_returns_network_routes_with_their_fee_and_which_are_over_the_owners_maximum(self):
         over, under = self.node().search("flights")

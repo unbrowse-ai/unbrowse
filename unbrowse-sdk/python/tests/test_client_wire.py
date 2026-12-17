@@ -164,6 +164,14 @@ class Options(unittest.TestCase):
 class Shapes(unittest.TestCase):
     """The reply shapes the node's newer answers carry, read whole by the client's own types."""
 
+    def test_call_result_keeps_positional_bounties(self):
+        from unbrowse import CallResult
+
+        bounties = {"confirm": []}
+        result = CallResult(True, 10, {}, None, None, False, None, False, None, None, bounties)
+        self.assertIs(result.bounties, bounties)
+        self.assertEqual(result.also_sends, [])
+
     def stub(self, reply):
         stub = StubNode(reply)
         self.addCleanup(stub.close)

@@ -3,7 +3,7 @@ import { CALL_WAIT_MS, primitiveRequest, type AgentPrimitives, type PrimitiveArg
 import type * as W from "./generated.js";
 import { DEFAULT_NODE, errorFor, env, keepOutOfLogs, proveNode, send, trimBase, type Line } from "./http.js";
 import type { StartOptions } from "./start.js";
-import type { LinkPreview, BrowseReply, CallOptions, CallResult, Capabilities, Card, Cut, DoOptions, DoPagesOptions, DoResult, JudgeResult, Judgment, Json, PageAsk, PagesResult, LearnedRoute, Login, NetworkOffers, NetworkSkipped, PaymentRefused, Report, ReportResult, Reputation, Route, RouteFailure, Truncated, Whoami } from "./types.js";
+import type { LinkPreview, BrowseReply, CallOptions, CallResult, Capabilities, Card, Cut, DoOptions, DoPagesOptions, DoResult, JudgeResult, Judgment, Json, PageAsk, PagesResult, LearnedRoute, Login, NetworkOffers, NetworkSkipped, PaymentRefused, Report, ReportResult, Reputation, Route, RouteFailure, RouteStep, Truncated, Whoami } from "./types.js";
 
 /** `do` may walk a page, and a call may heal by walking it again: both can take minutes. */
 
@@ -49,6 +49,12 @@ function toReputation(r: W.Reputation | undefined): Reputation | undefined {
   return { default: r.default === true, unverified: r.unverified !== false, countedUses: Number(r.counted_uses ?? 0), passRate: Number(r.pass_rate ?? 0), unavailable: r.unavailable === true, version: Number(r.version ?? 0), rankVersion: Number(r.rank_version ?? 0) };
 }
 
+function toAlsoSends(s: W.RouteStep[] | undefined): RouteStep[] | undefined {
+  if (!Array.isArray(s)) return undefined;
+  const steps = s.filter((x) => x && typeof x === "object").map((x) => ({ method: String(x.method ?? ""), host: String(x.host ?? ""), path: String(x.path ?? "") }));
+  return steps.length ? steps : undefined;
+}
+
 function toRoute(r: W.Route): Route {
   if ("remote" in r) {
     // Another node's site and goal are its lister's words, unchecked: the node keeps them under `listed_as`, never
@@ -68,6 +74,7 @@ function toRoute(r: W.Route): Route {
       ...(r.reputation && { reputation: toReputation(r.reputation) }),
     };
   }
+  const alsoSends = toAlsoSends(r.also_sends);
   return {
     id: String(r.id),
     site: r.site ?? "",
@@ -80,6 +87,7 @@ function toRoute(r: W.Route): Route {
     ...(r.yours !== undefined && { yours: r.yours }),
     ...(r.link && { link: r.link }),
     ...(Array.isArray(r.inputs) && { inputs: r.inputs }),
+    ...(alsoSends && { alsoSends }),
   };
 }
 
@@ -119,6 +127,7 @@ function toFailure(f: W.RouteFailure | undefined): RouteFailure | null {
 function toCall<T>(r: W.CallResult): CallResult<T> {
   // A node from before the field was named for its currency sends only `paid_unb`; the amount is USDC either way.
   const paid = typeof r.paid_usdc === "number" ? r.paid_usdc : typeof r.paid_unb === "number" ? r.paid_unb : null;
+  const alsoSends = toAlsoSends(r.also_sends);
   return {
     ok: r.ok === true,
     ms: r.ms ?? 0,
@@ -151,6 +160,7 @@ function toCall<T>(r: W.CallResult): CallResult<T> {
     outcome: str(r.outcome),
     outcomeFrom: str(r.outcome_from),
     next: r.next && typeof r.next === "object" ? { tool: String(r.next.tool ?? ""), args: (r.next.args ?? {}) as Record<string, unknown> } : null,
+    ...(alsoSends && { alsoSends }),
   };
 }
 
