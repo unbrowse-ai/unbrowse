@@ -273,6 +273,15 @@ class CallResult:
     bounties: Optional[Dict[str, Any]] = None
     """What the node asks about your owner's bounties beside a passed call (spec ch. 8): ``confirm``, the entries you
     called that may do one, with ``next``; answer each with ``answer_bounty``. None when it asks nothing."""
+    more: Optional[Dict[str, str]] = None
+    """The inputs that ask for the next page of this answer, when the site offers one; call again with them.
+    None when no next page is offered."""
+    records: Optional[int] = None
+    """How many records the whole answer holds where a confirming browse saw this route's records: 0 is the site
+    finding nothing. None when no such place was seen, or the answer has none there."""
+    notes: Optional[List[str]] = None
+    """What the call fell back on, and why (through the browser, a skipped sandbox, a second walk), beside the
+    notes on its inputs. None when it fell back on nothing."""
 
     @property
     def paid_unb(self) -> Optional[float]:
@@ -298,6 +307,9 @@ class CallResult:
             truncated=Truncated.of(d.get("truncated")),
             fields=AnswerFields.of(d.get("fields")),
             bounties=d.get("bounties") if isinstance(d.get("bounties"), dict) else None,
+            more={str(k): str(v) for k, v in d["more"].items()} if isinstance(d.get("more"), dict) else None,
+            records=d["records"] if isinstance(d.get("records"), int) and not isinstance(d.get("records"), bool) else None,
+            notes=[str(n) for n in d["notes"]] if isinstance(d.get("notes"), list) else None,
         )
 
 
