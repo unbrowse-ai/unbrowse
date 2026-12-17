@@ -185,6 +185,13 @@ class StartTest(unittest.TestCase):
         node.close()
         self.assertFalse(answers(port))
 
+    def test_auto_start_takes_the_clients_timeout_and_session_like_start_does(self):
+        port, h = free_port(), self.home("auto-client-options")
+        node = Unbrowse(auto_start={"program": self.program, "home": h, "port": port, "env": {"STUB_TOKEN": TOKEN}, "timeout": 5, "session": "auto-session"})
+        self.assertEqual(node.whoami().agent, "agent")
+        self.assertEqual((node.timeout, node.session), (5, "auto-session"))
+        node.close()
+
     def auto(self, h: Path, port: int) -> Unbrowse:
         return Unbrowse(auto_start={"program": self.program, "home": h, "port": port, "env": {"STUB_TOKEN": TOKEN}})
 
