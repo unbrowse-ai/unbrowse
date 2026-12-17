@@ -434,7 +434,7 @@ class UnbrowseNode:
             collect: Dict[str, Any] = {"ask": ask, "session": self.session}
             if wait_ms is not None:
                 collect["wait_ms"] = int(wait_ms)
-            return self._collected(self._primitive("unbrowse_do", collect), wait_ms)
+            return self._collected(collect, wait_ms)
         if browser not in (None, "auto", "if_present", "never"):
             raise ValueError(f"browser is auto, if_present or never, not {browser!r}")
         args: wire.DoArgs = {"goal": goal, "url": url or "", "inputs": {k: _str(v) for k, v in (inputs or {}).items()}, "session": self.session}
@@ -446,25 +446,32 @@ class UnbrowseNode:
             args["fields"] = _fields(fields)  # type: ignore[typeddict-item]
         if wait_ms is not None:
             args["wait_ms"] = int(wait_ms)  # type: ignore[typeddict-item]
-        return self._collected(self._primitive("unbrowse_do", dict(args)), wait_ms)
+        return self._collected(dict(args), wait_ms)
 
-    def _collected(self, r: Any, wait_ms: Optional[int]) -> DoResult:
+    def _collected(self, args: Dict[str, Any], wait_ms: Optional[int]) -> DoResult:
         """A do's answer: as the node gave it when the caller said how long to wait; else, while the node is still
         working on it, collected by its ask until the work ends or the client's own wait runs out."""
         # Work that hurried its caller (a profile another walk holds) answers a collect at once, still working, for
         # as long as it goes on: collects are paced half a second apart, so that answer is never asked again in a
         # tight loop. The first collect goes at once: the answer may already be there.
         until = time.monotonic() + self.timeout
+        r = self._primitive("unbrowse_do", args)
         next_collect = 0.0
         while wait_ms is None and isinstance(r, dict) and r.get("how") == "working" and r.get("ask"):
-            delay = min(next_collect, until) - time.monotonic()
-            if delay > 0:
-                time.sleep(delay)
+            if next_collect > 0:
+                delay = min(next_collect, until) - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
             now = time.monotonic()
-            if now >= until:
+            remaining = until - now
+            if remaining <= 0:
                 break
             next_collect = now + 0.5
-            r = self._primitive("unbrowse_do", {"ask": r["ask"], "session": self.session})
+            # Each collect is bounded by what is left of the client's own wait: the node is told to wait no
+            # longer than that (its own default is 45 s, its most 300 s), and the request itself times out
+            # with it, so collecting never runs past the wait the caller set.
+            collect = {"ask": r["ask"], "session": self.session, "wait_ms": min(300_000, max(1, int(remaining * 1000)))}
+            r = self._primitive("unbrowse_do", collect, timeout=remaining)
         if isinstance(r, dict) and r.get("how") == "pages":
             raise error_for("this ask is a batch of pages: collect it with do_pages", 0, "unsupported")
         return DoResult.of(r)
