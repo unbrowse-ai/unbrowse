@@ -455,7 +455,7 @@ export class UnbrowseNode {
     if (r.how === "network") {
       const e = r.entry;
       const entry = { id: String(e?.id ?? ""), contributor: e?.contributor ?? "", fee: Number(e?.fee ?? 0), listedAs: { site: e?.listed_as?.site ?? "", what: e?.listed_as?.what ?? "" }, ...(e?.reputation && { reputation: toReputation(e.reputation) }) };
-      return { how: "network", entry, result: toCall<T>(r.result), routeFailed, ...(r.explored === true && { explored: true }) };
+      return { how: "network", entry, result: toCall<T>(r.result), routeFailed, networkSkipped: toSkipped(r.network_skipped), networkOffers: toOffers(r.network_offers), paymentRefused: toRefused(r.payment_refused), ...(r.explored === true && { explored: true }) };
     }
     return { how: r.how === "learned" ? "learned" : "called", route: toRoute(r.route), result: toCall<T>(r.result), pickedBy: str(r.picked_by), routeFailed, networkSkipped: toSkipped(r.network_skipped), networkOffers: toOffers(r.network_offers), paymentRefused: toRefused(r.payment_refused) };
   }
