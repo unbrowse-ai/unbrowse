@@ -159,7 +159,7 @@ servers() {
     }
     BEGIN { nodeport = ""; if (hostport(node, nu)) nodeport = nu["port"] }
     {
-      line = $0; sub(/^[ \t]+/, "", line)
+      line = $0; sub(/^[ \t]+/, "", line); sub(/\r$/, "", line)
       if (inargs) { args[name] = args[name] " " line; if (line ~ /\]/) inargs = 0; next }
     }
     line ~ /^\[/ {
@@ -199,7 +199,7 @@ servers() {
 # config.toml without the [mcp_servers.unbrowse] table and its sub-tables ([mcp_servers.unbrowse.env], …).
 without_unbrowse() {
   awk '
-    { line = $0; sub(/^[ \t]+/, "", line) }
+    { line = $0; sub(/^[ \t]+/, "", line); sub(/\r$/, "", line) }
     line ~ /^\[/ {
       table = line; sub(/#.*/, "", table); gsub(/[ \t"\047]/, "", table)
       drop = table == "[mcp_servers.unbrowse]" || index(table, "[mcp_servers.unbrowse.") == 1
