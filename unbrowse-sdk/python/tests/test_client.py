@@ -147,7 +147,8 @@ def answer(method, path, query, headers, body):
         # The node stamps what the call came to, and names the inputs the route has no place for.
         return 200, {"ok": True, "ms": 212, "data": {"hits": [{"title": body["inputs"]["q"]}]}, "error": None, "paid_unb": None, "possible_commit": False, "retry": "as_is",
                      "outcome": "answered", "outcome_from": "call.ok", "ignored_inputs": ["page", "tags"], "inputs": ["q"],
-                     "also_sends": [{"method": "POST", "host": "events.example", "path": "/visit"}]}
+                     "also_sends": [{"method": "POST", "host": "events.example", "path": "/visit"}],
+                     "route_id": "hn-search-2", "replaced": "hn-search", "learned_again": "hn-search-2", "session_refs": ["vault:session:hn.algolia.com:h-1"]}
     if route == "POST /v1/routes/asks-a-person/call":
         return 200, {"ok": False, "ms": 300, "data": None, "error": "the site answered with a page that asks for a person", "paid_unb": None,
                      "possible_commit": False, "retry": "as_is", "outcome": "challenge", "outcome_from": "call.asks_a_person",
@@ -564,6 +565,10 @@ class ClientTest(unittest.TestCase):
         self.assertFalse(r.possible_commit)
         self.assertIsNone(r.paid_usdc)
         self.assertIsNone(r.truncated)
+        # The handles the next call is made with: the route that answered now, the one it took the place of,
+        # and the session references the site issued, to pass as a later call's session input.
+        self.assertEqual((r.route_id, r.replaced, r.learned_again), ("hn-search-2", "hn-search", "hn-search-2"))
+        self.assertEqual(r.session_refs, ["vault:session:hn.algolia.com:h-1"])
 
     def test_a_float_input_is_written_as_javascript_writes_it_so_both_sdks_send_the_same_thing(self):
         # The node takes strings, and a value means what the site reads: 1.0 sent as "1.0" is not the "1" the

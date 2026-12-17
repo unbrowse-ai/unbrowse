@@ -165,6 +165,10 @@ function toCall<T>(r: W.CallResult): CallResult<T> {
     outcomeFrom: str(r.outcome_from),
     next: r.next && typeof r.next === "object" ? { tool: String(r.next.tool ?? ""), args: (r.next.args ?? {}) as Record<string, unknown> } : null,
     ...(alsoSends && { alsoSends }),
+    ...(typeof r.route_id === "string" && { routeId: r.route_id }),
+    ...(typeof r.replaced === "string" && { replaced: r.replaced }),
+    ...(typeof r.learned_again === "string" && { learnedAgain: r.learned_again }),
+    ...(Array.isArray(r.session_refs) && r.session_refs.length && { sessionRefs: r.session_refs.filter((x) => typeof x === "string") }),
   };
 }
 

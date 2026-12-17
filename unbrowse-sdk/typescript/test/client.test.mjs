@@ -122,7 +122,8 @@ function answer(req, body) {
       // The node stamps what the call came to, and names the inputs the route has no place for.
       return [200, { ok: true, ms: 212, data: { hits: [{ title: body.inputs.q }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is",
         outcome: "answered", outcome_from: "call.ok", ignored_inputs: ["page", "tags"], inputs: ["q"],
-        also_sends: [{ method: "POST", host: "events.example", path: "/visit" }] }];
+        also_sends: [{ method: "POST", host: "events.example", path: "/visit" }],
+        route_id: "hn-search-2", replaced: "hn-search", learned_again: "hn-search-2", session_refs: ["vault:session:hn.algolia.com:h-1"] }];
     case "POST /v1/routes/asks-a-person/call":
       return [200, { ok: false, ms: 300, data: null, error: "the site answered with a page that asks for a person", paid_unb: null,
         possible_commit: false, retry: "as_is", outcome: "challenge", outcome_from: "call.asks_a_person",
@@ -444,7 +445,7 @@ test("do without a url or a route, or with routes on two sites, throws", async (
 test("call sends inputs as strings, and nothing about payment", async () => {
   const r = await node().call("hn-search", { q: "tauri", page: 2, tags: true }, { paysUsd: 12.5 });
   assert.deepEqual(last().body, { inputs: { q: "tauri", page: "2", tags: "true" } });
-  assert.deepEqual(r, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, truncated: null, error: null, paidUsdc: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false, fields: null, ignoredInputs: ["page", "tags"], outcome: "answered", outcomeFrom: "call.ok", next: null, alsoSends: [{ method: "POST", host: "events.example", path: "/visit" }], browser: false, network: null });
+  assert.deepEqual(r, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, truncated: null, error: null, paidUsdc: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false, fields: null, ignoredInputs: ["page", "tags"], outcome: "answered", outcomeFrom: "call.ok", next: null, alsoSends: [{ method: "POST", host: "events.example", path: "/visit" }], browser: false, network: null, routeId: "hn-search-2", replaced: "hn-search", learnedAgain: "hn-search-2", sessionRefs: ["vault:session:hn.algolia.com:h-1"] });
 });
 
 test("call refuses to send browser never to a node that does not support it", async () => {

@@ -217,6 +217,18 @@ export type CallResult<T = Json> = {
   browser?: boolean;
   /** Set when another contributor's route answered; null for this node's own route. */
   network?: CallNetwork | null;
+  /** The route that answered, when it is not the one asked for: keep this id for the next call, judge or inspect. Absent when the route asked for answered as itself. */
+  routeId?: string;
+  /** The retired route id `routeId` took the place of, when the call was answered under its successor. */
+  replaced?: string;
+  /** The new route the site was learned again as after it drifted, and which answered this call; keep this id. */
+  learnedAgain?: string;
+  /**
+   * References (`vault:session:<site>:<handle>`) to the session values the site issued on this call, sealed in
+   * the node's vault. Pass one as a later call's session input to continue as that session; the raw value is
+   * never shown. Absent when the call issued none.
+   */
+  sessionRefs?: string[];
 };
 
 /** What a call's result asks about bounties (spec ch. 8), as the node sends it. */
