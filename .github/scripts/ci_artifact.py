@@ -247,11 +247,19 @@ def download_and_extract(url_base: str, token: str | None, key: str, dest: pathl
                     continue
                 raise
         with tarfile.open(tmp_path, "r:gz") as tf:
+            root = dest.resolve()
             for member in tf.getmembers():
                 target = (dest / member.name).resolve()
-                if not str(target).startswith(str(dest.resolve())):
+                if target != root and not target.is_relative_to(root):
                     raise RuntimeError(f"unsafe tar path: {member.name}")
-            tf.extractall(dest)
+                if member.issym() or member.islnk():
+                    base = target.parent if member.issym() else root
+                    linked = (base / member.linkname).resolve()
+                    if linked != root and not linked.is_relative_to(root):
+                        raise RuntimeError(f"unsafe tar link: {member.name}")
+                elif not (member.isfile() or member.isdir()):
+                    raise RuntimeError(f"unsafe tar member: {member.name}")
+                tf.extract(member, dest)
         print(f"downloaded {key} -> {dest}")
         return True
     finally:
