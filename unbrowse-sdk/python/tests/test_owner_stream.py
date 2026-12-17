@@ -79,6 +79,13 @@ class Unsigned_(WithoutOwnerToken, unittest.TestCase):
         stub = self.stub(stream("event: call\ndata: 1\n\nevent: call\ndata: 2\n\n"), owner=OWNER)
         self.assertEqual(list(UnbrowseOwner(token=OWNER, base_url=stub.base).events()), [("open", None), ("call", 1), ("call", 2)])
 
+    def test_a_signed_stream_is_read_whatever_case_its_media_type_is_written_in(self):
+        # A media type is case-insensitive (RFC 9110): a proxy that rewrites the header's case still
+        # answers with the node's signed stream, and it must be read as one, not refused as unsigned.
+        reply = lambda *a: (200, "event: call\ndata: 1\n\n", "Text/Event-Stream; charset=utf-8")  # noqa: E731
+        stub = self.stub(reply, owner=OWNER)
+        self.assertEqual(list(UnbrowseOwner(token=OWNER, base_url=stub.base).events()), [("open", None), ("call", 1)])
+
 
 if __name__ == "__main__":
     unittest.main()

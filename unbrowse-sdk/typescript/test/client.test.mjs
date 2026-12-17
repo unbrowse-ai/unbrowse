@@ -56,19 +56,28 @@ function answer(req, body) {
       return [200, { agent: "claude", address: "0xabc", node: "lewis-mac", browser: "missing", browser_fetch: false, call_browser: true, owner: "off" }];
     case "GET /v1/routes":
       if (url.searchParams.get("q") === "nothing here") return [200, { routes: [] }];
+      if (url.searchParams.get("q") === "listed local") {
+        return [200, { routes: [{ id: "hn-search", site: "hn.algolia.com", what: "search HN stories", method: "GET", path: "/api/v1/search", write: false, listed: true, yours: true, inputs: [], link: "unbrowse://hn.algolia.com/hn-search" }] }];
+      }
+      if (url.searchParams.get("q") === "sort rows") return [200, { routes: [{ id: "sort-rows", site: "rows.example", what: "list rows", write: false, inputs: [
+        { name: "sort", default: null, secret: false, kind: "text", supply: true, optional: true, description: "how to order the rows", options: [{ value: "new", label: "Newest" }, { value: "top" }] },
+        { name: "file", default: null, secret: false, kind: "file" },
+      ] }] }];
       if (url.searchParams.get("q") === "flights") {
         return [200, { routes: [
           { id: "0x" + "a".repeat(64), site: "example-air.com", what: "search flights", contributor: "0xdef", fee: 0.4, remote: true, over_max: "it costs 0.4 USDC to fetch, over the owner's maximum of 0.05 USDC a fetch, and the node never pays more" },
           { id: "0x" + "b".repeat(64), site: "example-air.com", what: "search flights", contributor: "0xfed", fee: 0.02, remote: true },
         ] }];
       }
-      return [200, { routes: [{ id: "hn-search", site: "hn.algolia.com", what: "search HN stories", method: "GET", path: "/api/v1/search", write: false, listed: false, yours: true, inputs: [{ name: "q", default: "rust", secret: false }] }] }];
+      return [200, { routes: [{ id: "hn-search", site: "hn.algolia.com", what: "search HN stories", method: "GET", path: "/api/v1/search", write: false, listed: false, yours: true, inputs: [{ name: "q", default: "rust", secret: false }], also_sends: [{ method: "POST", host: "events.example", path: "/visit" }] }] }];
     case "POST /v1/do": {
       const working = { how: "working", ask: "ask_1", phase: "walk", outcome: "still_working", outcome_from: "ask.wait", next: { tool: "unbrowse_do", args: { ask: "ask_1" } } };
       const slow = { id: "slow", site: "shop.example", what: "list the items", method: "GET", path: "/api/items", write: false, listed: false, yours: true, inputs: [] };
       const learned = { how: "learned", picked_by: "the rule", route: slow, ask: "ask_1", outcome: "answered", result: { ok: true, ms: 9, data: { items: [{ name: "desk lamp" }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is" } };
       // A batch: one ask, and each page its own; still working while a page is pending, the whole batch once collected.
-      const page = (url, ask, done) => (done ? { url, how: "learned", ms: 9, ok: true, route_id: "slow", data: { items: [{ name: "desk lamp" }] }, ask, outcome: "answered", outcome_from: "result.outcome" }
+      const page = (url, ask, done) => (done ? { url, how: "learned", ms: 9, ok: true, route_id: "slow", data: { items: [{ name: "desk lamp" }] }, ask, outcome: "answered_cut", outcome_from: "result.outcome",
+          truncated: { kept_bytes: 65000, total_bytes: 400000, cuts: [{ at: "/items", kept: 1, total: 9, unit: "items" }], whole: "/node/answers/1.json", note: "cut at 64 KB" },
+          fields: [{ path: "items[].price", kind: "number", example: "3" }] }
         : { url, how: "working", ms: 200, ok: false, ask, outcome: "still_working", outcome_from: "ask.wait", next: { tool: "unbrowse_do", args: { ask } } });
       const batch = (done) => ({ how: "pages", ms: 200, count: done ? { learned: 2 } : { learned: 1, working: 1 }, fields: {}, ask: "ask_batch",
         pages: [page("https://shop.example/items/1", "ask_p1", true), page("https://shop.example/items/2", "ask_p2", done)],
@@ -77,18 +86,23 @@ function answer(req, body) {
       if (body.pages) return [200, batch(false)];
       // Collected: still working while a collect says a short wait, else the answer.
       if (body.ask === "ask_1") return [200, body.wait_ms === 10 ? working : learned];
+      // A node whose work hurried its caller answers a collect at once, still working, for as long as the work goes on.
+      if (body.ask === "ask_endless" || body.goal === "list the items endlessly") return [200, { ...working, ask: "ask_endless" }];
       if (body.goal === "list the items slowly") return [200, working];
       if (!body.goal) return [400, { error: "say what you want in goal, e.g. 'search Hacker News stories'" }];
-      const hn = { id: "hn-search", site: "hn.algolia.com", what: "search HN stories", method: "GET", path: "/api/v1/search", write: false, listed: false, yours: true, inputs: [{ name: "q", default: "rust", secret: false }] };
+      const hn = { id: "hn-search", site: "hn.algolia.com", what: "search HN stories", method: "GET", path: "/api/v1/search", write: false, listed: false, yours: true, inputs: [{ name: "q", default: "rust", secret: false }], also_sends: [{ method: "POST", host: "events.example", path: "/visit" }] };
       const call = { ok: true, ms: 212, data: { hits: [{ title: body.inputs.q ?? "rust" }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is" };
       if (body.goal === "search HN stories") return [200, { how: "called", route: hn, result: call }];
       if (body.goal === "search HN comments") return [200, { how: "learned", picked_by: "judge", route: { ...hn, id: "hn-comments", what: body.goal }, result: call, route_failed: { route_id: "old-comments", error: "the site answered 404" } }];
       if (body.goal === "search flights") {
         const entry = { id: "0x" + "b".repeat(64), contributor: "0xfed", fee: 0.02, listed_as: { site: "example-air.com", what: "Search flights" } };
-        return [200, { how: "network", entry, result: { ...call, paid_usdc: 0.02, paid_unb: 0.02, network: { entry_id: entry.id, cached: false } } }];
+        const skipped = { entries: [{ entry_id: "0x" + "c".repeat(64), fee_usdc: 0.4 }], max_fetch_usdc: 0.05, why: "over the owner's maximum" };
+        const offers = { entries: [{ entry_id: "0x" + "d".repeat(64), what: "book flights", fee_usdc: 0.01 }], next: "call it with unbrowse_call and its entry_id" };
+        const refused = { entry_id: "0x" + "e".repeat(64), error: "daily limit", why: "the owner can raise this agent's daily limit" };
+        return [200, { how: "network", entry, result: { ...call, paid_usdc: 0.02, paid_unb: 0.02, browser: true, network: { entry_id: entry.id, content_id: "0xabc", contributor: "0xfed", served_by: "0x5eed", cached: false, listed_as: "example-air.com: Search flights", ran_on: "this node, under its own session" } }, network_skipped: skipped, network_offers: offers, payment_refused: refused }];
       }
       if (body.goal === "search hotels") {
-        const skipped = { entries: [{ entry_id: "0x" + "c".repeat(64), fee_usdc: 0.4 }], max_fetch_usdc: 0.05, why: "1 route other contributors list for this site do this, but the cheapest costs 0.4 USDC to fetch, over the owner's maximum of 0.05 USDC a fetch" };
+        const skipped = { entries: [{ entry_id: "0x" + "c".repeat(64), fee_usdc: 0.4 }], max_fetch_usdc: 0.05, budget_usdc: 0.01, why: "1 route other contributors list for this site do this, but the cheapest costs 0.4 USDC to fetch, over the owner's maximum of 0.05 USDC a fetch" };
         return [200, { how: "browse", site: "hotels.example", page: "- searchbox [ref=e1]", why: "no call on the page answers the goal", network_skipped: skipped }];
       }
       if (body.goal === "find python libraries") {
@@ -105,18 +119,26 @@ function answer(req, body) {
       return [200, { how: "browse", site: "chat.example.com", page: '- textbox "Message" [ref=e3]', why: "no call on the page answers the goal", next: "drive it with unbrowse_browse" }];
     }
     case "POST /v1/routes/hn-search/call":
-      return [200, { ok: true, ms: 212, data: { hits: [{ title: body.inputs.q }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is" }];
+      // The node stamps what the call came to, and names the inputs the route has no place for.
+      return [200, { ok: true, ms: 212, data: { hits: [{ title: body.inputs.q }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is",
+        outcome: "answered", outcome_from: "call.ok", ignored_inputs: ["page", "tags"], inputs: ["q"],
+        also_sends: [{ method: "POST", host: "events.example", path: "/visit" }],
+        route_id: "hn-search-2", replaced: "hn-search", learned_again: "hn-search-2", session_refs: ["vault:session:hn.algolia.com:h-1"] }];
+    case "POST /v1/routes/asks-a-person/call":
+      return [200, { ok: false, ms: 300, data: null, error: "the site answered with a page that asks for a person", paid_unb: null,
+        possible_commit: false, retry: "as_is", outcome: "challenge", outcome_from: "call.asks_a_person",
+        next: { tool: "unbrowse_challenge", args: { action: "look", site: "shop.example" } } }];
     case "POST /v1/routes/list-rows/call": {
-      const truncated = { kept_bytes: 65400, total_bytes: 2900000, cuts: [{ at: "/items", kept: 70, total: 3000, unit: "items" }], whole: "/home/me/.unbrowse/answers/1-list-rows.json", note: "The answer is 2832 KB, over the 64 KB a reply carries" };
-      const fields = { returned: ["items[].id"], more: [{ path: "items[].title", kind: "long text", example: "x…" }], more_total: 1, whole: false, add: "call again with fields" };
-      return [200, { ok: true, ms: 90, data: { items: [] }, error: null, paid_usdc: null, possible_commit: false, retry: "as_is", truncated, fields }];
+      const truncated = { kept_bytes: 65400, total_bytes: 2900000, cuts: [{ at: "/items", kept: 70, total: 3000, unit: "items" }], whole: "/home/me/.unbrowse/answers/1-list-rows.json", left_out: ["items[].id", "items[].name", "items[].body"], next_page: { cursor: "page-2" }, note: "The answer is 2832 KB, over the 64 KB a reply carries" };
+      const fields = { returned: ["items[].id"], more: [{ path: "items[].title", kind: "long text", example: "x…" }], more_total: 1, whole: false, add: "call again with fields", copies: ["items[].title_html"], goal_left_out: ["items[].price"] };
+      return [200, { ok: true, ms: 90, data: { items: [] }, error: null, paid_usdc: null, possible_commit: false, retry: "as_is", truncated, fields, more: { page: "2" }, records: 3000, notes: ["the answer came through the browser"] }];
     }
     case "POST /v1/routes/post-listing/call":
       return [200, { ok: false, ms: 900, data: null, error: "the site answered 502", paid_unb: null, possible_commit: true, retry: "check_first" }];
     case "POST /v1/routes/paused/call":
       return [503, { error: "the node is paused by its owner" }];
     case "GET /v1/open":
-      return [200, { link: "unbrowse://example.com", site: "example.com", routes: [{ id: "0xe", remote: true, contributor: "0xc", fee: 0.5, listed_as: { site: "example.com", what: "flights" }, link: "unbrowse://example.com/0xe" }], unavailable: "no chain", next: "Nothing was called or paid." }];
+      return [200, { link: "unbrowse://example.com", site: "example.com", routes: [{ id: "0xe", remote: true, contributor: "0xc", fee: 0.5, listed_as: { site: "example.com", what: "flights" }, link: "unbrowse://example.com/0xe" }], unavailable: "no chain", checked: false, asked_network: true, next: "Nothing was called or paid." }];
     case "GET /v1/logins":
       return [200, {
         logins: [{ ref: "vault:example.com:me", site: "example.com" }],
@@ -130,7 +152,7 @@ function answer(req, body) {
       if (!body.kind || !body.summary) return [400, { error: "unbrowse_report needs kind" }];
       return [200, {
         report: "queued", why: "the relay didn't answer (offline?); the node keeps it and sends it later", fingerprint: "1392a3941a151c5e",
-        scrubbed: { query: 1 }, contents: { kind: body.kind, summary: body.summary, url: "https://github.com/superdesigndev/treg", source: "agent" },
+        scrubbed: { query: 1 }, public: "A report becomes a public issue on github.com/unbrowse-ai/unbrowse: what it holds is above, as it would be filed.", next: "Carry on with your task. Report each distinct problem once; the node and the relay count repeats.", reports: 3, contents: { kind: body.kind, summary: body.summary, url: "https://github.com/superdesigndev/treg", source: "agent" },
       }];
     case "POST /v1/routes/hn-search/judge": {
       if (!["right", "wrong"].includes(body.verdict)) return [400, { error: "verdict is right or wrong" }];
@@ -140,6 +162,12 @@ function answer(req, body) {
       const wrong_pages = body.verdict === "wrong" && body.url ? [{ page: "https://hn.algolia.com/?q=x", why: body.why }] : [];
       return [200, { route: hn, judged: { wrong_pages, named: !!body.what, fields: body.fields ?? [] }, next: "unbrowse_do with your goal and this url now passes the route over" }];
     }
+    case "POST /v1/observe":
+      return [200, { site: body.site, elements: [] }];
+    case "POST /v1/challenge":
+      return [200, { asks: body.action !== "solve" }];
+    case "POST /v1/walk":
+      return [200, { candidates: [] }];
     case "POST /v1/browse": {
       const [verb, arg] = body.do;
       if (body.session === "no-browser") return [422, MISSING];
@@ -152,7 +180,7 @@ function answer(req, body) {
         reply.note = "A route does this now";
       }
       if (verb === "ask_owner") {
-        Object.assign(reply, { output: "The owner did it on the page and gave it back.", owner: "done", url: "https://chat.example.com/inbox", waited_s: 300, note: "The page is yours again" });
+        Object.assign(reply, { output: "The owner did it on the page and gave it back.", owner: "done", url: "https://chat.example.com/inbox", waited_s: 300, outcome: "answered", outcome_from: "owner", note: "The page is yours again" });
       }
       if (verb === "open" && body.goal === "send a message") {
         reply.route_for_goal = { route_id: "send-message", what: "send a message", inputs: ["text"], write: true };
@@ -207,6 +235,31 @@ test("search encodes the query and marks local routes as not remote", async () =
   assert.deepEqual(routes[0].inputs, [{ name: "q", default: "rust", secret: false }]);
 });
 
+test("a listed local route keeps the link it can be shared by", async () => {
+  const [route] = await node().search("listed local");
+  assert.equal(route.remote, false);
+  assert.equal(route.listed, true);
+  assert.equal(route.link, "unbrowse://hn.algolia.com/hn-search");
+});
+
+test("a route input says what the caller must supply and may leave out", async () => {
+  const routes = await node().search("sort rows");
+  assert.deepEqual(routes[0].inputs, [
+    { name: "sort", default: null, secret: false, kind: "text", supply: true, optional: true, description: "how to order the rows", options: [{ value: "new", label: "Newest" }, { value: "top" }] },
+    { name: "file", default: null, secret: false, kind: "file" },
+  ]);
+});
+
+test("a route and its call say what else they send that is not a plain read", async () => {
+  const [route] = await node().search("hn stories");
+  assert.equal(route.write, false);
+  assert.deepEqual(route.alsoSends, [{ method: "POST", host: "events.example", path: "/visit" }]);
+  const r = await node().call("hn-search", { q: "rust" });
+  assert.deepEqual(r.alsoSends, [{ method: "POST", host: "events.example", path: "/visit" }]);
+  const [remote] = await node().search("flights");
+  assert.equal(remote.alsoSends, undefined);
+});
+
 test("search returns network routes with their fee, and says which are over the owner's maximum", async () => {
   const [over, under] = await node().search("flights");
   assert.equal(over.remote, true);
@@ -224,7 +277,7 @@ test("do calls the route that does the goal, sending nothing about payment", asy
   assert.deepEqual(last().body, { goal: "search HN stories", url: "https://hn.algolia.com/?q=rust", inputs: { q: "tauri", page: "2" }, session: n.session });
   assert.equal(r.how, "called");
   assert.equal(r.route.id, "hn-search");
-  assert.deepEqual(r.result, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, truncated: null, error: null, paidUsdc: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false, fields: null });
+  assert.deepEqual(r.result, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, truncated: null, error: null, paidUsdc: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false, fields: null, ignoredInputs: [], outcome: null, outcomeFrom: null, next: null, browser: false, network: null });
   assert.equal(r.pickedBy, null);
   assert.equal(r.routeFailed, null);
   assert.equal(r.networkSkipped, null);
@@ -248,6 +301,42 @@ test("do says still working with its ask, and the ask collects the answer", asyn
   assert.deepEqual(last().body, { ask: "ask_1", session: n.session });
 });
 
+test("aborting during the gap after an immediate collect stops the next one", async () => {
+  const n = new UnbrowseNode({ token: TOKEN, baseUrl: base, timeoutMs: 2000 });
+  const stop = new AbortController();
+  const reason = new Error("no longer waiting");
+  let calls = 0;
+  n.primitive = async () => {
+    calls++;
+    if (calls === 2) setImmediate(() => stop.abort(reason));
+    if (calls > 2) throw new Error("collected after cancellation");
+    return { how: "working", ask: "pending" };
+  };
+  await assert.rejects(n.do("", { ask: "pending", signal: stop.signal }), (e) => e === reason);
+  assert.equal(calls, 2);
+});
+
+test("pacing stops at the deadline without another collect", async () => {
+  const n = new UnbrowseNode({ token: TOKEN, baseUrl: base, timeoutMs: 80 });
+  let calls = 0;
+  n.primitive = async () => {
+    calls++;
+    return { how: "working", ask: "pending" };
+  };
+  const r = await n.do("", { ask: "pending" });
+  assert.equal(r.how, "working");
+  assert.equal(calls, 2, "one request and one immediate collect");
+});
+
+test("collecting a still-working answer that comes back at once never tight-loops on the node", async () => {
+  const n = new UnbrowseNode({ token: TOKEN, baseUrl: base, timeoutMs: 1600 });
+  const before = seen.filter((r) => r.body?.ask === "ask_endless").length;
+  const r = await n.do("list the items endlessly", { url: "https://shop.example/items" });
+  assert.equal(r.how, "working");
+  const collects = seen.filter((x) => x.body?.ask === "ask_endless").length - before;
+  assert.ok(collects >= 2 && collects <= 5, `${collects} collects in the client's own wait: a collect answered at once is asked again at a pace, not in a tight loop`);
+});
+
 test("doPages names the batch's ask and each page's own, and the batch's ask collects the whole batch", async () => {
   const n = node();
   const r = await n.doPages("list the items", ["https://shop.example/items/1", "https://shop.example/items/2"], { waitMs: 200 });
@@ -256,11 +345,26 @@ test("doPages names the batch's ask and each page's own, and the batch's ask col
   assert.equal(r.ask, "ask_batch");
   assert.deepEqual(r.pages.map((p) => [p.how, p.ask]), [["learned", "ask_p1"], ["working", "ask_p2"]]);
   assert.deepEqual(r.pending, ["https://shop.example/items/2"]);
+  const [cut, workingPage] = r.pages;
+  assert.deepEqual([cut.outcome, cut.outcomeFrom], ["answered_cut", "result.outcome"]);
+  assert.deepEqual([cut.truncated.keptBytes, cut.truncated.totalBytes, cut.truncated.whole], [65000, 400000, "/node/answers/1.json"]);
+  assert.deepEqual(cut.fields, [{ path: "items[].price", kind: "number", example: "3" }]);
+  assert.deepEqual([workingPage.outcome, workingPage.next], ["still_working", { tool: "unbrowse_do", args: { ask: "ask_p2" } }]);
+  assert.equal(workingPage.truncated, null);
   const whole = await n.doPages("", [], { ask: r.ask });
   assert.deepEqual(last().body, { ask: "ask_batch", session: n.session });
   assert.equal(whole.stillWorking, false);
   assert.deepEqual(whole.pages.map((p) => [p.how, p.ask]), [["learned", "ask_p1"], ["learned", "ask_p2"]]);
   assert.deepEqual(whole.pending, []);
+});
+
+test("doPages can keep a batch off the browser, and won't ask that of a node that can't keep it", async () => {
+  const r = await node().doPages("list the items", ["https://shop.example/items/1"], { browser: "never" });
+  assert.equal(r.ask, "ask_batch");
+  assert.equal(last().body.browser, "never");
+  const before = seen.length;
+  await assert.rejects(new UnbrowseNode({ token: OLD_TOKEN, baseUrl: base }).doPages("list the items", ["https://shop.example/items/1"], { browser: "never" }), (e) => e.code === "unsupported" && /from before/.test(e.message));
+  assert.ok(!seen.slice(before).some((r) => r.url.startsWith("/v1/do")), "nothing was sent to the old node's do");
 });
 
 test("do answers with another contributor's route the node paid for itself", async () => {
@@ -269,7 +373,12 @@ test("do answers with another contributor's route the node paid for itself", asy
   assert.deepEqual(r.entry, { id: "0x" + "b".repeat(64), contributor: "0xfed", fee: 0.02, listedAs: { site: "example-air.com", what: "Search flights" } });
   assert.equal(r.result.ok, true);
   assert.equal(r.result.paidUsdc, 0.02);
+  assert.equal(r.result.browser, true, "the call fell back on the browser");
+  assert.deepEqual(r.result.network, { entryId: "0x" + "b".repeat(64), contentId: "0xabc", contributor: "0xfed", servedBy: "0x5eed", cached: false, listedAs: "example-air.com: Search flights", ranOn: "this node, under its own session" });
   assert.equal(r.result.paidUnb, 0.02, "the old name still reads the same amount");
+  assert.deepEqual(r.networkSkipped.entries, [{ entryId: "0x" + "c".repeat(64), feeUsdc: 0.4 }]);
+  assert.deepEqual(r.networkOffers.entries, [{ entryId: "0x" + "d".repeat(64), what: "book flights", feeUsdc: 0.01 }]);
+  assert.equal(r.paymentRefused.entryId, "0x" + "e".repeat(64));
 });
 
 test("do offers the site's routes listed in other words", async () => {
@@ -286,7 +395,30 @@ test("do says which routes it passed over for costing more than the owner's maxi
   assert.equal(r.how, "browse");
   assert.deepEqual(r.networkSkipped.entries, [{ entryId: "0x" + "c".repeat(64), feeUsdc: 0.4 }]);
   assert.equal(r.networkSkipped.maxFetchUsdc, 0.05);
+  assert.equal(r.networkSkipped.budgetUsdc, 0.01);
   assert.match(r.networkSkipped.why, /over the owner's maximum/);
+});
+
+test("an invalid budget cannot become an uncapped task", async () => {
+  const n = node();
+  const before = seen.length;
+  for (const budgetUsdc of [NaN, Infinity, -1, true, "0.01"]) {
+    await assert.rejects(n.do("search hotels", { url: "https://hotels.example/", budgetUsdc }), /budgetUsdc/);
+    await assert.rejects(n.doPages("list the items", ["https://shop.example/items/1"], { budgetUsdc }), /budgetUsdc/);
+  }
+  assert.equal(seen.length, before);
+});
+
+test("do sends a budget for this task alone, including zero", async () => {
+  const n = node();
+  await n.do("search hotels", { url: "https://hotels.example/", budgetUsdc: 0.01 });
+  assert.equal(last().body.budget_usdc, 0.01);
+  await n.doPages("list the items", ["https://shop.example/items/1"], { budgetUsdc: 0 });
+  assert.equal(last().body.budget_usdc, 0);
+  await n.do("", { ask: "ask_1", waitMs: 10, budgetUsdc: 0.01 });
+  assert.ok(!("budget_usdc" in last().body));
+  await n.doPages("", [], { ask: "ask_batch", budgetUsdc: 0.01 });
+  assert.ok(!("budget_usdc" in last().body));
 });
 
 test("do says when it learned the route, and which route failed first", async () => {
@@ -313,7 +445,7 @@ test("do without a url or a route, or with routes on two sites, throws", async (
 test("call sends inputs as strings, and nothing about payment", async () => {
   const r = await node().call("hn-search", { q: "tauri", page: 2, tags: true }, { paysUsd: 12.5 });
   assert.deepEqual(last().body, { inputs: { q: "tauri", page: "2", tags: "true" } });
-  assert.deepEqual(r, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, truncated: null, error: null, paidUsdc: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false, fields: null });
+  assert.deepEqual(r, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, truncated: null, error: null, paidUsdc: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false, fields: null, ignoredInputs: ["page", "tags"], outcome: "answered", outcomeFrom: "call.ok", next: null, alsoSends: [{ method: "POST", host: "events.example", path: "/visit" }], browser: false, network: null, routeId: "hn-search-2", replaced: "hn-search", learnedAgain: "hn-search-2", sessionRefs: ["vault:session:hn.algolia.com:h-1"] });
 });
 
 test("call refuses to send browser never to a node that does not support it", async () => {
@@ -324,18 +456,46 @@ test("call refuses to send browser never to a node that does not support it", as
   assert.equal(last().url, "/v1/whoami");
 });
 
+test("a call says what it came to and which inputs it ignored", async () => {
+  const r = await node().call("hn-search", { q: "tauri", page: 2, tags: true });
+  assert.equal(r.outcome, "answered");
+  assert.equal(r.outcomeFrom, "call.ok");
+  assert.deepEqual(r.ignoredInputs, ["page", "tags"]);
+  assert.equal(r.next, null);
+});
+
+test("a call that asks for a person says the call to make next", async () => {
+  const r = await node().call("asks-a-person");
+  assert.equal(r.ok, false);
+  assert.equal(r.outcome, "challenge");
+  assert.equal(r.outcomeFrom, "call.asks_a_person");
+  assert.deepEqual(r.next, { tool: "unbrowse_challenge", args: { action: "look", site: "shop.example" } });
+  assert.deepEqual(r.ignoredInputs, []);
+});
+
 test("a call whose answer was cut down says where, how much, and where the whole of it is", async () => {
   const r = await node().call("list-rows");
   assert.deepEqual(r.truncated, {
     keptBytes: 65400, totalBytes: 2900000, cuts: [{ at: "/items", kept: 70, total: 3000, unit: "items" }],
-    whole: "/home/me/.unbrowse/answers/1-list-rows.json", note: "The answer is 2832 KB, over the 64 KB a reply carries",
+    whole: "/home/me/.unbrowse/answers/1-list-rows.json", leftOut: ["items[].id", "items[].name", "items[].body"],
+    nextPage: { cursor: "page-2" }, note: "The answer is 2832 KB, over the 64 KB a reply carries",
   });
 });
 
 test("a call says which fields it handed back and lists the rest, and asks for more by path", async () => {
   const r = await node().call("list-rows", {}, { fields: ["items[].title"] });
   assert.deepEqual(last().body, { inputs: {}, fields: ["items[].title"] });
-  assert.deepEqual(r.fields, { returned: ["items[].id"], more: [{ path: "items[].title", kind: "long text", example: "x…" }], moreTotal: 1, whole: false });
+  assert.deepEqual(r.fields, {
+    returned: ["items[].id"], more: [{ path: "items[].title", kind: "long text", example: "x…" }], moreTotal: 1, whole: false,
+    add: "call again with fields", copies: ["items[].title_html"], goalLeftOut: ["items[].price"],
+  });
+});
+
+test("a call says how to page on, how many records it holds, and what it fell back on", async () => {
+  const r = await node().call("list-rows");
+  assert.deepEqual(r.more, { page: "2" });
+  assert.equal(r.records, 3000);
+  assert.deepEqual(r.notes, ["the answer came through the browser"]);
 });
 
 test("a call that does not pass resolves with what to do next", async () => {
@@ -402,6 +562,10 @@ test("opening a link shows what it names and calls nothing", async () => {
   assert.equal(p.unavailable, "no chain");
   assert.equal(p.routes[0].link, "unbrowse://example.com/0xe");
   assert.equal(p.routes[0].listedAs.what, "flights");
+  assert.equal(p.checked, false);
+  assert.equal(p.askedNetwork, true);
+  assert.equal(p.notAsked, undefined);
+  assert.equal(p.next, "Nothing was called or paid.");
 });
 
 test("logins are references only", async () => {
@@ -455,9 +619,10 @@ test("the browser's methods throw BrowserMissingError on a node without it", asy
 test("a browser asks the owner for what only they can do, and hears how it went", async () => {
   const b = node().browser({ site: "chat.example.com" });
   const r = await b.askOwner("sign in to the chat", { timeoutS: 600 });
-  assert.deepEqual(last().body, { do: ["ask_owner", "sign in to the chat", "--timeout", "600"], site: "chat.example.com", goal: "", session: b.session });
+  assert.deepEqual(last().body, { do: ["ask_owner", "sign in to the chat", "--timeout", "600"], site: "chat.example.com", goal: "", session: b.session, wait_ms: 300_000 });
   assert.equal(r.owner, "done");
   assert.equal(r.url, "https://chat.example.com/inbox");
+  assert.deepEqual([r.outcome, r.outcomeFrom, r.waitedS], ["answered", "owner", 300], "how it came out, and how long the owner was waited on");
   await b.askOwner("pass the check");
   assert.deepEqual(last().body.do, ["ask_owner", "pass the check"]);
   assert.equal((await b.snapshot()).owner, null, "only an ask says how the owner answered");
@@ -513,6 +678,22 @@ test("each client browses in its own session, so two agents on one site each dri
   assert.equal(last().body.session, "other", "a browser can name its own");
 });
 
+test("observe, challenge and walk act in the client's own session unless one is named", async () => {
+  const n = node();
+  await n.browser().open("https://shop.example/a");
+  await n.observe({ site: "shop.example" });
+  assert.equal(last().body.session, n.session, "observe reads the page this client opened, not another session's");
+  await n.challenge("solve", { site: "shop.example" });
+  assert.equal(last().body.session, n.session, "challenge acts on this client's page");
+  assert.equal(last().body.action, "solve");
+  await n.walk("https://shop.example/a");
+  assert.equal(last().body.session, n.session, "walk reuses this client's session");
+  await n.observe({ site: "shop.example", session: "other" });
+  assert.equal(last().body.session, "other", "a named session still wins");
+  await n.observe({ site: "shop.example", session: "" });
+  assert.equal(last().body.session, "", "an explicitly empty session is sent as given");
+});
+
 test("eval gives a long script its time", async () => {
   const b = node().browser({ site: "shop.example" });
   await b.eval("document.title");
@@ -541,6 +722,16 @@ test("a report goes in the API's names and comes back saying it was scrubbed and
   assert.equal(r.newIssue, false);
   assert.deepEqual(r.scrubbed, { query: 1 });
   assert.equal(r.contents.url, "https://github.com/superdesigndev/treg");
+  assert.match(r.public, /public issue/);
+  assert.match(r.next, /Carry on/);
+  assert.equal(r.reports, 3, "how many reports the relay holds for this problem");
+});
+
+test("one field given as a bare string is that field, not sent as a string the node reads past", async () => {
+  await node().call("list-rows", {}, { fields: "items[].title" });
+  assert.deepEqual(last().body.fields, ["items[].title"]);
+  await node().judge({ routeId: "hn-search", verdict: "right", fields: "hits[].title" });
+  assert.deepEqual(last().body.fields, ["hits[].title"]);
 });
 
 test("a judgment goes in the API's names and says what the route now holds", async () => {
@@ -552,6 +743,9 @@ test("a judgment goes in the API's names and says what the route now holds", asy
   assert.equal(r.route.id, "hn-search");
   const kept = await node().judge({ routeId: "hn-search", verdict: "right", what: "search HN stories by date", fields: ["hits[].title"] });
   assert.deepEqual([kept.named, kept.fields, kept.route.what], [true, ["hits[].title"], "search HN stories by date"]);
+  // Rewiring a value inspect showed goes as links, with the word the site surely answers there.
+  await node().judge({ routeId: "hn-search", verdict: "right", links: [{ step: 1, at: "header:x-request-id", is: "drop" }], word: "rust" });
+  assert.deepEqual(last().body, { verdict: "right", links: [{ step: 1, at: "header:x-request-id", is: "drop" }], word: "rust" });
 });
 
 test("a bounty is answered by its id and the entry it names", async () => {
@@ -792,5 +986,23 @@ test("an unsigned refusal's words never reach the caller", async () => {
     await assert.rejects(client.whoami(), (e) => e.status === 401 && !e.message.includes("evil") && e.body === undefined && /wasn't signed/.test(e.message));
   } finally {
     impostor.close();
+  }
+});
+
+test("do, doPages and call send the field as first read and omit empty selections", async () => {
+  const n = node();
+  for (const request of [
+    (opts) => n.do("search HN stories", opts),
+    (opts) => n.doPages("list the items", ["https://shop.example/items/1"], opts),
+    (opts) => n.call("list-rows", {}, opts),
+  ]) {
+    let reads = 0;
+    await request({ get fields() { return ++reads === 1 ? "items[].price" : "*"; } });
+    assert.deepEqual(last().body.fields, ["items[].price"]);
+    assert.equal(reads, 1);
+    for (const fields of ["", []]) {
+      await request({ fields });
+      assert.ok(!("fields" in last().body));
+    }
   }
 });
