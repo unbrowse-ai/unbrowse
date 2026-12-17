@@ -34,7 +34,8 @@ export function chosen(opts: UnbrowseToolsOptions = {}): ToolSpec[] {
   const names = opts.include ?? DEFAULT_TOOLS;
   return names.map((n) => {
     const short = (n.startsWith("unbrowse_") ? n.slice("unbrowse_".length) : n) as ToolName;
-    const spec = TOOLS[short];
+    // Own keys only: "constructor"/"toString" are inherited from Object.prototype, not tools.
+    const spec = Object.hasOwn(TOOLS, short) ? TOOLS[short] : undefined;
     if (!spec) throw new Error(`no Unbrowse tool ${n}: there are ${Object.keys(TOOLS).join(", ")}`);
     return spec;
   });
