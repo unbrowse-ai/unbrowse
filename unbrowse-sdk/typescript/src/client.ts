@@ -359,7 +359,7 @@ export class UnbrowseNode {
    * state and the commands it takes (click, fill, type, select, check). Nothing is clicked and nothing is paid.
    */
   async observe(opts: { site?: string; session?: string; goal?: string } = {}) {
-    return this.primitive("unbrowse_observe", { site: opts.site ?? "", session: opts.session ?? "", goal: opts.goal ?? "" });
+    return this.primitive("unbrowse_observe", { site: opts.site ?? "", session: opts.session ?? this.session, goal: opts.goal ?? "" });
   }
 
   /**
@@ -370,14 +370,14 @@ export class UnbrowseNode {
    * hand steps (`{action, x, y, ...}`) over one browser attachment (it overrides `action`); `look` afterwards.
    */
   async challenge(
-    action: "look" | "click" | "drag" | "type" | "press" | "wait" | "done",
+    action: "look" | "click" | "drag" | "type" | "press" | "wait" | "done" | "solve",
     opts: { url?: string; site?: string; session?: string; x?: number; y?: number; toX?: number; toY?: number; text?: string; key?: "Enter" | "Tab" | "Escape" | "Backspace"; ms?: number; quick?: boolean; steps?: Array<Record<string, unknown>> } = {},
   ) {
     return this.primitive("unbrowse_challenge", {
       action,
       url: opts.url ?? "",
       site: opts.site ?? "",
-      session: opts.session ?? "",
+      session: opts.session ?? this.session,
       x: opts.x,
       y: opts.y,
       to_x: opts.toX,
@@ -412,7 +412,7 @@ export class UnbrowseNode {
       goal: opts.goal ?? "",
       pick: opts.pick,
       what: opts.what ?? "",
-      session: opts.session ?? "",
+      session: opts.session ?? this.session,
     });
   }
 

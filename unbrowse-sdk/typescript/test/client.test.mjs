@@ -150,6 +150,12 @@ function answer(req, body) {
       const wrong_pages = body.verdict === "wrong" && body.url ? [{ page: "https://hn.algolia.com/?q=x", why: body.why }] : [];
       return [200, { route: hn, judged: { wrong_pages, named: !!body.what, fields: body.fields ?? [] }, next: "unbrowse_do with your goal and this url now passes the route over" }];
     }
+    case "POST /v1/observe":
+      return [200, { site: body.site, elements: [] }];
+    case "POST /v1/challenge":
+      return [200, { asks: body.action !== "solve" }];
+    case "POST /v1/walk":
+      return [200, { candidates: [] }];
     case "POST /v1/browse": {
       const [verb, arg] = body.do;
       if (body.session === "no-browser") return [422, MISSING];
@@ -617,6 +623,22 @@ test("each client browses in its own session, so two agents on one site each dri
   assert.equal(named.session, "checkout");
   await named.browser({ session: "other" }).snapshot();
   assert.equal(last().body.session, "other", "a browser can name its own");
+});
+
+test("observe, challenge and walk act in the client's own session unless one is named", async () => {
+  const n = node();
+  await n.browser().open("https://shop.example/a");
+  await n.observe({ site: "shop.example" });
+  assert.equal(last().body.session, n.session, "observe reads the page this client opened, not another session's");
+  await n.challenge("solve", { site: "shop.example" });
+  assert.equal(last().body.session, n.session, "challenge acts on this client's page");
+  assert.equal(last().body.action, "solve");
+  await n.walk("https://shop.example/a");
+  assert.equal(last().body.session, n.session, "walk reuses this client's session");
+  await n.observe({ site: "shop.example", session: "other" });
+  assert.equal(last().body.session, "other", "a named session still wins");
+  await n.observe({ site: "shop.example", session: "" });
+  assert.equal(last().body.session, "", "an explicitly empty session is sent as given");
 });
 
 test("eval gives a long script its time", async () => {
