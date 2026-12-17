@@ -19,13 +19,23 @@ UPSTREAM_REPOS = {}
 atexit.register(lambda: [shutil.rmtree(path, ignore_errors=True) for path, _ in UPSTREAM_REPOS.values() if path])
 
 
+def unquoted(ref: str) -> str:
+    """A `uses:` value as YAML reads it: quoting the scalar does not change the reference, and a comment
+    after the closing quote is still the version comment PIN looks for."""
+    if ref[:1] in ("'", '"'):
+        end = ref.find(ref[0], 1)
+        if end > 0:
+            return ref[1:end] + ref[end + 1:]
+    return ref
+
+
 def check(path: Path) -> list[str]:
     errors = []
     for line_number, line in enumerate(path.read_text().splitlines(), 1):
         match = re.match(r"^\s*(?:-\s*)?uses:\s*(.*?)\s*$", line)
         if not match:
             continue
-        ref = match.group(1)
+        ref = unquoted(match.group(1))
         if ref.startswith("./"):
             continue
         if not PIN.fullmatch(ref):
@@ -79,9 +89,9 @@ def check_upstream(path: Path) -> list[str]:
     errors = []
     for line_number, line in enumerate(path.read_text().splitlines(), 1):
         match = re.match(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)", line)
-        if not match or match.group(1).startswith("./"):
+        if not match or unquoted(match.group(1)).startswith("./"):
             continue
-        repo_ref = match.group(1)
+        repo_ref = unquoted(match.group(1))
         ref = repo_ref.rsplit("@", 1)[-1] if "@" in repo_ref else ""
         parts = repo_ref.rsplit("@", 1)[0].split("/") if "@" in repo_ref else []
         if len(parts) < 2 or not re.fullmatch(r"[0-9a-fA-F]{40}", ref):
