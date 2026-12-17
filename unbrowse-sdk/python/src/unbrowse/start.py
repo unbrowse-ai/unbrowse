@@ -94,7 +94,23 @@ def _launch(program: Path, env: Mapping[str, str], output: str) -> Started:
 def _agent_token(program: Path, env: Mapping[str, str], deadline: float) -> str:
     """Runs ``unbrowse-node agent token`` until the node has made its first agent key, and answers its token."""
     while True:
-        r = subprocess.run([str(program), "agent", "token"], env=dict(env), capture_output=True, text=True)
+        # One attempt gets only the time left: a command that never answers (a locked keystore) is ended at the
+        # deadline, not waited on past the ready timeout the caller set.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise error_for(
+                "couldn't get an agent token from the node: `unbrowse-node agent token` didn't answer before the ready timeout",
+                401,
+                "unauthorized",
+            )
+        try:
+            r = subprocess.run([str(program), "agent", "token"], env=dict(env), capture_output=True, text=True, timeout=remaining)
+        except subprocess.TimeoutExpired:
+            raise error_for(
+                "couldn't get an agent token from the node: `unbrowse-node agent token` didn't answer before the ready timeout",
+                401,
+                "unauthorized",
+            ) from None
         token = r.stdout.strip()
         if r.returncode == 0 and token:
             return token
