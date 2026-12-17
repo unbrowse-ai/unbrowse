@@ -138,6 +138,25 @@ fn a_wall_is_cleared_by_the_solver_and_the_redemption_kept_for_the_site() {
 
     let mut stingy = Site { sets: false, asked: Vec::new() };
     assert!(clear_with(&wall, &kept, &mut stingy, &mut |_| Some("SOLVED".into()), None).is_none(), "the site set nothing");
+
+    // A site that answers by deleting the pass cookie (`Max-Age=0`, as one clearing it on a token it refused)
+    // has set no pass: the wall stands, and the deleted name is no cookie an answer set.
+    struct Deleting(Site);
+    impl Fetch for Deleting {
+        fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            let mut got = self.0.fetch(req)?;
+            if req.url.path().ends_with("/validate") {
+                got.response_headers.push(("set-cookie".to_string(), "x5sec=; Max-Age=0; Path=/".to_string()));
+            }
+            Ok(got)
+        }
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.fetch(req)
+        }
+    }
+    let mut deleting = Deleting(Site { sets: false, asked: Vec::new() });
+    assert!(clear_with(&wall, &kept, &mut deleting, &mut |_| Some("SOLVED".into()), None).is_none(), "the site deleted the pass, it did not set it");
+    assert_eq!(names_set(&["x5sec=; Max-Age=0; Path=/".to_string(), "kept=1; Max-Age=60".to_string()]), ["kept"]);
     assert!(clear_with(&Wall::Rate, &kept, &mut Site { sets: true, asked: Vec::new() }, &mut |_| Some("SOLVED".into()), None).is_none(), "a wall that names no check");
     assert!(clear_with(&wall, &kept, &mut Site { sets: true, asked: Vec::new() }, &mut |_| None, None).is_none(), "no token");
 }

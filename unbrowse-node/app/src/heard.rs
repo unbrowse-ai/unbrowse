@@ -49,7 +49,11 @@ fn load_in(dir: &Path) -> Heard {
 /// left, or when it is one of Unbrowse's own programs (`unbrowse-connect` checking a server it wrote): those are the
 /// node talking to itself, not an app reaching it.
 pub fn clean(name: &str) -> Option<String> {
-    let kept: String = name.chars().filter(|c| !c.is_control()).take(LONGEST).collect();
+    // `plain` drops the invisible formatting too (a right-to-left override, a zero-width character): a name the
+    // owner is shown reads as it is kept, and a name of nothing but formatting is no name. The cap is on the
+    // trimmed name, so padding before it doesn't use it up.
+    let kept: String = crate::owner_dialog::plain(name).chars().filter(|c| !c.is_control()).collect();
+    let kept: String = kept.trim().chars().take(LONGEST).collect();
     let kept = kept.trim();
     (!kept.is_empty() && !squash(kept).starts_with("unbrowse")).then(|| kept.to_string())
 }
@@ -157,6 +161,9 @@ mod tests {
         assert_eq!(clean("  \u{7}\n "), None);
         assert_eq!(clean(" claude-code\n").as_deref(), Some("claude-code"));
         assert_eq!(clean(&"x".repeat(500)).map(|n| n.chars().count()), Some(LONGEST));
+        assert_eq!(clean("\u{202e}\u{200b}"), None, "a name of invisible formatting alone is no name");
+        assert_eq!(clean("claude\u{202e}edoc\u{202c}").as_deref(), Some("claudeedoc"), "what would turn the name around is dropped");
+        assert_eq!(clean(&format!("{}claude-code", " ".repeat(LONGEST))).as_deref(), Some("claude-code"), "padding doesn't use up the cap");
     }
 
     #[test]
