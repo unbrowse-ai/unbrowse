@@ -286,32 +286,34 @@ def _same(a, b):
     return str(a).lower() == str(b).lower()
 
 
+def _is(bare, who, facts):
+    """Whether `who` is one of the people a single list item names, with no `!` on it."""
+    if bare == "everyone":
+        return True
+    if bare == "humans":
+        return who["kind"] == "human"
+    if bare == "bots":
+        return who["kind"] == "bot"
+    if bare == "pr/authors":
+        return who["login"].lower() in {a.lower() for a in facts.get("pr/authors") or []}
+    if bare == "pr/opened_by":
+        return who["login"].lower() == str(facts.get("pr/opened_by") or "").lower()
+    if bare.startswith("bot:"):
+        return who["kind"] == "bot" and who["login"].lower() == bare[4:].lower()
+    if bare == "nobody":
+        return False
+    return who["login"].lower() == bare.lower()
+
+
 def admits(them, who, facts):
-    """Whether `who` ({login, kind}) fills a seat in this people list."""
+    """Whether `who` ({login, kind}) fills a seat in this people list. An exclusion (`!bots`,
+    `!pr/opened_by`, ...) removes exactly the people its positive form admits."""
     items = [str(i) for i in (them if isinstance(them, list) else [them])]
     if "nobody" in items:
         return False
-    allowed = False
-    for bare in (i for i in items if not i.startswith("!")):
-        if bare == "everyone":
-            allowed = True
-        elif bare == "humans":
-            allowed |= who["kind"] == "human"
-        elif bare == "bots":
-            allowed |= who["kind"] == "bot"
-        elif bare == "pr/authors":
-            allowed |= who["login"].lower() in {a.lower() for a in facts.get("pr/authors") or []}
-        elif bare == "pr/opened_by":
-            allowed |= who["login"].lower() == str(facts.get("pr/opened_by") or "").lower()
-        elif bare.startswith("bot:"):
-            allowed |= who["kind"] == "bot" and who["login"].lower() == bare[4:].lower()
-        else:
-            allowed |= who["login"].lower() == bare.lower()
-    for bare in (i[1:] for i in items if i.startswith("!")):
-        if bare == "pr/authors" and who["login"].lower() in {a.lower() for a in facts.get("pr/authors") or []}:
-            allowed = False
-        elif who["login"].lower() == bare.lower():
-            allowed = False
+    allowed = any(_is(i, who, facts) for i in items if not i.startswith("!"))
+    if any(_is(i[1:], who, facts) for i in items if i.startswith("!")):
+        allowed = False
     return allowed
 
 
