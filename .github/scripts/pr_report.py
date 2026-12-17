@@ -73,12 +73,27 @@ def pull_of_run(repo: str, run_id: int) -> tuple[int | None, str]:
 
 def latest_runs(repo: str, sha: str, names: list[str]) -> list[dict]:
     """The newest run of each named workflow on one commit."""
-    runs = api(f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100").get("workflow_runs") or []
-    newest: dict[str, dict] = {}
+    # A less frequent workflow may have its newest run beyond the first page.
+    runs = []
+    page = 1
+    while True:
+        data = api(f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100&page={page}")
+        batch = data.get("workflow_runs") or []
+        runs.extend(batch)
+        if len(batch) < 100 or len(runs) >= data.get("total_count", float("inf")):
+            break
+        page += 1
+    newest: dict[str, tuple[tuple, dict]] = {}
     for r in runs:
-        if r["name"] in names and (r["name"] not in newest or r["run_attempt"] > newest[r["name"]]["run_attempt"] or r["id"] > newest[r["name"]]["id"]):
-            newest[r["name"]] = r
-    return [newest[n] for n in names if n in newest]
+        if r["name"] not in names:
+            continue
+        # Compare the whole key: a rerun of an older run has a higher
+        # run_attempt but an earlier created_at and a lower id, so comparing
+        # attempt or id alone would report the rerun instead of the newest run.
+        key = (r.get("created_at") or "", r["id"], r.get("run_attempt") or 1)
+        if r["name"] not in newest or key > newest[r["name"]][0]:
+            newest[r["name"]] = (key, r)
+    return [newest[n][1] for n in names if n in newest]
 
 
 def failed_jobs(repo: str, run_id: int) -> list[dict]:
