@@ -107,12 +107,16 @@ def judge(config, hits, root, log_text=None, changed=None):
     if changed is not None:
         new = {"covered": 0, "total": 0, "files": {}}
         for rel, numbers in sorted(changed.items()):
-            if not on_path(rel, paths) or rel not in hits:
+            if not on_path(rel, paths):
                 continue
-            counted = sorted(n for n in numbers if n in hits[rel])
+            # A serving-path file the report never mentions was not run by the suite at all, so every
+            # line the change adds to it counts as not run; leaving it out would shrink both sides of
+            # the floor and let the change through unmeasured.
+            ran = hits.get(rel)
+            counted = sorted(numbers) if ran is None else sorted(n for n in numbers if n in ran)
             if not counted:
                 continue
-            missed = [n for n in counted if not hits[rel][n]]
+            missed = counted if ran is None else [n for n in counted if not ran[n]]
             new["files"][rel] = {"covered": len(counted) - len(missed), "total": len(counted), "missed": missed}
             new["covered"] += len(counted) - len(missed)
             new["total"] += len(counted)
