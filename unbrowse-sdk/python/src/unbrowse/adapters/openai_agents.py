@@ -28,8 +28,10 @@ def _tool(node: UnbrowseNode, spec: Dict[str, Any]) -> FunctionTool:
             given = json.loads(args_json) if args_json else {}
         except ValueError as e:
             return as_text({"error": f"the arguments aren't JSON: {e}", "code": "bad_request"})
+        if not isinstance(given, dict):
+            return as_text({"error": "the arguments aren't a JSON object", "code": "bad_request"})
         # The client is synchronous: its request runs in a thread, so the agent's loop isn't held up.
-        return as_text(await asyncio.to_thread(run_tool, node, spec, given if isinstance(given, dict) else {}))
+        return as_text(await asyncio.to_thread(run_tool, node, spec, given))
 
     return FunctionTool(
         name=spec["name"],
