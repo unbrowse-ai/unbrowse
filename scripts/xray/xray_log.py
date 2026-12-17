@@ -27,6 +27,8 @@ def written(word):
 
 def hush(text, words):
     """`text` with no value in it."""
+    # Redact a dotted token before a matching search word can split one of its segments.
+    text = re.sub(r'eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+', '‹token›', text)
     t = re.sub(r'(answered \d{3}):.*', r'\1', text)
     t = re.sub(r'https?://(?:[^/\s?")#]+@)?([^/\s?")#]+)([^\s?")#]*)(\?[^\s")#]*)?(#[^\s")]*)?',
                lambda m: m.group(1) + m.group(2) + ('?…' if m.group(3) else '') + ('#…' if m.group(4) else ''), t, flags=re.I)
