@@ -496,7 +496,10 @@ def gather(gh, repo, number):
     reviews = gh.pages(f"repos/{repo}/pulls/{number}/reviews")
     latest = {}
     for review in sorted(reviews, key=lambda r: r.get("submitted_at") or ""):
-        latest[(review.get("user") or {}).get("login", "")] = review
+        # A comment (or a pending review) decides nothing: GitHub leaves the approval or the request for
+        # changes before it standing, so only a decisive review replaces the one before it.
+        if review.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            latest[(review.get("user") or {}).get("login", "")] = review
     approvers = [{"login": login, "kind": "human", "author": False} for login, review in latest.items()
                  if review.get("state") == "APPROVED" and _human(review.get("user"))
                  and review.get("author_association") in WRITE]
