@@ -207,7 +207,8 @@ export async function send(line: Line, method: "GET" | "POST", path: string, opt
     await res.body?.cancel().catch(() => undefined);
     throw errorFor(`what answered at ${line.baseUrl || "this page's origin"} pointed elsewhere (status ${res.status}): a request to the node is never sent on`, 0, "unreachable");
   }
-  const streams = (res.headers.get("content-type") ?? "").startsWith("text/event-stream");
+  // A media type is case-insensitive and may carry parameters (RFC 9110): read it as the type it names.
+  const streams = (res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase() === "text/event-stream";
   if (res.ok && opts.raw && streams) {
     if (token && signedBy && !(await answerIsTheNodes(token, res.status, res.headers, STREAM, signedBy.nonce))) {
       await res.body?.cancel().catch(() => undefined);
