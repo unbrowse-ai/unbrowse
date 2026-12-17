@@ -392,6 +392,10 @@ test("a report off the schema is refused whole, and GitHub hears nothing", async
     [{ route: { method: "GET", host: "x.com", path: "/a", inputs: ["q=rust"], write: false, steps: 1 } }, "route.inputs holds names"],
     [{ summary: "x".repeat(141) }, "summary is at most 140 characters"],
     [{ summary: "  " }, "summary says what went wrong"],
+    [{ summary: "\u200b\ufeff" }, "summary says what went wrong"],
+    [{ summary: "\u0001\u0002" }, "summary says what went wrong"],
+    [{ summary: "%20%20" }, "summary says what went wrong"],
+    [{ summary: "&#32;" }, "summary says what went wrong"],
     [{ install_id: "nope" }, "install_id is 32 hex characters"],
     [{ last_error: { tool: "unbrowse_do", class: "site", error: "x", body: "y" } }, "last_error field not allowed: body"],
   ];
