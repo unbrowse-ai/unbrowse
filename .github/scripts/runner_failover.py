@@ -308,9 +308,17 @@ def load_state(path: Path) -> dict:
     if not path.is_file():
         return {}
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        state = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
+    return state if isinstance(state, dict) else {}
+
+
+def recovery_streak(state: dict) -> int:
+    """The saved Boat recovery streak, or 0 when the state file doesn't hold one as saved: a streak that
+    can't be read restarts the hysteresis, it never stops the controller."""
+    streak = state.get("boat_recovery_streak", 0)
+    return streak if isinstance(streak, int) and not isinstance(streak, bool) and streak >= 0 else 0
 
 
 def save_state(path: Path, data: dict) -> None:
@@ -411,7 +419,7 @@ def main(argv: list[str] | None = None) -> int:
     steam_online, steam_idle, steam_heavy_online, steam_why = probe_steam(gh_bin, args.repo)
     current = read_repo_vars(gh_bin, args.repo)
     state = load_state(args.state_file)
-    prev_streak = int(state.get("boat_recovery_streak", 0))
+    prev_streak = recovery_streak(state)
 
     desired, next_streak, decision = decide_targets(
         boat_ok,
