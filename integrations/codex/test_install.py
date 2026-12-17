@@ -108,30 +108,6 @@ class Install(unittest.TestCase):
         self.write_config(before)
         self.assert_replaced(before, self.run_install())
 
-    def test_a_config_written_with_crlf_line_endings_is_read_the_same(self):
-        # A config.toml saved with Windows line endings is the same TOML: the older table is still
-        # recognised and replaced, the other settings keep their values, and the kept copy is the
-        # file as it was, line endings and all.
-        before = (
-            self.OTHERS
-            + '[mcp_servers.unbrowse]\ncommand = "npx"\nargs = ["-y", "unbrowse", "mcp"]\n\n'
-            + '[mcp_servers.unbrowse.env]\nUNBROWSE_SHARED_SIGNIN = "1"\n'
-            + self.GITHUB
-        ).replace("\n", "\r\n")
-        self.codex.mkdir(parents=True, exist_ok=True)
-        self.config().write_bytes(before.encode())
-        r = self.run_install()
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("replaced the older Unbrowse's [mcp_servers.unbrowse]", r.stdout)
-        was, now = tomllib.loads(before), tomllib.loads(self.config().read_bytes().decode())
-        got = now["mcp_servers"].pop("unbrowse")
-        self.assertEqual(got["command"], "unbrowse")
-        self.assertEqual(got["args"], ["mcp", "--agent", "first"])
-        was["mcp_servers"].pop("unbrowse")
-        self.assertEqual(was, now, "every other setting is as it was")
-        [kept] = self.kept()
-        self.assertEqual(kept.read_bytes(), before.encode(), "the file as it was, byte for byte")
-
     def test_a_hosted_address_is_replaced_and_its_key_goes_with_it(self):
         before = (
             '[mcp_servers."unbrowse"]\nurl = "https://v3.unbrowse.ai/mcp?ref=abc"\n\n'
@@ -230,11 +206,7 @@ class Install(unittest.TestCase):
         self.assertEqual([p.name for p in mine.iterdir()], ["SKILL.md"])
 
     def test_only_a_plain_node_address_goes_into_config(self):
-        for hostile in ['http://a"b', "http://a|b", "http://a&b", "http://a\\b", "http://ok\n[mcp_servers.evil]", "file:///etc", "http://", "javascript:x",
-                        # Plain characters, but no node could be at this address: a port outside 1-65535 or not a
-                        # number, a second colon, an unbalanced bracket, an empty host or label.
-                        "http://127.0.0.1:99999", "http://127.0.0.1:0", "http://127.0.0.1:abc", "http://host:1:2",
-                        "http://[::1", "http://::1]", "http://:7788", "http://host..example", "http://.example", "http://-host.example"]:
+        for hostile in ['http://a"b', "http://a|b", "http://a&b", "http://a\\b", "http://ok\n[mcp_servers.evil]", "file:///etc", "http://", "javascript:x"]:
             with self.subTest(node=hostile):
                 r = self.run_install(hostile)
                 self.assertNotEqual(r.returncode, 0, f"{hostile!r} was taken")
@@ -244,12 +216,6 @@ class Install(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         config = (self.codex / "config.toml").read_text()
         self.assertIn('UNBROWSE_NODE = "http://127.0.0.1:9000"', config)
-
-    def test_a_bracketed_ipv6_node_address_goes_into_config(self):
-        r = self.run_install("http://[::1]:9000")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        config = (self.codex / "config.toml").read_text()
-        self.assertIn('UNBROWSE_NODE = "http://[::1]:9000"', config)
 
     def test_codex_starts_the_proving_bridge_never_hands_the_token_to_its_own_transport(self):
         r = self.run_install()

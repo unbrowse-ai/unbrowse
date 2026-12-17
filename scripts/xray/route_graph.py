@@ -750,10 +750,7 @@ def read_home(rdir, stored_gives=None):
             unread.append({'file': name, 'why': type(e).__name__}); continue
         if not isinstance(r, dict) or not isinstance(r.get('graph'), dict):
             unread.append({'file': name, 'why': 'not a route'}); continue
-        try:
-            nodes.append(read_route(r, p, (stored_gives or {}).get(r.get('id'), ())))
-        except (AttributeError, KeyError, TypeError, ValueError) as e:
-            unread.append({'file': name, 'why': type(e).__name__})
+        nodes.append(read_route(r, p, (stored_gives or {}).get(r.get('id'), ())))
     times = call_times(os.path.join(os.path.dirname(os.path.abspath(rdir)), 'made.jsonl'))
     for n in nodes: n['times'] = times.get(n['id'], [])
     g = build(nodes, read_setups(os.path.join(os.path.dirname(os.path.abspath(rdir)), 'setups')))

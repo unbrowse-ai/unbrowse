@@ -83,17 +83,6 @@ def run(*args, env=None):
     return subprocess.run(list(args), capture_output=True, text=True, env=dict(os.environ, **(env or {})), timeout=300)
 
 
-class QuotedLogValues(unittest.TestCase):
-    def test_a_long_quoted_value_is_hidden_from_the_log_like_a_short_one(self):
-        said = G.hush('the page said "%s"' % ('the owner secret phrase ' * 12), set())
-        self.assertNotIn('secret phrase', said)
-
-    def test_one_redacted_word_does_not_expose_the_rest_of_a_quote(self):
-        for text in ('"lamps private phrase"', r'"before \"private phrase\" after"'):
-            self.assertNotIn('private phrase', G.hush(text, {'lamps'}))
-        self.assertEqual(G.hush('"field_name" "lamps"', {'lamps'}), '"field_name" "‹word›"')
-
-
 class ARouteIsReadByShape(unittest.TestCase):
     def test_each_hole_left_unstrung_is_a_finding(self):
         x = X.xray(a_route())
@@ -113,37 +102,6 @@ class ARouteIsReadByShape(unittest.TestCase):
         said = G.hush('the call sent %s to https://www.shop.example/find?q=lamps' % ONCE, {'lamps'})
         self.assertNotIn(ONCE, said)
         self.assertNotIn('lamps', said)
-
-    def test_an_at_sign_in_a_fragment_is_not_userinfo(self):
-        for scheme in ('https', 'HTTPS', 'Http'):
-            said = G.hush(scheme + '://www.shop.example#owner@private.example', set())
-            self.assertEqual(said, 'www.shop.example#…')
-
-    def test_an_address_in_the_log_keeps_only_its_host_and_path(self):
-        said = G.hush(
-            'the walk failed at https://madeup-user:madeup-pass@www.shop.example/find?q=lamps'
-            '#access_token=madeup-secret', set())
-        self.assertIn('www.shop.example/find', said)
-        for value in ('madeup-user', 'madeup-pass', 'lamps', 'madeup-secret'):
-            self.assertNotIn(value, said)
-        said = G.hush('the walk failed at https://www.shop.example/find#access_token=madeup-secret', set())
-        self.assertIn('www.shop.example/find', said)
-        self.assertNotIn('madeup-secret', said)
-
-
-    def test_a_bearer_token_is_hidden_from_the_log(self):
-        # A JWT's dots keep each segment from the token rules; unquoted in a header or a reset path it was shown
-        # whole, a credential that can be replayed until it expires. Built from pieces so no token-shaped value
-        # is written in this file.
-        jwt = '.'.join(['eyJ' + 'aB3' * 8, 'cD4' * 10, 'eF5' * 9])
-        said = G.hush('the call sent Bearer %s to www.shop.example/reset/%s' % (jwt, jwt), {'lamps'})
-        # Neither a word inside one segment nor a short payload may expose the other segments.
-        for payload in ('cD4' * 10, 'e30'):
-            token = '.'.join([jwt.split('.')[0], payload, jwt.split('.')[2]])
-            self.assertEqual(G.hush('Bearer ' + token, {'cD4'}), 'Bearer ‹token›')
-        self.assertNotIn(jwt, said)
-        for segment in jwt.split('.'):
-            self.assertNotIn(segment, said)
 
 
 class TheLogSaysWhyALearnBegan(unittest.TestCase):

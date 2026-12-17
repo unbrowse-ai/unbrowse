@@ -14,7 +14,6 @@ questions go in one call: the node gives a request 30 seconds (reqwest's default
 """
 import argparse
 import json
-import math
 import re
 import subprocess
 import tempfile
@@ -48,17 +47,6 @@ def first_json(text):
     return json.loads(found.group(0))
 
 
-def _probability(value):
-    """A figure as a probability, or None: a number or numeric text, finite in 0..1."""
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-        return None
-    try:
-        number = float(value)
-    except ValueError:
-        return None
-    return number if math.isfinite(number) and 0 <= number <= 1 else None
-
-
 def shaped(questions, said):
     """The System One answers: only what was asked, each with its `type`, a choice only among the question's criteria."""
     answers = {}
@@ -67,21 +55,13 @@ def shaped(questions, said):
         if not isinstance(said_here, dict):
             continue
         answer = {"type": question.get("type")}
-        if said_here.get("choice") is not None:
-            answer["choice"] = str(said_here["choice"])
+        for field in ("choice", "probabilities", "confidence", "noul"):
+            if said_here.get(field) is not None:
+                answer[field] = said_here[field]
+        if "choice" in answer:
+            answer["choice"] = str(answer["choice"])
             if answer["choice"] not in (question.get("criteria") or {}):
                 continue
-        probabilities = said_here.get("probabilities")
-        if isinstance(probabilities, dict):
-            answer["probabilities"] = {
-                key: probability
-                for key, value in probabilities.items()
-                if (probability := _probability(value)) is not None
-            }
-        for field in ("confidence", "noul"):
-            probability = _probability(said_here.get(field))
-            if probability is not None:
-                answer[field] = probability
         answers[qid] = answer
     return answers
 

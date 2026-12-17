@@ -39,10 +39,6 @@ class Fail(Exception):
         self.error, self.fix, self.extra = error, fix, extra
 
 
-class UnusableRecord(Fail):
-    """No reliable association between a scratch node and its process."""
-
-
 def out(obj, code=0):
     print(json.dumps(obj, indent=2, default=str))
     sys.exit(code)
@@ -82,36 +78,13 @@ def evidence_dir(port):
     return os.path.join(STATE, "evidence", str(port))
 
 
-def read_record(port):
-    """Validate the record written by cmd_start before using its paths or pid."""
-    with open(state_file(port)) as f:
-        st = json.load(f)
-    d = scratch_dir(port)
-    if not isinstance(st, dict) or type(st.get("port")) is not int or st["port"] != port:
-        raise ValueError("missing or mismatched port")
-    if st.get("dir") != d or st.get("home") != f"{d}/home/node":
-        raise ValueError("wrong scratch directory or home")
-    pid = st.get("pid")
-    if pid is not None and (type(pid) is not int or not 0 < pid < 2**31):
-        raise ValueError("invalid node pid")
-    for key in ("node", "unb"):
-        path = st.get(key)
-        if not isinstance(path, str) or not path or "\x00" in path:
-            raise ValueError(f"invalid {key} path")
-    if not isinstance(st.get("git_rev", ""), str):
-        raise ValueError("invalid git revision")
-    return st
-
-
 def load_state(port):
     try:
-        return read_record(port)
+        with open(state_file(port)) as f:
+            return json.load(f)
     except FileNotFoundError:
-        raise UnusableRecord(f"no scratch node recorded on port {port}",
-                             f"start one: unbrowse-verify start --port {port} (or list them: unbrowse-verify list)")
-    except (OSError, ValueError, RecursionError) as e:
-        raise UnusableRecord(f"the scratch node record on port {port} is unreadable: {e}",
-                             f"remove it and its folder: unbrowse-verify cleanup --port {port}")
+        raise Fail(f"no scratch node recorded on port {port}",
+                   f"start one: unbrowse-verify start --port {port} (or list them: unbrowse-verify list)")
 
 
 def save_state(port, st):
@@ -458,7 +431,7 @@ def cmd_start(a):
                    "or set SIGNING_PROGRAM", plan=plan)
     if os.path.exists(state_file(port)):
         st = load_state(port)
-        if st.get("pid") and alive(st["pid"]):
+        if alive(st.get("pid", 0)):
             raise Fail(f"a scratch node from this tool already runs on port {port} (pid {st['pid']})",
                        f"use it, or: unbrowse-verify stop --port {port}")
     status = None
@@ -742,8 +715,8 @@ def stop_node(port, dry):
     if pid and alive(pid):
         env = proc_env(pid)
         if env is not None and env.get("UNBROWSE_HOME") != st["home"]:
-            raise UnusableRecord(f"pid {pid} is no longer this scratch node",
-                                 f"nothing was killed; remove the stale record with: unbrowse-verify cleanup --port {port}")
+            raise Fail(f"pid {pid} is no longer this scratch node (its home is {env.get('UNBROWSE_HOME')})",
+                       "nothing was killed; remove the stale record with: unbrowse-verify cleanup --port " + str(port))
         acts.append({"kill": pid, "what": "the scratch node"})
     children = [p for p in procs_under(st["dir"], pid if pid and alive(pid) else None) if p["pid"] != pid]
     acts += [{"kill": p["pid"], "what": p["cmd"]} for p in children]
@@ -772,66 +745,44 @@ def cmd_stop(a):
     out({"ok": True, "dry_run": a.dry_run, "port": a.port, ("would_stop" if a.dry_run else "stopped"): acts})
 
 
-def check_inactive(port, directory):
-    # A failed start may leave node.pid even when the JSON record was never saved.
-    # A PID alone can veto removal but never authorizes signalling a process.
-    try:
-        with open(os.path.join(directory, "node.pid")) as f:
-            pid = int(f.read())
-    except (FileNotFoundError, ValueError):
-        pid = 0
-    except OSError as e:
-        raise Fail(f"cannot inspect {directory}: {e}", "check the scratch folder and retry cleanup")
-    if (0 < pid < 2**31 and alive(pid)) or procs_under(directory):
-        raise Fail(f"scratch folder on port {port} is still in use",
-                   "check the running scratch node before retrying cleanup; no process was stopped")
-
-
-def recorded_ports():
-    nd = os.path.join(STATE, "nodes")
-    if not os.path.isdir(nd):
-        return []
-    return sorted(int(f[:-5]) for f in os.listdir(nd) if re.fullmatch(r"[1-9][0-9]{3,4}\.json", f))
-
-
 def cmd_cleanup(a):
-    ports = recorded_ports() if a.all else [a.port]
+    ports = []
+    if a.all:
+        nd = os.path.join(STATE, "nodes")
+        ports = [int(f[:-5]) for f in os.listdir(nd) if f.endswith(".json")] if os.path.isdir(nd) else []
+    else:
+        ports = [a.port]
     report = []
     for port in ports:
         check_port(port)
         d = scratch_dir(port)
-        try:
-            _, stopped = stop_node(port, a.dry_run)
-        except UnusableRecord:
-            check_inactive(port, d)
-            stopped = []
+        stopped = []
+        if os.path.exists(state_file(port)):
+            try:
+                _, stopped = stop_node(port, a.dry_run)
+            except Fail as e:
+                if not a.dry_run and "no longer this scratch node" not in e.error:
+                    raise
         if not d.startswith("/tmp/ubv-"):
             raise Fail(f"refusing to remove {d}", "this tool only removes its own /tmp/ubv-<port> folders")
         item = {"port": port, "stopped": stopped, "removes": [p for p in (d, state_file(port)) if os.path.exists(p)],
                 "keeps_evidence": evidence_dir(port)}
         if not a.dry_run:
-            try:
-                if os.path.lexists(d):
-                    shutil.rmtree(d)
-                if os.path.lexists(state_file(port)):
-                    os.remove(state_file(port))
-            except OSError as e:
-                raise Fail(f"cleanup failed on port {port}: {e}", "check the scratch paths and retry cleanup")
+            shutil.rmtree(d, ignore_errors=True)
+            if os.path.exists(state_file(port)):
+                os.remove(state_file(port))
             item["evidence_still_there"] = os.path.isdir(evidence_dir(port))
         report.append(item)
     out({"ok": True, "dry_run": a.dry_run, "cleaned": report})
 
 
 def cmd_list(a):
+    nd = os.path.join(STATE, "nodes")
     nodes = []
-    for port in recorded_ports():
-        try:
-            st = load_state(port)
-        except UnusableRecord as e:
-            nodes.append({"port": port, "error": e.error, "fix": e.fix})
-            continue
+    for f in sorted(os.listdir(nd)) if os.path.isdir(nd) else []:
+        st = json.load(open(os.path.join(nd, f)))
         nodes.append({"port": st["port"], "pid": st.get("pid"), "alive": bool(st.get("pid")) and alive(st["pid"]),
-                      "dir": st["dir"], "started_at": st.get("started_at"), "git_rev": str(st.get("git_rev", ""))[:12]})
+                      "dir": st["dir"], "started_at": st.get("started_at"), "git_rev": st.get("git_rev", "")[:12]})
     out({"ok": True, "nodes": nodes, "binaries": {k: (p, os.path.exists(p)) for k, p in binaries().items()},
          "signing_program": find_signing(), "chrome": find_chrome(), "state": STATE})
 

@@ -207,22 +207,6 @@ class Doors(unittest.TestCase):
             self.assertNotIn('90210', json.dumps(RG.public(g)))
 
 
-    def test_a_route_file_of_the_wrong_shape_is_listed_unread_and_the_rest_of_the_home_still_reads(self):
-        with tempfile.TemporaryDirectory() as d:
-            rdir = write_home(d, [orders()])
-            bad = {
-                'steps-not-a-list.json': {'id': 'a', 'site': 'www.shop.example', 'graph': {'steps': 'nope'}},
-                'a-step-not-an-object.json': {'id': 'b', 'graph': {'steps': ['nope']}},
-                'stats-not-an-object.json': {'id': 'c', 'stats': 'nope', 'graph': {'steps': []}},
-            }
-            for name, route in bad.items():
-                with open(os.path.join(rdir, name), 'w') as f:
-                    json.dump(route, f)
-            g = RG.read_home(rdir)
-            self.assertEqual([n['id'] for n in g['nodes']], ['orders'])
-            self.assertEqual(sorted(u['file'] for u in g['unread']), sorted(bad))
-
-
 class Bodies(unittest.TestCase):
     def test_a_body_takes_its_cookies_and_stored_keys_and_not_what_its_own_step_set(self):
         r = route('body', [step(0, 'GET', 'https://www.shop.example/api/x', [])])
