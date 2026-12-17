@@ -759,6 +759,32 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertNotIn("arg-value-hidden", stderr.getvalue())
             self.assertNotIn("/hidden/bin/mcp", stderr.getvalue())
 
+    def test_an_mcp_server_that_errors_or_dies_says_so_instead_of_leaving_no_tools_in_silence(self):
+        import importlib.util
+        import io
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("agent_cli_under_test", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        servers = {"unbrowse": {"command": "/hidden/bin/mcp", "args": []}}
+        answers = [
+            (subprocess.CompletedProcess([], 0, stdout='{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"node is down"}}\n',
+                                         stderr="a secret on stderr"), "node is down"),
+            (subprocess.CompletedProcess([], 3, stdout="", stderr="a secret on stderr"), "exited 3"),
+        ]
+        for answer, expect in answers:
+            said: list[str] = []
+            stderr = io.StringIO()
+            with mock.patch.object(mod.subprocess, "run", return_value=answer), \
+                    mock.patch.object(mod.time, "sleep"), \
+                    mock.patch.object(mod.sys, "stderr", stderr):
+                got = mod.mcp_tools(servers, said)
+            self.assertEqual(got, [])
+            self.assertEqual(len(said), 1, "a server that never listed its tools is said, not silent")
+            self.assertIn(expect, said[0])
+            self.assertNotIn("a secret on stderr", said[0] + stderr.getvalue())
+
     def test_gate_cli_does_not_run_in_the_checkout(self):
         with tempfile.TemporaryDirectory() as d:
             d = pathlib.Path(d).resolve()
