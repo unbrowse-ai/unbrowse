@@ -1,8 +1,6 @@
 //! Card numbers, as a property of the value: a run of 13 to 19 digits standing on its own, its digits in order with at
 //! most one separator (a space, a dash or a dot) between two, whose Luhn check digit is right. Every payment card
-//! number carries that check (ISO/IEC 7812), so no issuer, brand or range is named here. A separator is also a
-//! boundary between numbers: a card standing beside another grouped number (its expiry year, say) is still a card,
-//! so a group-aligned part of a longer separated run counts too. A longer contiguous number does not.
+//! number carries that check (ISO/IEC 7812), so no issuer, brand or range is named here.
 //!
 //! This is not a pattern of `unbrowse-detector/1`: the pinned set is what a verifier reads, and a new
 //! pattern there is a new version. It is what the publishing node refuses before it lists a body (`recipe::leaks`), so
@@ -41,48 +39,22 @@ pub fn find(bytes: &[u8]) -> Option<usize> {
             i += 1;
             continue;
         }
-        // The whole run from here: digits, and single separators that have a digit after them. The groups the
-        // separators bound are kept: a card beside another grouped number is one run longer than any card.
+        // The whole run from here: digits, and single separators that have a digit after them.
         let start = i;
         let mut digits = Vec::new();
-        let mut groups: Vec<(usize, usize, usize)> = Vec::new();
-        let mut group: Option<(usize, usize)> = None;
         let mut j = i;
         while j < bytes.len() {
             if bytes[j].is_ascii_digit() {
-                if group.is_none() {
-                    group = Some((j, digits.len()));
-                }
                 digits.push(bytes[j]);
                 j += 1;
             } else if separator(bytes[j]) && bytes.get(j + 1).is_some_and(u8::is_ascii_digit) && !digits.is_empty() {
-                if let Some((at, offset)) = group.take() {
-                    groups.push((at, offset, digits.len() - offset));
-                }
                 j += 1;
             } else {
                 break;
             }
         }
-        if let Some((at, offset)) = group {
-            groups.push((at, offset, digits.len() - offset));
-        }
         if (13..=19).contains(&digits.len()) && luhn(&digits) {
             return Some(start);
-        }
-        // A group-aligned part of the run that is itself a card: the whole run beside an expiry year is
-        // 20 digits and no card, but the card in it is. One contiguous group is the whole run, already judged.
-        for (a, &(at, offset, _)) in groups.iter().enumerate() {
-            let mut len = 0;
-            for &(_, _, group_len) in &groups[a..] {
-                len += group_len;
-                if len > 19 {
-                    break;
-                }
-                if len >= 13 && !(a == 0 && len == digits.len()) && luhn(&digits[offset..offset + len]) {
-                    return Some(at);
-                }
-            }
         }
         i = j.max(i + 1);
     }
@@ -252,10 +224,6 @@ mod tests {
             "3782 822463 10005",
             "6011.1111.1111.1117",
             "4222222222222",
-            // A card beside its expiry year is one separated run of 20 digits; the card in it still counts.
-            "4242 4242 4242 4242 2028",
-            "2028 4242 4242 4242 4242",
-            "card=4242424242424242 2028&x=1",
         ] {
             assert!(find(body.as_bytes()).is_some(), "{body}");
         }

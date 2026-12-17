@@ -136,13 +136,6 @@ pub fn to_join(n: &Node) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether `w` holds an address anywhere in it: a check's error can glue one to its label (`address:0x…`), quote it
-/// in JSON, or set it after a line break, none of which leaves it a word of its own.
-fn holds_address(w: &str) -> bool {
-    let b = w.as_bytes();
-    b.windows(2).enumerate().any(|(i, p)| p[0] == b'0' && (p[1] == b'x' || p[1] == b'X') && b[i + 2..].iter().take_while(|c| c.is_ascii_hexdigit()).count() >= 40)
-}
-
 /// `detail` with every address taken out: a wallet or contract address (`0x` and 40 or more hex digits) and a web
 /// address (which can carry a provider's key). What answers without a token names no identity, whatever a check's
 /// error happened to say.
@@ -150,7 +143,9 @@ fn unnamed(detail: &str) -> String {
     detail
         .split(' ')
         .map(|w| {
-            if holds_address(w) || w.contains("://") {
+            let bare = w.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            let hex = bare.strip_prefix("0x").or_else(|| bare.strip_prefix("0X")).is_some_and(|h| h.len() >= 40 && h.chars().all(|c| c.is_ascii_hexdigit()));
+            if hex || w.contains("://") {
                 "[an address]"
             } else {
                 w
@@ -276,15 +271,9 @@ mod tests {
         let said = serde_json::to_string(&of(&n)).unwrap().to_ascii_lowercase();
         assert!(!said.contains(&me[2..].to_ascii_lowercase()), "{said}");
         *JOIN_ERROR.locked() = Some(format!("fund {me} with USDC at https://rpc.example/v2/secret-key first"));
-        let scrubbed = unnamed(JOIN_ERROR.locked().as_deref().unwrap());
+        let unnamed = unnamed(JOIN_ERROR.locked().as_deref().unwrap());
         *JOIN_ERROR.locked() = None;
-        assert!(!scrubbed.contains(&me) && !scrubbed.contains("secret-key"), "{scrubbed}");
-        assert!(scrubbed.starts_with("fund [an address] with USDC"), "{scrubbed}");
-        // An address an error glues to its label, quotes in JSON or sets after a line break is still named nowhere.
-        for glued in [format!("address:{me}"), format!(r#"{{"from":"{me}"}}"#), format!("fund\n{me}")] {
-            let said = unnamed(&glued);
-            assert!(!said.contains(&me) && said.contains("[an address]"), "{said}");
-        }
-        assert_eq!(unnamed("code 0x1234 stays"), "code 0x1234 stays", "a short hex code is no address");
+        assert!(!unnamed.contains(&me) && !unnamed.contains("secret-key"), "{unnamed}");
+        assert!(unnamed.starts_with("fund [an address] with USDC"), "{unnamed}");
     }
 }

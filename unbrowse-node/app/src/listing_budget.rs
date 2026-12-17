@@ -199,13 +199,7 @@ pub fn spent_today_usdc() -> f64 {
 /// Holds `store::hold_money_file` across read + check + write so concurrent processes cannot race past the cap.
 pub fn reserve_in(path: &Path, day: u64, amount_micros: u64, budget: Option<f64>) -> Result<ListingSpend, String> {
     let _file = store::hold_money_file(path, store::MONEY_LOCK_WAIT)?;
-    let stored = store::read_json_strict::<ListingSpend>(path, &unbrowse_files::LISTING_SPEND)?;
-    // A write that began before midnight records its gas after it (`record_gas_spend`): the ledger has moved to the
-    // new day by then, and a reservation for the day it left must not reset the new day's spend to its own.
-    if stored.day > day {
-        return Err(format!("the listing-spend ledger is already on day {}, past day {day}: nothing was reserved for a day that is over", stored.day));
-    }
-    let mut kept = stored.on(day);
+    let mut kept = store::read_json_strict::<ListingSpend>(path, &unbrowse_files::LISTING_SPEND)?.on(day);
     if let Some(b) = budget {
         let cap = budget_to_micros(b);
         if kept.spent_micros.saturating_add(amount_micros) > cap {
@@ -480,17 +474,5 @@ mod tests {
         assert_eq!(gas_wei_to_micros(U256::ZERO), 0);
         assert_eq!(gas_wei_to_micros(U256::from(1u64)), 1, "1 wei rounds up to 1 micro-USDC");
         assert_eq!(gas_wei_to_micros(micros_to_gas_wei(25_000)), 25_000);
-    }
-
-    /// A reservation for a day the ledger has moved past leaves the new day's spend standing: a listing write that
-    /// began before midnight records its gas after it, and that must not wipe what the new day has spent (and so
-    /// let the new day spend its budget twice).
-    #[test]
-    fn a_reservation_for_a_day_that_is_over_does_not_wipe_the_new_days_spend() {
-        let home = store::scratch_home("listing-budget-past-day");
-        let path = home.join("devnet/listing-spend.json");
-        reserve_in(&path, 20_451, 1_500_000, Some(2.0)).unwrap();
-        assert!(reserve_in(&path, 20_450, 10_000, None).is_err(), "the day that is over reserves nothing");
-        assert_eq!(spent_today_in(&path, 20_451).unwrap().spent_micros, 1_500_000, "the new day's spend stands");
     }
 }

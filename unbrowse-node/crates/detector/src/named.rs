@@ -19,7 +19,7 @@ pub const BEARER: Format = Format {
     name: "bearer-credential",
     family: "session",
     // The `Bearer` scheme, its space (or `%20`, `+`), and a token of 20 or more token68 characters.
-    regex: r"(?-u)(?i:bearer)(?:[ +]|%20)+(?P<t>(?P<r>[A-Za-z0-9._~+/=\-]{20,}))",
+    regex: r"(?-u)(?i:bearer)(?:[ +]|%20)+(?P<t>(?P<r>[A-Za-z0-9._~+/=\-]{20,4096}))",
     min_millibits: 3300,
     mixed: true,
     keep: None,
@@ -47,6 +47,7 @@ pub const VALUE_MILLIBITS: u32 = 3300;
 /// placeholder, not an address.
 pub fn random_value(v: &[u8], min: usize) -> bool {
     v.len() >= min
+        && v.len() <= 4096
         && !v.iter().any(|b| b.is_ascii_whitespace() || *b == b'"')
         && !v.windows(3).any(|w| w == b"://")
         && random::mixed(v)

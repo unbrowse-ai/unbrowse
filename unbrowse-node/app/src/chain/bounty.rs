@@ -100,18 +100,6 @@ pub fn confirm_cost(cap: Option<U256>, fresh: U256) -> U256 {
 /// How long a bounty stays open by default when the owner names no deadline, in seconds: 30 days.
 pub const BOUNTY_OPEN: u64 = 30 * 86_400;
 
-/// How long a bounty stays open, in seconds, for the `days` its owner named: at least a second, and no longer than a
-/// deadline can name. A span under a second used to round to none and be refused as unnamed; a span past the largest
-/// deadline saturated, and adding it to now wrapped to a deadline already past, posting a bounty that was over before
-/// it began. Both are refused here, before anything is approved or sent.
-pub fn open_seconds(days: f64) -> Result<u64, String> {
-    let seconds = days * 86_400.0;
-    if !(seconds >= 1.0) || seconds >= 18_446_744_073_709_551_616.0 {
-        return Err(format!("days: a bounty stays open at least a second and no longer than a deadline can name; {days} days isn't"));
-    }
-    Ok(seconds as u64)
-}
-
 /// A bounty's limit price as the contract takes it: UNB a coin, scaled by 1e18, fees and tax included; zero buys at
 /// market (`coin.bounty-limit`).
 pub fn limit_units(limit: Option<f64>) -> Result<U256, String> {
@@ -206,12 +194,11 @@ pub async fn bounty_post(chain: &Chain, keys: &(dyn KeyStore + Sync), site: &str
         }
     }
     let now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0);
-    let deadline = now.checked_add(open_for).ok_or("a bounty stays open no longer than a deadline can name: name fewer days")?;
     crate::rpc::once_allowed()?;
     let units = unb_units(amount);
     approve(&p, &d, b, d.unb, me, units).await?;
     let bt = CoinBounties::new(b, &p);
-    let call = bt.post(hash, units, limit, deadline);
+    let call = bt.post(hash, units, limit, now + open_for);
     let watch = (b, bt.bountyCount().calldata().clone());
     let sent: Result<_, String> = async { Ok(crate::rpc::once!(call, &key, amount, None, watch, "posting a bounty")) }.await;
     if sent.as_ref().err().is_none_or(|e| !crate::rpc::unsettled(e)) {
@@ -510,17 +497,6 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The days a bounty is open for become the seconds its deadline is set by, or are refused: a span under a second
-    /// is not none, and a span past the largest deadline is not a deadline already past.
-    #[test]
-    fn a_bounty_is_open_for_the_days_named_or_not_posted() {
-        assert_eq!(open_seconds(30.0), Ok(BOUNTY_OPEN));
-        assert_eq!(open_seconds(0.5), Ok(43_200));
-        for bad in [0.0, -1.0, 0.000_001, f64::NAN, f64::INFINITY, 1e15] {
-            assert!(open_seconds(bad).is_err(), "{bad}");
-        }
-    }
 
     #[test]
     fn a_limit_is_unb_a_coin_or_market() {

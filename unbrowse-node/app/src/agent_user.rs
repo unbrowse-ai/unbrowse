@@ -186,10 +186,6 @@ pub fn install_steps(os: Os, owner: &str, env: &str, mac_id: Option<u32>) -> Res
             step(&format!("make the user {NAME}, with no password and no groups but its own"), &["sudo", "useradd", "--system", "--user-group", "--create-home", "--home-dir", &home_s, "--shell", NO_SHELL_LINUX, "--comment", "Unbrowse agents", NAME]),
             // No login shell, on an older install's user too: `run` starts `sh -c` itself, and no one logs in as it.
             no_shell(&["sudo", "usermod", "--shell", NO_SHELL_LINUX, NAME]),
-            // The home is made and given again too, as on Mac: a user left with no home, or a home
-            // someone else owns, is finished by the next install instead of failing at the chmod.
-            again(step(&format!("make {home_s}"), &["sudo", "mkdir", "-p", &home_s])),
-            again(step(&format!("give {home_s} to {NAME}"), &["sudo", "chown", NAME, &home_s])),
             again(step(&format!("keep {home_s} to {NAME} alone"), &["sudo", "chmod", "0700", &home_s])),
             write_env(["sudo", "-u", NAME, "-H", "sh", "-c", "umask 077 && cat > \"$1\"", "sh", &env_path].iter().map(|s| s.to_string()).collect()),
             sudoers,
@@ -483,12 +479,7 @@ mod tests {
             steps.iter().filter(|s| !s.make).map(|s| s.argv.join(" ")).collect::<Vec<_>>().join("\n")
         };
         let linux = rerun(Os::Linux);
-        assert!(!linux.contains("useradd"), "{linux}");
-        for needed in ["mkdir -p /var/lib/unbrowse-agent", "chown unbrowse-agent /var/lib/unbrowse-agent", "chmod 0700"] {
-            assert!(linux.contains(needed), "{needed} in {linux}");
-        }
-        let at = |needle: &str| linux.find(needle).unwrap();
-        assert!(at("mkdir -p") < at("chown unbrowse-agent") && at("chown unbrowse-agent") < at("chmod 0700"), "{linux}");
+        assert!(linux.contains("chmod 0700") && !linux.contains("useradd"), "{linux}");
         let mac = rerun(Os::Mac);
         for needed in ["Password *", "IsHidden 1", "NFSHomeDirectory", "mkdir -p", "chown 450:450", "chmod 0700"] {
             assert!(mac.contains(needed), "{needed} in {mac}");

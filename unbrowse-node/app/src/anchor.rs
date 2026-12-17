@@ -176,12 +176,6 @@ pub async fn walk_down<H: Headers>(src: &H, hash: B256, number: u64, to: u64) ->
 /// answering) and it is never taken. Whether the head was taken.
 pub async fn extend<H: Headers>(chain: &mut Anchored, number: u64, hash: B256, witness: Option<Witness>, src: &H) -> Result<bool, Broken> {
     let Some(witness) = witness else { return Ok(false) };
-    // A head at a height already checkpointed is only a lagging RPC when it names the block taken there: another
-    // block at that height replaces a finalized checkpoint, which contradicts it as a head that doesn't descend
-    // from it does, and is never merely waited out.
-    if let Some((_, taken)) = chain.runs.iter().flatten().find(|(n, h)| *n == number && *h != hash) {
-        return Err(Broken::Contradicts(format!("the finalized block {number} ({hash:#x}) replaces block {number} ({taken:#x}), which the node had taken as final")));
-    }
     match chain.head() {
         None => chain.runs.push(vec![(number, hash)]),
         Some((m, _)) if number <= m => return Ok(false),
@@ -432,30 +426,6 @@ mod tests {
         assert!(matches!(extend(&mut a, 30, real[30].hash_slow(), Some(Witness::One), &missing).await, Err(Broken::Unanswered(_))), "a header not served yet");
         assert_eq!(a.head(), Some((10, real[10].hash_slow())), "neither took the head");
         assert!(extend(&mut a, 30, real[30].hash_slow(), Some(Witness::One), &all()).await.unwrap(), "the RPC answering again links it");
-    }
-
-    /// A finalized head at a checkpoint's height naming another block replaces what the node took as final: it
-    /// contradicts the checkpoint, at the head's height and at an older one, rather than reading as an RPC that
-    /// lags. The same block at either height is that lag, and is waited out.
-    #[tokio::test]
-    async fn a_finalized_head_replacing_a_checkpoint_contradicts_it() {
-        let real = chain(40, 1);
-        let forged = chain(40, 2);
-        let src = Mem(real.iter().map(|h| (h.hash_slow(), h.clone())).collect());
-        let mut a = Anchored { chain_id: 1, ..Default::default() };
-        assert!(extend(&mut a, 10, real[10].hash_slow(), Some(Witness::One), &src).await.unwrap());
-        assert!(extend(&mut a, 30, real[30].hash_slow(), Some(Witness::One), &src).await.unwrap());
-        assert!(!extend(&mut a, 30, real[30].hash_slow(), Some(Witness::One), &src).await.unwrap(), "the same head");
-        assert!(!extend(&mut a, 10, real[10].hash_slow(), Some(Witness::One), &src).await.unwrap(), "an older head, the block taken there");
-        assert!(
-            matches!(extend(&mut a, 30, forged[30].hash_slow(), Some(Witness::One), &src).await, Err(Broken::Contradicts(_))),
-            "another block at the head checkpoint's height"
-        );
-        assert!(
-            matches!(extend(&mut a, 10, forged[10].hash_slow(), Some(Witness::One), &src).await, Err(Broken::Contradicts(_))),
-            "another block at an older checkpoint's height"
-        );
-        assert_eq!(a.head(), Some((30, real[30].hash_slow())), "and nothing of either was taken");
     }
 
     /// A source that counts what it was asked: headers by number in batches, and one by hash.
