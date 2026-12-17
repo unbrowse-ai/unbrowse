@@ -56,8 +56,16 @@ export function label(item: unknown): string {
 
 function test(v: unknown, op: WatchOp, want: string | number): boolean {
   if (op === 'contains') return preview(v, 1_000_000).toLowerCase().includes(String(want).toLowerCase())
-  const a = typeof v === 'number' ? v : Number(typeof v === 'string' ? v.replace(/[^0-9.+-eE]/g, '') : NaN)
-  const b = typeof want === 'number' ? want : Number(want)
+  // A value with no digits in it ('', '$', 'sold out') is not a number: stripped bare it would be '', and
+  // Number('') is 0, so a price that stopped being a price would cross every line below it.
+  const num = (x: unknown): number => {
+    if (typeof x === 'number') return x
+    if (typeof x !== 'string') return NaN
+    const bare = x.replace(/[^0-9.+-eE]/g, '')
+    return /\d/.test(bare) ? Number(bare) : NaN
+  }
+  const a = num(v)
+  const b = num(want)
   if (op === '==' || op === '!=') {
     const same = Number.isFinite(a) && Number.isFinite(b) ? a === b : String(v) === String(want)
     return op === '==' ? same : !same
