@@ -100,9 +100,11 @@ function asSchema(s: Record<string, unknown> | undefined, v: unknown): unknown {
 
 /**
  * Runs one tool against the node and answers what the MCP server would: the node's own JSON, in its snake case, or
- * `{ error, code }` when the call fails. It never throws for a failed call.
+ * `{ error, code }` when the call fails. It never throws for a failed call. A caller that gives up on the call
+ * (`signal`, as a framework hands its tools when the run is cancelled) ends it instead: the abort is the caller's,
+ * so it is thrown, never answered as the tool's own failure.
  */
-export async function runTool(node: UnbrowseNode, spec: ToolSpec, input: unknown): Promise<unknown> {
+export async function runTool(node: UnbrowseNode, spec: ToolSpec, input: unknown, signal?: AbortSignal): Promise<unknown> {
   try {
     const args: Record<string, unknown> = {};
     for (const [k, v] of Object.entries((input ?? {}) as Record<string, unknown>)) {
@@ -124,8 +126,9 @@ export async function runTool(node: UnbrowseNode, spec: ToolSpec, input: unknown
     // names is one of this client's.
     if ("session" in spec.inputSchema.properties) args.session = args.session ? `${node.session}:${args.session}` : node.session;
     const tool = spec.name as keyof AgentPrimitives;
-    return await node.primitive(tool, args as PrimitiveArgs<typeof tool>);
+    return await node.primitive(tool, args as PrimitiveArgs<typeof tool>, signal);
   } catch (e) {
+    if (signal?.aborted) throw e;
     return toolError(e);
   }
 }
