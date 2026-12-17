@@ -50,10 +50,15 @@ def reading(status: str | None, conclusion: str | None) -> str:
 
 def latest(items: list[dict]) -> list[dict]:
     """Each check once: a rerun or a newer run of the same workflow on the same commit replaces the older one."""
+    def priority(item: dict) -> tuple[bool, str]:
+        # A queued rerun has no start time. No dated pass proves it finished,
+        # regardless of which order GitHub returned the two attempts in.
+        return (item["state"] == "running" and not item["when"], item["when"])
+
     kept: dict[tuple, dict] = {}
     for item in items:
         key = (item["workflow"], item["name"])
-        if key not in kept or item["when"] >= kept[key]["when"]:
+        if key not in kept or priority(item) >= priority(kept[key]):
             kept[key] = item
     return sorted(kept.values(), key=lambda i: (i["workflow"], i["name"]))
 
