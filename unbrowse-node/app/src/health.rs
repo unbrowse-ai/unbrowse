@@ -276,10 +276,10 @@ mod tests {
         let said = serde_json::to_string(&of(&n)).unwrap().to_ascii_lowercase();
         assert!(!said.contains(&me[2..].to_ascii_lowercase()), "{said}");
         *JOIN_ERROR.locked() = Some(format!("fund {me} with USDC at https://rpc.example/v2/secret-key first"));
-        let unnamed = unnamed(JOIN_ERROR.locked().as_deref().unwrap());
+        let scrubbed = unnamed(JOIN_ERROR.locked().as_deref().unwrap());
         *JOIN_ERROR.locked() = None;
-        assert!(!unnamed.contains(&me) && !unnamed.contains("secret-key"), "{unnamed}");
-        assert!(unnamed.starts_with("fund [an address] with USDC"), "{unnamed}");
+        assert!(!scrubbed.contains(&me) && !scrubbed.contains("secret-key"), "{scrubbed}");
+        assert!(scrubbed.starts_with("fund [an address] with USDC"), "{scrubbed}");
         // An address an error glues to its label, quotes in JSON or sets after a line break is still named nowhere.
         for glued in [format!("address:{me}"), format!(r#"{{"from":"{me}"}}"#), format!("fund\n{me}")] {
             let said = unnamed(&glued);
