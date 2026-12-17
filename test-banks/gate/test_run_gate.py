@@ -274,6 +274,16 @@ class Runner(Fixture):
         self.assertEqual(res["u6:t1"]["outcome"], "right")
         self.assertEqual(len([c for c in self.calls() if c["client"]]), 2, "the limited ask was not asked again")
 
+    def test_a_site_answering_429_is_the_sites_answer_not_the_providers_rate_limit(self):
+        # A site's 429 is in a tool reply and the provider still answered: the ask is asked once, as a site's 401 is
+        # the site's failure. Asked again, the same answered ask is paid for up to four times and its last record
+        # replaces the answer already in hand.
+        os.environ.update(GATE_RETRY_BASE_S="0")
+        self.addCleanup(lambda: os.environ.pop("GATE_RETRY_BASE_S", None))
+        res = self.run_bank({"tool_text": "the site answered 429 Too Many Requests", "answer": ANSWERED})
+        self.assertEqual(res["u6:t1"]["outcome"], "right")
+        self.assertEqual(len([c for c in self.calls() if c["client"]]), 1, "an answered ask was asked again")
+
     def test_an_ask_still_rate_limited_after_every_wait_is_rerun_not_errored_or_stopped(self):
         # Waited out and still limited: `infra` (a rerun retries it), and the next task is still asked — one lane's
         # congestion is not the next lane's.
