@@ -73,6 +73,44 @@ class BoatHealthTest(unittest.TestCase):
         self.assertEqual(rf.count_online_steam(runners), (2, 1))
 
 
+class SteamProbeTest(unittest.TestCase):
+    def test_partial_or_repeated_pages_do_not_report_an_idle_runner(self):
+        import json
+        from types import SimpleNamespace
+        from unittest import mock
+
+        first = [{"id": i, "status": "online", "busy": False,
+                  "labels": [{"name": name} for name in rf.STEAM_LABELS]} for i in range(100)]
+        for total, tail in [(101, []), (101, [first[0]]), (102, [{"id": 100}])]:
+            with self.subTest(total=total, tail=len(tail)):
+                pages = [SimpleNamespace(returncode=0, stdout=json.dumps({"total_count": count, "runners": batch}))
+                         for count, batch in [(101, first), (total, tail)]]
+                with mock.patch.object(rf.subprocess, "run", side_effect=pages):
+                    online, idle, heavy, why = rf.probe_steam("gh", "owner/repo")
+                self.assertEqual((online, idle, heavy), (0, 0, 0))
+                self.assertIn("probe error", why)
+
+    def test_a_steam_runner_past_the_first_page_is_counted_not_read_as_offline(self):
+        import json
+        import types
+        from unittest import mock
+
+        def runner(labels):
+            return {"status": "online", "busy": False, "labels": [{"name": n} for n in labels]}
+
+        first = [runner(["self-hosted", "Linux", "X64", "other"]) for _ in range(100)]
+        second = [runner(["self-hosted", "Linux", "X64", "steam-machine"])]
+        pages = [
+            types.SimpleNamespace(returncode=0, stdout=json.dumps({"total_count": 101, "runners": first}), stderr=""),
+            types.SimpleNamespace(returncode=0, stdout=json.dumps({"total_count": 101, "runners": second}), stderr=""),
+        ]
+        with mock.patch.object(rf.subprocess, "run", side_effect=pages) as run:
+            online, idle, heavy, _why = rf.probe_steam("gh", "owner/repo")
+        self.assertEqual((online, idle, heavy), (1, 1, 0))
+        self.assertEqual(run.call_count, 2)
+        self.assertIn("page=2", run.call_args_list[1].args[0][2])
+
+
 class FailoverDecisionTest(unittest.TestCase):
     def test_steady_steam_small_boat_heavy(self):
         cur = {"CI_LINUX_SMALL": rf.STEAM_JSON, "CI_LINUX_MEDIUM": rf.BOAT_MEDIUM_JSON, "CI_LINUX_LARGE": rf.BOAT_LARGE_JSON}
