@@ -31,9 +31,9 @@ export type Values = {
   [name: string]: string | number | boolean | (string | object)[] | Record<string, string> | undefined;
 };
 
-/** The numbers someone wrote, read as amounts: "$12.50", "1,200", "3". */
+/** The numbers someone wrote, read as amounts: "$12.50", "$.50", "1,200", "3". */
 function numbers(text: string): number[] {
-  return (text.match(/\d[\d,]*(?:\.\d+)?/g) ?? []).map((n) => Number(n.replace(/,/g, ""))).filter(Number.isFinite);
+  return (text.match(/(?:\d[\d,]*(?:\.\d+)?|\.\d+)/g) ?? []).map((n) => Number(n.replace(/,/g, ""))).filter(Number.isFinite);
 }
 
 function json(text: string): unknown {
