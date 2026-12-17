@@ -147,6 +147,10 @@ function toCall<T>(r: W.CallResult): CallResult<T> {
     ...(r.more && { more: r.more }),
     ...(r.records !== undefined && { records: r.records }),
     ...(r.notes && { notes: r.notes }),
+    ignoredInputs: Array.isArray(r.ignored_inputs) ? r.ignored_inputs.map(String) : [],
+    outcome: str(r.outcome),
+    outcomeFrom: str(r.outcome_from),
+    next: r.next && typeof r.next === "object" ? { tool: String(r.next.tool ?? ""), args: (r.next.args ?? {}) as Record<string, unknown> } : null,
   };
 }
 

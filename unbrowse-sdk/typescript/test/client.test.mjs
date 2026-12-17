@@ -119,7 +119,13 @@ function answer(req, body) {
       return [200, { how: "browse", site: "chat.example.com", page: '- textbox "Message" [ref=e3]', why: "no call on the page answers the goal", next: "drive it with unbrowse_browse" }];
     }
     case "POST /v1/routes/hn-search/call":
-      return [200, { ok: true, ms: 212, data: { hits: [{ title: body.inputs.q }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is" }];
+      // The node stamps what the call came to, and names the inputs the route has no place for.
+      return [200, { ok: true, ms: 212, data: { hits: [{ title: body.inputs.q }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is",
+        outcome: "answered", outcome_from: "call.ok", ignored_inputs: ["page", "tags"], inputs: ["q"] }];
+    case "POST /v1/routes/asks-a-person/call":
+      return [200, { ok: false, ms: 300, data: null, error: "the site answered with a page that asks for a person", paid_unb: null,
+        possible_commit: false, retry: "as_is", outcome: "challenge", outcome_from: "call.asks_a_person",
+        next: { tool: "unbrowse_challenge", args: { action: "look", site: "shop.example" } } }];
     case "POST /v1/routes/list-rows/call": {
       const truncated = { kept_bytes: 65400, total_bytes: 2900000, cuts: [{ at: "/items", kept: 70, total: 3000, unit: "items" }], whole: "/home/me/.unbrowse/answers/1-list-rows.json", left_out: ["items[].id", "items[].name", "items[].body"], next_page: { cursor: "page-2" }, note: "The answer is 2832 KB, over the 64 KB a reply carries" };
       const fields = { returned: ["items[].id"], more: [{ path: "items[].title", kind: "long text", example: "x…" }], more_total: 1, whole: false, add: "call again with fields", copies: ["items[].title_html"], goal_left_out: ["items[].price"] };
@@ -259,7 +265,7 @@ test("do calls the route that does the goal, sending nothing about payment", asy
   assert.deepEqual(last().body, { goal: "search HN stories", url: "https://hn.algolia.com/?q=rust", inputs: { q: "tauri", page: "2" }, session: n.session });
   assert.equal(r.how, "called");
   assert.equal(r.route.id, "hn-search");
-  assert.deepEqual(r.result, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, truncated: null, error: null, paidUsdc: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false, fields: null });
+  assert.deepEqual(r.result, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, truncated: null, error: null, paidUsdc: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false, fields: null, ignoredInputs: [], outcome: null, outcomeFrom: null, next: null });
   assert.equal(r.pickedBy, null);
   assert.equal(r.routeFailed, null);
   assert.equal(r.networkSkipped, null);
@@ -425,7 +431,7 @@ test("do without a url or a route, or with routes on two sites, throws", async (
 test("call sends inputs as strings, and nothing about payment", async () => {
   const r = await node().call("hn-search", { q: "tauri", page: 2, tags: true }, { paysUsd: 12.5 });
   assert.deepEqual(last().body, { inputs: { q: "tauri", page: "2", tags: "true" } });
-  assert.deepEqual(r, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, truncated: null, error: null, paidUsdc: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false, fields: null });
+  assert.deepEqual(r, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, truncated: null, error: null, paidUsdc: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false, fields: null, ignoredInputs: ["page", "tags"], outcome: "answered", outcomeFrom: "call.ok", next: null });
 });
 
 test("call refuses to send browser never to a node that does not support it", async () => {
@@ -434,6 +440,23 @@ test("call refuses to send browser never to a node that does not support it", as
   assert.deepEqual(last().body, { inputs: { q: "tauri" }, browser: "never" });
   await assert.rejects(new UnbrowseNode({ token: OLD_TOKEN, baseUrl: base }).call("hn-search", {}, { browser: "never" }), (e) => e.code === "unsupported");
   assert.equal(last().url, "/v1/whoami");
+});
+
+test("a call says what it came to and which inputs it ignored", async () => {
+  const r = await node().call("hn-search", { q: "tauri", page: 2, tags: true });
+  assert.equal(r.outcome, "answered");
+  assert.equal(r.outcomeFrom, "call.ok");
+  assert.deepEqual(r.ignoredInputs, ["page", "tags"]);
+  assert.equal(r.next, null);
+});
+
+test("a call that asks for a person says the call to make next", async () => {
+  const r = await node().call("asks-a-person");
+  assert.equal(r.ok, false);
+  assert.equal(r.outcome, "challenge");
+  assert.equal(r.outcomeFrom, "call.asks_a_person");
+  assert.deepEqual(r.next, { tool: "unbrowse_challenge", args: { action: "look", site: "shop.example" } });
+  assert.deepEqual(r.ignoredInputs, []);
 });
 
 test("a call whose answer was cut down says where, how much, and where the whole of it is", async () => {

@@ -144,7 +144,13 @@ def answer(method, path, query, headers, body):
             return 404, {"error": "no route does that yet: give url, a page that does it, and the node learns it"}
         return 200, {"how": "browse", "site": "chat.example.com", "page": '- textbox "Message" [ref=e3]', "why": "no call on the page answers the goal", "next": "drive it with unbrowse_browse"}
     if route == "POST /v1/routes/hn-search/call":
-        return 200, {"ok": True, "ms": 212, "data": {"hits": [{"title": body["inputs"]["q"]}]}, "error": None, "paid_unb": None, "possible_commit": False, "retry": "as_is"}
+        # The node stamps what the call came to, and names the inputs the route has no place for.
+        return 200, {"ok": True, "ms": 212, "data": {"hits": [{"title": body["inputs"]["q"]}]}, "error": None, "paid_unb": None, "possible_commit": False, "retry": "as_is",
+                     "outcome": "answered", "outcome_from": "call.ok", "ignored_inputs": ["page", "tags"], "inputs": ["q"]}
+    if route == "POST /v1/routes/asks-a-person/call":
+        return 200, {"ok": False, "ms": 300, "data": None, "error": "the site answered with a page that asks for a person", "paid_unb": None,
+                     "possible_commit": False, "retry": "as_is", "outcome": "challenge", "outcome_from": "call.asks_a_person",
+                     "next": {"tool": "unbrowse_challenge", "args": {"action": "look", "site": "shop.example"}}}
     if route == "POST /v1/routes/list-rows/call":
         truncated = {"kept_bytes": 65400, "total_bytes": 2900000, "cuts": [{"at": "/items", "kept": 70, "total": 3000, "unit": "items"}], "whole": "/home/me/.unbrowse/answers/1-list-rows.json", "left_out": ["items[].id", "items[].name", "items[].body"], "next_page": {"cursor": "page-2"}, "note": "The answer is 2832 KB, over the 64 KB a reply carries"}
         fields = {"returned": ["items[].id"], "more": [{"path": "items[].title", "kind": "long text", "example": "x…"}], "more_total": 1, "whole": False, "add": "call again with fields", "copies": ["items[].title_html"], "goal_left_out": ["items[].price"]}
@@ -559,6 +565,18 @@ class ClientTest(unittest.TestCase):
                                                      "big": "10000000000000000", "bigger": "1e+21",
                                                      "small": "1e-7", "smaller": "0.000001", "zero": "0",
                                                      "inf": "Infinity", "nan": "NaN", "long": "123456789.12345679"}})
+    def test_a_call_says_what_it_came_to_and_which_inputs_it_ignored(self):
+        r = self.node().call("hn-search", {"q": "tauri", "page": 2, "tags": True})
+        self.assertEqual((r.outcome, r.outcome_from), ("answered", "call.ok"))
+        self.assertEqual(r.ignored_inputs, ["page", "tags"])
+        self.assertIsNone(r.next)
+
+    def test_a_call_that_asks_for_a_person_says_the_call_to_make_next(self):
+        r = self.node().call("asks-a-person")
+        self.assertFalse(r.ok)
+        self.assertEqual((r.outcome, r.outcome_from), ("challenge", "call.asks_a_person"))
+        self.assertEqual(r.next, {"tool": "unbrowse_challenge", "args": {"action": "look", "site": "shop.example"}})
+        self.assertEqual(r.ignored_inputs, [])
 
     def test_a_call_whose_answer_was_cut_down_says_where_how_much_and_where_the_whole_is(self):
         r = self.node().call("list-rows")

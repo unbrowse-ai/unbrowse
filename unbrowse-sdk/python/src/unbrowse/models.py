@@ -341,6 +341,18 @@ class CallResult:
     notes: Optional[List[str]] = None
     """What the call fell back on, and why (through the browser, a skipped sandbox, a second walk), beside the
     notes on its inputs. None when it fell back on nothing."""
+    ignored_inputs: List[str] = field(default_factory=list)
+    """Inputs the caller gave that the route has no place for: the call ran without them, so an answer that looks
+    unfiltered may be. Empty when every input was used, or from a node from before it said so."""
+    outcome: Optional[str] = None
+    """What the call came to, as the node stamps it (``answered``, ``answered_empty``, ``answered_cut``,
+    ``challenge``, ``call_failed``, ...); None from an older node, or inside a ``do`` result the node left unstamped."""
+    outcome_from: Optional[str] = None
+    """The reader that decided ``outcome`` (``call.ok``, ``call.truncated``, ``call.asks_a_person``, ...)."""
+    next: Optional[Dict[str, Any]] = None
+    """The call the node says to make next (``{"tool": ..., "args": ...}``), when there is one: a call whose answer
+    asks for a person names the challenge to look at."""
+
 
     @property
     def paid_unb(self) -> Optional[float]:
@@ -369,6 +381,10 @@ class CallResult:
             more={str(k): str(v) for k, v in d["more"].items()} if isinstance(d.get("more"), dict) else None,
             records=d["records"] if isinstance(d.get("records"), int) and not isinstance(d.get("records"), bool) else None,
             notes=[str(n) for n in d["notes"]] if isinstance(d.get("notes"), list) else None,
+            ignored_inputs=[str(x) for x in d.get("ignored_inputs") or []],
+            outcome=d.get("outcome") if isinstance(d.get("outcome"), str) else None,
+            outcome_from=d.get("outcome_from") if isinstance(d.get("outcome_from"), str) else None,
+            next=d.get("next") if isinstance(d.get("next"), dict) else None,
         )
 
 
