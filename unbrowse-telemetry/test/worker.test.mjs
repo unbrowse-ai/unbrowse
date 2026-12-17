@@ -150,6 +150,10 @@ test("only POST /v1/events with JSON is answered", async () => {
   assert.equal((await handle(new Request("https://telemetry.unbrowse.ai/v1/events"), env)).status, 405);
   assert.equal((await handle(post("{", {}), env)).status, 400);
   assert.equal((await handle(post({ events: [event()] }, { "content-type": "text/plain" }), env)).status, 415);
+  for (const type of ["application/jsonx", "application/json2", "application/json-patch"]) {
+    assert.equal((await handle(post({ events: [event()] }, { "content-type": type }), env)).status, 415, type);
+  }
+  assert.equal((await handle(post({ events: [event()] }, { "content-type": "Application/JSON ; charset=utf-8" }), env)).status, 204);
 });
 
 test("a store that's down refuses the batch; the node drops it", async () => {
