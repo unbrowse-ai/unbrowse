@@ -504,7 +504,11 @@ def gather(gh, repo, number):
     opener = (pr.get("user") or {}).get("login", "")
     last = (commits[-1].get("commit") or {}) if commits else {}
     head_author = ((last.get("author") or {}).get("login") or (last.get("committer") or {}).get("login") or "") or opener
-    authors = {str(head_author).lower()}
+    # Every commit's author, not only the head's: a seat that excludes pr/authors must not be filled by
+    # someone who wrote an earlier commit on the same pull request.
+    authors = {str((c.get("author") or c.get("committer") or {}).get("login")).lower()
+               for c in commits if (c.get("author") or c.get("committer") or {}).get("login")}
+    authors = authors or {str(head_author).lower()}
     author = {"login": opener, "kind": "human", "author": True} if _human(pr.get("user")) and \
         str(head_author).lower() == str(opener).lower() else None
     return {
