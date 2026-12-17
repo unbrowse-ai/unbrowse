@@ -84,6 +84,27 @@ class PinnedActionsTest(unittest.TestCase):
             )
             self.assertEqual(len(module.check(path)), 3)
 
+    def test_a_uses_entry_however_yaml_spells_it_is_checked_for_a_pin(self):
+        sha = "0123456789abcdef0123456789abcdef01234567"
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "workflow.yml"
+            path.write_text(
+                "steps:\n"
+                "  - uses : actions/checkout@v4\n"
+                '  - "uses": actions/checkout@v4\n'
+                "  - {uses: actions/checkout@v4}\n"
+                "  - {name: Checkout, uses: actions/checkout@v4}\n"
+            )
+            self.assertEqual(len(module.check(path)), 4)
+            path.write_text(
+                "steps:\n"
+                f"  - uses : actions/checkout@{sha} # v4.0.0\n"
+                f'  - "uses": actions/checkout@{sha} # v4.0.0\n'
+                f"  - {{uses: actions/checkout@{sha}}} # v4.0.0\n"
+                "  - {uses: ./.github/actions/local}\n"
+            )
+            self.assertEqual(module.check(path), [])
+
     def test_every_repository_workflow_is_pinned(self):
         errors = [
             error

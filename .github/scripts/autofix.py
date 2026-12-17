@@ -177,10 +177,25 @@ def changed(base, where="."):
     git = lambda *a: subprocess.run(["git", "-C", where, *a], capture_output=True, text=True)
     # `-z`: a name is one path however it is spelled. Splitting the listing on whitespace would hand the guard
     # fragments of a name holding a space, and git quotes a name holding a non-ASCII letter without it.
-    names = [n for n in git("diff", "--name-only", "-z", base).stdout.split("\0") if n]
+    raw_ns = [n for n in git("diff", "--name-status", "-M", "-z", base).stdout.split("\0") if n]
+    entries = []
+    i = 0
+    while i < len(raw_ns):
+        st = raw_ns[i]
+        if st[:1] in "RC" and i + 2 < len(raw_ns):
+            entries.append((raw_ns[i + 1], raw_ns[i + 2]))
+            i += 3
+        elif i + 1 < len(raw_ns):
+            entries.append((raw_ns[i + 1], raw_ns[i + 1]))
+            i += 2
+        else:
+            break
     untracked = [n for n in git("ls-files", "--others", "--exclude-standard", "-z").stdout.split("\0") if n]
+    entries += [(n, n) for n in untracked]
     out = {}
-    for f in [n for n in names + untracked if not n.startswith(".autofix/")]:
+    for orig, f in entries:
+        if f.startswith(".autofix/") and orig.startswith(".autofix/"):
+            continue
         if f in untracked:
             try:
                 with open(os.path.join(where, f), errors="replace") as fh:
@@ -189,9 +204,11 @@ def changed(base, where="."):
                 text = ""
             out[f] = {"base": "", "diff": f"@@ -0,0 +1,{len(text.splitlines())} @@\n" + "".join(f"+{line}\n" for line in text.splitlines())}
             continue
-        was = git("show", f"{base}:{f}")
-        diff = git("diff", "-U0", base, "--", f).stdout
+        was = git("show", f"{base}:{orig}")
+        diff = git("diff", "-U0", "-M", base, "--", orig, f).stdout
         out[f] = {"base": was.stdout if was.returncode == 0 else "", "diff": diff}
+        if orig != f:
+            out[f]["was"] = orig
     return out
 
 
@@ -237,8 +254,9 @@ def refusals(changes):
     out = []
     for path, c in changes.items():
         for rule, what in PERSON_ONLY:
-            if rule.search(path):
-                out.append(f"{path}: {what} is changed only by a person")
+            named = next((n for n in (path, c.get("was", path)) if rule.search(n)), None)
+            if named:
+                out.append(f"{named}: {what} is changed only by a person")
                 break
         diff = c["diff"]
         added = [l[1:] for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++")]

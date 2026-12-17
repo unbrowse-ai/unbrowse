@@ -90,6 +90,10 @@ def names_found(root, files):
     pattern = re.compile("|".join(f"({p})" for p in rules), re.IGNORECASE)
     found = []
     for name in files:
+        m = pattern.search(name)
+        if m:
+            why = next(w for p, w in rules.items() if re.search(p, m.group(0), re.IGNORECASE))
+            found.append(f"{name}: {why} in the file name ({m.group(0)})")
         text = text_of(root / name)
         if text is None:
             continue
