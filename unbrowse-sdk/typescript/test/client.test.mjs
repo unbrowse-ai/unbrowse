@@ -93,7 +93,7 @@ function answer(req, body) {
         return [200, { how: "network", entry, result: { ...call, paid_usdc: 0.02, paid_unb: 0.02, network: { entry_id: entry.id, cached: false } } }];
       }
       if (body.goal === "search hotels") {
-        const skipped = { entries: [{ entry_id: "0x" + "c".repeat(64), fee_usdc: 0.4 }], max_fetch_usdc: 0.05, why: "1 route other contributors list for this site do this, but the cheapest costs 0.4 USDC to fetch, over the owner's maximum of 0.05 USDC a fetch" };
+        const skipped = { entries: [{ entry_id: "0x" + "c".repeat(64), fee_usdc: 0.4 }], max_fetch_usdc: 0.05, budget_usdc: 0.01, why: "1 route other contributors list for this site do this, but the cheapest costs 0.4 USDC to fetch, over the owner's maximum of 0.05 USDC a fetch" };
         return [200, { how: "browse", site: "hotels.example", page: "- searchbox [ref=e1]", why: "no call on the page answers the goal", network_skipped: skipped }];
       }
       if (body.goal === "find python libraries") {
@@ -349,7 +349,30 @@ test("do says which routes it passed over for costing more than the owner's maxi
   assert.equal(r.how, "browse");
   assert.deepEqual(r.networkSkipped.entries, [{ entryId: "0x" + "c".repeat(64), feeUsdc: 0.4 }]);
   assert.equal(r.networkSkipped.maxFetchUsdc, 0.05);
+  assert.equal(r.networkSkipped.budgetUsdc, 0.01);
   assert.match(r.networkSkipped.why, /over the owner's maximum/);
+});
+
+test("an invalid budget cannot become an uncapped task", async () => {
+  const n = node();
+  const before = seen.length;
+  for (const budgetUsdc of [NaN, Infinity, -1, true, "0.01"]) {
+    await assert.rejects(n.do("search hotels", { url: "https://hotels.example/", budgetUsdc }), /budgetUsdc/);
+    await assert.rejects(n.doPages("list the items", ["https://shop.example/items/1"], { budgetUsdc }), /budgetUsdc/);
+  }
+  assert.equal(seen.length, before);
+});
+
+test("do sends a budget for this task alone, including zero", async () => {
+  const n = node();
+  await n.do("search hotels", { url: "https://hotels.example/", budgetUsdc: 0.01 });
+  assert.equal(last().body.budget_usdc, 0.01);
+  await n.doPages("list the items", ["https://shop.example/items/1"], { budgetUsdc: 0 });
+  assert.equal(last().body.budget_usdc, 0);
+  await n.do("", { ask: "ask_1", waitMs: 10, budgetUsdc: 0.01 });
+  assert.ok(!("budget_usdc" in last().body));
+  await n.doPages("", [], { ask: "ask_batch", budgetUsdc: 0.01 });
+  assert.ok(!("budget_usdc" in last().body));
 });
 
 test("do says when it learned the route, and which route failed first", async () => {
