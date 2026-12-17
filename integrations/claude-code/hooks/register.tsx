@@ -265,7 +265,13 @@ export function routeTools(reply: unknown, max = MAX_ROUTE_TOOLS): RouteTool[] {
     if (id === null || !site || r.remote === true || r.write === true) continue
     const what = whatOf(r) || 'call'
     let name = `route_${slug(site, 24)}_${slug(what, 28)}`
-    if (seen.has(name)) name = `${name.slice(0, 56)}_${id.slice(0, 6)}`
+    if (seen.has(name)) {
+      // A third route sharing the site, the what and the id's first six characters would take the
+      // second route's name again, and registering it would overwrite that route's tool.
+      const stem = `${name.slice(0, 56)}_${slug(id, 6) || 'route'}`
+      name = stem
+      for (let n = 2; seen.has(name); n++) name = `${stem.slice(0, 62 - String(n).length)}_${n}`
+    }
     seen.add(name)
     const props: J = {}
     for (const i of arr(r.inputs).map(obj)) {
