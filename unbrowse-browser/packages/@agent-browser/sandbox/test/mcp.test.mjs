@@ -210,3 +210,45 @@ test("close rejects within the timeout when a write stalls", async () => {
 
   await assert.rejects(client.close(), /close timed out after 20ms/);
 });
+
+test("tells the server to cancel a request the caller aborted or let time out", async () => {
+  const server = fakeServer(initializeOr(() => undefined));
+  const client = await connectAgentBrowserMcp(server.process);
+  const controller = new AbortController();
+
+  const aborted = client.callTool("agent_browser_click", {}, { signal: controller.signal });
+  controller.abort(new Error("stop"));
+  await assert.rejects(aborted, /stop/);
+  await assert.rejects(
+    client.callTool("agent_browser_click", {}, { timeout: 20 }),
+    /timed out after 20ms/,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const calls = server.received.filter((message) => message.method === "tools/call");
+  const cancelled = server.received.filter(
+    (message) => message.method === "notifications/cancelled",
+  );
+  assert.deepEqual(
+    cancelled.map((message) => message.params.requestId),
+    calls.map((message) => message.id),
+    "each abandoned request is cancelled on the server, not just dropped locally",
+  );
+  await client.close();
+});
+
+test("never cancels initialize or a completed request", async () => {
+  let initialized = false;
+  const server = fakeServer((message) => {
+    if (message.initialize && initialized) return undefined;
+    initialized = true;
+    return { result: {} };
+  });
+  const client = await connectAgentBrowserMcp(server.process);
+  const controller = new AbortController();
+  await client.request("ping", {}, { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(client.request("initialize", {}, { timeout: 20 }), /timed out/);
+  await client.close();
+  assert.equal(server.received.some((message) => message.method === "notifications/cancelled"), false);
+});
