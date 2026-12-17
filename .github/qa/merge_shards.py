@@ -101,9 +101,18 @@ def merge(shard_dirs, numbers, shards, out):
                 extra = folder / name
                 if extra.is_file() and not extra.is_symlink():
                     shutil.copyfile(extra, out / name)
-            for shot in sorted((folder / "shots").glob("*.png")) + sorted((folder / "shots" / "steps").glob("*.png")):
-                if shot.is_file() and not shot.is_symlink():
-                    shutil.copyfile(shot, out / shot.relative_to(folder))
+            # The shots folders themselves are the agent's files too: a link
+            # in place of one is not followed, as a linked verdict is not.
+            # The files under a linked folder are not links themselves, so
+            # checking each shot alone would copy them out of wherever the
+            # folder points.
+            shots = folder / "shots"
+            if shots.is_dir() and not shots.is_symlink():
+                for sub in (shots, shots / "steps"):
+                    if sub.is_dir() and not sub.is_symlink():
+                        for shot in sorted(sub.glob("*.png")):
+                            if shot.is_file() and not shot.is_symlink():
+                                shutil.copyfile(shot, out / shot.relative_to(folder))
     checks = []
     for n in numbers:
         if n in results:
