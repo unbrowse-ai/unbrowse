@@ -12,6 +12,7 @@ Prints a markdown table, one row per record and a total. A record with no result
 """
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -37,19 +38,33 @@ def events(text):
     return out
 
 
+def _figure(value):
+    """One figure from a result event as a finite number: anything else (a word, a list, NaN, a bool) counts as 0,
+    so one unreadable figure never loses the whole row."""
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return number if math.isfinite(number) else 0.0
+
+
 def cost_of(text):
     """The last result event's figures, or None when the run never reached one."""
     results = [e for e in events(text) if e.get("type") == "result"]
     if not results:
         return None
     r = results[-1]
-    usage = r.get("usage") or {}
+    usage = r.get("usage")
+    if not isinstance(usage, dict):
+        usage = {}
     return {
-        "usd": float(r.get("total_cost_usd") or 0),
-        "turns": int(r.get("num_turns") or 0),
-        "seconds": round((r.get("duration_ms") or 0) / 1000, 1),
+        "usd": _figure(r.get("total_cost_usd")),
+        "turns": int(_figure(r.get("num_turns"))),
+        "seconds": round(_figure(r.get("duration_ms")) / 1000, 1),
         "is_error": bool(r.get("is_error")),
-        **{k: int(usage.get(k) or 0) for k in TOKENS},
+        **{k: int(_figure(usage.get(k))) for k in TOKENS},
     }
 
 
