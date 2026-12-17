@@ -77,6 +77,12 @@ test("a Privy access token names its user only when Privy signed it for this app
   assert.match((await privyUser(await token(pair, "k1", { ...good, exp: now - 1 }), jwks, app, now)).why, /ran out/);
   assert.match((await privyUser(await token(pair, "k9", good), { keys: [jwk, (await privyKey("k2")).jwk] }, app, now)).why, /doesn't publish/);
   assert.match((await privyUser("a.b", jwks, app, now)).why, /not a token/);
+  // A malformed token is refused with a reason, never thrown: "bnVsbA" is
+  // base64url for the JSON literal null, so header and claims parse yet are
+  // not objects; and a signature segment that is not valid base64url
+  // ("A") cannot hold.
+  assert.match((await privyUser("bnVsbA.bnVsbA.AAAA", jwks, app, now)).why, /not a token/);
+  assert.match((await privyUser("eyJhbGciOiJFUzI1NiJ9.e30.A", jwks, app, now)).why, /signature/);
 });
 
 // A node refused a moment before its owner signed in is served at once: a refusal is kept for seconds, a membership
@@ -104,4 +110,21 @@ test("a batch costs one unit of the rate limit per call", async () => {
   assert.equal(await gate.withinRate(limiter(49), "0xnode", calls), false, "a batch the limit can't cover is refused");
   spent.length = 0;
   assert.equal(await gate.withinRate(limiter(5), "0xnode", [{ id: 1 }]), true, "a single call costs one");
+});
+
+test("an RPC body is bounded before it is parsed or relayed", async () => {
+  const post = (body) => new Request("https://gateway.example/rpc", { method: "POST", body });
+  const ok = await gate.readRpcBody(post(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_chainId" })));
+  assert.equal(ok.body.method, "eth_chainId");
+  const big = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_call", params: ["0x" + "ab".repeat(gate.MAX_RPC_BODY_BYTES)] });
+  assert.equal((await gate.readRpcBody(post(big))).status, 413);
+  assert.equal((await gate.readRpcBody(post("not json"))).status, 400);
+});
+
+test("a network named like a prototype member is no network", () => {
+  for (const name of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
+    assert.equal(gate.NETWORKS[name], undefined, name);
+  }
+  assert.equal(gate.NETWORKS["arc-mainnet"].chainId, 5042);
+  assert.equal(gate.NETWORKS["arc-testnet"].chainId, 5042002);
 });

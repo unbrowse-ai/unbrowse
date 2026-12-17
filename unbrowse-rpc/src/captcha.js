@@ -54,7 +54,13 @@ export function taskRefusal(body) {
 export function taskIdOf(body) {
   const id = body && body.taskId;
   if (typeof id === "number" && Number.isSafeInteger(id) && id > 0) return String(id);
-  if (typeof id === "string" && /^\d{1,20}$/.test(id)) return id;
+// A string id is sent on as a number (forSolver), so it must name the same
+  // positive safe integer the numeric form requires: "0" is no task, and a
+  // 17+ digit id would round to a different task when converted.
+  if (typeof id === "string" && /^\d{1,20}$/.test(id)) {
+    const n = Number(id);
+    return Number.isSafeInteger(n) && n > 0 ? String(n) : null;
+  }
   return null;
 }
 

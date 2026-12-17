@@ -15,9 +15,9 @@
 // is logged.
 
 import { DurableObject } from "cloudflare:workers";
-import { NETWORKS, MAX_BATCH, privyUser, readPass, refusal, cachedMember, withinRate } from "./gate.js";
+import { NETWORKS, MAX_BATCH, MAX_RPC_BODY_BYTES, readRpcBody, privyUser, readPass, refusal, cachedMember, withinRate } from "./gate.js";
 import { CLEF_SCOPE, CLEF_MODEL, readClefInput } from "./clef.js";
-import { day, dripCost, feeCap, send, withheld } from "./drip.js";
+import { DRIP_WEI, day, dripCost, feeCap, send, withheld } from "./drip.js";
 import { SOLVER, CALLS, MAX_BODY_BYTES, taskRefusal, taskIdOf, forSolver, overCap, solverError } from "./captcha.js";
 
 /** How many nodes one Privy user may have as members. */
@@ -156,7 +156,7 @@ async function join(request, env) {
   } catch {
     return json({ error: "a JSON body with the node's address" }, 400, headers);
   }
-  const node = String(body.node || "").toLowerCase();
+  const node = (typeof body?.node === "string" ? body.node : "").toLowerCase();
   if (!/^0x[0-9a-f]{40}$/.test(node)) return json({ error: "a node address" }, 400, headers);
   const who = await privyUser(token, await jwks(env), env.PRIVY_APP_ID, Math.floor(Date.now() / 1000));
   if (!who.user) return json({ error: who.why }, 401, headers);
@@ -180,12 +180,13 @@ async function relay(request, env, ctx, network, pass) {
   }
   // One unit before the body is read, so a request that never parses still costs one; the batch's other calls after.
   if (env.PER_NODE && !(await withinRate(env.PER_NODE, p.node, [null]))) return rpcError(null, -32005, "rate limit exceeded", 429);
-  let body;
-  try {
-    body = await request.json();
-  } catch {
-    return rpcError(null, -32700, "parse error", 400);
+  const read = await readRpcBody(request);
+  if (!("body" in read)) {
+    return read.status === 413
+      ? rpcError(null, -32600, `a request is at most ${MAX_RPC_BODY_BYTES} bytes`, 413)
+      : rpcError(null, -32700, "parse error", 400);
   }
+  const body = read.body;
   const calls = Array.isArray(body) ? body : [body];
   if (calls.length === 0 || calls.length > MAX_BATCH) return rpcError(null, -32600, `1 to ${MAX_BATCH} calls a request`, 400);
   if (env.PER_NODE && !(await withinRate(env.PER_NODE, p.node, calls.slice(1)))) return rpcError(null, -32005, "rate limit exceeded", 429);
