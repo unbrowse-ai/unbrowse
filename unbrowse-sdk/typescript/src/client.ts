@@ -528,6 +528,10 @@ export class UnbrowseNode {
       ...(r.entry && { entry: r.entry }),
       routes: (r.routes ?? []).map(toRoute),
       ...(r.unavailable && { unavailable: r.unavailable }),
+      ...(typeof r.checked === "boolean" && { checked: r.checked }),
+      ...(typeof r.asked_network === "boolean" && { askedNetwork: r.asked_network }),
+      ...(r.not_asked && { notAsked: r.not_asked }),
+      next: r.next ?? "",
     };
   }
 
