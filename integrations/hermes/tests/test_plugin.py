@@ -240,6 +240,13 @@ class ToolsTest(unittest.TestCase):
         self.assertEqual(r, {"error": "unbrowse_do needs goal", "code": "bad_request"})
         self.assertEqual(len(SEEN), before)
 
+    def test_arguments_that_are_not_an_object_are_answered_before_reaching_the_node(self):
+        before = len(SEEN)
+        for bad in ("{goal: x}", '["goal"]', ["goal"], 42):
+            r = self.call("unbrowse_whoami", bad)
+            self.assertEqual(r["code"], "bad_request", bad)
+        self.assertEqual(len(SEEN), before, "a tool ran on arguments that were not an object")
+
     def test_an_ask_alone_is_sent_to_the_node_to_collect_its_answer(self):
         r = self.call("unbrowse_do", {"ask": "ask_0f9b3e4a5e46facc"})
         self.assertEqual(last()["url"], "/v1/do")
