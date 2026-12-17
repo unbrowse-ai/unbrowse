@@ -531,6 +531,9 @@ class _DoResultNetworkRequired(TypedDict):
 
 class DoResultNetwork(_DoResultNetworkRequired, total=False):
     route_failed: RouteFailure
+    network_skipped: NetworkSkipped
+    network_offers: NetworkOffers
+    payment_refused: PaymentRefused
     explored: bool
     outcome: Outcome
     outcome_from: str

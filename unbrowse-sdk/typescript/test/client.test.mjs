@@ -90,7 +90,10 @@ function answer(req, body) {
       if (body.goal === "search HN comments") return [200, { how: "learned", picked_by: "judge", route: { ...hn, id: "hn-comments", what: body.goal }, result: call, route_failed: { route_id: "old-comments", error: "the site answered 404" } }];
       if (body.goal === "search flights") {
         const entry = { id: "0x" + "b".repeat(64), contributor: "0xfed", fee: 0.02, listed_as: { site: "example-air.com", what: "Search flights" } };
-        return [200, { how: "network", entry, result: { ...call, paid_usdc: 0.02, paid_unb: 0.02, network: { entry_id: entry.id, cached: false } } }];
+        const skipped = { entries: [{ entry_id: "0x" + "c".repeat(64), fee_usdc: 0.4 }], max_fetch_usdc: 0.05, why: "over the owner's maximum" };
+        const offers = { entries: [{ entry_id: "0x" + "d".repeat(64), what: "book flights", fee_usdc: 0.01 }], next: "call it with unbrowse_call and its entry_id" };
+        const refused = { entry_id: "0x" + "e".repeat(64), error: "daily limit", why: "the owner can raise this agent's daily limit" };
+        return [200, { how: "network", entry, result: { ...call, paid_usdc: 0.02, paid_unb: 0.02, network: { entry_id: entry.id, cached: false } }, network_skipped: skipped, network_offers: offers, payment_refused: refused }];
       }
       if (body.goal === "search hotels") {
         const skipped = { entries: [{ entry_id: "0x" + "c".repeat(64), fee_usdc: 0.4 }], max_fetch_usdc: 0.05, why: "1 route other contributors list for this site do this, but the cheapest costs 0.4 USDC to fetch, over the owner's maximum of 0.05 USDC a fetch" };
@@ -327,6 +330,9 @@ test("do answers with another contributor's route the node paid for itself", asy
   assert.equal(r.result.ok, true);
   assert.equal(r.result.paidUsdc, 0.02);
   assert.equal(r.result.paidUnb, 0.02, "the old name still reads the same amount");
+  assert.deepEqual(r.networkSkipped.entries, [{ entryId: "0x" + "c".repeat(64), feeUsdc: 0.4 }]);
+  assert.deepEqual(r.networkOffers.entries, [{ entryId: "0x" + "d".repeat(64), what: "book flights", feeUsdc: 0.01 }]);
+  assert.equal(r.paymentRefused.entryId, "0x" + "e".repeat(64));
 });
 
 test("do offers the site's routes listed in other words", async () => {
