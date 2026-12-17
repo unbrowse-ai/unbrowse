@@ -381,6 +381,16 @@ def rate_limit_words(lines, err):
     A rate limit is the one refusal a wait fixes: a per-minute window, a burst of 12 parallel asks, an `overloaded`. A
     spent usage window (`usage limit reached`) matches nothing here and is not waited for — no wait brings it back.
     """
+    # An ask the provider answered is not asked again: a site's own 429 sits in a tool reply in these lines, and
+    # only a result the provider marked an error is its refusal. As with a site's 401, the site's words are a verdict
+    # on the site, never the provider asking for time.
+    for line in lines or []:
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(ev, dict) and ev.get("type") == "result" and not ev.get("is_error"):
+            return ""
     text = "\n".join((lines or [])[-20:]) + "\n" + (err or "")
     found = RATE_LIMIT.search(text)
     return found.group(0) if found else ""
