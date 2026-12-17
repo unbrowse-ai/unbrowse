@@ -433,8 +433,19 @@ class UnbrowseNode:
     def _collected(self, r: Any, wait_ms: Optional[int]) -> DoResult:
         """A do's answer: as the node gave it when the caller said how long to wait; else, while the node is still
         working on it, collected by its ask until the work ends or the client's own wait runs out."""
+        # Work that hurried its caller (a profile another walk holds) answers a collect at once, still working, for
+        # as long as it goes on: collects are paced half a second apart, so that answer is never asked again in a
+        # tight loop. The first collect goes at once: the answer may already be there.
         until = time.monotonic() + self.timeout
-        while wait_ms is None and isinstance(r, dict) and r.get("how") == "working" and r.get("ask") and time.monotonic() < until:
+        next_collect = 0.0
+        while wait_ms is None and isinstance(r, dict) and r.get("how") == "working" and r.get("ask"):
+            delay = min(next_collect, until) - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            now = time.monotonic()
+            if now >= until:
+                break
+            next_collect = now + 0.5
             r = self._primitive("unbrowse_do", {"ask": r["ask"], "session": self.session})
         if isinstance(r, dict) and r.get("how") == "pages":
             raise error_for("this ask is a batch of pages: collect it with do_pages", 0, "unsupported")
