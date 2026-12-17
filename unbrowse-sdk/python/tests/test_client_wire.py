@@ -16,6 +16,7 @@ import test_client  # noqa: E402
 
 from unbrowse import (  # noqa: E402
     AuthenticationError,
+    BrowseReply,
     NodeConnectionError,
     NodeTimeoutError,
     UnbrowseError,
@@ -241,6 +242,20 @@ class Shapes(unittest.TestCase):
         self.assertEqual(step(["ask_owner", "a code"]), ["ask_owner", "a code"])
         self.assertIsNone(step({"tool": "unbrowse_do", "args": {"do": ["x"]}}), "a tool that is not browse is not a browse command")
         self.assertIsNone(step({"tool": "unbrowse_browse"}))
+
+    def test_browse_reply_keeps_the_existing_positional_arguments(self):
+        step = ["ask_owner", "sign in"]
+        reply = BrowseReply("shop.example", "login", [], None, None, None, None, True, step)
+        self.assertIs(reply.needs_owner, True)
+        self.assertEqual(reply.next, step)
+        self.assertEqual((reply.waited_s, reply.outcome, reply.outcome_from), (None, None, None))
+
+    def test_a_browse_reply_says_how_it_came_out_and_how_long_the_owner_was_waited_on(self):
+        reply = {"site": "shop.example", "output": "a person check", "outcome": "challenge", "outcome_from": "browse.landed.check", "owner": "done", "waited_s": 300}
+        got = self.stub(lambda *a: (200, reply)).browse(["open", "https://shop.example/"])
+        self.assertEqual((got.outcome, got.outcome_from, got.waited_s), ("challenge", "browse.landed.check", 300))
+        bare = self.stub(lambda *a: (200, {"site": "shop.example", "output": "ok", "outcome": 7, "waited_s": "300"})).browse(["snapshot"])
+        self.assertEqual((bare.outcome, bare.outcome_from, bare.waited_s), (None, None, None))
 
 
 class Failures(WithoutAnyToken, unittest.TestCase):
