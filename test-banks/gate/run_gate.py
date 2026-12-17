@@ -1192,7 +1192,9 @@ def pick_sites(tasks, first=None, shard="0/1"):
     the site at position p (in the bank's order) is in shard p % n, so each task is in exactly one shard of n."""
     i, n = parse_shard(shard)
     order = list(dict.fromkeys(t.get("after") or t["id"] for t in tasks))
-    if first:
+    if first is not None:
+        if first < 0:
+            raise SystemExit(f"--first {first}: want 0 or more")
         order = order[:first]
     keep = {s for p, s in enumerate(order) if p % n == i}
     return [t for t in tasks if (t.get("after") or t["id"]) in keep]

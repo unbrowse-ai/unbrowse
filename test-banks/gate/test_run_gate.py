@@ -2169,5 +2169,19 @@ class WarmParentsRunLastInParallel(unittest.TestCase):
         self.assertEqual(hits, [], f"shared target dir without ${{RUNNER_NAME}} causes cross-runner lock/binary/llvm-cov corruption: {hits}")
 
 
+class TheFirstSitesAreTheOnesNamed(unittest.TestCase):
+    TASKS = [{"id": "a"}, {"id": "b", "after": "a"}, {"id": "c"}]
+
+    def test_first_zero_is_no_sites_not_every_site(self):
+        self.assertEqual(run_gate.pick_sites(self.TASKS, first=0), [])
+
+    def test_a_negative_first_is_refused_not_all_but_the_last_site(self):
+        with self.assertRaises(SystemExit):
+            run_gate.pick_sites(self.TASKS, first=-1)
+
+    def test_first_one_keeps_a_site_and_its_twin(self):
+        self.assertEqual([t["id"] for t in run_gate.pick_sites(self.TASKS, first=1)], ["a", "b"])
+
+
 if __name__ == "__main__":
     unittest.main()
