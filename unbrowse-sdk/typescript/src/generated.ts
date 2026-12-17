@@ -246,6 +246,9 @@ export type DoResult =
       entry: NetworkEntry;
       result: CallResult;
       route_failed?: RouteFailure;
+      network_skipped?: NetworkSkipped;
+      network_offers?: NetworkOffers;
+      payment_refused?: PaymentRefused;
       explored?: boolean;
       outcome?: Outcome;
       outcome_from?: string;
@@ -653,6 +656,7 @@ export type Route =
       listed_as: { site: string; what: string };
       unverified: string;
       over_max?: string;
+      site_policy?: string;
       reputation: Reputation;
       link?: string;
     };

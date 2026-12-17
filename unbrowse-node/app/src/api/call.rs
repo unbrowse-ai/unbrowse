@@ -930,6 +930,9 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     if !session_refs.is_empty() {
         out["session_refs"] = json!(session_refs);
     }
+    if let Some(again) = &r.learned_again {
+        out["learned_again"] = json!(again);
+    }
     if let Some(more) = &r.more {
         out["more"] = json!(more);
     }

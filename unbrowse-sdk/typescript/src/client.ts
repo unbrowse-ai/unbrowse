@@ -46,7 +46,7 @@ const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
 
 function toReputation(r: W.Reputation | undefined): Reputation | undefined {
   if (!r) return undefined;
-  return { default: r.default === true, unverified: r.unverified !== false, countedUses: Number(r.counted_uses ?? 0), passRate: Number(r.pass_rate ?? 0), unavailable: r.unavailable === true, version: Number(r.version ?? 0) };
+  return { default: r.default === true, unverified: r.unverified !== false, countedUses: Number(r.counted_uses ?? 0), passRate: Number(r.pass_rate ?? 0), unavailable: r.unavailable === true, version: Number(r.version ?? 0), rankVersion: Number(r.rank_version ?? 0) };
 }
 
 function toRoute(r: W.Route): Route {
@@ -62,6 +62,8 @@ function toRoute(r: W.Route): Route {
       contributor: r.contributor,
       fee: r.fee,
       ...(typeof r.over_max === "string" && { overMax: r.over_max }),
+      ...(typeof r.site_policy === "string" && { sitePolicy: r.site_policy }),
+      ...(typeof r.unverified === "string" && { unverified: r.unverified }),
       ...(r.link && { link: r.link }),
       ...(r.reputation && { reputation: toReputation(r.reputation) }),
     };
@@ -76,13 +78,14 @@ function toRoute(r: W.Route): Route {
     ...(r.write !== undefined && { write: r.write }),
     ...(r.listed !== undefined && { listed: r.listed }),
     ...(r.yours !== undefined && { yours: r.yours }),
+    ...(r.link && { link: r.link }),
     ...(Array.isArray(r.inputs) && { inputs: r.inputs }),
   };
 }
 
 function toSkipped(s: W.NetworkSkipped | undefined): NetworkSkipped | null {
   if (!s || !Array.isArray(s.entries)) return null;
-  return { entries: s.entries.map((e) => ({ entryId: String(e.entry_id), feeUsdc: Number(e.fee_usdc) })), maxFetchUsdc: Number(s.max_fetch_usdc), why: str(s.why) ?? "" };
+  return { entries: s.entries.map((e) => ({ entryId: String(e.entry_id), feeUsdc: Number(e.fee_usdc) })), maxFetchUsdc: Number(s.max_fetch_usdc), budgetUsdc: typeof s.budget_usdc === "number" ? s.budget_usdc : null, why: str(s.why) ?? "" };
 }
 
 function toOffers(o: W.NetworkOffers | undefined): NetworkOffers | null {
@@ -100,7 +103,12 @@ function toTruncated(t: W.Truncated | null | undefined): Truncated | null {
   const cuts: Cut[] = Array.isArray(t.cuts)
     ? t.cuts.map((c: W.Cut) => ({ at: String(c.at ?? ""), kept: Number(c.kept ?? 0), total: Number(c.total ?? 0), unit: c.unit === "chars" ? "chars" : "items" }))
     : [];
-  return { keptBytes: Number(t.kept_bytes ?? 0), totalBytes: Number(t.total_bytes ?? 0), cuts, whole: str(t.whole), note: str(t.note) ?? "" };
+  const raw = t as Record<string, unknown>;
+  return {
+    keptBytes: Number(t.kept_bytes ?? 0), totalBytes: Number(t.total_bytes ?? 0), cuts, whole: str(t.whole), note: str(t.note) ?? "",
+    ...(Array.isArray(raw.left_out) && { leftOut: raw.left_out.map(String) }),
+    ...(raw.next_page !== undefined && { nextPage: raw.next_page as Record<string, string> | null }),
+  };
 }
 
 function toFailure(f: W.RouteFailure | undefined): RouteFailure | null {
@@ -112,6 +120,9 @@ function toFailure(f: W.RouteFailure | undefined): RouteFailure | null {
 function toCall<T>(r: W.CallResult): CallResult<T> {
   // A node from before the field was named for its currency sends only `paid_unb`; the amount is USDC either way.
   const paid = typeof r.paid_usdc === "number" ? r.paid_usdc : typeof r.paid_unb === "number" ? r.paid_unb : null;
+  const raw = r as unknown as Record<string, unknown>;
+  const rf = r.fields as unknown as Record<string, unknown> | undefined;
+  const net = raw.network as Record<string, unknown> | undefined;
   return {
     ok: r.ok === true,
     ms: r.ms ?? 0,
@@ -126,13 +137,65 @@ function toCall<T>(r: W.CallResult): CallResult<T> {
     // the node sends no `remote` on a call.
     remote: false,
     fields: r.fields
-      ? { returned: r.fields.returned ?? [], more: (r.fields.more ?? []).map((f) => ({ path: f.path, kind: f.kind, ...(f.example !== undefined && { example: f.example }) })), moreTotal: r.fields.more_total ?? 0, whole: r.fields.whole === true }
+      ? {
+          returned: r.fields.returned ?? [],
+          more: (r.fields.more ?? []).map((f) => ({ path: f.path, kind: f.kind, ...(f.example !== undefined && { example: f.example }) })),
+          moreTotal: r.fields.more_total ?? 0,
+          whole: r.fields.whole === true,
+          ...(typeof rf?.add === "string" && { add: rf.add }),
+          ...(Array.isArray(rf?.copies) && { copies: rf.copies.map(String) }),
+          ...(Array.isArray(rf?.goal_left_out) && { goalLeftOut: rf.goal_left_out.map(String) }),
+        }
       : null,
     ...(r.bounties && { bounties: r.bounties }),
+    ...(r.more && { more: r.more }),
+    ...(r.records !== undefined && { records: r.records }),
+    ...(r.notes && { notes: r.notes }),
+    ...(Array.isArray(raw.ignored_inputs) && { ignoredInputs: raw.ignored_inputs.map(String) }),
+    ...(raw.outcome !== undefined && { outcome: str(raw.outcome as string | undefined) }),
+    ...(raw.outcome_from !== undefined && { outcomeFrom: str(raw.outcome_from as string | undefined) }),
+    ...(raw.next && typeof raw.next === "object" ? { next: { tool: String((raw.next as Record<string, unknown>).tool ?? ""), args: ((raw.next as Record<string, unknown>).args ?? {}) as Record<string, unknown> } } : {}),
+    ...(typeof raw.route_id === "string" && { routeId: raw.route_id }),
+    ...(typeof raw.replaced === "string" && { replaced: raw.replaced }),
+    ...(typeof raw.learned_again === "string" && { learnedAgain: raw.learned_again }),
+    ...(Array.isArray(raw.session_refs) && raw.session_refs.length ? { sessionRefs: raw.session_refs.filter((x): x is string => typeof x === "string") } : {}),
+    ...(raw.browser !== undefined && { browser: raw.browser === true }),
+    ...(net && typeof net === "object" && { network: { entryId: String(net.entry_id ?? ""), contentId: String(net.content_id ?? ""), contributor: str(net.contributor as string | undefined), servedBy: str(net.served_by as string | undefined), cached: net.cached === true, listedAs: String(net.listed_as ?? ""), ranOn: String(net.ran_on ?? "") } }),
   };
 }
 
+/** One field given bare is that field: sent as a string, the node reads past it and hands back none of it. */
+function fieldList(fields: string | string[] | undefined): string[] | undefined {
+  if (!fields?.length) return undefined;
+  return typeof fields === "string" ? [fields] : fields;
+}
+
+function taskBudget(value?: number): { budget_usdc?: number } {
+  if (value === undefined) return {};
+  // JSON encodes non-finite numbers as null, which would silently remove the task's cap.
+  if (!Number.isFinite(value) || value < 0) throw new RangeError("budgetUsdc must be a finite non-negative number");
+  return { budget_usdc: value };
+}
+
 const inputStrings = (inputs: Record<string, string | number | boolean>) => Object.fromEntries(Object.entries(inputs).map(([k, v]) => [k, String(v)]));
+
+/** Waits `ms`, ending at once when `signal` aborts: a paced collect never holds a caller who has given up. */
+function pace(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(done, ms);
+    function done() {
+      signal?.removeEventListener("abort", stopped);
+      resolve();
+    }
+    function stopped() {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    }
+    if (signal?.aborted) stopped();
+    else signal?.addEventListener("abort", stopped, { once: true });
+  });
+}
 
 /** The browse command a reply's `next` names (`{tool: "unbrowse_browse", args: {do: [...]}}`); a node from before `next`
  * was a call sent the command bare. */
@@ -260,6 +323,18 @@ export class UnbrowseNode {
 
   /** One agent primitive, shared with the tool adapters. @internal */
   async primitive<P extends keyof AgentPrimitives>(tool: P, args: PrimitiveArgs<P>, signal?: AbortSignal, timeoutMs?: number): Promise<PrimitiveResult<P>> {
+    if (tool === "unbrowse_do" && "browser" in args && args.browser === "never" && !("ask" in args && args.ask)) {
+      // A node from before the option reads past it and may open its browser: "never" isn't sent where it can't
+      // hold, whether one page is asked or several, and however the ask reaches the node (do, doPages, a tool
+      // adapter). Collecting an ask sends no new work, so it needs no guard.
+      this.caps ??= this.capabilities().catch((e) => {
+        this.caps = null;
+        throw e;
+      });
+      if (!(await this.caps).browserOption) {
+        throw errorFor("this node is from before do's browser option, so it can't keep a call off its browser: update the node, or leave browser unset", 0, "unsupported");
+      }
+    }
     if (tool === "unbrowse_call" && "browser" in args && args.browser === "never") {
       if ((await this.primitive("unbrowse_whoami", {}, signal, timeoutMs)).call_browser !== true) {
         throw errorFor("this node does not support browser: never on direct route calls. Update it or leave browser unset", 0, "unsupported");
@@ -316,7 +391,7 @@ export class UnbrowseNode {
    * state and the commands it takes (click, fill, type, select, check). Nothing is clicked and nothing is paid.
    */
   async observe(opts: { site?: string; session?: string; goal?: string } = {}) {
-    return this.primitive("unbrowse_observe", { site: opts.site ?? "", session: opts.session ?? "", goal: opts.goal ?? "" });
+    return this.primitive("unbrowse_observe", { site: opts.site ?? "", session: opts.session ?? this.session, goal: opts.goal ?? "" });
   }
 
   /**
@@ -327,14 +402,14 @@ export class UnbrowseNode {
    * hand steps (`{action, x, y, ...}`) over one browser attachment (it overrides `action`); `look` afterwards.
    */
   async challenge(
-    action: "look" | "click" | "drag" | "type" | "press" | "wait" | "done",
+    action: "look" | "click" | "drag" | "type" | "press" | "wait" | "done" | "solve",
     opts: { url?: string; site?: string; session?: string; x?: number; y?: number; toX?: number; toY?: number; text?: string; key?: "Enter" | "Tab" | "Escape" | "Backspace"; ms?: number; quick?: boolean; steps?: Array<Record<string, unknown>> } = {},
   ) {
     return this.primitive("unbrowse_challenge", {
       action,
       url: opts.url ?? "",
       site: opts.site ?? "",
-      session: opts.session ?? "",
+      session: opts.session ?? this.session,
       x: opts.x,
       y: opts.y,
       to_x: opts.toX,
@@ -369,7 +444,7 @@ export class UnbrowseNode {
       goal: opts.goal ?? "",
       pick: opts.pick,
       what: opts.what ?? "",
-      session: opts.session ?? "",
+      session: opts.session ?? this.session,
     });
   }
 
@@ -383,29 +458,38 @@ export class UnbrowseNode {
    * fee this agent's daily limit or balance couldn't cover. A write that fails is
    * answered as it failed, never retried another way: read `result.retry`.
    */
-  async do<T = Json>(goal: string, opts: DoOptions = {}): Promise<DoResult<T>> {
-    if (opts.browser === "never") {
-      // A node from before the option reads past it and may open its browser: "never" isn't sent where it can't hold.
-      this.caps ??= this.capabilities().catch((e) => {
-        this.caps = null;
-        throw e;
-      });
-      if (!(await this.caps).browserOption) {
-        throw errorFor("this node is from before do's browser option, so it can't keep a call off its browser: update the node, or leave browser unset", 0, "unsupported");
-      }
+  private async neverHolds(): Promise<void> {
+    this.caps ??= this.capabilities().catch((e) => {
+      this.caps = null;
+      throw e;
+    });
+    if (!(await this.caps).browserOption) {
+      throw errorFor("this node is from before do's browser option, so it can't keep a call off its browser: update the node, or leave browser unset", 0, "unsupported");
     }
+  }
+
+  async do<T = Json>(goal: string, opts: DoOptions = {}): Promise<DoResult<T>> {
+    if (opts.browser === "never") await this.neverHolds();
     const waitMs = opts.waitMs === undefined ? {} : { wait_ms: Math.trunc(opts.waitMs) };
     let r = opts.ask
       ? await this.primitive("unbrowse_do", { ask: opts.ask, session: this.session, ...waitMs }, opts.signal)
       : await this.primitive(
           "unbrowse_do",
-          { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }), ...waitMs },
+          { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(fieldList(opts.fields) && { fields: fieldList(opts.fields) }), ...taskBudget(opts.budgetUsdc), ...waitMs },
           opts.signal,
         );
     // A caller that said no wait is answered as before: the ask is collected while the node still works on it, within
-    // the client's own wait.
-    const until = Date.now() + this.line.timeoutMs;
-    while (opts.waitMs === undefined && r.how === "working" && r.ask && Date.now() < until) {
+    // the client's own wait. Work that hurried its caller (a profile another walk holds) answers a collect at once,
+    // still working, for as long as it goes on: collects are paced half a second apart, so that answer is never
+    // asked again in a tight loop. The first collect goes at once: the answer may already be there.
+    const until = performance.now() + this.line.timeoutMs;
+    let nextCollect = 0;
+    while (opts.waitMs === undefined && r.how === "working" && r.ask) {
+      const delay = Math.min(nextCollect, until) - performance.now();
+      if (delay > 0) await pace(Math.ceil(delay), opts.signal);
+      const now = performance.now();
+      if (nextCollect >= until || now >= until) break;
+      nextCollect = now + 500;
       r = await this.primitive("unbrowse_do", { ask: r.ask, session: this.session }, opts.signal);
     }
     if (r.how === "working") return { how: "working", ask: r.ask ?? "", phase: r.phase ?? "" };
@@ -416,7 +500,7 @@ export class UnbrowseNode {
     if (r.how === "network") {
       const e = r.entry;
       const entry = { id: String(e?.id ?? ""), contributor: e?.contributor ?? "", fee: Number(e?.fee ?? 0), listedAs: { site: e?.listed_as?.site ?? "", what: e?.listed_as?.what ?? "" }, ...(e?.reputation && { reputation: toReputation(e.reputation) }) };
-      return { how: "network", entry, result: toCall<T>(r.result), routeFailed, ...(r.explored === true && { explored: true }) };
+      return { how: "network", entry, result: toCall<T>(r.result), routeFailed, networkSkipped: toSkipped(r.network_skipped), networkOffers: toOffers(r.network_offers), paymentRefused: toRefused(r.payment_refused), ...(r.explored === true && { explored: true }) };
     }
     return { how: r.how === "learned" ? "learned" : "called", route: toRoute(r.route), result: toCall<T>(r.result), pickedBy: str(r.picked_by), routeFailed, networkSkipped: toSkipped(r.network_skipped), networkOffers: toOffers(r.network_offers), paymentRefused: toRefused(r.payment_refused) };
   }
@@ -439,7 +523,7 @@ export class UnbrowseNode {
       ? await this.primitive("unbrowse_do", { ask: opts.ask, session: this.session, ...waitMs }, opts.signal)
       : await this.primitive(
           "unbrowse_do",
-          { goal, pages: asked, inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }), ...waitMs },
+          { goal, pages: asked, inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(fieldList(opts.fields) && { fields: fieldList(opts.fields) }), ...taskBudget(opts.budgetUsdc), ...waitMs },
           opts.signal,
         );
     if (r.how !== "pages") throw errorFor("this node is from before do's pages: update it, or ask for each page with do", 0, "unsupported");
@@ -457,6 +541,11 @@ export class UnbrowseNode {
         why: p.why ?? null,
         routeFailed: toFailure(p.route_failed),
         ask: p.ask ?? null,
+        truncated: toTruncated(p.truncated),
+        fields: (p.fields ?? []).map((f) => ({ path: f.path, kind: f.kind, ...(f.example !== undefined && { example: f.example }) })),
+        outcome: p.outcome ?? null,
+        outcomeFrom: p.outcome_from ?? null,
+        next: p.next ?? null,
       })),
       fields: Object.fromEntries(Object.entries(r.fields).map(([id, f]) => [id, f.map((x) => ({ path: x.path, kind: x.kind, ...(x.example !== undefined && { example: x.example }) }))])),
       pending: r.pending ?? [],
@@ -472,7 +561,7 @@ export class UnbrowseNode {
    * refused (`payment_required`), naming both.
    */
   async call<T = Json>(routeId: string, inputs: Record<string, string | number | boolean> = {}, opts: CallOptions = {}): Promise<CallResult<T>> {
-    return toCall<T>(await this.primitive("unbrowse_call", { route_id: routeId, inputs: inputStrings(inputs), ...(opts.fields?.length && { fields: opts.fields }), ...(opts.browser && { browser: opts.browser }) }, opts.signal));
+    return toCall<T>(await this.primitive("unbrowse_call", { route_id: routeId, inputs: inputStrings(inputs), ...(fieldList(opts.fields) && { fields: fieldList(opts.fields) }), ...(opts.browser && { browser: opts.browser }) }, opts.signal));
   }
 
   /**
@@ -487,6 +576,10 @@ export class UnbrowseNode {
       ...(r.entry && { entry: r.entry }),
       routes: (r.routes ?? []).map(toRoute),
       ...(r.unavailable && { unavailable: r.unavailable }),
+      ...(typeof r.checked === "boolean" && { checked: r.checked }),
+      ...(typeof r.asked_network === "boolean" && { askedNetwork: r.asked_network }),
+      ...(r.not_asked && { notAsked: r.not_asked }),
+      next: r.next ?? "",
     };
   }
 
@@ -540,6 +633,9 @@ export class UnbrowseNode {
       fingerprint: x.fingerprint ?? "",
       scrubbed: x.scrubbed ?? {},
       contents: (x.contents ?? null) as Json,
+      public: str(x.public) ?? "",
+      next: str(x.next) ?? "",
+      reports: typeof x.reports === "number" ? x.reports : null,
     };
   }
 
@@ -548,13 +644,15 @@ export class UnbrowseNode {
    * goal, and the node keeps what you say. `wrong` with `url` and `why`: the answer doesn't do that page (an empty
    * list, another thing, the wrong tab); `do()` for it then passes the route over and learns the page afresh, or opens
    * it for your hands. `what`: your words for what the answer really is, which the route goes by from then on.
-   * `right` with `fields`: those paths are the answer, kept as the route's defaults.
+   * `right` with `fields`: those paths are the answer, kept as the route's defaults. `links` rewires a value
+   * `inspect` shows, with `word` another value the site surely answers there; kept only if the walk and the
+   * site both answer, and never on a write.
    */
   async judge(j: Judgment, opts: { signal?: AbortSignal } = {}): Promise<JudgeResult> {
     const given = (v: string | undefined) => (v ? v : undefined);
     const x = (await this.primitive(
       "unbrowse_judge",
-      { route_id: j.routeId, verdict: j.verdict, url: given(j.url), why: given(j.why), what: given(j.what), fields: j.fields?.length ? j.fields : undefined, writes: j.writes },
+      { route_id: j.routeId, verdict: j.verdict, url: given(j.url), why: given(j.why), what: given(j.what), fields: fieldList(j.fields), links: j.links?.length ? j.links : undefined, word: given(j.word), writes: j.writes },
       opts.signal,
     )) as W.JudgeResult;
     return {
@@ -587,8 +685,29 @@ export class UnbrowseNode {
   }
 
   /** @internal One raw browse command, as `POST /v1/browse` takes it. */
-  async browse(args: string[], opts: { site?: string; goal?: string; session?: string; signal?: AbortSignal; timeoutMs?: number } = {}): Promise<BrowseReply> {
-    const r = await this.primitive("unbrowse_browse", { do: args, site: opts.site ?? "", goal: opts.goal ?? "", session: opts.session ?? this.session }, opts.signal, opts.timeoutMs);
+  async browse(args: string[], opts: { site?: string; goal?: string; session?: string; signal?: AbortSignal; timeoutMs?: number; waitMs?: number } = {}): Promise<BrowseReply> {
+    // waitMs is how long the node waits before answering still_working (ask_owner only; 45 s unsaid, 300 s at
+    // most): a still-working answer is collected by its ask, within timeoutMs, so the caller hears how the
+    // owner answered instead of a reply with no owner in it.
+    // The initial request and all collections share the caller's deadline.
+    const limit = opts.timeoutMs ?? this.line.timeoutMs;
+    const until = performance.now() + limit;
+    let r: W.BrowseReply = await this.primitive(
+      "unbrowse_browse",
+      { do: args, site: opts.site ?? "", goal: opts.goal ?? "", session: opts.session ?? this.session, ...(opts.waitMs === undefined ? {} : { wait_ms: Math.trunc(opts.waitMs) }) },
+      opts.signal,
+      opts.timeoutMs,
+    );
+    while (r.outcome === "still_working" && r.ask) {
+      const leftMs = Math.floor(until - performance.now());
+      if (leftMs < 1) throw errorFor(`the node didn't answer within ${limit} ms`, 0, "timeout");
+      r = (await this.primitive(
+        "unbrowse_do",
+        { ask: r.ask, session: opts.session ?? this.session, wait_ms: Math.min(300_000, leftMs) },
+        opts.signal,
+        leftMs,
+      )) as unknown as W.BrowseReply;
+    }
     return {
       site: r.site ?? "",
       output: r.output ?? "",
@@ -597,6 +716,9 @@ export class UnbrowseNode {
       note: str(r.note),
       owner: r.owner === "done" || r.owner === "declined" || r.owner === "no_answer" ? r.owner : null,
       url: str(r.url),
+      waitedS: typeof r.waited_s === "number" ? r.waited_s : null,
+      outcome: str(r.outcome),
+      outcomeFrom: str(r.outcome_from),
       needsOwner: r.needs_owner === true,
       next: browseCommand(r.next),
     };

@@ -78,10 +78,11 @@ export class EventStream {
   private async loop() {
     let wait = 500;
     while (!this.closed) {
+      let openedAt: number | undefined;
       try {
         const res: Response = await send(this.line, "GET", "/owner/events", { raw: true, accept: "text/event-stream", signal: this.stop.signal, timeoutMs: 0 });
         if (!res.body) throw errorFor("the node's event stream had no body", 0, "unreachable");
-        wait = 500;
+        openedAt = performance.now();
         this.emit("open", null);
         await this.read(res.body, signedNonce.get(res));
       } catch (e) {
@@ -97,7 +98,21 @@ export class EventStream {
         this.onError?.(e instanceof UnbrowseError ? e : errorFor(`the node's event stream broke: ${(e as Error).message}`, 0, "unreachable"));
       }
       if (this.closed) return;
-      await new Promise((r) => setTimeout(r, wait));
+      // Only a stream that stayed open earns the floor wait again: one that ends as soon as it opens (a proxy
+      // answering an empty stream, a node restarting in a loop) backs off like a refusal does, instead of
+      // reconnecting twice a second for as long as it runs.
+      if (openedAt !== undefined && performance.now() - openedAt >= 1000) wait = 500;
+      // Closing a stream also ends its pending retry, which can otherwise hold Node open for ten seconds.
+      const { signal } = this.stop;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(done, wait);
+        function done() {
+          clearTimeout(timer);
+          signal.removeEventListener("abort", done);
+          resolve();
+        }
+        signal.addEventListener("abort", done, { once: true });
+      });
       wait = Math.min(wait * 2, 10_000);
     }
   }
@@ -110,17 +125,25 @@ export class EventStream {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
+    let afterCR = false;
     const seq = { next: 0 };
     try {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) return;
-        buf += decoder.decode(value, { stream: true }).replace(/\r\n?/g, "\n");
+        const text = decoder.decode(value, { stream: true });
+        if (!text) continue;
+        // CR ends the line immediately, even on a quiet connection. Only the LF
+        // of a split CRLF belongs to the previous chunk.
+        const start = afterCR && text.startsWith("\n") ? 1 : 0;
+        afterCR = text.endsWith("\r");
+        buf += text.slice(start).replace(/\r\n?/g, "\n");
         let end: number;
         while ((end = buf.indexOf("\n\n")) >= 0) {
           await this.dispatch(buf.slice(0, end), nonce, seq);
           buf = buf.slice(end + 2);
         }
+        if (done) return;
       }
     } finally {
       reader.releaseLock();

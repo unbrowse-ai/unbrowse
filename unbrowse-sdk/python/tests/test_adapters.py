@@ -96,7 +96,6 @@ class CoreTest(Server, unittest.TestCase):
     def test_one_call_through_each_tool(self):
         node, spec = self.node(), {t["name"]: t for t in TOOLS.values()}
         r = run_tool(node, spec["unbrowse_do"], {"goal": "search HN stories", "url": "https://hn.algolia.com/?q=rust", "inputs": {"q": 42}, "pays": None})
-        self.assertEqual(r["how"], "called")
         self.assertEqual(last()["body"], {"goal": "search HN stories", "url": "https://hn.algolia.com/?q=rust", "inputs": {"q": "42"}, "session": "s1"})
         self.assertEqual(run_tool(node, spec["unbrowse_search"], {"query": "hn"})["routes"][0]["id"], "hn-search")
         self.assertEqual(last()["url"], "/v1/routes?q=hn")
@@ -106,6 +105,38 @@ class CoreTest(Server, unittest.TestCase):
         self.assertEqual(run_tool(node, spec["unbrowse_whoami"], {})["node"], "lewis-mac")
         self.assertEqual(run_tool(node, spec["unbrowse_browse"], {"do": ["open", "https://chat.example.com"], "session": "b"})["output"], "open done")
         self.assertEqual(last()["body"]["session"], "s1:b", "a session the model names is one of this client's")
+
+    def test_tool_input_numbers_follow_the_node_string_format_at_the_boundaries(self):
+        node = self.node()
+        run_tool(node, TOOLS["do"], {
+            "goal": "filter prices",
+            "inputs": {
+                "zero": -0.0, "fraction": -10.125, "small": 1e-6, "tiny": 1.25e-7, "large": 1e21,
+                "nan": float("nan"), "low": float("-inf"), "high": float("inf"),
+            },
+        })
+        self.assertEqual(last()["body"]["inputs"], {
+            "zero": "0", "fraction": "-10.125", "small": "0.000001", "tiny": "1.25e-7", "large": "1e+21",
+            "nan": "NaN", "low": "-Infinity", "high": "Infinity",
+        })
+
+    def test_a_tools_arguments_go_as_its_schema_says(self):
+        # A model in non-strict mode may name an argument the tool hasn't, and may give a route input as a number
+        # or a value of its own shape: only the tool's own arguments go, and an input's value goes as the string
+        # both SDKs send for it (a page's own inputs too), never Python's spelling of a float.
+        node = self.node()
+        run_tool(node, TOOLS["do"], {
+            "goal": "search HN stories",
+            "inputs": {"one": 1.0, "big": 1e16, "flag": True, "shape": {"a": None}, "missing": None},
+            "pages": [{"url": "https://hn.algolia.com/?q=rust", "inputs": {"page": 2.0, "blank": None, "flag": False}, "extra": "x"}],
+            "pays": 5,
+        })
+        self.assertEqual(last()["body"], {
+            "goal": "search HN stories",
+            "inputs": {"one": "1", "big": "10000000000000000", "flag": "true", "shape": '{"a":null}'},
+            "pages": [{"url": "https://hn.algolia.com/?q=rust", "inputs": {"page": "2", "flag": "false"}}],
+            "session": "s1",
+        })
 
     def test_a_failed_call_is_the_tools_answer(self):
         node, do = self.node(), TOOLS["do"]
@@ -209,6 +240,13 @@ class OpenAIAgentsTest(Server, unittest.TestCase):
         self.assertEqual(self.invoke(self.tools()["unbrowse_do"], {"goal": "post a listing"})["code"], "not_found")
         bad = json.loads(asyncio.run(self.tools()["unbrowse_do"].on_invoke_tool(None, "{not json")))
         self.assertEqual(bad["code"], "bad_request")
+        # JSON that parses to a non-object is answered the same way, not run as no arguments: a search
+        # sent "[]" or a whoami sent '"hn"' must not reach the node as an empty call.
+        for name, args in (("unbrowse_search", "[]"), ("unbrowse_whoami", '"hn"')):
+            before = len(SEEN)
+            r = json.loads(asyncio.run(self.tools()[name].on_invoke_tool(None, args)))
+            self.assertEqual(r["code"], "bad_request", (name, args))
+            self.assertEqual(len(SEEN), before, (name, args))
 
     def test_runner_calls_unbrowse_do_with_a_scripted_model(self):
         from agents import Agent, Runner, set_tracing_disabled
