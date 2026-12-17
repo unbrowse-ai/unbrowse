@@ -25,7 +25,7 @@ import sys
 
 SEVERITIES = {"important": "normal", "normal": "normal", "nit": "nit", "pre-existing": "pre_existing", "pre_existing": "pre_existing"}
 MARK = {"normal": "🔴 Important", "nit": "🟡 Nit", "pre_existing": "🟣 Pre-existing"}
-HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 def _events(lines):
@@ -108,7 +108,34 @@ def changed_lines(diff):
     """Every path the diff touches, and the lines of the new file a finding may sit on: `+` lines and context, not
     under a `-` line. A deleted file has no lines to put a comment on."""
     paths, lines, path, new = {}, {}, None, 0
-    for raw in diff.splitlines():
+    old_left = new_left = 0
+    # Git counts LF-delimited records. Unicode text separators belong to the file.
+    for raw in diff.removesuffix("\n").split("\n"):
+        if old_left or new_left:
+            # Inside a hunk (its header said how many lines each side holds) every line is body, even an added
+            # line whose own text starts with "++ ", which otherwise reads as the next file's "+++ " header.
+            if raw.startswith("\\"):
+                continue
+            if raw.startswith("+"):
+                if path is not None:
+                    paths[path].add(new)
+                    lines[path].add(new)
+                new += 1
+                new_left -= 1
+            elif raw.startswith("-"):
+                old_left -= 1
+            elif raw.startswith(" ") or not raw:
+                if path is not None:
+                    lines[path].add(new)
+                new += 1
+                old_left -= 1
+                new_left -= 1
+            else:
+                # No hunk body line starts like this, so the hunk ended early (a truncated diff): read the
+                # line as a header below instead of swallowing the next file.
+                old_left = new_left = 0
+            if raw.startswith(("+", "-", " ", "\\")) or not raw:
+                continue
         if raw.startswith("+++ "):
             name = raw[4:].strip()
             path = None if name == "/dev/null" else re.sub(r"^b/", "", name)
@@ -118,17 +145,10 @@ def changed_lines(diff):
             continue
         hunk = HUNK.match(raw)
         if hunk:
-            new = int(hunk.group(1))
+            old_left = int(hunk.group(1)) if hunk.group(1) is not None else 1
+            new = int(hunk.group(2))
+            new_left = int(hunk.group(3)) if hunk.group(3) is not None else 1
             continue
-        if path is None:
-            continue
-        if raw.startswith("+"):
-            paths[path].add(new)
-            lines[path].add(new)
-            new += 1
-        elif raw.startswith(" "):
-            lines[path].add(new)
-            new += 1
     return paths, lines
 
 
@@ -203,7 +223,7 @@ def main(argv=None):
     p.add_argument("--out", required=True)
     a = p.parse_args(argv)
 
-    with open(a.diff, encoding="utf-8", errors="replace") as f:
+    with open(a.diff, encoding="utf-8", errors="replace", newline="\n") as f:
         diff = f.read()
     with open(a.events, encoding="utf-8", errors="replace") as f:
         events = f.readlines()
