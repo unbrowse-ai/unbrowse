@@ -61,6 +61,16 @@ class Options(unittest.TestCase):
         self.assertEqual(sent["wait_ms"], 500)
         self.assertEqual(sent["browser"], "if_present")
 
+    def test_one_field_given_bare_is_that_field_not_its_letters(self):
+        # fields names paths; one path given as a plain string is one field, the way one page given bare to
+        # do_pages is one page. Sent as its letters, the node is asked for fields nobody named.
+        self.node().do("search HN stories", fields="hits.title")
+        self.assertEqual(self.stub.last()["body"]["fields"], ["hits.title"])
+        self.node().call("hn-search", {"q": "rust"}, fields="hits.title")
+        self.assertEqual(self.stub.last()["body"]["fields"], ["hits.title"])
+        self.node().judge("hn-search", "right", fields="hits.title")
+        self.assertEqual(self.stub.last()["body"]["fields"], ["hits.title"])
+
     def test_do_pages_sends_each_page_as_a_url_or_with_the_goal_and_inputs_of_its_own(self):
         r = self.node().do_pages(
             "read the price",
