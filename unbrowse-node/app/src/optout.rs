@@ -418,7 +418,7 @@ mod tests {
             assert!(Url::parse(&format!("{origin}/robots.txt")).is_ok(), "the read's address parses");
             Read::Answered(Some("User-agent: Unbrowse\nDisallow: /api".to_string()))
         });
-        assert!(why.as_deref().is_some_and(|w| w.contains("2001:db8::1's robots rules ask Unbrowse not to call /api/items")), "{why:?}");
+        assert!(why.as_deref().is_some_and(|w| w.contains("[2001:db8::1]'s robots rules ask Unbrowse not to call /api/items")), "{why:?}");
         assert!(known_with(&cache, &url("https://[2001:db8::1]/api/items")).is_some(), "and it is known without a read");
     }
 
