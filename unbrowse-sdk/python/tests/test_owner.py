@@ -398,6 +398,8 @@ class OwnerTest(unittest.TestCase):
             self.assertEqual(owner_token(home), "abc123")
             self.assertEqual(node_port(home), 7790)
             self.assertEqual(node_address(home), os.environ.get("UNBROWSE_NODE") or "http://127.0.0.1:7790")
+            Path(home, "owner.token").write_bytes(b"\xff\xfe")
+            self.assertIsNone(owner_token(home), "a token file that is not UTF-8 names no usable token")
 
 
 if __name__ == "__main__":
