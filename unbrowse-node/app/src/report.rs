@@ -571,9 +571,10 @@ fn scrub_word(w: &str, c: &mut Counts) -> (String, Option<Ends>) {
     (format!("{lead}{out}{tail}"), state)
 }
 
-/// Whether a separator keeps a key's value coming: spaces, tabs and quotes only.
+/// Whether a separator keeps a key's value coming: whitespace (a pretty-printed value sits on the next line) and
+/// quotes only.
 fn carries(sep: &str) -> bool {
-    sep.chars().all(|ch| " \t\"'`".contains(ch))
+    sep.chars().all(|ch| " \t\n\r\"'`".contains(ch))
 }
 
 /// Text as a report keeps it: steps 1 to 4 above.
