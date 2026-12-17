@@ -2033,6 +2033,26 @@ mod tests {
         }
     }
 
+    /// The scrub's carried states, each read the way the relay reads the same text: a scheme word after a key keeps
+    /// its token masked, a cookie's pairs after the first are masked, a plain value stays, and a key followed by
+    /// punctuation that is not a separator carries nothing.
+    #[test]
+    fn a_key_carries_its_value_across_words_as_the_relay_reads_it() {
+        for (text, want, secrets) in [
+            ("authorization=Bearer abc123def456ghi789jkl", "authorization=Bearer [secret]", 1),
+            ("cookie=abc other=thing", "cookie=[secret] [secret]", 2),
+            ("cookie=1 other=thing", "cookie=1 [secret]", 1),
+            ("cookie: 1", "cookie: 1", 0),
+            ("cookie, abc", "cookie, abc", 0),
+            ("cookie :abc123def456", "cookie :[secret]", 1),
+            ("cookie :1 next=zzzzzzzz", "cookie :1 [secret]", 1),
+        ] {
+            let mut c = Counts::new();
+            assert_eq!(scrub(text, &mut c), want, "{text}");
+            assert_eq!(c.get("secret").copied().unwrap_or(0), secrets, "{text}");
+        }
+    }
+
     #[test]
     fn the_lists_are_the_relays_lists() {
         let s = shared();
