@@ -63,16 +63,25 @@ def main(argv=None):
     args = parser.parse_args(argv)
     args.shots.mkdir(parents=True, exist_ok=True)
     try:
-        checks = json.loads(args.verdict.read_text()).get("checks") or []
+        verdict = json.loads(args.verdict.read_text())
     except (OSError, ValueError) as e:
         checks, why = [], str(e)
     else:
-        why = "the verdict lists no checks"
+        # The verdict is the agent's file, read as data: one that is not an object listing check objects
+        # lists no checks, and fails as an empty one does, instead of crashing before any report is written.
+        checks = verdict.get("checks") if isinstance(verdict, dict) else None
+        if not isinstance(checks, list) or not all(isinstance(c, dict) for c in checks):
+            checks, why = [], "the verdict is not an object listing checks"
+        elif any(type(c.get("n")) is not int or c["n"] <= 0 for c in checks):
+            # Match the shard merger. Do not assign a different check's picture by coercing or inventing an ID.
+            checks, why = [], "the verdict has an invalid check number"
+        else:
+            why = "the verdict lists no checks"
     roots = [args.shots, *args.allow, Path(tempfile.gettempdir()), Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir()))]
     rows = []
     seen = set()
     for c in checks:
-        n = int(c.get("n") or len(rows) + 1)
+        n = c["n"]
         target = args.shots / f"check-{n:02d}.png"
         if n in seen:
             # A repeated number cannot claim the first check's picture.
