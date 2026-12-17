@@ -103,7 +103,11 @@ function toTruncated(t: W.Truncated | null | undefined): Truncated | null {
   const cuts: Cut[] = Array.isArray(t.cuts)
     ? t.cuts.map((c: W.Cut) => ({ at: String(c.at ?? ""), kept: Number(c.kept ?? 0), total: Number(c.total ?? 0), unit: c.unit === "chars" ? "chars" : "items" }))
     : [];
-  return { keptBytes: Number(t.kept_bytes ?? 0), totalBytes: Number(t.total_bytes ?? 0), cuts, whole: str(t.whole), note: str(t.note) ?? "" };
+  return {
+    keptBytes: Number(t.kept_bytes ?? 0), totalBytes: Number(t.total_bytes ?? 0), cuts, whole: str(t.whole), note: str(t.note) ?? "",
+    ...(Array.isArray(t.left_out) && { leftOut: t.left_out }),
+    ...(t.next_page !== undefined && { nextPage: t.next_page }),
+  };
 }
 
 function toFailure(f: W.RouteFailure | undefined): RouteFailure | null {

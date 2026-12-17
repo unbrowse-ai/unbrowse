@@ -127,6 +127,16 @@ export type Truncated = {
   /** The whole answer, as a file on the node's machine, when the node could keep it. */
   whole: string | null;
   note: string;
+  /**
+   * The fields under what was cut, each by the path to name in `fields` for a call that brings it alone, so fewer
+   * fields fit. Absent from a node from before it said them.
+   */
+  leftOut?: string[];
+  /**
+   * The inputs that read on to the list's next page, when the route pages and the answer says there is one: call
+   * again with them. Null when there is no next page; absent from an older node.
+   */
+  nextPage?: Record<string, string> | null;
 };
 
 export type CallResult<T = Json> = {

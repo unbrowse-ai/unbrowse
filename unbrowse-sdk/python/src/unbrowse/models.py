@@ -269,6 +269,12 @@ class Truncated:
     whole: Optional[str]
     """The whole answer, as a file on the node's machine, when the node could keep it."""
     note: str
+    left_out: Optional[List[str]] = None
+    """The fields under what was cut, each by the path to name in ``fields`` for a call that brings it alone, so
+    fewer fields fit. None from a node from before it said them."""
+    next_page: Optional[Dict[str, str]] = None
+    """The inputs that read on to the list's next page, when the route pages and the answer says there is one:
+    call again with them. None when there is no next page, or from an older node."""
 
     @classmethod
     def of(cls, d: Any) -> Optional["Truncated"]:
@@ -280,6 +286,8 @@ class Truncated:
             cuts=[Cut.of(c) for c in d.get("cuts") or [] if isinstance(c, dict)],
             whole=d.get("whole") if isinstance(d.get("whole"), str) else None,
             note=d.get("note") if isinstance(d.get("note"), str) else "",
+            left_out=[str(x) for x in d["left_out"]] if isinstance(d.get("left_out"), list) else None,
+            next_page={str(k): str(v) for k, v in d["next_page"].items()} if isinstance(d.get("next_page"), dict) else None,
         )
 
 
