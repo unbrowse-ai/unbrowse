@@ -137,7 +137,7 @@ function answer(req, body) {
       if (!body.kind || !body.summary) return [400, { error: "unbrowse_report needs kind" }];
       return [200, {
         report: "queued", why: "the relay didn't answer (offline?); the node keeps it and sends it later", fingerprint: "1392a3941a151c5e",
-        scrubbed: { query: 1 }, contents: { kind: body.kind, summary: body.summary, url: "https://github.com/superdesigndev/treg", source: "agent" },
+        scrubbed: { query: 1 }, public: "A report becomes a public issue on github.com/unbrowse-ai/unbrowse: what it holds is above, as it would be filed.", next: "Carry on with your task. Report each distinct problem once; the node and the relay count repeats.", reports: 3, contents: { kind: body.kind, summary: body.summary, url: "https://github.com/superdesigndev/treg", source: "agent" },
       }];
     case "POST /v1/routes/hn-search/judge": {
       if (!["right", "wrong"].includes(body.verdict)) return [400, { error: "verdict is right or wrong" }];
@@ -663,6 +663,9 @@ test("a report goes in the API's names and comes back saying it was scrubbed and
   assert.equal(r.newIssue, false);
   assert.deepEqual(r.scrubbed, { query: 1 });
   assert.equal(r.contents.url, "https://github.com/superdesigndev/treg");
+  assert.match(r.public, /public issue/);
+  assert.match(r.next, /Carry on/);
+  assert.equal(r.reports, 3, "how many reports the relay holds for this problem");
 });
 
 test("a judgment goes in the API's names and says what the route now holds", async () => {
