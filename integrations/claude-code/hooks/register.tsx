@@ -164,7 +164,8 @@ export function forModel(reply: unknown, url: string, goal: string): string {
   let data = JSON.stringify(result.data, null, 1)
   const cut = data.length > MAX_CHARS
   if (cut) data = `${data.slice(0, MAX_CHARS)}\n…`
-  const more = obj(result.fields).more
+  // fields.more names each other field by its path (AnswerField); an older node sent the paths themselves.
+  const more = arr(obj(result.fields).more).map(f => (typeof f === 'string' ? f : str(obj(f).path))).filter((p): p is string => p !== null && p !== '')
   const lines = [
     `The Unbrowse node answered this from the site's own API (how: ${String(r.how)}${rc?.route ? `, route ${rc.route}` : ''}${rc?.ms !== null && rc?.ms !== undefined ? `, ${rc.ms} ms` : ''}, no browser), not from the page's HTML.`,
     `Goal: ${goal}`,
@@ -175,8 +176,8 @@ export function forModel(reply: unknown, url: string, goal: string): string {
     '```',
   ]
   if (cut) lines.push(`(cut at ${MAX_CHARS} characters)`)
-  if (Array.isArray(more) && more.length) {
-    lines.push(`Other fields the answer has: ${more.slice(0, 30).map(String).join(', ')}. Ask unbrowse_do with fields to get them.`)
+  if (more.length) {
+    lines.push(`Other fields the answer has: ${more.slice(0, 30).join(', ')}. Ask unbrowse_do with fields to get them.`)
   }
   lines.push('If this is not what the page shows, say so with unbrowse_judge (verdict wrong, the route, the url, why).')
   return lines.join('\n')
