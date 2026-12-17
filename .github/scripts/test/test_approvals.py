@@ -276,5 +276,25 @@ class People(unittest.TestCase):
             self.assertTrue(callable(getattr(approvals.Gh, method, None)), f"Gh missing {method}")
 
 
+class Gather(unittest.TestCase):
+    def test_a_comment_after_an_approval_does_not_take_the_approval_away(self):
+        # GitHub keeps an approval standing when its author later leaves a comment review; only a later
+        # decisive review (changes requested, or a dismissal) replaces it.
+        review = lambda state, at: {"user": {"login": "ana", "type": "User"}, "state": state,
+                                    "submitted_at": at, "author_association": "MEMBER"}
+        pages = {
+            "repos/o/r/pulls/1/files": [{"filename": "a.rs", "status": "modified", "additions": 1, "deletions": 0}],
+            "repos/o/r/pulls/1/reviews": [review("APPROVED", "2026-12-14T01:00:00Z"),
+                                          review("COMMENTED", "2026-12-14T02:00:00Z")],
+            "repos/o/r/pulls/1/commits": [{"commit": {"author": {"login": "lewis"}}}],
+        }
+        gh = type("Gh", (), {"api": lambda self, path: {"user": {"login": "lewis", "type": "User"},
+                                                        "base": {"ref": "staging"}},
+                             "pages": lambda self, path: pages[path]})()
+        data = approvals.gather(gh, "o/r", 1)
+        self.assertEqual([a["login"] for a in data["approvers"]], ["ana"])
+        self.assertEqual(data["facts"]["pr/approved_by"], {"ana"})
+
+
 if __name__ == "__main__":
     unittest.main()
