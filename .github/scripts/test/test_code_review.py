@@ -127,6 +127,18 @@ diff --git a/other.md b/other.md
         self.assertEqual(code_review.place({"severity": "nit", "path": "README.md", "line": 3}, paths, lines, "pr")[0], "body")
         self.assertIsNone(code_review.place({"severity": "urgent", "path": "app/src/lib.rs", "line": 11}, paths, lines, "pr")[0])
 
+    def test_a_finding_in_a_dot_folder_keeps_its_dot_and_lands_inline(self):
+        diff = ("diff --git a/.github/scripts/x.py b/.github/scripts/x.py\n"
+                "--- a/.github/scripts/x.py\n+++ b/.github/scripts/x.py\n"
+                "@@ -1,1 +1,2 @@\n context\n+added\n")
+        paths, lines = code_review.changed_lines(diff)
+        where, path, number, severity, why = code_review.place(
+            {"severity": "nit", "path": ".github/scripts/x.py", "line": 2}, paths, lines, "pr")
+        self.assertEqual((where, path), ("inline", ".github/scripts/x.py"))
+        where, path, *_ = code_review.place(
+            {"severity": "nit", "path": "./.github/scripts/x.py", "line": 2}, paths, lines, "pr")
+        self.assertEqual((where, path), ("inline", ".github/scripts/x.py"))
+
     def test_a_path_the_agent_prefixed_with_pr_is_read_as_the_repository_s(self):
         paths, lines = code_review.changed_lines(DIFF)
         self.assertEqual(code_review.place({"severity": "nit", "path": "pr/app/src/lib.rs", "line": 11}, paths, lines, "pr")[0], "inline")
