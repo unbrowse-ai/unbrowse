@@ -118,17 +118,28 @@ def count_online_steam(
     return online, idle
 
 
-def _is_steam(value: str | None) -> bool:
+def _labels(value: str | None) -> set[str]:
+    """A runs-on value may be one JSON string or a list of exact labels."""
     if not value:
-        return False
+        return set()
     try:
         parsed = json.loads(value)
-    except (ValueError, TypeError):
-        return "steam-machine" in str(value) or "self-hosted" in str(value)
-    if isinstance(parsed, list):
-        low = {str(x).lower() for x in parsed}
-        return "self-hosted" in low or "steam-machine" in low
-    return "steam-machine" in str(parsed).lower()
+    except (TypeError, ValueError):
+        # Older state may contain an unquoted runner name.
+        parsed = value
+    if isinstance(parsed, str):
+        parsed = [parsed]
+    if not isinstance(parsed, list) or not all(isinstance(label, str) for label in parsed):
+        return set()
+    return {label.lower() for label in parsed}
+
+
+def _is_steam(value: str | None) -> bool:
+    return bool(_labels(value) & {"self-hosted", "steam-machine", "steam-machine-heavy"})
+
+
+def _is_steam_heavy(value: str | None) -> bool:
+    return "steam-machine-heavy" in _labels(value)
 
 
 def decide_targets(
@@ -146,7 +157,7 @@ def decide_targets(
     cur_small = current.get("CI_LINUX_SMALL") or BOAT_SMALL_JSON
     cur_med = current.get("CI_LINUX_MEDIUM") or BOAT_MEDIUM_JSON
     cur_lrg = current.get("CI_LINUX_LARGE") or BOAT_LARGE_JSON
-    already_heavy_pinned = (cur_med == STEAM_HEAVY_JSON) or (cur_lrg == STEAM_HEAVY_JSON)
+    already_heavy_pinned = _is_steam_heavy(cur_med) or _is_steam_heavy(cur_lrg)
     steam_heavy_target = STEAM_HEAVY_JSON if (steam_heavy_online > 0 or already_heavy_pinned) else STEAM_JSON
 
     if not boat_ok and not steam_ok:
