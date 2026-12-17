@@ -269,6 +269,24 @@ test("a problem whose issue was closed opens a new issue that points at the old 
   assert.equal(gh.calls[2].url, "https://api.github.com/repos/unbrowse-ai/unbrowse/issues/102/comments");
 });
 
+test("a problem whose issue was closed, past the day's new-issue cap, is told to try tomorrow, not sent to the closed issue", async () => {
+  const { send, gh } = setup();
+  assert.equal((await send(wrongRepo(), NOW - DAY)).status, 201);
+  gh.closed.add(101);
+  // Numeric path segments collapse to the same fingerprint. Use distinct route names.
+  for (let i = 0; i < report.NEW_ISSUES_PER_SIGNER_PER_DAY; i++) {
+    const r = await send(wrongRepo({ route: { method: "GET", host: "api.github.com", path: `/repos/other/${String.fromCharCode(97 + i)}`, inputs: [], write: false, steps: 1 } }));
+    assert.equal(r.status, 201);
+  }
+  const r = await send(wrongRepo());
+  assert.equal(r.status, 429, "nothing was opened, so the node is told to try tomorrow");
+  assert.ok(!gh.calls.some((c) => c.url.endsWith("/101/comments")), "no comment on the closed issue");
+  // Tomorrow the cap is fresh and the problem opens its new issue.
+  const tomorrow = await send(wrongRepo(), NOW + DAY);
+  assert.equal(tomorrow.status, 201);
+  assert.equal((await tomorrow.json()).new, true);
+});
+
 test("a comment says only the count, and the relay makes at most its day's comments, whatever install ids are sent", async () => {
   const { send, gh } = setup();
   for (let i = 0; i < report.COMMENTS_PER_DAY + 5; i++) {

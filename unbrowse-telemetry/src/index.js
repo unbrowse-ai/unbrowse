@@ -297,8 +297,11 @@ async function relay(request, env, now, fetcher) {
       const known = await json(github(env, fetcher, `/issues/${row.issue_number}`));
       if (known && known.state === "closed") {
         // Closed means fixed, or not a bug: the problem seen again is a new issue, pointing at the old one.
-        const { issue } = await file(row.issue_number);
+        const { issue, capped } = await file(row.issue_number);
         if (issue) return answer(201, { issue: issue.html_url, number: issue.number, new: true, reports: 1, fingerprint: fp });
+        // The cap is checked before GitHub is asked, so nothing was opened: answer as a first report past the
+        // cap is answered, or the node marks the problem sent to the closed issue and never retries it that day.
+        if (capped) return answer(429, { error: "the relay has opened as many issues as it opens in a day; the node tries tomorrow" });
       } else {
         // Claim the day's comment before filing it, in one update only one report can win: two reports read
         // together both see a last_comment_day before today, so marking it only after the comment lands lets
