@@ -327,7 +327,7 @@ class UnbrowseNode:
         """The page in the node's browser as actions, not text: each interactive element with its stable ref, role,
         name, state and the commands it takes (click, fill, type, select, check). Nothing is clicked and nothing is
         paid. Use the same ``site`` and ``session`` with :meth:`browse`."""
-        return self._primitive("unbrowse_observe", {"site": site, "session": session, "goal": goal})
+        return self._primitive("unbrowse_observe", {"site": site, "session": session or self.session, "goal": goal})
 
     def challenge(
         self,
@@ -353,7 +353,7 @@ class UnbrowseNode:
         attachment (it overrides ``action``); ``look`` afterwards."""
         return self._primitive(
             "unbrowse_challenge",
-            {"action": action, "url": url, "site": site, "session": session, "x": x, "y": y, "to_x": to_x, "to_y": to_y, "text": text, "key": key, "ms": ms, "quick": quick, "steps": steps},
+            {"action": action, "url": url, "site": site, "session": session or self.session, "x": x, "y": y, "to_x": to_x, "to_y": to_y, "text": text, "key": key, "ms": ms, "quick": quick, "steps": steps},
         )
 
     def inspect(self, route_id: str) -> Dict[str, Any]:
@@ -379,7 +379,7 @@ class UnbrowseNode:
         keys of the answer, and ``page`` when it is the page itself. With ``pick`` the node keeps that candidate as a
         route, named ``what`` (or ``goal``), and returns it in ``route``, ready for :meth:`call`.
         """
-        return self._primitive("unbrowse_walk", {"url": url, "goal": goal, "pick": pick, "what": what, "session": session})
+        return self._primitive("unbrowse_walk", {"url": url, "goal": goal, "pick": pick, "what": what, "session": session or self.session})
 
     def do(
         self,
