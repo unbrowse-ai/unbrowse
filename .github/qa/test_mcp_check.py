@@ -231,6 +231,18 @@ class McpCheckTest(unittest.TestCase):
         self.assertEqual(self.failed(result), {"read", "list", "t_list"})
 
 
+class ExpectProblemsTest(unittest.TestCase):
+    def test_a_misspelt_expect_result_fails_instead_of_checking_nothing(self):
+        # "refuse" for "refused" matched neither the ok nor the refused check, so a step that exists to
+        # prove the node refuses passed on the very answer it must never give.
+        problems = mcp_check.expect_problems({"result": "refuse"}, False, {"done": True}, "done", None)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("'refuse'", problems[0])
+        self.assertTrue(mcp_check.expect_problems({"result": "okay"}, True, {}, "no", None))
+        self.assertEqual(mcp_check.expect_problems({"result": "any"}, False, {}, "done", None), [])
+        self.assertEqual(mcp_check.expect_problems({"result": "refused"}, True, {}, "no", None), [])
+
+
 class SchemasTest(unittest.TestCase):
     API = {"primitives": [{"tool": "t_read", "returns": {"$ref": "#/types/Read"}}], "types": {"Read": {"anyOf": [
         {"type": "object", "properties": {"thing": {"type": "string"}}, "required": ["thing"], "additionalProperties": False},
