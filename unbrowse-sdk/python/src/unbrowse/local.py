@@ -21,7 +21,7 @@ def owner_token(home: Union[str, Path, None] = None) -> Optional[str]:
     goes stale on the next restart. None when the node has never run here."""
     try:
         return (Path(home or node_home()) / "owner.token").read_text().strip() or None
-    except OSError:
+    except (OSError, ValueError):
         return None
 
 

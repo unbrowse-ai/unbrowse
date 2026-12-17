@@ -3,6 +3,9 @@ import type * as W from "./generated.js";
 /** Any JSON value: what a site answers is its own shape. */
 export type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
 
+/** One value a route input offers, by the value to send and the words the page shows for it. */
+export type RouteInputOption = { value: string; label?: string };
+
 /** One of a route's inputs, by the name the page gave it. */
 export type RouteInput = {
   name: string;
@@ -10,7 +13,15 @@ export type RouteInput = {
   default?: string | null;
   /** A password, one-time code or card number: typed by hand, never shown back. */
   secret?: boolean;
+  kind?: "text" | "file";
+  optional?: boolean;
+  supply?: boolean;
+  description?: string;
+  options?: RouteInputOption[];
 };
+
+/** A step a route sends besides the call that answers: its method, host and path. */
+export type RouteStep = { method: string; host: string; path: string };
 
 /**
  * A route: a website's own API call, learned once and replayed without a browser.
@@ -49,6 +60,7 @@ export type Route = {
   reputation?: Reputation;
   /** The route's `unbrowse://` link, to share: only a listed route has one. */
   link?: string;
+  alsoSends?: RouteStep[];
 };
 
 /**
@@ -108,7 +120,11 @@ export type Truncated = {
   /** The whole answer, as a file on the node's machine, when the node could keep it. */
   whole: string | null;
   note: string;
+  leftOut?: string[];
+  nextPage?: Record<string, string> | null;
 };
+
+export type CallNetwork = { entryId: string; contentId: string; contributor: string | null; servedBy: string | null; cached: boolean; listedAs: string; ranOn: string };
 
 export type CallResult<T = Json> = {
   /** The call passed. A call that did not pass is still a reply, not a thrown error: read `retry`. */
@@ -151,6 +167,17 @@ export type CallResult<T = Json> = {
    * notes on its inputs. Absent when it fell back on nothing.
    */
   notes?: string[];
+  ignoredInputs?: string[];
+  outcome?: string | null;
+  outcomeFrom?: string | null;
+  next?: { tool: string; args: Record<string, unknown> } | null;
+  alsoSends?: RouteStep[];
+  routeId?: string;
+  replaced?: string;
+  learnedAgain?: string;
+  sessionRefs?: string[];
+  browser?: boolean;
+  network?: CallNetwork | null;
 };
 
 /** What a call's result asks about bounties (spec ch. 8), as the node sends it. */
@@ -160,7 +187,15 @@ export type BountyAsks = W.BountyAsks;
 export type AnswerField = { path: string; kind: string; example?: string };
 
 /** What a call handed back of an answer, and what it left out. */
-export type AnswerFields = { returned: string[]; more: AnswerField[]; moreTotal: number; whole: boolean };
+export type AnswerFields = {
+  returned: string[];
+  more: AnswerField[];
+  moreTotal: number;
+  whole: boolean;
+  add?: string;
+  copies?: string[];
+  goalLeftOut?: string[];
+};
 
 export type CallOptions = {
   signal?: AbortSignal;
@@ -171,7 +206,7 @@ export type CallOptions = {
    * (`["items[].rating"]`), or `["*"]` for the whole answer. By default a call hands back the fields its goal names
    * and each record's name.
    */
-  fields?: string[];
+  fields?: string | string[];
   /** @deprecated Ignored and not sent: no call waits for the owner, and the node pays a route's fee itself, up to its
    * owner's per-fetch maximum. Kept so code written for older nodes still compiles. */
   paysUsd?: number;
@@ -463,7 +498,7 @@ export type Judgment = {
   /** What the answer really is, in plain words, when the route's name says something else. */
   what?: string;
   /** The paths in the answer that are what you asked for: kept as the route's default fields. */
-  fields?: string[];
+  fields?: string | string[];
   /** Rewire values `inspect()` shows: `step` as it numbers them (from 1), `at` its name for the value, and `is`
    * what it becomes (`fixed`, `drop`, `session`, `clock`, `input:<name>`, `from:<step>:<...>`, `keep`). Kept
    * only if the walk and the site both answer; alone with `right`, and never on a write. */

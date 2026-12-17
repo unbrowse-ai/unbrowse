@@ -103,7 +103,12 @@ function toTruncated(t: W.Truncated | null | undefined): Truncated | null {
   const cuts: Cut[] = Array.isArray(t.cuts)
     ? t.cuts.map((c: W.Cut) => ({ at: String(c.at ?? ""), kept: Number(c.kept ?? 0), total: Number(c.total ?? 0), unit: c.unit === "chars" ? "chars" : "items" }))
     : [];
-  return { keptBytes: Number(t.kept_bytes ?? 0), totalBytes: Number(t.total_bytes ?? 0), cuts, whole: str(t.whole), note: str(t.note) ?? "" };
+  const raw = t as Record<string, unknown>;
+  return {
+    keptBytes: Number(t.kept_bytes ?? 0), totalBytes: Number(t.total_bytes ?? 0), cuts, whole: str(t.whole), note: str(t.note) ?? "",
+    ...(Array.isArray(raw.left_out) && { leftOut: raw.left_out.map(String) }),
+    ...(raw.next_page !== undefined && { nextPage: raw.next_page as Record<string, string> | null }),
+  };
 }
 
 function toFailure(f: W.RouteFailure | undefined): RouteFailure | null {
@@ -115,6 +120,9 @@ function toFailure(f: W.RouteFailure | undefined): RouteFailure | null {
 function toCall<T>(r: W.CallResult): CallResult<T> {
   // A node from before the field was named for its currency sends only `paid_unb`; the amount is USDC either way.
   const paid = typeof r.paid_usdc === "number" ? r.paid_usdc : typeof r.paid_unb === "number" ? r.paid_unb : null;
+  const raw = r as unknown as Record<string, unknown>;
+  const rf = r.fields as unknown as Record<string, unknown> | undefined;
+  const net = raw.network as Record<string, unknown> | undefined;
   return {
     ok: r.ok === true,
     ms: r.ms ?? 0,
@@ -129,13 +137,37 @@ function toCall<T>(r: W.CallResult): CallResult<T> {
     // the node sends no `remote` on a call.
     remote: false,
     fields: r.fields
-      ? { returned: r.fields.returned ?? [], more: (r.fields.more ?? []).map((f) => ({ path: f.path, kind: f.kind, ...(f.example !== undefined && { example: f.example }) })), moreTotal: r.fields.more_total ?? 0, whole: r.fields.whole === true }
+      ? {
+          returned: r.fields.returned ?? [],
+          more: (r.fields.more ?? []).map((f) => ({ path: f.path, kind: f.kind, ...(f.example !== undefined && { example: f.example }) })),
+          moreTotal: r.fields.more_total ?? 0,
+          whole: r.fields.whole === true,
+          ...(typeof rf?.add === "string" && { add: rf.add }),
+          ...(Array.isArray(rf?.copies) && { copies: rf.copies.map(String) }),
+          ...(Array.isArray(rf?.goal_left_out) && { goalLeftOut: rf.goal_left_out.map(String) }),
+        }
       : null,
     ...(r.bounties && { bounties: r.bounties }),
     ...(r.more && { more: r.more }),
     ...(r.records !== undefined && { records: r.records }),
     ...(r.notes && { notes: r.notes }),
+    ...(Array.isArray(raw.ignored_inputs) && { ignoredInputs: raw.ignored_inputs.map(String) }),
+    ...(raw.outcome !== undefined && { outcome: str(raw.outcome as string | undefined) }),
+    ...(raw.outcome_from !== undefined && { outcomeFrom: str(raw.outcome_from as string | undefined) }),
+    ...(raw.next && typeof raw.next === "object" ? { next: { tool: String((raw.next as Record<string, unknown>).tool ?? ""), args: ((raw.next as Record<string, unknown>).args ?? {}) as Record<string, unknown> } } : {}),
+    ...(typeof raw.route_id === "string" && { routeId: raw.route_id }),
+    ...(typeof raw.replaced === "string" && { replaced: raw.replaced }),
+    ...(typeof raw.learned_again === "string" && { learnedAgain: raw.learned_again }),
+    ...(Array.isArray(raw.session_refs) && raw.session_refs.length ? { sessionRefs: raw.session_refs.filter((x): x is string => typeof x === "string") } : {}),
+    ...(raw.browser !== undefined && { browser: raw.browser === true }),
+    ...(net && typeof net === "object" && { network: { entryId: String(net.entry_id ?? ""), contentId: String(net.content_id ?? ""), contributor: str(net.contributor as string | undefined), servedBy: str(net.served_by as string | undefined), cached: net.cached === true, listedAs: String(net.listed_as ?? ""), ranOn: String(net.ran_on ?? "") } }),
   };
+}
+
+/** One field given bare is that field: sent as a string, the node reads past it and hands back none of it. */
+function fieldList(fields: string | string[] | undefined): string[] | undefined {
+  if (!fields?.length) return undefined;
+  return typeof fields === "string" ? [fields] : fields;
 }
 
 function taskBudget(value?: number): { budget_usdc?: number } {
@@ -426,13 +458,24 @@ export class UnbrowseNode {
    * fee this agent's daily limit or balance couldn't cover. A write that fails is
    * answered as it failed, never retried another way: read `result.retry`.
    */
+  private async neverHolds(): Promise<void> {
+    this.caps ??= this.capabilities().catch((e) => {
+      this.caps = null;
+      throw e;
+    });
+    if (!(await this.caps).browserOption) {
+      throw errorFor("this node is from before do's browser option, so it can't keep a call off its browser: update the node, or leave browser unset", 0, "unsupported");
+    }
+  }
+
   async do<T = Json>(goal: string, opts: DoOptions = {}): Promise<DoResult<T>> {
+    if (opts.browser === "never") await this.neverHolds();
     const waitMs = opts.waitMs === undefined ? {} : { wait_ms: Math.trunc(opts.waitMs) };
     let r = opts.ask
       ? await this.primitive("unbrowse_do", { ask: opts.ask, session: this.session, ...waitMs }, opts.signal)
       : await this.primitive(
           "unbrowse_do",
-          { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }), ...taskBudget(opts.budgetUsdc), ...waitMs },
+          { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(fieldList(opts.fields) && { fields: fieldList(opts.fields) }), ...taskBudget(opts.budgetUsdc), ...waitMs },
           opts.signal,
         );
     // A caller that said no wait is answered as before: the ask is collected while the node still works on it, within
@@ -480,7 +523,7 @@ export class UnbrowseNode {
       ? await this.primitive("unbrowse_do", { ask: opts.ask, session: this.session, ...waitMs }, opts.signal)
       : await this.primitive(
           "unbrowse_do",
-          { goal, pages: asked, inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }), ...taskBudget(opts.budgetUsdc), ...waitMs },
+          { goal, pages: asked, inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(fieldList(opts.fields) && { fields: fieldList(opts.fields) }), ...taskBudget(opts.budgetUsdc), ...waitMs },
           opts.signal,
         );
     if (r.how !== "pages") throw errorFor("this node is from before do's pages: update it, or ask for each page with do", 0, "unsupported");
@@ -518,7 +561,7 @@ export class UnbrowseNode {
    * refused (`payment_required`), naming both.
    */
   async call<T = Json>(routeId: string, inputs: Record<string, string | number | boolean> = {}, opts: CallOptions = {}): Promise<CallResult<T>> {
-    return toCall<T>(await this.primitive("unbrowse_call", { route_id: routeId, inputs: inputStrings(inputs), ...(opts.fields?.length && { fields: opts.fields }), ...(opts.browser && { browser: opts.browser }) }, opts.signal));
+    return toCall<T>(await this.primitive("unbrowse_call", { route_id: routeId, inputs: inputStrings(inputs), ...(fieldList(opts.fields) && { fields: fieldList(opts.fields) }), ...(opts.browser && { browser: opts.browser }) }, opts.signal));
   }
 
   /**
@@ -609,7 +652,7 @@ export class UnbrowseNode {
     const given = (v: string | undefined) => (v ? v : undefined);
     const x = (await this.primitive(
       "unbrowse_judge",
-      { route_id: j.routeId, verdict: j.verdict, url: given(j.url), why: given(j.why), what: given(j.what), fields: j.fields?.length ? j.fields : undefined, links: j.links?.length ? j.links : undefined, word: given(j.word), writes: j.writes },
+      { route_id: j.routeId, verdict: j.verdict, url: given(j.url), why: given(j.why), what: given(j.what), fields: fieldList(j.fields), links: j.links?.length ? j.links : undefined, word: given(j.word), writes: j.writes },
       opts.signal,
     )) as W.JudgeResult;
     return {

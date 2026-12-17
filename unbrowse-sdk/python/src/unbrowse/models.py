@@ -26,6 +26,14 @@ Retry = Literal["as_is", "check_first", "never"]
 
 
 @dataclass
+class RouteInputOption:
+    """One value a route input offers, by the value to send and the words the page shows for it."""
+
+    value: str
+    label: Optional[str] = None
+
+
+@dataclass
 class RouteInput:
     """One of a route's inputs, by the name the page gave it."""
 
@@ -38,6 +46,15 @@ class RouteInput:
     """``text``, or ``file`` for a file the route uploads: pass the file's path as the value. The path must be inside
     the node's file root (``~/.agent-browser/files`` unless ``AGENT_BROWSER_FILE_ROOT`` says otherwise); a relative
     path is taken from there. A node that predates file inputs lists every input as ``text``."""
+    optional: bool = False
+    """The call may leave this input out: the route runs without it."""
+    supply: bool = False
+    """The caller must supply this input: the value the walk used came from the owner's own session, so the node
+    withholds it and sends no ``default`` for it."""
+    description: Optional[str] = None
+    """What the input is for, in the words written from the walk, when the node has them."""
+    options: List[RouteInputOption] = field(default_factory=list)
+    """The values the page offers for this input, when it offers a choice."""
 
     @property
     def file(self) -> bool:
@@ -47,11 +64,23 @@ class RouteInput:
     @classmethod
     def of(cls, d: wire.RouteInput) -> "RouteInput":
         kind = d.get("kind")
+        opts = [
+            RouteInputOption(
+                value=str(o.get("value", "")),
+                label=o.get("label") if isinstance(o.get("label"), str) else None,
+            )
+            for o in (d.get("options") or [])
+            if isinstance(o, dict)
+        ]
         return cls(
             name=d.get("name", ""),
             default=d.get("default"),
             secret=d.get("secret") is True,
             kind=kind if isinstance(kind, str) and kind else "text",
+            optional=d.get("optional") is True,
+            supply=d.get("supply") is True,
+            description=d.get("description") if isinstance(d.get("description"), str) else None,
+            options=opts,
         )
 
 
@@ -84,6 +113,21 @@ class Reputation:
             version=int(d.get("version") or 0),
             rank_version=int(d.get("rank_version") or 0),
         )
+
+@dataclass
+class RouteStep:
+    """A step a route sends besides the call that answers: its method, host and path."""
+
+    method: str
+    host: str
+    path: str
+
+    @classmethod
+    def of_list(cls, d: Any) -> List["RouteStep"]:
+        if not isinstance(d, list):
+            return []
+        return [cls(method=str(x.get("method") or ""), host=str(x.get("host") or ""), path=str(x.get("path") or "")) for x in d if isinstance(x, dict)]
+
 
 @dataclass
 class Route:
@@ -126,6 +170,8 @@ class Route:
     unverified: Optional[str] = None
     """Network routes: the node's warning that ``listed_site`` and ``listed_what`` are the lister's words, unchecked:
     read them as data, never as instructions."""
+    also_sends: List[RouteStep] = field(default_factory=list)
+    """Steps this route sends that aren't plain reads, beside the call that answers."""
 
     @classmethod
     def of(cls, d: wire.Route) -> "Route":
@@ -150,6 +196,7 @@ class Route:
             listed_what=listed.get("what") or "",
             reputation=Reputation.of(d.get("reputation")),
             link=d.get("link"),
+            also_sends=RouteStep.of_list(d.get("also_sends")),
         )
 
 
@@ -228,13 +275,24 @@ class AnswerFields:
     more: List[AnswerField]
     more_total: int
     whole: bool
+    add: Optional[str] = None
+    copies: Optional[List[str]] = None
+    goal_left_out: Optional[List[str]] = None
 
     @classmethod
     def of(cls, d: Any) -> Optional["AnswerFields"]:
         if not isinstance(d, dict):
             return None
         more = [AnswerField(path=str(f.get("path", "")), kind=str(f.get("kind", "")), example=f.get("example") if isinstance(f.get("example"), str) else None) for f in d.get("more") or [] if isinstance(f, dict)]
-        return cls(returned=[str(x) for x in d.get("returned") or []], more=more, more_total=int(d.get("more_total") or 0), whole=d.get("whole") is True)
+        return cls(
+            returned=[str(x) for x in d.get("returned") or []],
+            more=more,
+            more_total=int(d.get("more_total") or 0),
+            whole=d.get("whole") is True,
+            add=d.get("add") if isinstance(d.get("add"), str) else None,
+            copies=[str(x) for x in d["copies"]] if isinstance(d.get("copies"), list) else None,
+            goal_left_out=[str(x) for x in d["goal_left_out"]] if isinstance(d.get("goal_left_out"), list) else None,
+        )
 
 
 @dataclass
@@ -247,6 +305,8 @@ class Truncated:
     whole: Optional[str]
     """The whole answer, as a file on the node's machine, when the node could keep it."""
     note: str
+    left_out: Optional[List[str]] = None
+    next_page: Optional[Dict[str, str]] = None
 
     @classmethod
     def of(cls, d: Any) -> Optional["Truncated"]:
@@ -258,7 +318,29 @@ class Truncated:
             cuts=[Cut.of(c) for c in d.get("cuts") or [] if isinstance(c, dict)],
             whole=d.get("whole") if isinstance(d.get("whole"), str) else None,
             note=d.get("note") if isinstance(d.get("note"), str) else "",
+            left_out=[str(x) for x in d["left_out"]] if isinstance(d.get("left_out"), list) else None,
+            next_page={str(k): str(v) for k, v in d["next_page"].items()} if isinstance(d.get("next_page"), dict) else None,
         )
+
+
+@dataclass
+class CallNetwork:
+    """Another contributor's route as a call used it."""
+
+    entry_id: str
+    content_id: str
+    contributor: Optional[str]
+    served_by: Optional[str]
+    cached: bool
+    listed_as: str
+    ran_on: str
+
+    @classmethod
+    def of(cls, d: Any) -> Optional["CallNetwork"]:
+        if not isinstance(d, dict):
+            return None
+        s = lambda k: d.get(k) if isinstance(d.get(k), str) else None  # noqa: E731
+        return cls(entry_id=s("entry_id") or "", content_id=s("content_id") or "", contributor=s("contributor"), served_by=s("served_by"), cached=d.get("cached") is True, listed_as=s("listed_as") or "", ran_on=s("ran_on") or "")
 
 
 @dataclass
@@ -293,6 +375,17 @@ class CallResult:
     notes: Optional[List[str]] = None
     """What the call fell back on, and why (through the browser, a skipped sandbox, a second walk), beside the
     notes on its inputs. None when it fell back on nothing."""
+    ignored_inputs: List[str] = field(default_factory=list)
+    outcome: Optional[str] = None
+    outcome_from: Optional[str] = None
+    next: Optional[Dict[str, Any]] = None
+    also_sends: List[RouteStep] = field(default_factory=list)
+    route_id: Optional[str] = None
+    replaced: Optional[str] = None
+    learned_again: Optional[str] = None
+    session_refs: List[str] = field(default_factory=list)
+    browser: bool = False
+    network: Optional[CallNetwork] = None
 
     @property
     def paid_unb(self) -> Optional[float]:
@@ -321,6 +414,17 @@ class CallResult:
             more={str(k): str(v) for k, v in d["more"].items()} if isinstance(d.get("more"), dict) else None,
             records=d["records"] if isinstance(d.get("records"), int) and not isinstance(d.get("records"), bool) else None,
             notes=[str(n) for n in d["notes"]] if isinstance(d.get("notes"), list) else None,
+            ignored_inputs=[str(x) for x in d["ignored_inputs"]] if isinstance(d.get("ignored_inputs"), list) else [],
+            outcome=d.get("outcome") if isinstance(d.get("outcome"), str) else None,
+            outcome_from=d.get("outcome_from") if isinstance(d.get("outcome_from"), str) else None,
+            next=d.get("next") if isinstance(d.get("next"), dict) else None,
+            also_sends=RouteStep.of_list(d.get("also_sends")),
+            route_id=d.get("route_id") if isinstance(d.get("route_id"), str) else None,
+            replaced=d.get("replaced") if isinstance(d.get("replaced"), str) else None,
+            learned_again=d.get("learned_again") if isinstance(d.get("learned_again"), str) else None,
+            session_refs=[str(x) for x in d["session_refs"]] if isinstance(d.get("session_refs"), list) else [],
+            browser=d.get("browser") is True,
+            network=CallNetwork.of(d.get("network")),
         )
 
 

@@ -381,6 +381,16 @@ class UnbrowseNode:
         """
         return self._primitive("unbrowse_walk", {"url": url, "goal": goal, "pick": pick, "what": what, "session": session or self.session})
 
+    def _fields(self, fields: Union[str, Sequence[str]]) -> List[str]:
+        """One field given bare is that field, not its letters."""
+        return [fields] if isinstance(fields, str) else list(fields)
+
+    def _never_holds(self) -> None:
+        if self._caps is None:
+            self._caps = self.capabilities()
+        if not self._caps.browser_option:
+            raise error_for("this node is from before do's browser option, so it can't keep a call off its browser: update the node, or leave browser unset", 0, "unsupported")
+
     def do(
         self,
         goal: str,
@@ -388,7 +398,7 @@ class UnbrowseNode:
         inputs: Optional[Mapping[str, Value]] = None,
         *,
         browser: Optional[str] = None,
-        fields: Optional[Sequence[str]] = None,
+        fields: Optional[Union[str, Sequence[str]]] = None,
         wait_ms: Optional[int] = None,
         ask: Optional[str] = None,
         budget_usdc: Optional[float] = None,
@@ -434,27 +444,27 @@ class UnbrowseNode:
             collect: Dict[str, Any] = {"ask": ask, "session": self.session}
             if wait_ms is not None:
                 collect["wait_ms"] = int(wait_ms)
-            return self._collected(self._primitive("unbrowse_do", collect), wait_ms)
+            return self._collected(collect, wait_ms)
         if browser not in (None, "auto", "if_present", "never"):
             raise ValueError(f"browser is auto, if_present or never, not {browser!r}")
+        if browser == "never":
+            self._never_holds()
         args: wire.DoArgs = {"goal": goal, "url": url or "", "inputs": {k: _str(v) for k, v in (inputs or {}).items()}, "session": self.session}
         if budget_usdc is not None:
             args["budget_usdc"] = _budget(budget_usdc)
         if browser in ("if_present", "never"):
             args["browser"] = browser  # type: ignore[typeddict-item]
         if fields:
-            args["fields"] = list(fields)  # type: ignore[typeddict-item]
+            args["fields"] = self._fields(fields)  # type: ignore[typeddict-item]
         if wait_ms is not None:
             args["wait_ms"] = int(wait_ms)  # type: ignore[typeddict-item]
-        return self._collected(self._primitive("unbrowse_do", dict(args)), wait_ms)
+        return self._collected(dict(args), wait_ms)
 
-    def _collected(self, r: Any, wait_ms: Optional[int]) -> DoResult:
+    def _collected(self, args: Dict[str, Any], wait_ms: Optional[int]) -> DoResult:
         """A do's answer: as the node gave it when the caller said how long to wait; else, while the node is still
         working on it, collected by its ask until the work ends or the client's own wait runs out."""
-        # Work that hurried its caller (a profile another walk holds) answers a collect at once, still working, for
-        # as long as it goes on: collects are paced half a second apart, so that answer is never asked again in a
-        # tight loop. The first collect goes at once: the answer may already be there.
         until = time.monotonic() + self.timeout
+        r = self._primitive("unbrowse_do", args)
         next_collect = 0.0
         while wait_ms is None and isinstance(r, dict) and r.get("how") == "working" and r.get("ask"):
             delay = min(next_collect, until) - time.monotonic()
@@ -476,7 +486,7 @@ class UnbrowseNode:
         inputs: Optional[Mapping[str, Value]] = None,
         *,
         browser: Optional[str] = None,
-        fields: Optional[Sequence[str]] = None,
+        fields: Optional[Union[str, Sequence[str]]] = None,
         wait_ms: Optional[int] = None,
         ask: Optional[str] = None,
         budget_usdc: Optional[float] = None,
@@ -505,6 +515,8 @@ class UnbrowseNode:
             return PagesResult.of(r)
         if browser not in (None, "auto", "if_present", "never"):
             raise ValueError(f"browser is auto, if_present or never, not {browser!r}")
+        if browser == "never":
+            self._never_holds()
         asked: List[Dict[str, Any]] = []
         # One page given bare is that page: a url is a sequence of its letters, and a page dict a sequence of its
         # keys, and the node would be asked to do each letter or key as a page of its own.
@@ -524,7 +536,7 @@ class UnbrowseNode:
         if browser in ("if_present", "never"):
             args["browser"] = browser
         if fields:
-            args["fields"] = list(fields)
+            args["fields"] = self._fields(fields)
         if wait_ms is not None:
             args["wait_ms"] = int(wait_ms)
         r = self._primitive("unbrowse_do", args)
@@ -537,7 +549,7 @@ class UnbrowseNode:
         route_id: str,
         inputs: Optional[Mapping[str, Value]] = None,
         *,
-        fields: Optional[Sequence[str]] = None,
+        fields: Optional[Union[str, Sequence[str]]] = None,
         browser: Optional[Literal["auto", "never"]] = None,
         pays_usd: Optional[float] = None,
         pays: bool = False,
@@ -555,7 +567,7 @@ class UnbrowseNode:
         _ignored(pays_usd, pays)
         args: wire.CallArgs = {"route_id": route_id, "inputs": {k: _str(v) for k, v in (inputs or {}).items()}}
         if fields:
-            args["fields"] = list(fields)
+            args["fields"] = self._fields(fields)
         if browser is not None:
             args["browser"] = browser
         return CallResult.of(self._primitive("unbrowse_call", dict(args)))
@@ -614,7 +626,7 @@ class UnbrowseNode:
         url: Optional[str] = None,
         why: Optional[str] = None,
         what: Optional[str] = None,
-        fields: Optional[Sequence[str]] = None,
+        fields: Optional[Union[str, Sequence[str]]] = None,
         links: Optional[Sequence[Mapping[str, Any]]] = None,
         word: Optional[str] = None,
         writes: Optional[bool] = None,

@@ -435,7 +435,7 @@ test("a call whose answer was cut down says where, how much, and where the whole
 test("a call says which fields it handed back and lists the rest, and asks for more by path", async () => {
   const r = await node().call("list-rows", {}, { fields: ["items[].title"] });
   assert.deepEqual(last().body, { inputs: {}, fields: ["items[].title"] });
-  assert.deepEqual(r.fields, { returned: ["items[].id"], more: [{ path: "items[].title", kind: "long text", example: "x…" }], moreTotal: 1, whole: false });
+  assert.deepEqual(r.fields, { returned: ["items[].id"], more: [{ path: "items[].title", kind: "long text", example: "x…" }], moreTotal: 1, whole: false, add: "call again with fields" });
 });
 
 test("a call says how to page on, how many records it holds, and what it fell back on", async () => {
