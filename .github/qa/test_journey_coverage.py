@@ -122,6 +122,22 @@ class CoverageTest(unittest.TestCase):
         bank.write_text(re.sub(r"(?m)^  schedule:\n    - cron: .*\n", "", bank.read_text()))
         self.assertTrue(any("bank.yml doesn't run on a push to staging, nor every night" in p for p in repo.problems()))
 
+    def test_a_workflow_counts_only_for_the_trigger_it_has(self):
+        # A branch whose name merely contains "staging" is not staging, and a weekly or monthly cron is not
+        # every night: either one would leave its journey walked on neither a push nor a night while the
+        # coverage check calls it walked.
+        with tempfile.TemporaryDirectory() as tmp:
+            def triggers(trigger):
+                path = Path(tmp) / "w.yml"
+                path.write_text(f"on:\n{trigger}\njobs:\n  check:\n    runs-on: x\n")
+                return jc.workflow_jobs(path)[1:]
+
+            self.assertEqual(triggers("  push:\n    branches: [staging-hotfix, main]"), (False, False))
+            self.assertEqual(triggers("  push:\n    branches: [main, 'staging']"), (True, False))
+            self.assertEqual(triggers("  schedule:\n    - cron: '17 19 * * 1'"), (False, False))
+            self.assertEqual(triggers("  schedule:\n    - cron: '17 19 1 * *'"), (False, False))
+            self.assertEqual(triggers("  schedule:\n    - cron: '17 19 * * *'"), (False, True))
+
     def test_the_check_exits_red_with_its_marker(self):
         repo = Repo()
         doc = repo.journeys()
