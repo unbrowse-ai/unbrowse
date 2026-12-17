@@ -97,6 +97,22 @@ class SdkPolish(unittest.TestCase):
                 take.take(draft, checkout)
             self.assertEqual(list(outside.iterdir()), [])
 
+    def test_a_refused_draft_changes_nothing_in_the_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            draft, checkout = Path(tmp) / "draft", Path(tmp) / "checkout"
+            (draft / "integrations/hermes").mkdir(parents=True)
+            (draft / "integrations/hermes/tools.py").write_text("drafted")
+            (draft / "skills/unbrowse").mkdir(parents=True)
+            os.symlink("/etc/passwd", draft / "skills/unbrowse/link.md")
+            (checkout / "integrations/hermes").mkdir(parents=True)
+            (checkout / "integrations/hermes/tools.py").write_text("original")
+            with self.assertRaisesRegex(ValueError, "is a link"):
+                take.take(draft, checkout)
+            self.assertEqual(
+                (checkout / "integrations/hermes/tools.py").read_text(),
+                "original",
+            )
+
     def test_paths_that_climb_out_are_not_allowed(self):
         for path in ("skills/unbrowse/../../.github/workflows/x.yml", "/skills/unbrowse/a", "skills/unbrowsex/a", "skills/unbrowse"):
             self.assertFalse(take.allowed(take.PurePosixPath(path)), path)
