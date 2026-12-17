@@ -285,6 +285,17 @@ test("a root signed by too few keys is refused", async () => {
   await assert.rejects(main(["refresh", "--from", dir, "--out", join(dir, "x"), ...opts]), /isn't signed by enough of its own keys/);
 });
 
+test("a share left blank is refused, not read as zero percent", () => {
+  const was = { targets: { signed: { _type: "targets", version: 1, releases: { "13.5.0": { platforms: {} } },
+    channels: { stable: "13.5.0", canary: null }, canary_share: 10, halt: null, min_version: "13.5.0" } } };
+  // The dispatch's value defaults to "", and Number("") is 0: a share run with the value left blank
+  // would sign canary_share 0 instead of saying the percent is missing.
+  for (const blank of ["", " ", undefined]) {
+    assert.throws(() => changedTargets("share", [blank], was, NOW), /whole percent/, JSON.stringify(blank));
+  }
+  assert.equal(changedTargets("share", ["0"], was, NOW).targets.canary_share, 0, "zero said out loud is a share");
+});
+
 test("a halt stops both channels until it is lifted, and promotion and the share move only what they say", async () => {
   const { dir, opts, at: clock, empty } = await world();
   const step = async (name, args, from) => {

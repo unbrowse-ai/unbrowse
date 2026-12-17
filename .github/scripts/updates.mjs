@@ -354,8 +354,10 @@ export function changedTargets(command, args, was, now, releaseManifest) {
       break;
     }
     case "share": {
-      const share = Number(args[0]);
-      if (!(Number.isInteger(share) && share >= 0 && share <= 100)) throw new Error("the share is a whole percent, 0 to 100");
+      // Digits only: Number("") is 0, and the dispatch's value defaults to "", so a share run with
+      // the value left blank would sign canary_share 0 instead of saying the percent is missing.
+      const share = /^\d+$/.test(String(args[0] ?? "").trim()) ? Number(String(args[0]).trim()) : NaN;
+      if (!(share >= 0 && share <= 100)) throw new Error("the share is a whole percent, 0 to 100");
       targets = nextTargets(now, was?.targets, (t) => void (t.canary_share = share));
       break;
     }
