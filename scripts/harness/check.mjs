@@ -99,8 +99,13 @@ function pyTest([dir, ...modules]) {
   if (!dir || modules.length === 0) refuse('usage: py-test <dir> <module>...');
   const r = run('python3', ['-m', 'unittest', '-v', ...modules], dir);
   const ran = /^Ran (\d+) tests? in/m.exec(r.out);
-  if (r.status !== 0 || !ran || Number(ran[1]) === 0 || !/^OK\b/m.test(r.out)) refuse(`python tests did not all pass\n${tail(r.out)}`);
-  return `${ran[1]} python test(s) passed`;
+  // Skipped and expected-failure tests ran but did not pass, so they
+  // do not count toward the one test that must pass.
+  const ok = /^OK(?: \((.*)\))?$/m.exec(r.out);
+  const aside = ok?.[1] ? [...ok[1].matchAll(/(?:skipped|expected failures)=(\d+)/g)].reduce((n, m) => n + Number(m[1]), 0) : 0;
+  const passed = ran ? Number(ran[1]) - aside : 0;
+  if (r.status !== 0 || !ran || passed === 0 || !ok) refuse(`python tests did not all pass\n${tail(r.out)}`);
+  return `${passed} python test(s) passed`;
 }
 
 function census(file) {
@@ -205,6 +210,7 @@ function selfTest() {
     ['py-test', [join(fx, 'py'), 'test_green'], true],
     ['py-test', [join(fx, 'py'), 'test_red'], false],
     ['py-test', [join(fx, 'py'), 'test_empty'], false],
+    ['py-test', [join(fx, 'py'), 'test_skipped'], false],
     ['census-valid', [join(fx, 'census', 'before.json')], true],
     ['census-valid', [join(fx, 'census', 'miscounted.json')], false],
     ['census-improved', [join(fx, 'census', 'before.json'), join(fx, 'census', 'after.json')], true],
