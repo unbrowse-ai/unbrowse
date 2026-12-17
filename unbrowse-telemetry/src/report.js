@@ -204,6 +204,13 @@ function isPlainValue(v) {
   return /^[0-9]{1,3}$/.test(v) || ["true", "false", "null"].includes(v.toLowerCase());
 }
 
+/** An auth scheme word (`Authorization: Bearer <credential>`): the scheme names how the credential
+ *  after it is read, so it is kept and the word after it is the secret. */
+const AUTH_SCHEMES = ["bearer", "basic", "digest", "negotiate", "ntlm", "token"];
+function isAuthScheme(v) {
+  return AUTH_SCHEMES.includes(v.toLowerCase());
+}
+
 /** A host as a report keeps it, read from the name alone: an address is `[ip]`; a single name, or a host on a port
  *  other than the web's (80, 443), is a machine's, `[internal]`; and the labels left of the site's own name (the
  *  last two, or three under a short second level such as co.uk) are `*`, since a company's or a person's name is
@@ -289,6 +296,11 @@ function scrubPieces(core, counts, inPath) {
         m += 1;
       }
       if (!value && m === pieces.length - 1) {
+        ends = "value";
+        break;
+      }
+      if (isAuthScheme(value) && m === pieces.length - 1) {
+        out += value;
         ends = "value";
         break;
       }
@@ -403,6 +415,10 @@ export function scrub(text, counts = {}) {
     }
     if (state === "value") {
       const [, core, tail] = /^(.*?)([.,:!?]*)$/s.exec(p);
+      if (core && isAuthScheme(core)) {
+        out += p;
+        continue;
+      }
       state = null;
       if (core && !isPlainValue(core)) {
         count(counts, "secret");
@@ -414,6 +430,11 @@ export function scrub(text, counts = {}) {
       state = null;
       const rest = p.slice(1);
       if (!rest) {
+        out += p;
+        state = "value";
+        continue;
+      }
+      if (isAuthScheme(rest)) {
         out += p;
         state = "value";
         continue;

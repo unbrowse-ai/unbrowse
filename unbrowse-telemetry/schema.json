@@ -62,6 +62,7 @@
       { "in": "{\"password\": \"hunter2\", \"access_token\":\"abc\", \"status_code\": 200, \"auth_required\": true}", "out": "{\"password\": \"[secret]\", \"access_token\":\"[secret]\", \"status_code\": 200, \"auth_required\": true}", "private": ["hunter2", "\"abc\""] },
       { "in": "password: hunter2 and error code: 403", "out": "password: [secret] and error code: 403", "private": ["hunter2"] },
       { "in": "Authorization=Bearer_abc.def and session_id:Zx9 and pin=4821", "out": "Authorization=[secret] and session_id:[secret] and pin=[secret]", "private": ["Bearer_abc", "Zx9", "4821"] },
+      { "in": "Authorization: Bearer abcdefghijklmnop and Proxy-Authorization: Basic dXNlcjpwYXNzd29yZA==", "out": "Authorization: Bearer [secret] and Proxy-Authorization: Basic [secret]", "private": ["abcdefghijklmnop", "dXNlcjpwYXNzd29yZA"] },
       { "in": "mail john.doe&#64;gmail.com or john%2540gmail.com or john\\u0040gmail.com", "out": "mail [email] or [email] or [email]", "private": ["john", "gmail"] },
       { "in": "sk_live_\u200bABCDEFGH12345678abcdefgh then \u202eevil\u2066 text\ufeff", "out": "[token] then evil text", "private": ["sk_live", "ABCDEFGH", "\u200b", "\u202e", "\u2066", "\ufeff"] },
       { "in": "on https://acme-corp.atlassian.net/browse/X, http://intranet.corp:8080/admin, http://localhost:3000/ and 2001:db8::1", "out": "on https://*.atlassian.net/browse/X, http://[internal]/admin, http://[internal]/ and [ip]", "private": ["acme-corp", "intranet", "2001:db8"] },
