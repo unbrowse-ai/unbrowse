@@ -50,9 +50,15 @@ def check(skill_dir, tools):
     if not 50 <= len(description) <= 1024:
         problems.append(f"description is {len(description)} characters: 50 to 1024 lets an agent choose by it")
     for target in sorted(set(LINK.findall(text)) | set(NAMED_FILE.findall(text))):
-        if re.match(r"^[a-z]+:", target) or target.startswith("/"):
+        if re.match(r"^[a-z]+:", target):
             continue
-        if not (skill_dir / target).exists():
+        # A skill ships as its folder alone (the plugins install a copy of it), so a file it names outside
+        # that folder isn't there for the agent who installs it, however well it resolves in this repository.
+        named = (skill_dir / target).resolve()
+        folder = skill_dir.resolve()
+        if named != folder and folder not in named.parents:
+            problems.append(f"names {target}, which is outside the skill folder")
+        elif not named.exists():
             problems.append(f"names {target}, which isn't there")
     named = sorted(set(TOOL.findall(text)))
     if tools is not None:
