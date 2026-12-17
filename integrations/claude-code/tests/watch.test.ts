@@ -51,6 +51,18 @@ test('new_items: fires with the items it hadn\'t seen, named', () => {
   expect(b.summary).toBe('1 new: Rust 2.0')
 })
 
+test('new_items: a list longer than the kept-keys cap does not fire again on the same answer', () => {
+  const when = parseWhen({ kind: 'new_items', path: 'hits', key: 'id' }) as Watch['when']
+  const hits = Array.from({ length: 501 }, (_, i) => ({ id: i + 1, title: `item ${i + 1}` }))
+  const a = evaluate({ when, last: null }, { hits })
+  expect(a.fired).toBe(false)
+  const b = evaluate({ when, last: a.next }, { hits })
+  expect(b.fired).toBe(false)
+  const c = evaluate({ when, last: b.next }, { hits: [...hits, { id: 502, title: 'one more' }] })
+  expect(c.fired).toBe(true)
+  expect(c.summary).toBe('1 new: one more')
+})
+
 test('settings read the way people say them', () => {
   expect(parseEvery('5m')).toBe(300)
   expect(parseEvery('30s')).toBe(60)
