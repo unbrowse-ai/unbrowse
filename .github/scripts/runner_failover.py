@@ -235,19 +235,44 @@ def probe_boat(boat_bin: str, min_day_headroom: int = 10) -> tuple[bool, str]:
 
 def probe_steam(gh_bin: str, repo: str) -> tuple[int, int, int, str]:
     try:
-        proc = subprocess.run(
-            [gh_bin, "api", f"repos/{repo}/actions/runners?per_page=100"],
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=25,
-            check=False,
-        )
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout).strip().splitlines()[-1:] or ["non-zero exit"]
-            return 0, 0, 0, f"gh runners api exit {proc.returncode}: {err[0]}"
-        data = json.loads(proc.stdout)
-        runners = data.get("runners") or []
+        runners: list = []
+        seen = set()
+        total = None
+        page = 1
+        while True:
+            proc = subprocess.run(
+                [gh_bin, "api", f"repos/{repo}/actions/runners?per_page=100&page={page}"],
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=25,
+                check=False,
+            )
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout).strip().splitlines()[-1:] or ["non-zero exit"]
+                return 0, 0, 0, f"gh runners api exit {proc.returncode}: {err[0]}"
+            data = json.loads(proc.stdout)
+            batch = data["runners"]
+            count = data.get("total_count")
+            if not isinstance(batch, list) or len(batch) > 100:
+                raise ValueError("invalid runner page")
+            if page == 1 and count is None and len(batch) < 100:
+                count = len(batch)
+            if type(count) is not int or count < 0:
+                raise ValueError("invalid runner count")
+            if total is None:
+                total = count
+            if count != total or len(batch) != min(100, total - len(runners)):
+                raise ValueError("incomplete or changing runner inventory")
+            for runner in batch:
+                if "id" in runner:
+                    if runner["id"] in seen:
+                        raise ValueError("duplicate runner")
+                    seen.add(runner["id"])
+            runners.extend(batch)
+            if len(runners) == total:
+                break
+            page += 1
         online, idle = count_online_steam(runners)
         heavy_online, _ = count_online_steam(runners, ("self-hosted", "linux", "x64", "steam-machine-heavy"))
         return online, idle, heavy_online, f"{online} online ({heavy_online} heavy), {idle} idle"
