@@ -48,11 +48,22 @@ function readTree(dir, prefix) {
   return files;
 }
 
+// Every artifact of a run, page by page: a matrix run (the bank's shards) holds more than one page of them, and
+// the report that holds its numbers can sit past the first hundred.
+export function listArtifacts(runId, fetchJson = ghJson) {
+  const artifacts = [];
+  for (let page = 1; ; page++) {
+    const got = fetchJson(`repos/${REPO}/actions/runs/${runId}/artifacts?per_page=100&page=${page}`).artifacts ?? [];
+    artifacts.push(...got);
+    if (got.length < 100) return artifacts;
+  }
+}
+
 // The artifacts of a run that hold numbers, read into memory. Expired ones are skipped.
 function artifactFiles(runId, workflow) {
   const wanted = ARTIFACTS[workflow];
   if (!wanted) return {};
-  const list = ghJson(`repos/${REPO}/actions/runs/${runId}/artifacts?per_page=100`).artifacts ?? [];
+  const list = listArtifacts(runId);
   const tmp = mkdtempSync(join(tmpdir(), "dash-"));
   try {
     let files = {};
