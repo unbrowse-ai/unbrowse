@@ -125,6 +125,16 @@ class Options(unittest.TestCase):
         self.assertIn("'sometimes'", str(e.exception))
         self.assertEqual(len(self.stub.seen), before)
 
+    def test_do_pages_can_keep_a_batch_off_the_browser_and_wont_ask_that_of_a_node_that_cant_keep_it(self):
+        self.node().do_pages("read", PAGES, browser="never")
+        self.assertEqual(self.stub.last()["body"]["browser"], "never")
+        before = len(self.stub.seen)
+        with self.assertRaises(UnbrowseError) as e:
+            UnbrowseNode(token=test_client.OLD_TOKEN, base_url=self.stub.base).do_pages("read", PAGES, browser="never")
+        self.assertEqual(e.exception.code, "unsupported")
+        self.assertIn("from before", e.exception.message)
+        self.assertFalse(any(r["url"].startswith("/v1/do") for r in self.stub.seen[before:]), "nothing was sent to the old node's do")
+
     def test_do_pages_says_a_node_from_before_pages_cannot_do_them(self):
         stub = StubNode(lambda m, p, q, h, b: (200, {"how": "called", "route": {"id": "r"}, "result": {"ok": True}}))
         self.addCleanup(stub.close)

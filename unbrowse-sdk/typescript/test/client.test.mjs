@@ -317,6 +317,15 @@ test("doPages names the batch's ask and each page's own, and the batch's ask col
   assert.deepEqual(whole.pending, []);
 });
 
+test("doPages can keep a batch off the browser, and won't ask that of a node that can't keep it", async () => {
+  const r = await node().doPages("list the items", ["https://shop.example/items/1"], { browser: "never" });
+  assert.equal(r.ask, "ask_batch");
+  assert.equal(last().body.browser, "never");
+  const before = seen.length;
+  await assert.rejects(new UnbrowseNode({ token: OLD_TOKEN, baseUrl: base }).doPages("list the items", ["https://shop.example/items/1"], { browser: "never" }), (e) => e.code === "unsupported" && /from before/.test(e.message));
+  assert.ok(!seen.slice(before).some((r) => r.url.startsWith("/v1/do")), "nothing was sent to the old node's do");
+});
+
 test("do answers with another contributor's route the node paid for itself", async () => {
   const r = await node().do("search flights", { url: "https://example-air.com/?from=SIN" });
   assert.equal(r.how, "network");
