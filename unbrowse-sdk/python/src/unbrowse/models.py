@@ -646,6 +646,12 @@ class ReportResult:
     """What scrubbing took out, by kind: ``{"query": 1, "email": 2}``."""
     contents: Any = None
     """The report as it was (or would be) filed."""
+    public: str = ""
+    """That a report becomes a public issue, and that ``contents`` is what it holds as it would be filed."""
+    next: str = ""
+    """What to do now: carry on, and report each distinct problem once."""
+    reports: Optional[int] = None
+    """On ``sent``: how many reports the relay holds for this problem. None until the relay has counted it."""
 
     @classmethod
     def of(cls, d: wire.ReportResult) -> "ReportResult":
@@ -658,6 +664,9 @@ class ReportResult:
             fingerprint=str(d.get("fingerprint", "")),
             scrubbed=dict(d.get("scrubbed") or {}),
             contents=d.get("contents"),
+            public=s("public") or "",
+            next=s("next") or "",
+            reports=d.get("reports") if isinstance(d.get("reports"), int) and not isinstance(d.get("reports"), bool) else None,
         )
 
 

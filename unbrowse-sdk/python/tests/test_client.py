@@ -162,7 +162,7 @@ def answer(method, path, query, headers, body):
             return 400, {"error": "unbrowse_report needs kind"}
         return 200, {
             "report": "queued", "why": "the relay didn't answer (offline?); the node keeps it and sends it later", "fingerprint": "1392a3941a151c5e",
-            "scrubbed": {"query": 1}, "contents": {"kind": body["kind"], "summary": body["summary"], "url": "https://github.com/superdesigndev/treg", "source": "agent"},
+            "scrubbed": {"query": 1}, "public": "A report becomes a public issue on github.com/unbrowse-ai/unbrowse: what it holds is above, as it would be filed.", "next": "Carry on with your task. Report each distinct problem once; the node and the relay count repeats.", "contents": {"kind": body["kind"], "summary": body["summary"], "url": "https://github.com/superdesigndev/treg", "source": "agent"},
         }
     if route == "POST /v1/routes/hn-search/judge":
         if body.get("verdict") not in ("right", "wrong"):
@@ -650,6 +650,9 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(last()["body"], {"kind": "wrong_data", "summary": "returned another repo", "expected": "treg", "got": "firecrawl", "route_id": "r1", "url": "https://github.com/superdesigndev/treg?tab=1"})
         self.assertEqual((r.report, r.issue, r.new_issue, r.scrubbed), ("queued", None, False, {"query": 1}))
         self.assertEqual(r.contents["url"], "https://github.com/superdesigndev/treg")
+        self.assertIn("public issue", r.public)
+        self.assertIn("Carry on", r.next)
+        self.assertIsNone(r.reports, "a queued report has no relay count yet")
 
     def test_every_primitive_the_node_has_is_reachable_from_the_sdk(self):
         """The node writes agent-api.json from its one list of primitives. Every primitive's SDK methods must exist and
