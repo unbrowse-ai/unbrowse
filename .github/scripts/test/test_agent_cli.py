@@ -235,6 +235,19 @@ class OpencodeCarriesTheSameJob(unittest.TestCase):
             self.assertIn("--agents has no equivalent", got.stderr)
 
 
+    def test_an_output_format_it_cannot_answer_in_is_refused_not_answered_as_json(self):
+        # Claude's text format is the answer in plain words. This wrapper answers a result object or its
+        # stream, so quietly treating text as json would hand the caller a shape it never asked for:
+        # the flag is refused by name, like any other it can't honour.
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "unused"}}])
+            got = run({"AGENT_CLI": "opencode", "PATH": f"{d}:{os.environ['PATH']}"},
+                      ["-p", "x", "--output-format", "text"])
+            self.assertNotEqual(got.returncode, 0)
+            self.assertIn("--output-format text", got.stderr)
+            self.assertEqual(got.stdout, "", "no json result in place of the text that was asked for")
+
 class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
     """The switch targets opencode 2.x: its permission rule list, its tool names, its events. A fake CLI stands in,
     and the config it would read is kept before the wrapper takes it away, so the checks are read, not assumed."""
