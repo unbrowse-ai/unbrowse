@@ -127,6 +127,27 @@ class TerminalTest(unittest.TestCase):
             self.assertTrue(err, f"{program} {words} ran: {text}")
             self.assertIn("refused", text)
 
+    def test_a_terminal_timeout_is_bounded_and_a_bad_one_is_refused(self):
+        # The agent names the wait: an unbounded one lets a hung command hold the QA session to the job's end,
+        # and one that is no number broke the tool in int() instead of being refused like any other bad word.
+        seen = {}
+
+        class Done:
+            stdout, stderr, returncode = "ok\n", "", 0
+
+        def fake_run(cmd, **kwargs):
+            seen.update(kwargs)
+            return Done()
+
+        with patch.object(qa_tools.subprocess, "run", fake_run):
+            err, text = call("terminal", {"program": "unb", "args": ["whoami"], "timeout": 999999})
+        self.assertFalse(err, text)
+        self.assertEqual(seen["timeout"], 330)
+        for bad in (0, -5, "soon", True):
+            err, text = call("terminal", {"program": "unb", "args": ["whoami"], "timeout": bad})
+            self.assertTrue(err, f"timeout {bad!r} ran: {text}")
+            self.assertIn("timeout", text)
+
     def test_a_fixture_inside_the_folder_is_allowed(self):
         err, text = call("terminal", {"program": "unbrowse-node", "args": ["session", "import", "x.com", "--from", str(TMP / "fixtures/cookies.txt")]})
         self.assertFalse(err, text)
