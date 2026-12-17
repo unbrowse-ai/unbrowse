@@ -77,6 +77,12 @@ test("a Privy access token names its user only when Privy signed it for this app
   assert.match((await privyUser(await token(pair, "k1", { ...good, exp: now - 1 }), jwks, app, now)).why, /ran out/);
   assert.match((await privyUser(await token(pair, "k9", good), { keys: [jwk, (await privyKey("k2")).jwk] }, app, now)).why, /doesn't publish/);
   assert.match((await privyUser("a.b", jwks, app, now)).why, /not a token/);
+  // A malformed token is refused with a reason, never thrown: "bnVsbA" is
+  // base64url for the JSON literal null, so header and claims parse yet are
+  // not objects; and a signature segment that is not valid base64url
+  // ("A") cannot hold.
+  assert.match((await privyUser("bnVsbA.bnVsbA.AAAA", jwks, app, now)).why, /not a token/);
+  assert.match((await privyUser("eyJhbGciOiJFUzI1NiJ9.e30.A", jwks, app, now)).why, /signature/);
 });
 
 // A node refused a moment before its owner signed in is served at once: a refusal is kept for seconds, a membership
