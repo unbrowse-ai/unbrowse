@@ -398,6 +398,10 @@ class OwnerTest(unittest.TestCase):
             self.assertEqual(owner_token(home), "abc123")
             self.assertEqual(node_port(home), 7790)
             self.assertEqual(node_address(home), os.environ.get("UNBROWSE_NODE") or "http://127.0.0.1:7790")
+            # A port no listener can hold is no port: the settings file is read the way UNBROWSE_PORT is, and
+            # the default stands instead of an address nothing can answer at.
+            Path(home, "settings.json").write_text(json.dumps({"api_port": 65536}))
+            self.assertEqual(node_port(home), 7788)
 
 
 if __name__ == "__main__":
