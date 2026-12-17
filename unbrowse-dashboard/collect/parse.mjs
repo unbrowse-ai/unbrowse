@@ -73,7 +73,9 @@ export function parseBankReads(text) {
 export function parseCoverage(text) {
   try {
     const all = JSON.parse(text).rust_all;
-    if (Number.isFinite(all?.pct)) return { coverage_pct: all.pct, coverage_covered: all.covered, coverage_total: all.total };
+    // All three numbers or none: a summary with only pct would post undefined covered/total
+    // metrics, which checkRecord refuses, losing the whole Coverage run instead of just its coverage.
+    if ([all?.pct, all?.covered, all?.total].every(Number.isFinite)) return { coverage_pct: all.pct, coverage_covered: all.covered, coverage_total: all.total };
   } catch {}
   return {};
 }

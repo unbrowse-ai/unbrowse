@@ -24,6 +24,8 @@ test("text with no verdict line gives nothing, not zeros", () => {
   assert.equal(parseResultsCost("not json\n\n"), undefined);
   assert.deepEqual(parseBankReads("nothing here"), {});
   assert.deepEqual(parseCoverage("{"), {});
+  assert.deepEqual(parseCoverage('{"rust_all":{"pct":81.12}}'), {}, "a summary with no covered/total counts is left out, not posted as undefined metrics");
+  assert.deepEqual(parseCoverage('{"rust_all":{"pct":81.12,"covered":"176870","total":218044}}'), {}, "counts that aren't numbers are left out too");
   assert.deepEqual(parseQa("{", ""), {});
 });
 
