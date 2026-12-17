@@ -77,13 +77,14 @@ pub fn types() -> Map<String, Value> {
             json!({ "anyOf": [
                 // `verdict`, `why` and `was`: what a confirming browse or the route's own call said of a route of one
                 // sighting, beside an unbrowse_do reply (`api::goal`). Unpublished, every such reply broke this schema
-                // (QA's MCP check, run 44694418133, UNB-235).
+                // (QA's MCP check, run 44694418133, UNB-235). `site_policy` likewise: search marks a network route its
+                // site refuses (R4.17), and unpublished every such reply broke this schema the same way.
                 obj(json!({ "id": s(), "site": s(), "what": s(), "method": s(), "path": s(), "write": yes(), "listed": yes(), "yours": yes(),
                     "inputs": list(r("RouteInput")), "link": s(), "also_sends": list(r("RouteStep")),
                     "verdict": one_of(&["agreed", "differed", "failed", "cannot-tell"]), "why": s_null(), "was": s() }),
                     &["id", "site", "what", "method", "path", "write", "listed", "yours", "inputs"]),
                 obj(json!({ "id": s(), "remote": { "type": "boolean", "enum": [true] }, "contributor": s(), "fee": num(),
-                    "listed_as": all(json!({ "site": s(), "what": s() })), "unverified": s(), "over_max": s(), "reputation": r("Reputation"), "link": s() }),
+                    "listed_as": all(json!({ "site": s(), "what": s() })), "unverified": s(), "over_max": s(), "site_policy": s(), "reputation": r("Reputation"), "link": s() }),
                     &["id", "remote", "contributor", "fee", "listed_as", "unverified", "reputation"]),
             ] }),
         ),

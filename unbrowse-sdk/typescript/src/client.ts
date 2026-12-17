@@ -46,7 +46,7 @@ const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
 
 function toReputation(r: W.Reputation | undefined): Reputation | undefined {
   if (!r) return undefined;
-  return { default: r.default === true, unverified: r.unverified !== false, countedUses: Number(r.counted_uses ?? 0), passRate: Number(r.pass_rate ?? 0), unavailable: r.unavailable === true, version: Number(r.version ?? 0) };
+  return { default: r.default === true, unverified: r.unverified !== false, countedUses: Number(r.counted_uses ?? 0), passRate: Number(r.pass_rate ?? 0), unavailable: r.unavailable === true, version: Number(r.version ?? 0), rankVersion: Number(r.rank_version ?? 0) };
 }
 
 function toRoute(r: W.Route): Route {
@@ -62,6 +62,8 @@ function toRoute(r: W.Route): Route {
       contributor: r.contributor,
       fee: r.fee,
       ...(typeof r.over_max === "string" && { overMax: r.over_max }),
+      ...(typeof r.site_policy === "string" && { sitePolicy: r.site_policy }),
+      ...(typeof r.unverified === "string" && { unverified: r.unverified }),
       ...(r.link && { link: r.link }),
       ...(r.reputation && { reputation: toReputation(r.reputation) }),
     };
