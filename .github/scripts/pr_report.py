@@ -246,6 +246,13 @@ def concluded(run: dict) -> bool | None:
     return run.get("conclusion") in ("success", "skipped", "neutral")
 
 
+def shot_in(folder: pathlib.Path, name: object) -> pathlib.Path | None:
+    """A shot named in a run's JSON, inside its artifact folder: the writers name a bare file (`shot.name`), so an
+    absolute or climbing name is read as that file's name there, never as a path elsewhere on the runner."""
+    base = pathlib.Path(str(name or "")).name
+    return folder / base if base else None
+
+
 def picture_cell(url: str | None) -> str:
     return f'<a href="{url}"><img src="{url}" width="280"></a>' if url else ""
 
@@ -269,8 +276,8 @@ def qa_section(arts: pathlib.Path, picture) -> str:
     by_n = {c.get("n"): c.get("shot") for c in ((read_json(shots / "shots.json") or {}).get("checks") or [])}
 
     def pic_path(c):
-        name = by_n.get(c.get("n")) or pathlib.Path(str(c.get("shot") or "")).name
-        for p in (shots / name if name else None, arts / c["shard"] / "shots" / name if name else None):
+        name = by_n.get(c.get("n")) or c.get("shot")
+        for p in (shot_in(shots, name), shot_in(arts / c["shard"] / "shots", name)):
             if p and p.is_file():
                 return p
         return None
@@ -302,14 +309,14 @@ def mcp_section(arts: pathlib.Path, picture) -> str:
     steps = report["steps"]
     shots = arts / "qa-mcp-check" / "shots"
     if hasattr(picture, "prefetch"):
-        picture.prefetch([shots / s["shot"] for s in steps if s.get("shot")])
+        picture.prefetch([p for s in steps if (p := shot_in(shots, s.get("shot"))) is not None])
     bad = [s for s in steps if not s.get("pass")]
     good = [s for s in steps if s.get("pass")]
     head = "| Part | Step | Result | Note | Picture |\n| --- | --- | --- | --- | --- |\n"
 
     def row(s):
         why = "; ".join(str(p) for p in s.get("problems") or [])
-        pic = picture(shots / s["shot"]) if s.get("shot") else None
+        pic = picture(shot_in(shots, s.get("shot")))
         return f"| {quiet(s.get('part'))} | {quiet(s.get('id'))} | {mark(bool(s.get('pass')))} | {quiet(why or s.get('note'), 260)} | {picture_cell(pic)} |\n"
 
     out = f"**MCP check: {len(good)} of {len(steps)} steps pass**, no model in the loop.\n\n"
