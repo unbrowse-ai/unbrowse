@@ -120,3 +120,11 @@ test("an RPC body is bounded before it is parsed or relayed", async () => {
   assert.equal((await gate.readRpcBody(post(big))).status, 413);
   assert.equal((await gate.readRpcBody(post("not json"))).status, 400);
 });
+
+test("a network named like a prototype member is no network", () => {
+  for (const name of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
+    assert.equal(gate.NETWORKS[name], undefined, name);
+  }
+  assert.equal(gate.NETWORKS["arc-mainnet"].chainId, 5042);
+  assert.equal(gate.NETWORKS["arc-testnet"].chainId, 5042002);
+});

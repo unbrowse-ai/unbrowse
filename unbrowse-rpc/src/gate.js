@@ -8,10 +8,10 @@ import { secp256k1 } from "@noble/curves/secp256k1";
 import { keccak_256 } from "@noble/hashes/sha3";
 
 /** The Arc networks the gateway relays to, and the upstream each one goes to (the key is appended from a secret). */
-export const NETWORKS = {
+export const NETWORKS = Object.assign(Object.create(null), {
   "arc-mainnet": { chainId: 5042, upstream: "https://arc-mainnet.g.alchemy.com/v2/" },
   "arc-testnet": { chainId: 5042002, upstream: "https://arc-testnet.g.alchemy.com/v2/" },
-};
+});
 
 /** The methods a node calls (`unbrowse-node/app/src/rpc.rs`, `proof.rs`, `chain/`), and nothing else: no filters,
  *  traces or debug methods, which a node never needs and which cost the most upstream. */

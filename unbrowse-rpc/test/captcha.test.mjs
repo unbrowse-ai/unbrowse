@@ -51,3 +51,8 @@ test("an account's nodes, and every member together, start at most so many tasks
 test("a refusal made here reads like the solver's own", () => {
   assert.deepEqual(solverError("ERROR_DAILY_CAP", "why"), { errorId: 1, errorCode: "ERROR_DAILY_CAP", errorDescription: "why" });
 });
+
+test("a leading-zero task id normalizes to its stored numeric string", () => {
+  assert.equal(taskIdOf({ taskId: "072345678" }), "72345678");
+  assert.equal(taskIdOf({ taskId: "0" }), null);
+});
