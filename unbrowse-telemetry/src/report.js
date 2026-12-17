@@ -96,26 +96,20 @@ function count(counts, k) {
   counts[k] = (counts[k] || 0) + 1;
 }
 
-/** An IPv4 address, a part of it as a URL parser also reads one: decimal, octal (`0177`) or hex (`0x7f`). */
 export function isIpv4(s) {
   const bare = s.replace(/:[0-9]+$/, "");
   const parts = bare.split(".");
-  return parts.length === 4 && parts.every((p) => /^[0-9]{1,3}$/.test(p) || /^0[0-7]{3}$/.test(p) || /^0[xX][0-9A-Fa-f]{1,2}$/.test(p));
+  return parts.length === 4 && parts.every((p) => /^[0-9]{1,3}$/.test(p));
 }
 
-/** An IPv6 address: groups of 1 to 4 hex digits split by `:`, eight of them, or fewer with one `::`. The last
- * 32 bits may be written as an IPv4 address (`::ffff:192.0.2.1`), counting as two groups. */
+/** An IPv6 address: groups of 1 to 4 hex digits split by `:`, eight of them, or fewer with one `::`. */
 export function isIpv6(s) {
   const halves = s.split("::");
   if (halves.length > 2) return false;
   const groups = (h) => (h === "" ? [] : h.split(":"));
   const all = halves.flatMap(groups);
-  const embedded = all.length > 0 && all[all.length - 1].includes(".");
-  if (embedded && !isIpv4(all[all.length - 1])) return false;
-  const hex = embedded ? all.slice(0, -1) : all;
-  if (!hex.every((g) => g.length >= 1 && g.length <= 4 && Array.from(g).every(isHex))) return false;
-  const count = hex.length + (embedded ? 2 : 0);
-  return halves.length === 2 ? count < 8 : count === 8;
+  if (!all.every((g) => g.length >= 1 && g.length <= 4 && Array.from(g).every(isHex))) return false;
+  return halves.length === 2 ? all.length < 8 : all.length === 8;
 }
 
 const SEP_IN_NUMBER = new Set([..." -()."]);
@@ -192,7 +186,7 @@ export function classify(s, inPath = false) {
 
 // A key names a secret (or a person) when a word of its name says so: part of it (`access_token`, `x-api-key`,
 // `jsessionid`), or the whole of one of its words (`code`, `pin`, `sig`). Stated as a rule of names, never of sites.
-const SECRET_IN_NAME = ["token", "secret", "passw", "passcode", "passphrase", "session", "sessid", "apikey", "auth", "cookie", "signature", "credential", "csrf", "xsrf", "bearer", "private"];
+const SECRET_IN_NAME = ["token", "secret", "passw", "session", "sessid", "apikey", "auth", "cookie", "signature", "credential", "csrf", "xsrf", "bearer", "private"];
 const SECRET_NAME_WORDS = ["key", "code", "pwd", "pass", "sig", "sid", "otp", "jwt", "pin", "ssn", "email", "phone", "nonce", "ticket"];
 
 /** Whether a key's name says its value is a secret or a person's. */
@@ -210,40 +204,10 @@ function isPlainValue(v) {
   return /^[0-9]{1,3}$/.test(v) || ["true", "false", "null"].includes(v.toLowerCase());
 }
 
-/** A cookie key (`cookie`, `set-cookie`): its value is every `name=value` pair that follows, split by `;`, not
- *  the first pair alone, so a later pair's value is masked like the first. */
-const AUTH_SCHEMES = ["bearer", "basic", "digest", "negotiate", "ntlm", "token"];
-function isAuthScheme(v) {
-  return AUTH_SCHEMES.includes(v.toLowerCase());
-}
-
-function isCookieKey(name) {
-  const k = name.replace(/^-+/, "");
-  return k.length <= 40 && /^[A-Za-z0-9_.-]+$/.test(k) && k.toLowerCase().includes("cookie");
-}
-
 /** A host as a report keeps it, read from the name alone: an address is `[ip]`; a single name, or a host on a port
  *  other than the web's (80, 443), is a machine's, `[internal]`; and the labels left of the site's own name (the
  *  last two, or three under a short second level such as co.uk) are `*`, since a company's or a person's name is
  *  what goes there. Masks are kept. */
-const SHORT_SECOND = new Set((
-  "co.uk org.uk me.uk net.uk ac.uk gov.uk sch.uk nhs.uk police.uk mod.uk ltd.uk plc.uk com.au net.au org.au " +
-  "edu.au gov.au asn.au id.au co.nz org.nz net.nz ac.nz govt.nz school.nz geek.nz gen.nz co.jp or.jp ne.jp ac.jp " +
-  "go.jp ed.jp gr.jp lg.jp co.kr or.kr ne.kr ac.kr go.kr com.br org.br gov.br edu.br net.br mil.br com.mx org.mx " +
-  "gob.mx edu.mx net.mx com.ar org.ar gob.ar net.ar edu.ar co.za org.za gov.za ac.za net.za edu.za co.in firm.in " +
-  "net.in org.in gen.in ind.in ac.in edu.in gov.in res.in com.sg org.sg net.sg edu.sg gov.sg com.hk org.hk net.hk " +
-  "edu.hk gov.hk idv.hk com.tw org.tw net.tw edu.tw gov.tw idv.tw com.cn org.cn net.cn edu.cn gov.cn ac.cn co.il " +
-  "org.il net.il ac.il gov.il muni.il com.tr org.tr net.tr edu.tr gov.tr mil.tr bel.tr com.pl org.pl net.pl " +
-  "edu.pl gov.pl com.ua org.ua net.ua edu.ua gov.ua in.ua co.id or.id ac.id go.id sch.id web.id my.id com.my " +
-  "org.my net.my edu.my gov.my mil.my co.th or.th ac.th go.th net.th in.th com.vn org.vn net.vn edu.vn gov.vn " +
-  "com.ph org.ph net.ph edu.ph gov.ph mil.ph com.pk org.pk net.pk edu.pk gov.pk com.bd org.bd net.bd edu.bd " +
-  "gov.bd ac.bd com.lk org.lk net.lk edu.lk gov.lk ac.lk com.np org.np net.np edu.np gov.np co.ke or.ke ac.ke " +
-  "go.ke ne.ke com.ng org.ng gov.ng edu.ng net.ng com.eg org.eg net.eg edu.eg gov.eg com.co org.co gov.co edu.co " +
-  "net.co mil.co com.pe org.pe gob.pe edu.pe net.pe mil.pe nom.pe com.ve org.ve gob.ve edu.ve net.ve mil.ve " +
-  "com.ec org.ec gob.ec edu.ec net.ec com.py org.py gov.py edu.py net.py mil.py com.uy org.uy gub.uy edu.uy " +
-  "net.uy mil.uy com.bo org.bo gob.bo edu.bo net.bo"
-).split(" "));
-
 export function maskHost(host, counts = {}, withPort = true) {
   let h = host.toLowerCase().replace(/\.$/, "");
   if (!h) return h;
@@ -267,7 +231,7 @@ export function maskHost(host, counts = {}, withPort = true) {
     count(counts, "internal");
     return "[internal]";
   }
-  const keep = labels.length >= 3 && SHORT_SECOND.has(`${labels[labels.length - 2]}.${labels[labels.length - 1]}`) ? 3 : 2;
+  const keep = labels.length >= 3 && labels[labels.length - 2].length <= 3 ? 3 : 2;
   if (labels.length > keep) {
     if (labels[0] !== "*" || labels.length > keep + 1) count(counts, "subdomain");
     return `*.${labels.slice(-keep).join(".")}`;
@@ -292,8 +256,7 @@ export function dropQuery(core, counts = {}) {
 }
 
 /** Pieces of a word, split at `/ : & = ? |`, each classified, the value after a secret key masked. Returns the text
- *  and what the word ends on: `key` (a secret key's name), `value` (a secret key and its `=` or `:`), the same
- *  for a cookie key (`cookie-key`, `cookie`), `cookie-pairs` (a cookie value masked, more pairs may follow), or null. */
+ *  and what the word ends on: `key` (a secret key's name), `value` (a secret key and its `=` or `:`), or null. */
 function scrubPieces(core, counts, inPath) {
   const pieces = [""];
   const delims = [];
@@ -306,7 +269,6 @@ function scrubPieces(core, counts, inPath) {
   const mask = (k) => (inPath ? `{${k}}` : `[${k}]`);
   let out = "";
   let ends = null;
-  let pending = null;
   let k = 0;
   while (k < pieces.length) {
     const p = pieces[k];
@@ -314,8 +276,7 @@ function scrubPieces(core, counts, inPath) {
     if (kind) count(counts, kind);
     out += kind ? mask(kind) : p;
     if (k === pieces.length - 1) {
-      if (!kind && isSecretKey(p)) ends = p.startsWith("-") ? (isCookieKey(p) ? "cookie" : "value") : (isCookieKey(p) ? "cookie-key" : "key");
-      else ends = pending;
+      if (!kind && isSecretKey(p)) ends = "key";
       break;
     }
     const d = delims[k];
@@ -328,26 +289,17 @@ function scrubPieces(core, counts, inPath) {
         m += 1;
       }
       if (!value && m === pieces.length - 1) {
-        ends = isCookieKey(p) ? "cookie" : "value";
-        break;
-      }
-      if (isAuthScheme(value) && m === pieces.length - 1) {
-        out += value;
         ends = "value";
         break;
       }
       if (value && !isPlainValue(value)) {
         count(counts, "secret");
         out += mask("secret");
-        if (m >= delims.length) {
-          if (isCookieKey(p)) ends = "cookie-pairs";
-          break;
-        }
+        if (m >= delims.length) break;
         out += delims[m];
         k = m + 1;
         continue;
       }
-      if (isCookieKey(p) && m >= delims.length) pending = "cookie-pairs";
     }
     k += 1;
   }
@@ -373,9 +325,7 @@ export function reduceUrl(u, counts = {}) {
   return `${m[1].toLowerCase()}://${host}${path}`;
 }
 
-// A URL is read from its shape, not from a list of web schemes: a connection string (`redis://…@host`,
-// `mysql://user:pass@host`) carries a login the same way, and only reducing it keeps that login out.
-const URL_START = /[A-Za-z][A-Za-z0-9+.-]*:\/\//;
+const URL_START = /(?:https?|wss?):\/\//i;
 const HOST_LIKE = /^(\*|[A-Za-z0-9-]+)(\.[A-Za-z0-9-]+)+$/;
 
 /** One word, judged. Returns its text and what it ends on (see `scrubPieces`). */
@@ -411,32 +361,13 @@ function scrubWord(w, counts) {
     rest = core.slice(head.length);
   }
   const [out, ends] = scrubPieces(rest, counts, false);
-  const state =
-    ends === "key"
-      ? tail.startsWith(":")
-        ? "value"
-        : tail
-          ? null
-          : "key"
-      : ends === "cookie-key"
-        ? tail.startsWith(":")
-          ? "cookie"
-          : tail
-            ? null
-            : "cookie-key"
-        : ends;
+  const state = ends === "key" ? (tail.startsWith(":") ? "value" : tail ? null : "key") : ends;
   return [lead + out + tail, state];
 }
 
-/** Whether a separator keeps a key's value coming: whitespace (a pretty-printed value sits on the next line) and
- *  quotes only. */
+/** Whether a separator keeps a key's value coming: spaces, tabs and quotes only. */
 function carries(sep) {
-  return Array.from(sep).every((ch) => ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === '"' || ch === "'" || ch === "`");
-}
-
-/** Whether a separator keeps a cookie's pairs coming: those, and the `;` between pairs. */
-function carriesCookie(sep) {
-  return Array.from(sep).every((ch) => ch === ";" || ch === " " || ch === "\t" || ch === '"' || ch === "'" || ch === "`");
+  return Array.from(sep).every((ch) => ch === " " || ch === "\t" || ch === '"' || ch === "'" || ch === "`");
 }
 
 /** Text as a report keeps it: steps 1 to 4 above. */
@@ -466,30 +397,12 @@ export function scrub(text, counts = {}) {
   let state = null;
   for (const [p, isSep] of parts) {
     if (isSep) {
-      if (state === "cookie" || state === "cookie-pairs" ? !carriesCookie(p) : !carries(p)) state = null;
+      if (!carries(p)) state = null;
       out += p;
       continue;
     }
-    if (state === "cookie" || state === "cookie-pairs") {
-      const [, core, tail] = /^(.*?)([.,:!?]*)$/s.exec(p);
-      // The first word is the value whatever it holds; after it, only a `name=value` pair is still the cookie's,
-      // so the words of the sentence after it are kept.
-      if (state === "cookie" || /^[A-Za-z0-9_.-]+=/.test(core)) {
-        state = "cookie-pairs";
-        if (core && !isPlainValue(core)) {
-          count(counts, "secret");
-          out += "[secret]" + tail;
-        } else out += p;
-        continue;
-      }
-      state = null;
-    }
     if (state === "value") {
       const [, core, tail] = /^(.*?)([.,:!?]*)$/s.exec(p);
-      if (core && isAuthScheme(core)) {
-        out += p;
-        continue;
-      }
       state = null;
       if (core && !isPlainValue(core)) {
         count(counts, "secret");
@@ -497,16 +410,10 @@ export function scrub(text, counts = {}) {
         continue;
       }
     }
-    if ((state === "key" || state === "cookie-key") && (p[0] === ":" || p[0] === "=")) {
-      const cookie = state === "cookie-key";
+    if (state === "key" && (p[0] === ":" || p[0] === "=")) {
       state = null;
       const rest = p.slice(1);
       if (!rest) {
-        out += p;
-        state = cookie ? "cookie" : "value";
-        continue;
-      }
-      if (!cookie && isAuthScheme(rest)) {
         out += p;
         state = "value";
         continue;
@@ -514,12 +421,6 @@ export function scrub(text, counts = {}) {
       if (!isPlainValue(rest)) {
         count(counts, "secret");
         out += p[0] + "[secret]";
-        if (cookie) state = "cookie-pairs";
-        continue;
-      }
-      if (cookie) {
-        out += p;
-        state = "cookie-pairs";
         continue;
       }
     }
