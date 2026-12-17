@@ -21,6 +21,7 @@ pub mod capture;
 pub mod eval;
 pub mod fill;
 pub mod launch;
+pub mod mcp_queue;
 pub mod network;
 pub mod saved;
 pub mod tab;
