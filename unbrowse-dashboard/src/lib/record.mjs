@@ -25,12 +25,14 @@ export function checkRecord(input) {
   if (!/^[0-9a-f]{7,40}$/.test(r.sha)) return { error: "sha" };
   if (!CONCLUSIONS.includes(r.conclusion)) return { error: "conclusion" };
   if (!isIso(r.started_at) || !isIso(r.finished_at)) return { error: "times" };
+  if (r.metrics != null && (typeof r.metrics !== "object" || Array.isArray(r.metrics))) return { error: "metrics" };
   const metrics = {};
   for (const [k, v] of Object.entries(r.metrics ?? {})) {
     if (!METRICS.includes(k)) return { error: `metric ${k}` };
     if (typeof v !== "number" || !Number.isFinite(v)) return { error: `metric ${k}` };
     metrics[k] = v;
   }
+  if (r.sites != null && !Array.isArray(r.sites)) return { error: "sites" };
   const sites = [];
   for (const s of r.sites ?? []) {
     if (typeof s?.site !== "string" || !s.site || s.site.length > 200) return { error: "site" };
