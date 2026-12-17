@@ -285,6 +285,19 @@ class SchemasTest(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn("at /result/ok", problems[0])
 
+    def test_a_tool_with_no_published_schema_is_said_not_skipped(self):
+        # A tool agent-api.json has no `returns` for (new, or renamed there) was skipped in silence,
+        # while the report claimed every successful reply was checked against that file.
+        problems = self.schemas().problems("t_new", {"thing": "a"})
+        self.assertEqual(len(problems), 1)
+        self.assertIn("t_new", problems[0])
+
+    def test_a_reply_that_is_not_an_object_breaks_its_schema(self):
+        # A successful reply that is plain words, or a list, is not the object the schema publishes;
+        # it was skipped for not being a dict instead of failing the schema it breaks.
+        self.assertTrue(self.schemas().problems("t_read", "just words"))
+        self.assertTrue(self.schemas().problems("t_read", ["thing"]))
+
     def test_known_drift_is_said_not_failed_and_a_fixed_one_is_reported(self):
         drift = {"t_read": ["'extra' was unexpected", "'gone' was unexpected"]}
         schemas = self.schemas(drift)
