@@ -122,7 +122,7 @@ function answer(req, body) {
       return [200, { ok: true, ms: 212, data: { hits: [{ title: body.inputs.q }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is" }];
     case "POST /v1/routes/list-rows/call": {
       const truncated = { kept_bytes: 65400, total_bytes: 2900000, cuts: [{ at: "/items", kept: 70, total: 3000, unit: "items" }], whole: "/home/me/.unbrowse/answers/1-list-rows.json", left_out: ["items[].id", "items[].name", "items[].body"], next_page: { cursor: "page-2" }, note: "The answer is 2832 KB, over the 64 KB a reply carries" };
-      const fields = { returned: ["items[].id"], more: [{ path: "items[].title", kind: "long text", example: "x…" }], more_total: 1, whole: false, add: "call again with fields" };
+      const fields = { returned: ["items[].id"], more: [{ path: "items[].title", kind: "long text", example: "x…" }], more_total: 1, whole: false, add: "call again with fields", copies: ["items[].title_html"], goal_left_out: ["items[].price"] };
       return [200, { ok: true, ms: 90, data: { items: [] }, error: null, paid_usdc: null, possible_commit: false, retry: "as_is", truncated, fields, more: { page: "2" }, records: 3000, notes: ["the answer came through the browser"] }];
     }
     case "POST /v1/routes/post-listing/call":
@@ -448,7 +448,10 @@ test("a call whose answer was cut down says where, how much, and where the whole
 test("a call says which fields it handed back and lists the rest, and asks for more by path", async () => {
   const r = await node().call("list-rows", {}, { fields: ["items[].title"] });
   assert.deepEqual(last().body, { inputs: {}, fields: ["items[].title"] });
-  assert.deepEqual(r.fields, { returned: ["items[].id"], more: [{ path: "items[].title", kind: "long text", example: "x…" }], moreTotal: 1, whole: false });
+  assert.deepEqual(r.fields, {
+    returned: ["items[].id"], more: [{ path: "items[].title", kind: "long text", example: "x…" }], moreTotal: 1, whole: false,
+    add: "call again with fields", copies: ["items[].title_html"], goalLeftOut: ["items[].price"],
+  });
 });
 
 test("a call says how to page on, how many records it holds, and what it fell back on", async () => {

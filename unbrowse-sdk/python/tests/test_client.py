@@ -147,7 +147,8 @@ def answer(method, path, query, headers, body):
         return 200, {"ok": True, "ms": 212, "data": {"hits": [{"title": body["inputs"]["q"]}]}, "error": None, "paid_unb": None, "possible_commit": False, "retry": "as_is"}
     if route == "POST /v1/routes/list-rows/call":
         truncated = {"kept_bytes": 65400, "total_bytes": 2900000, "cuts": [{"at": "/items", "kept": 70, "total": 3000, "unit": "items"}], "whole": "/home/me/.unbrowse/answers/1-list-rows.json", "left_out": ["items[].id", "items[].name", "items[].body"], "next_page": {"cursor": "page-2"}, "note": "The answer is 2832 KB, over the 64 KB a reply carries"}
-        return 200, {"ok": True, "ms": 90, "data": {"items": []}, "error": None, "paid_usdc": None, "possible_commit": False, "retry": "as_is", "truncated": truncated, "more": {"page": "2"}, "records": 3000, "notes": ["the answer came through the browser"]}
+        fields = {"returned": ["items[].id"], "more": [{"path": "items[].title", "kind": "long text", "example": "x…"}], "more_total": 1, "whole": False, "add": "call again with fields", "copies": ["items[].title_html"], "goal_left_out": ["items[].price"]}
+        return 200, {"ok": True, "ms": 90, "data": {"items": []}, "error": None, "paid_usdc": None, "possible_commit": False, "retry": "as_is", "truncated": truncated, "fields": fields, "more": {"page": "2"}, "records": 3000, "notes": ["the answer came through the browser"]}
     if route == "POST /v1/routes/post-listing/call":
         return 200, {"ok": False, "ms": 900, "data": None, "error": "the site answered 502", "paid_unb": None, "possible_commit": True, "retry": "check_first"}
     if route == "POST /v1/routes/paused/call":
@@ -573,6 +574,13 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(r.more, {"page": "2"})
         self.assertEqual(r.records, 3000)
         self.assertEqual(r.notes, ["the answer came through the browser"])
+
+    def test_a_call_says_how_to_add_fields_and_what_of_the_goal_it_left_out(self):
+        r = self.node().call("list-rows")
+        self.assertIsNotNone(r.fields)
+        self.assertEqual(r.fields.add, "call again with fields")
+        self.assertEqual(r.fields.copies, ["items[].title_html"])
+        self.assertEqual(r.fields.goal_left_out, ["items[].price"])
 
     def test_a_call_that_does_not_pass_returns_what_to_do_next(self):
         r = self.node().call("post-listing")
