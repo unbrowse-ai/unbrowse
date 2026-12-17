@@ -550,8 +550,20 @@ fn scrub_word(w: &str, c: &mut Counts) -> (String, Option<Ends>) {
         count(c, "ip");
         return (format!("[ip]{tail}"), None);
     }
-    let lower = core.to_ascii_lowercase();
-    let at = (0..lower.len()).filter(|i| lower.is_char_boundary(*i)).find(|i| ["http://", "https://", "ws://", "wss://"].iter().any(|s| lower[*i..].starts_with(s)));
+    // A URL is read from its shape, not from a list of web schemes: a connection string (`redis://…@host`,
+    // `mysql://user:pass@host`) carries a login the same way, and only reducing it keeps that login out.
+    let at = (0..core.len()).filter(|i| core.is_char_boundary(*i)).find(|&i| {
+        let rest = &core[i..];
+        let mut end = 0;
+        for (j, ch) in rest.char_indices() {
+            let scheme_char = if j == 0 { ch.is_ascii_alphabetic() } else { ch.is_ascii_alphanumeric() || "+.-".contains(ch) };
+            if !scheme_char {
+                break;
+            }
+            end = j + ch.len_utf8();
+        }
+        end > 0 && rest[end..].starts_with("://")
+    });
     if let Some(at) = at {
         let before = if at > 0 { scrub_word(&core[..at], c).0 } else { String::new() };
         return (format!("{before}{}{tail}", reduce_url(&core[at..], c)), None);
