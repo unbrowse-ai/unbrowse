@@ -693,7 +693,7 @@ class ClientTest(unittest.TestCase):
     def test_a_browser_asks_the_owner_for_what_only_they_can_do_and_hears_how_it_went(self):
         b = self.node().browser(site="chat.example.com")
         r = b.ask_owner("sign in to the chat", timeout_s=600)
-        self.assertEqual(last()["body"], {"do": ["ask_owner", "sign in to the chat", "--timeout", "600"], "site": "chat.example.com", "goal": "", "session": b.session})
+        self.assertEqual(last()["body"], {"do": ["ask_owner", "sign in to the chat", "--timeout", "600"], "site": "chat.example.com", "goal": "", "session": b.session, "wait_ms": 300000})
         self.assertEqual((r.owner, r.url), ("done", "https://chat.example.com/inbox"))
         b.ask_owner("pass the check")
         self.assertEqual(last()["body"]["do"], ["ask_owner", "pass the check"])

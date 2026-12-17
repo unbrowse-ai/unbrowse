@@ -2,7 +2,7 @@
 // word, and the browser keeps its site, goal and what it learned between steps.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { UnbrowseNode } from "../dist/index.js";
+import { NodeTimeoutError, UnbrowseNode } from "../dist/index.js";
 import { fakeNode, json } from "./fake-node.mjs";
 
 const TOKEN = "browser-test-token";
@@ -12,9 +12,15 @@ before(async () => {
   fake = await fakeNode({
     tokens: [TOKEN],
     handler: (req, res, body) => {
+      if (req.url === "/v1/do" && body.ask === "ask_owner_1")
+        return json(res, 200, { site: "shop.example", output: "done", owner: "done", url: "https://shop.example/inbox" });
       if (req.url !== "/v1/browse") return json(res, 404, { error: "no such route" });
       const [verb, arg] = body.do;
+      // The node answers ask_owner within wait_ms (45 s unsaid, 300 s at most), else still_working to collect.
+      if (verb === "ask_owner" && (body.wait_ms === undefined || body.do.includes("600")))
+        return json(res, 200, { how: "working", ask: "ask_owner_1", outcome: "still_working" });
       const reply = { site: verb === "open" ? new URL(arg).hostname : body.site, output: `${verb} done` };
+      if (verb === "ask_owner") Object.assign(reply, { owner: "done", url: "https://shop.example/inbox" });
       if (verb === "reload") reply.route_for_goal = { route_id: "reload-goal", what: "reload", inputs: [], write: false };
       json(res, 200, reply);
     },
@@ -127,4 +133,37 @@ test("a browser opened on a goal remembers the route the node found for it, and 
   assert.equal(b.routeForGoal.routeId, "reload-goal", "a later step that finds none leaves the one found");
   await b.open("https://shop.example/b");
   assert.equal(b.routeForGoal, null, "opening a new page starts the question again");
+});
+
+test("asking the owner waits within the call and collects a still-working ask", async () => {
+  const before = fake.seen.length;
+  const r = await node().browser({ site: "shop.example" }).askOwner("a code", { timeoutS: 600 });
+  assert.equal(r.owner, "done");
+  const sent = fake.seen.slice(before).filter((x) => x.url === "/v1/browse" || x.url === "/v1/do");
+  assert.equal(sent[0].body.wait_ms, 300_000, "one call waits at most the node's 300 s");
+  assert.equal(sent[1].url, "/v1/do");
+  assert.equal(sent[1].body.ask, "ask_owner_1");
+  assert.ok(sent[1].body.wait_ms > 0);
+});
+
+test("browse collects only with the time left after the first request", async (t) => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  for (const timeoutMs of [undefined, 1000]) {
+    const n = new UnbrowseNode({ timeoutMs: 2000 });
+    const waits = [];
+    n.primitive = async (tool, args, signal, timeout) => {
+      if (tool === "unbrowse_do") waits.push([args.wait_ms, timeout]);
+      now += 750;
+      return waits.length < 2 ? { outcome: "still_working", ask: "pending" } : { owner: "done" };
+    };
+    const reply = n.browse(["ask_owner", "sign in"], { timeoutMs });
+    if (timeoutMs === undefined) {
+      assert.equal((await reply).owner, "done");
+      assert.deepEqual(waits, [[1250, 1250], [500, 500]]);
+    } else {
+      await assert.rejects(reply, NodeTimeoutError);
+      assert.deepEqual(waits, [[250, 250]]);
+    }
+  }
 });
