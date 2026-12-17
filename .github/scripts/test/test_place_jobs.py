@@ -357,6 +357,18 @@ class Main(unittest.TestCase):
         with self.assertRaises(ValueError):
             pj._labels("[1]")
 
+    def test_a_blank_runner_label_is_no_pool_not_a_job_queued_for_a_label_nobody_has(self):
+        # A pool variable with an empty label in it (`["self-hosted", ""]`)
+        # used to read as a label list: without the runner token its slots
+        # read free, so the job was placed on labels no runner can ever
+        # carry and queued for good, instead of the hosted fallback every
+        # unreadable pool gets (and a mac-only job waited instead of being
+        # refused or skipped, saying why). A blank label is not a pool.
+        for spec in ('["self-hosted", ""]', '["self-hosted", "  "]', '" "'):
+            with self.assertRaises(ValueError, msg=spec):
+                pj._labels(spec)
+        self.assertEqual(pj._labels('[" self-hosted ", "macOS"]'), ["self-hosted", "macOS"])
+
     def test_fallback_linux_override_routes_overflow_when_boat_capped_but_never_for_forks(self):
         steam = ["self-hosted", "Linux", "X64", "steam-machine"]
         placed, _, _ = self.run_main(
