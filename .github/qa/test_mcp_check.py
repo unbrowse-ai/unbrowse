@@ -40,7 +40,7 @@ for line in sys.stdin:
         name, args = msg["params"]["name"], msg["params"].get("arguments", {})
         if name == "t_read":
             if "id" not in args:
-                said = "something went wrong" if FAULT == "vague" else "t_read needs id"
+                said = "something went wrong" if FAULT == "vague" else "invalid input" if FAULT == "invalid" else "t_read needs id"
                 ok({"content": [{"type": "text", "text": json.dumps({"error": said})}], "isError": True})
             else:
                 ok({"content": [{"type": "text", "text": json.dumps({"thing": args["id"], "holds": "x"})}], "isError": False})
@@ -201,6 +201,12 @@ class McpCheckTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("t_read", self.failed(result))
 
+    def test_a_refusal_that_only_holds_the_name_inside_another_word_fails(self):
+        # "invalid" holds "id" as its last two letters; it names no missing field.
+        code, result, _ = self.run_check("invalid")
+        self.assertEqual(code, 1)
+        self.assertIn("t_read", self.failed(result))
+
     def test_a_schema_requiring_what_it_does_not_describe_fails(self):
         code, result, _ = self.run_check("bad-schema")
         self.assertEqual(code, 1)
@@ -223,6 +229,18 @@ class McpCheckTest(unittest.TestCase):
         code, result, _ = self.run_check(journey=plan)
         self.assertEqual(code, 1)
         self.assertEqual(self.failed(result), {"read", "list", "t_list"})
+
+
+class ExpectProblemsTest(unittest.TestCase):
+    def test_a_misspelt_expect_result_fails_instead_of_checking_nothing(self):
+        # "refuse" for "refused" matched neither the ok nor the refused check, so a step that exists to
+        # prove the node refuses passed on the very answer it must never give.
+        problems = mcp_check.expect_problems({"result": "refuse"}, False, {"done": True}, "done", None)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("'refuse'", problems[0])
+        self.assertTrue(mcp_check.expect_problems({"result": "okay"}, True, {}, "no", None))
+        self.assertEqual(mcp_check.expect_problems({"result": "any"}, False, {}, "done", None), [])
+        self.assertEqual(mcp_check.expect_problems({"result": "refused"}, True, {}, "no", None), [])
 
 
 class SchemasTest(unittest.TestCase):
@@ -277,6 +295,28 @@ class SchemasTest(unittest.TestCase):
 
 
 class CollectShotsTest(unittest.TestCase):
+    def test_a_check_number_used_twice_is_pictured_once_not_twice(self):
+        import collect_shots
+
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        tmp = Path(folder.name)
+        first = tmp / "first.png"
+        first.write_bytes(mcp_check.PNG + b"first")
+        second = tmp / "second.png"
+        second.write_bytes(mcp_check.PNG + b"second")
+        verdict = tmp / "qa-verdict.json"
+        verdict.write_text(json.dumps({"pass": True, "checks": [
+            {"n": 1, "result": "pass", "shot": str(first)},
+            {"n": 1, "result": "pass", "shot": str(second)},
+        ]}))  # fmt: skip
+        code = collect_shots.main(["--verdict", str(verdict), "--shots", str(tmp / "shots"), "--allow", str(tmp)])
+        rows = json.loads((tmp / "shots/shots.json").read_text())["checks"]
+        self.assertEqual(code, 1, "a repeated check number has no picture of its own")
+        self.assertEqual(rows[0]["shot"], "check-01.png")
+        self.assertIsNone(rows[1]["shot"], "the second check 1 is not pictured by the first one's screenshot")
+        self.assertEqual((tmp / "shots/check-01.png").read_bytes(), first.read_bytes())
+
     def test_it_runs_isolated_as_the_report_job_runs_it(self):
         import subprocess
 
@@ -312,6 +352,30 @@ class CollectShotsTest(unittest.TestCase):
         self.assertEqual((tmp / "shots/check-01.png").read_bytes(), own.read_bytes())
         outside.unlink()
         outside.parent.rmdir()
+
+    def test_a_check_url_that_is_not_a_web_page_is_drawn_not_opened(self):
+        import collect_shots
+
+        tmp = Path(tempfile.mkdtemp())
+        chrome = tmp / "chrome"
+        chrome.write_text(CHROME)
+        chrome.chmod(chrome.stat().st_mode | stat.S_IEXEC)
+        local = tmp / "elsewhere.html"
+        local.write_text("<h1>not a check's page</h1>")
+        verdict = tmp / "qa-verdict.json"
+        verdict.write_text(json.dumps({"pass": True, "checks": [
+            {"n": 1, "result": "pass", "url": local.as_uri()},
+            {"n": 2, "result": "pass", "url": "data:text/html,<h1>made up</h1>"},
+            {"n": 3, "result": "pass", "url": "--screenshot=" + str(tmp / "elsewhere.png")},
+            {"n": 4, "result": "pass", "url": "HTTPS://example.com/"},
+        ]}))  # fmt: skip
+        code = collect_shots.main(["--verdict", str(verdict), "--shots", str(tmp / "shots"), "--chrome", str(chrome), "--allow", str(tmp)])
+        rows = json.loads((tmp / "shots/shots.json").read_text())["checks"]
+        self.assertEqual(code, 0)
+        self.assertEqual([r["source"] for r in rows], [
+            "the check's result, drawn", "the check's result, drawn", "the check's result, drawn",
+            "the check's page, straight in Chrome",
+        ], "only a web page is opened for a check's picture; the rest are drawn")  # fmt: skip
 
     def test_a_verdict_with_no_checks_fails(self):
         import collect_shots

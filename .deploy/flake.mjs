@@ -50,11 +50,17 @@ export function failingTests(out) {
 
 /** Problems with a quarantine file's entries on a given day: no reason, no date, a date too far off, a date gone by. */
 export function quarantineProblems(q, today) {
-  const bad = [], day = (s) => Date.parse(`${s}T00:00:00Z`);
+  const bad = [], day = (s) => {
+    const t = Date.parse(`${s}T00:00:00Z`);
+    // A date no calendar has ("2026-13-40", "2026-02-30") parses to NaN or rolls into the
+    // next month; either way it is no end date, and NaN would pass every comparison below.
+    return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === s ? t : NaN;
+  };
   for (const [name, e] of Object.entries(q ?? {})) {
     if (!String(e?.issue ?? "").trim()) bad.push(`quarantined "${name}" names no issue ("issue": a link or #number): a quarantine nobody is assigned to fix is a deleted test`);
     if (String(e?.reason ?? "").trim().length < 15) bad.push(`quarantined "${name}" has no reason (15+ characters): say what is known and who is fixing it`);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(e?.until ?? "")) bad.push(`quarantined "${name}" has no end date ("until": "YYYY-MM-DD"): a quarantine with no end is a deleted test`);
+    else if (!Number.isFinite(day(e.until))) bad.push(`quarantined "${name}" has no end date ("until": "${e.until}" is not a day on the calendar): a quarantine with no end is a deleted test`);
     else if (day(e.until) < day(today)) bad.push(`the quarantine of "${name}" ended on ${e.until}: fix the test or remove it, with its reason, in a change of its own`);
     else if (day(e.until) - day(today) > 30 * 86_400_000) bad.push(`the quarantine of "${name}" runs to ${e.until}, more than 30 days away: set a nearer date`);
   }
@@ -83,8 +89,8 @@ export function judge({ runs, ledger = [], quarantine = {}, today, maxFlakes = 3
 
 /** `prove`: the command must pass `runs` times in a row; the first failure ends it. */
 function prove(argv) {
-  const cut = argv.indexOf("--"), opts = cut >= 0 ? argv.slice(0, cut) : argv, command = cut >= 0 ? argv.slice(cut + 1) : [], i = opts.indexOf("--runs"), runs = Math.max(20, Number(i >= 0 ? opts[i + 1] : 20));
-  if (!command.length) { console.error("usage: flake.mjs prove [--runs 20] -- <test command>"); process.exit(2); }
+  const cut = argv.indexOf("--"), opts = cut >= 0 ? argv.slice(0, cut) : argv, command = cut >= 0 ? argv.slice(cut + 1) : [], i = opts.indexOf("--runs"), asked = Number(i >= 0 ? opts[i + 1] : 20), runs = Math.max(20, asked);
+  if (!command.length || !Number.isInteger(asked)) { console.error("usage: flake.mjs prove [--runs 20] -- <test command>"); process.exit(2); }
   for (let n = 1; n <= runs; n++) {
     const r = spawnSync(command.length === 1 ? "sh" : command[0], command.length === 1 ? ["-c", command[0]] : command.slice(1), { encoding: "utf8", maxBuffer: 256 << 20, env: { ...process.env, FLAKE_RUN: String(n) } });
     if (r.status !== 0) { console.log(`${`${r.stdout ?? ""}${r.stderr ?? ""}`.slice(-2000)}\nFLAKE_NOT_FIXED failed on run ${n} of ${runs}: ${failingTests(`${r.stdout}${r.stderr}`).join("; ") || "no test named"}`); process.exit(1); }

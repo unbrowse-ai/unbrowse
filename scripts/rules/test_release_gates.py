@@ -148,13 +148,13 @@ class EveryMergeIsMeasuredAgain(unittest.TestCase):
                    "head_sha": sha, "repository": {"full_name": repo}, "head_repository": {"full_name": repo}, **changed}  # fmt: skip
             mcp = {"id": 8, "path": ".github/workflows/pr-check.yml", "event": "pull_request", "status": "completed", "conclusion": "success",
                    "head_sha": sha, "repository": {"full_name": repo}, "head_repository": {"full_name": repo}, **(check or {})}  # fmt: skip
-            listed = {"artifacts": [{"name": f"gate-bank-slice-{tree}", "expired": False, "workflow_run": {"id": 7, "repository_id": 1, "head_repository_id": 1}}]}
+            listed = {"total_count": 1, "artifacts": [{"id": 1, "name": f"gate-bank-slice-{tree}", "expired": False, "workflow_run": {"id": 7, "repository_id": 1, "head_repository_id": 1}}]}
 
             def get(path):
                 if "/actions/artifacts?" in path:
                     return listed
                 if "/actions/runs?" in path:
-                    return {"workflow_runs": [mcp] if f"head_sha={sha}" in path else []}
+                    return {"total_count": 1, "workflow_runs": [mcp]} if f"head_sha={sha}" in path else {"total_count": 0, "workflow_runs": []}
                 return run
 
             return get
@@ -165,7 +165,7 @@ class EveryMergeIsMeasuredAgain(unittest.TestCase):
         self.assertTrue(hit(answers()))
         for merged_past_its_checks in ({"conclusion": "failure"}, {"conclusion": "cancelled"}, {"status": "in_progress", "conclusion": None}):
             self.assertFalse(hit(answers(**merged_past_its_checks)), merged_past_its_checks)
-        self.assertFalse(hit(lambda path: {"artifacts": []}), "no pull request run on this tree")
+        self.assertFalse(hit(lambda path: {"total_count": 0, "artifacts": []}), "no pull request run on this tree")
         self.assertFalse(hit(answers(path=".github/workflows/qa.yml", event="push")), "the push's own run")
         self.assertFalse(hit(answers(head_repository={"full_name": "someone/unbrowse-core"})), "a fork")
         self.assertFalse(hit(answers(), event="schedule"), "the nightly run runs everything")

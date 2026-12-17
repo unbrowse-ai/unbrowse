@@ -95,10 +95,13 @@ def function_of(text: str) -> tuple[int, int]:
 
 def patch(source: str) -> str:
     """`source` (lib/std/Io/Threaded.zig) with `posixConnect` patched; as it is when it already was."""
-    if MARK in source:
-        return source
     start, end = function_of(source)
     body = source[start:end]
+    # Already patched is a property of the function, not of the file: the
+    # mark must be in this body and Zig's original lines gone from it, or a
+    # stray mark elsewhere would leave the abort in while reporting done.
+    if MARK in body and ORIGINAL not in body and GONE not in body:
+        return source
     if body.count(ORIGINAL) != 1 or body.count(GONE) != 1:
         raise SystemExit("patch_zig_std: posixConnect isn't the Zig 0.17 function this patch was written for; read it and update the patch")
     body = body.replace(ORIGINAL, PATCHED).replace(GONE, "")

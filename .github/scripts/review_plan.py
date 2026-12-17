@@ -67,8 +67,15 @@ def decide(pr, mode, dispatch, repo, gh=gh):
 
 def already(pr_number, head, repo, gh=gh):
     """Whether a review already ran on this exact commit: a neutral `Code review` check run on the head."""
-    runs = json.loads(gh(["api", f"repos/{repo}/commits/{head}/check-runs?per_page=100"])).get("check_runs") or []
-    return any(r.get("name") == "Code review" and r.get("status") == "completed" for r in runs)
+    page = 1
+    while True:
+        query = f"repos/{repo}/commits/{head}/check-runs?per_page=100" + ("" if page == 1 else f"&page={page}")
+        runs = json.loads(gh(["api", query])).get("check_runs") or []
+        if any(r.get("name") == "Code review" and r.get("status") == "completed" and r.get("conclusion") == "neutral" for r in runs):
+            return True
+        if len(runs) < 100:
+            return False
+        page += 1
 
 
 def main(argv=None):

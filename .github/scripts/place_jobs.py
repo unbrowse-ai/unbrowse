@@ -81,9 +81,9 @@ def _labels(spec):
     value = json.loads(spec)
     if isinstance(value, str):
         value = [value]
-    if not isinstance(value, list) or not value or not all(isinstance(v, str) for v in value):
+    if not isinstance(value, list) or not value or not all(isinstance(v, str) and v.strip() for v in value):
         raise ValueError(f"not a runs-on label list: {spec!r}")
-    return value
+    return [v.strip() for v in value]
 
 
 def _wants(job_labels, pool):
@@ -136,6 +136,39 @@ def _collect_active_jobs(get, repo, this_run):
     return [job for batch in batches for job in batch]
 
 
+def _collect_runners(get, repo):
+    """Count both pools from the same inventory. Fall back if a page is incomplete."""
+    path = f"/repos/{repo}/actions/runners?per_page=100"
+    data = get(path)
+    runners = data["runners"]
+    if not isinstance(runners, list) or len(runners) > 100:
+        raise ValueError("invalid runner page")
+    runners = runners.copy()
+    total = data.get("total_count")
+    if total is None and len(runners) < 100:
+        total = len(runners)
+    if type(total) is not int:
+        raise ValueError("missing runner count")
+    page = 1
+    while len(runners) < total:
+        if len(runners) != page * 100:
+            raise ValueError("incomplete runner list")
+        page += 1
+        data = get(f"{path}&page={page}")
+        if type(data.get("total_count")) is not int or data["total_count"] != total:
+            raise ValueError("runner count changed during pagination")
+        batch = data["runners"]
+        if not isinstance(batch, list) or len(batch) > 100:
+            raise ValueError("invalid runner page")
+        runners.extend(batch)
+    if len(runners) != total:
+        raise ValueError("unexpected runner list length")
+    ids = [runner["id"] for runner in runners if "id" in runner]
+    if len(set(ids)) != len(ids):
+        raise ValueError("duplicate runner in inventory")
+    return runners
+
+
 def pool_state(pool, get, repo, this_run, now, runner_token_get=None, slots=None, stale_minutes=10, idle_minutes=2,
                active_jobs=None, runners=None):
     """(free slots, why) for one pool's label set. `get(path)` reads the repository API with the job's token."""
@@ -151,7 +184,7 @@ def pool_state(pool, get, repo, this_run, now, runner_token_get=None, slots=None
             running += 1
     if runner_token_get is not None or runners is not None:
         if runners is None:
-            runners = runner_token_get(f"/repos/{repo}/actions/runners?per_page=100").get("runners", [])
+            runners = _collect_runners(runner_token_get, repo)
         mine = [r for r in runners if _runner_is_pool([label["name"] for label in r.get("labels", [])], pool)]
         idle = sum(1 for r in mine if r.get("status") == "online" and not r.get("busy"))
         online = sum(1 for r in mine if r.get("status") == "online")
@@ -285,7 +318,7 @@ def main(argv, env):
             if runner_get is not None:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool_ex:
                     jobs_fut = pool_ex.submit(_collect_active_jobs, get, repo, this_run)
-                    runners_fut = pool_ex.submit(lambda: runner_get(f"/repos/{repo}/actions/runners?per_page=100").get("runners", []))
+                    runners_fut = pool_ex.submit(_collect_runners, runner_get, repo)
                     active_jobs, runners_list = jobs_fut.result(), runners_fut.result()
             else:
                 active_jobs = _collect_active_jobs(get, repo, this_run)
@@ -305,7 +338,7 @@ def main(argv, env):
     except ValueError as error:
         fb_linux = None
         print(f"::warning::FALLBACK_LINUX is invalid ({error}); using default hosted fallback")
-    fallbacks = {"linux": fb_linux, "mac": fb_linux} if fb_linux is not None else None
+    fallbacks = {"linux": fb_linux} if fb_linux is not None else None
     try:
         placed, why = place(requests, dict(pools, **{MAC_ONLY: own_mac, LINUX_ONLY: own_linux}), states, fork,
                             env.get("GITHUB_REPOSITORY") or GATED_IN, fallbacks=fallbacks)
