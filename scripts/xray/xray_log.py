@@ -33,7 +33,12 @@ def hush(text, words):
     t = re.sub(r'\?[A-Za-z0-9_.~%=&+-]{2,}', '?…', t)
     for w in sorted({v for word in words for v in written(word)}, key=len, reverse=True):
         if len(w) >= 3: t = re.sub(re.escape(w), '‹word›', t, flags=re.I)
-    t = re.sub(r'"[^"]{1,200}"', lambda m: m.group(0) if '‹word›' in m.group(0) or re.fullmatch(r'"[a-z_]{2,24}"', m.group(0)) else '"‹…›"', t)
+    # A replaced search word does not make the rest of a quoted value public.
+    def quoted(m):
+        value = m.group(0)
+        return value if value == '"‹word›"' or re.fullmatch(r'"[a-z_]{2,24}"', value) else '"‹…›"'
+
+    t = re.sub(r'"(?:[^"\\]|\\.)*"', quoted, t)
     t = re.sub(r'(?<![A-Za-z0-9])\d{13}(?![0-9])', '‹13 digits›', t)
     t = re.sub(r'(?<![A-Za-z0-9/._-])[A-Za-z0-9_-]{28,}(?![A-Za-z0-9/._-])', '‹token›', t)
     # Shorter where it is mixed as a key or an id is and a word is not: letters of both cases with digits, or hex.

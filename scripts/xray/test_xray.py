@@ -83,6 +83,17 @@ def run(*args, env=None):
     return subprocess.run(list(args), capture_output=True, text=True, env=dict(os.environ, **(env or {})), timeout=300)
 
 
+class QuotedLogValues(unittest.TestCase):
+    def test_a_long_quoted_value_is_hidden_from_the_log_like_a_short_one(self):
+        said = G.hush('the page said "%s"' % ('the owner secret phrase ' * 12), set())
+        self.assertNotIn('secret phrase', said)
+
+    def test_one_redacted_word_does_not_expose_the_rest_of_a_quote(self):
+        for text in ('"lamps private phrase"', r'"before \"private phrase\" after"'):
+            self.assertNotIn('private phrase', G.hush(text, {'lamps'}))
+        self.assertEqual(G.hush('"field_name" "lamps"', {'lamps'}), '"field_name" "‹word›"')
+
+
 class ARouteIsReadByShape(unittest.TestCase):
     def test_each_hole_left_unstrung_is_a_finding(self):
         x = X.xray(a_route())
