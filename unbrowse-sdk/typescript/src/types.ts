@@ -464,6 +464,12 @@ export type Judgment = {
   what?: string;
   /** The paths in the answer that are what you asked for: kept as the route's default fields. */
   fields?: string[];
+  /** Rewire values `inspect()` shows: `step` as it numbers them (from 1), `at` its name for the value, and `is`
+   * what it becomes (`fixed`, `drop`, `session`, `clock`, `input:<name>`, `from:<step>:<...>`, `keep`). Kept
+   * only if the walk and the site both answer; alone with `right`, and never on a write. */
+  links?: { step: number; at: string; is: string }[];
+  /** With `links`: another value the site surely answers there; the one already asked, unsaid. */
+  word?: string;
   /** `true` when calling the route changes something on the site whatever its method says (a GET that unsubscribes
    * or adds to a cart): it is held as a write from then on. `false` takes back an earlier `true`. */
   writes?: boolean;

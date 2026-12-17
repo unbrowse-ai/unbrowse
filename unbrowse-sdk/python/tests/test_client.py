@@ -670,6 +670,9 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(r.route.id, "hn-search")
         kept = self.node().judge("hn-search", "right", what="search HN stories by date", fields=["hits[].title"])
         self.assertEqual((kept.named, kept.fields, kept.route.what), (True, ["hits[].title"], "search HN stories by date"))
+        # Rewiring a value inspect showed goes as links, with the word the site surely answers there.
+        self.node().judge("hn-search", "right", links=[{"step": 1, "at": "header:x-request-id", "is": "drop"}], word="rust")
+        self.assertEqual(last()["body"], {"verdict": "right", "links": [{"step": 1, "at": "header:x-request-id", "is": "drop"}], "word": "rust"})
 
     def test_a_bounty_is_answered_by_its_id_and_the_entry_it_names(self):
         entry = "0x" + "ab" * 32

@@ -601,13 +601,15 @@ export class UnbrowseNode {
    * goal, and the node keeps what you say. `wrong` with `url` and `why`: the answer doesn't do that page (an empty
    * list, another thing, the wrong tab); `do()` for it then passes the route over and learns the page afresh, or opens
    * it for your hands. `what`: your words for what the answer really is, which the route goes by from then on.
-   * `right` with `fields`: those paths are the answer, kept as the route's defaults.
+   * `right` with `fields`: those paths are the answer, kept as the route's defaults. `links` rewires a value
+   * `inspect` shows, with `word` another value the site surely answers there; kept only if the walk and the
+   * site both answer, and never on a write.
    */
   async judge(j: Judgment, opts: { signal?: AbortSignal } = {}): Promise<JudgeResult> {
     const given = (v: string | undefined) => (v ? v : undefined);
     const x = (await this.primitive(
       "unbrowse_judge",
-      { route_id: j.routeId, verdict: j.verdict, url: given(j.url), why: given(j.why), what: given(j.what), fields: j.fields?.length ? j.fields : undefined, writes: j.writes },
+      { route_id: j.routeId, verdict: j.verdict, url: given(j.url), why: given(j.why), what: given(j.what), fields: j.fields?.length ? j.fields : undefined, links: j.links?.length ? j.links : undefined, word: given(j.word), writes: j.writes },
       opts.signal,
     )) as W.JudgeResult;
     return {
