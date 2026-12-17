@@ -49,6 +49,7 @@ function read(p: Param, raw: unknown): Values[string] {
   if (raw === undefined || raw === null) return undefined;
   switch (p.kind) {
     case "string": {
+      if (typeof raw === "object") return undefined;
       const s = String(raw).trim();
       return s ? s : undefined;
     }

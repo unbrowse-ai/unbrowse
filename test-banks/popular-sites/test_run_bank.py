@@ -1682,6 +1682,28 @@ class ShimTests(unittest.TestCase):
 
         return decision_shim.Shim("sonnet", Path(folder, "log.jsonl"), asker), asked
 
+    def test_a_number_the_model_wrote_as_text_is_shaped_as_a_number_and_a_non_number_is_left_out(self):
+        shim, _ = self.shim(
+            '{"goal": {"choice": 140, "probabilities": {"140": "0.9", "3": "high"}, "confidence": "0.8"}}'
+        )
+        status, reply = shim.answer({"state": {}, "questions": self.GOAL})
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            reply["answers"]["goal"],
+            {
+                "type": "choice",
+                "choice": "140",
+                "probabilities": {"140": 0.9},
+                "confidence": 0.8,
+            },
+        )
+        shim, _ = self.shim(
+            '{"p0": {"noul": "0.2", "confidence": "NaN"}, "p1": {"noul": 1.5}}'
+        )
+        answers = shim.answer({"state": {}, "questions": self.NOUL})[1]["answers"]
+        self.assertEqual(answers["p0"], {"type": "noul", "noul": 0.2})
+        self.assertEqual(answers["p1"], {"type": "noul"})
+
     def test_every_answer_carries_its_questions_type(self):
         shim, _ = self.shim('{"goal": {"choice": 140, "probabilities": {"140": 0.9}, "confidence": 0.8}}')
         status, reply = shim.answer({"state": {}, "questions": self.GOAL})

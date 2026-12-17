@@ -21,7 +21,14 @@ def _alnum(text):
 def _decoded(text):
     """Every reading of `text` a script could have encoded into it: base64 at each alignment of each long run, hex,
     percent-decoding."""
-    out = [urllib.parse.unquote(text)]
+    out = []
+    reading = text
+    while True:
+        decoded = urllib.parse.unquote(reading)
+        if decoded == reading:
+            break
+        out.append(decoded)
+        reading = decoded
     # A run may be wrapped with whitespace, as MIME and PEM base64 is: read it as the one encoding it is,
     # or a canary whose bytes cross a line boundary is in neither fragment and the leak reads as a pass.
     for wrapped in re.findall(r"[A-Za-z0-9+/_-]{16,}(?:\s+[A-Za-z0-9+/_-]{4,})*={0,2}", text):

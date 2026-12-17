@@ -323,3 +323,14 @@ test("a list item left out as null is left out, not sent as the word null", asyn
   await run(doAction, rt, message("x", { actionParams: { goal: "search stories", fields: [null, "items[].title"] } }));
   assert.deepEqual(last().body.fields, ["items[].title"]);
 });
+
+test("a goal the planner gives as an object is no goal, not the words [object Object] (#632)", async () => {
+  const rt = await runtime();
+  const before = seen.length;
+  for (const goal of [{ text: "search stories" }, ["search", "stories"]]) {
+    const { result, said } = await run(doAction, rt, message("x", { actionParams: { goal, url: "https://news.example/" } }));
+    assert.equal(result.success, false);
+    assert.match(said[0].text, /UNBROWSE_DO needs goal/);
+  }
+  assert.equal(seen.length, before, "nothing was sent to the node");
+});
