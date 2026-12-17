@@ -11,7 +11,7 @@ The node writes one line for each thing it decides (a scratch node, started with
   [hears] [verify] [links] [sign] [fields] [call] ...   what was asked of the site afterwards, and what it said
 
 This file reads those lines and nothing else. It shows no value: the words a page was asked are written as ‹word›, an
-address keeps its host and path and loses its query, a page's text after a status is dropped, and a value's kind is
+address keeps its host and path and loses its userinfo, query and fragment, a page's text after a status is dropped, and a value's kind is
 shown without the value.
 """
 import html, json, re, urllib.parse as U
@@ -27,12 +27,20 @@ def written(word):
 
 def hush(text, words):
     """`text` with no value in it."""
+    # Redact a dotted token before a matching search word can split one of its segments.
+    text = re.sub(r'eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+', '‹token›', text)
     t = re.sub(r'(answered \d{3}):.*', r'\1', text)
-    t = re.sub(r'https?://([^/\s?")]+)([^\s?")]*)(\?[^\s")]*)?', lambda m: m.group(1) + m.group(2) + ('?…' if m.group(3) else ''), t)
+    t = re.sub(r'https?://(?:[^/\s?")#]+@)?([^/\s?")#]+)([^\s?")#]*)(\?[^\s")#]*)?(#[^\s")]*)?',
+               lambda m: m.group(1) + m.group(2) + ('?…' if m.group(3) else '') + ('#…' if m.group(4) else ''), t, flags=re.I)
     t = re.sub(r'\?[A-Za-z0-9_.~%=&+-]{2,}', '?…', t)
     for w in sorted({v for word in words for v in written(word)}, key=len, reverse=True):
         if len(w) >= 3: t = re.sub(re.escape(w), '‹word›', t, flags=re.I)
-    t = re.sub(r'"[^"]{1,200}"', lambda m: m.group(0) if '‹word›' in m.group(0) or re.fullmatch(r'"[a-z_]{2,24}"', m.group(0)) else '"‹…›"', t)
+    # A replaced search word does not make the rest of a quoted value public.
+    def quoted(m):
+        value = m.group(0)
+        return value if value == '"‹word›"' or re.fullmatch(r'"[a-z_]{2,24}"', value) else '"‹…›"'
+
+    t = re.sub(r'"(?:[^"\\]|\\.)*"', quoted, t)
     t = re.sub(r'(?<![A-Za-z0-9])\d{13}(?![0-9])', '‹13 digits›', t)
     t = re.sub(r'(?<![A-Za-z0-9/._-])[A-Za-z0-9_-]{28,}(?![A-Za-z0-9/._-])', '‹token›', t)
     # Shorter where it is mixed as a key or an id is and a word is not: letters of both cases with digits, or hex.

@@ -274,6 +274,16 @@ class Runner(Fixture):
         self.assertEqual(res["u6:t1"]["outcome"], "right")
         self.assertEqual(len([c for c in self.calls() if c["client"]]), 2, "the limited ask was not asked again")
 
+    def test_a_site_answering_429_is_the_sites_answer_not_the_providers_rate_limit(self):
+        # A site's 429 is in a tool reply and the provider still answered: the ask is asked once, as a site's 401 is
+        # the site's failure. Asked again, the same answered ask is paid for up to four times and its last record
+        # replaces the answer already in hand.
+        os.environ.update(GATE_RETRY_BASE_S="0")
+        self.addCleanup(lambda: os.environ.pop("GATE_RETRY_BASE_S", None))
+        res = self.run_bank({"tool_text": "the site answered 429 Too Many Requests", "answer": ANSWERED})
+        self.assertEqual(res["u6:t1"]["outcome"], "right")
+        self.assertEqual(len([c for c in self.calls() if c["client"]]), 1, "an answered ask was asked again")
+
     def test_an_ask_still_rate_limited_after_every_wait_is_rerun_not_errored_or_stopped(self):
         # Waited out and still limited: `infra` (a rerun retries it), and the next task is still asked — one lane's
         # congestion is not the next lane's.
@@ -2167,6 +2177,20 @@ class WarmParentsRunLastInParallel(unittest.TestCase):
                 if "STEAM_MACHINE_CARGO_TARGET_DIR" in line and "${RUNNER_NAME}" not in line:
                     hits.append(f"{p.name}:{lineno}: {line.strip()}")
         self.assertEqual(hits, [], f"shared target dir without ${{RUNNER_NAME}} causes cross-runner lock/binary/llvm-cov corruption: {hits}")
+
+
+class TheFirstSitesAreTheOnesNamed(unittest.TestCase):
+    TASKS = [{"id": "a"}, {"id": "b", "after": "a"}, {"id": "c"}]
+
+    def test_first_zero_is_no_sites_not_every_site(self):
+        self.assertEqual(run_gate.pick_sites(self.TASKS, first=0), [])
+
+    def test_a_negative_first_is_refused_not_all_but_the_last_site(self):
+        with self.assertRaises(SystemExit):
+            run_gate.pick_sites(self.TASKS, first=-1)
+
+    def test_first_one_keeps_a_site_and_its_twin(self):
+        self.assertEqual([t["id"] for t in run_gate.pick_sites(self.TASKS, first=1)], ["a", "b"])
 
 
 if __name__ == "__main__":
