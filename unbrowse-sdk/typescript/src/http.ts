@@ -138,7 +138,9 @@ export async function proveNode(line: Line, token: string, timeoutMs: number): P
   const refused = (why: string) => errorFor(`${why}; the token wasn't sent`, 401, "unauthorized");
   if (port === undefined) throw refused(`the node's address (${line.baseUrl || "this page's origin"}) names no port to prove`);
   const challenge = globalThis.crypto.getRandomValues(new Uint8Array(32));
-  const timeout = timeoutMs > 0 ? AbortSignal.timeout(Math.min(timeoutMs, 30_000)) : AbortSignal.timeout(30_000);
+  // Use the proof's own capped wait for both its timer and its timeout message.
+  timeoutMs = timeoutMs > 0 ? Math.min(timeoutMs, 30_000) : 30_000;
+  const timeout = AbortSignal.timeout(timeoutMs);
   let answer: unknown;
   try {
     // A redirect is never followed: whatever answers here proves itself here, or not at all.
