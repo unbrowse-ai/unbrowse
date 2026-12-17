@@ -111,3 +111,12 @@ test("a batch costs one unit of the rate limit per call", async () => {
   spent.length = 0;
   assert.equal(await gate.withinRate(limiter(5), "0xnode", [{ id: 1 }]), true, "a single call costs one");
 });
+
+test("an RPC body is bounded before it is parsed or relayed", async () => {
+  const post = (body) => new Request("https://gateway.example/rpc", { method: "POST", body });
+  const ok = await gate.readRpcBody(post(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_chainId" })));
+  assert.equal(ok.body.method, "eth_chainId");
+  const big = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_call", params: ["0x" + "ab".repeat(gate.MAX_RPC_BODY_BYTES)] });
+  assert.equal((await gate.readRpcBody(post(big))).status, 413);
+  assert.equal((await gate.readRpcBody(post("not json"))).status, 400);
+});
