@@ -180,6 +180,35 @@ rules:
         self.assertEqual(false_if["state"], "no_rule")
 
 
+class Gathered(unittest.TestCase):
+    def test_a_deleted_or_moved_away_ci_file_still_asks_for_the_other_person(self):
+        changed = [
+            {"filename": ".github/workflows/ci.yml", "status": "removed", "additions": 0, "deletions": 10},
+            {"filename": "docs/old.yml", "previous_filename": ".github/workflows/old.yml",
+             "status": "renamed", "additions": 0, "deletions": 0},
+        ]
+
+        class Gh:
+            def api(self, path):
+                return {"user": {"login": "lewis"}}
+
+            def pages(self, path):
+                if path.endswith("/files"):
+                    return changed
+                if path.endswith("/commits"):
+                    return [{"commit": {"author": {"login": "lewis"}}}]
+                return []
+
+        data = approvals.gather(Gh(), "o/r", 1)
+        self.assertIn(".github/workflows/ci.yml", data["files"])
+        self.assertIn(".github/workflows/old.yml", data["files"])
+        self.assertEqual(data["facts"]["pr/files_changed"], 2)
+        result = approvals.decide(approvals.load(REPO_POLICY.read_text()), data["files"], data["facts"],
+                                  [], who("lewis"))
+        # The author fills the first seat; the CI rule's other person is still waited on.
+        self.assertEqual((result["state"], result["required"], result["have"]), ("wait", 2, 1))
+
+
 class Coverage(unittest.TestCase):
     def test_a_file_no_rule_covers_beside_covered_ones_is_named_and_claude_may_not_approve(self):
         result = approvals.decide(policy("""
