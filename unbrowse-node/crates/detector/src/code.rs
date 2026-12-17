@@ -32,7 +32,7 @@ pub const FORMATS: &[Format] = &[
         name: "code-host-access-token",
         family: "code host",
         // A personal, project or group access token: `glpat-` and at least 20 base-64-url characters.
-        regex: r"(?-u)(?P<t>glpat-(?P<r>[A-Za-z0-9_\-]{20,64}))",
+        regex: r"(?-u)(?P<t>glpat-(?P<r>[A-Za-z0-9_\-]{20,}))",
         min_millibits: 3300,
         mixed: true,
         keep: None,
@@ -56,7 +56,7 @@ pub const FORMATS: &[Format] = &[
         name: "chat-workspace-token",
         family: "chat",
         // A bot, user, app or refresh token: `xox`, a kind letter, `-`, then dash-separated numbers and a base-62 tail.
-        regex: r"(?-u)(?P<t>xox[abposr]-(?P<r>[0-9]{6,16}-[0-9A-Za-z\-]{12,96}))",
+        regex: r"(?-u)(?P<t>xox[abposr]-(?P<r>[0-9]{6,16}-[0-9A-Za-z\-]{12,}))",
         min_millibits: 3300,
         mixed: true,
         keep: None,
