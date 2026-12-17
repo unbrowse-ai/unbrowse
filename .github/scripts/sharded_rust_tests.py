@@ -62,8 +62,8 @@ def shard_round_robin(items: list[str], jobs: int) -> list[list[str]]:
 
 def unsuccessful(tests: list[str], code: int, output: str) -> list[str]:
     """A started test may abort after printing its name. Only a completed ok counts."""
-    # Captured test output printed after the results can itself contain result-like lines.
-    results = re.split(r"^(?:successes|failures):$", output, maxsplit=1, flags=re.M)[0]
+    # Captured test output and raw stderr printed after the results can itself contain result-like lines.
+    results = re.split(r"^(?:successes:|failures:|--- stderr ---)$", output, maxsplit=1, flags=re.M)[0]
     passed = {name for name, status in RESULT_RE.findall(results) if status == "ok"}
     failed = [name for name in tests if name not in passed]
     # An unexplained process failure must not be hidden by another shard's successful retry.
@@ -82,10 +82,15 @@ def run_batch(
     try:
         if tmp_ctx is not None:
             env["TMPDIR"] = tmp_ctx.name
-        # Keep diagnostics, but do not interleave them with libtest result lines.
+        # Keep diagnostics, but keep stderr off stdout so uncaptured stderr (e.g. child processes or
+        # writeln!(stderr())) cannot split libtest's `test <name> ... ok` lines.
         cmd = [binary, "--ignored", "--exact", "--test-threads=1", "--show-output", *tests]
-        proc = subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        return proc.returncode, proc.stdout
+        proc = subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out = proc.stdout
+        if proc.stderr:
+            sep = "" if (not out or out.endswith("\n")) else "\n"
+            out = f"{out}{sep}--- stderr ---\n{proc.stderr}"
+        return proc.returncode, out
     finally:
         if tmp_ctx is not None:
             tmp_ctx.cleanup()
