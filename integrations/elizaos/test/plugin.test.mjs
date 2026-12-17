@@ -179,6 +179,17 @@ test("parameters the planner gives are used as they are, with no model call", as
   assert.equal(result.data.reply.how, "learned");
 });
 
+test("a boolean parameter given as false reaches the node", async () => {
+  const judge = plugin.actions.find((a) => a.name === "UNBROWSE_JUDGE");
+  const rt = await runtime();
+  await run(judge, rt, message("r1 is not a write", { actionParams: { route_id: "r1", verdict: "right", writes: false } }));
+  assert.equal(last().url, "/v1/routes/r1/judge");
+  assert.equal(last().body.writes, false, "writes: false undoes a write marking; it is a value, not an omission");
+  const said = await runtime({ model: "<response><route_id>r1</route_id><verdict>right</verdict><writes>false</writes></response>" });
+  await run(judge, said, message("r1 is not a write"));
+  assert.equal(last().body.writes, false, "the model's <writes>false</writes> is sent as false too");
+});
+
 test("a number the conversation never named is not sent", async () => {
   const judge = plugin.actions.find((a) => a.name === "UNBROWSE_JUDGE");
   const said = "<response><route_id>r1</route_id><verdict>right</verdict><bounty>4</bounty><entry>e1</entry></response>";
@@ -191,6 +202,15 @@ test("a number the conversation never named is not sent", async () => {
   const ok = await run(judge, named, message("r1's answer does bounty 4, through entry e1"));
   assert.equal(last().body.bounty, 4);
   assert.equal(ok.result.success, true);
+});
+
+test("a budget written with no leading zero is the number the conversation named", async () => {
+  const said = "<response><goal>search stories</goal><budget_usdc>0.5</budget_usdc></response>";
+  const rt = await runtime({ model: said });
+  const { result } = await run(doAction, rt, message("search stories, spend at most $.50"));
+  assert.equal(last().url, "/v1/do");
+  assert.equal(last().body.budget_usdc, 0.5, "the cap the user wrote as $.50 is sent, not dropped as invented");
+  assert.equal(result.success, true);
 });
 
 test("a goal with no value is asked for, and nothing is sent", async () => {
@@ -294,4 +314,23 @@ test("a changed token keeps the agent's browsing session, so its page stays its 
 test("the client stays the same one while nothing changes", async () => {
   const rt = await runtime();
   assert.equal(unbrowse(rt).node, unbrowse(rt).node);
+});
+
+test("a list item left out as null is left out, not sent as the word null", async () => {
+  const rt = await runtime();
+  await run(browseAction, rt, message("open the chat", { actionParams: { do: ["open", "https://chat.example/", null] } }));
+  assert.deepEqual(last().body.do, ["open", "https://chat.example/"]);
+  await run(doAction, rt, message("x", { actionParams: { goal: "search stories", fields: [null, "items[].title"] } }));
+  assert.deepEqual(last().body.fields, ["items[].title"]);
+});
+
+test("a goal the planner gives as an object is no goal, not the words [object Object]", async () => {
+  const rt = await runtime();
+  const before = seen.length;
+  for (const goal of [{ text: "search stories" }, ["search", "stories"]]) {
+    const { result, said } = await run(doAction, rt, message("x", { actionParams: { goal, url: "https://news.example/" } }));
+    assert.equal(result.success, false);
+    assert.match(said[0].text, /UNBROWSE_DO needs goal/);
+  }
+  assert.equal(seen.length, before, "nothing was sent to the node");
 });
