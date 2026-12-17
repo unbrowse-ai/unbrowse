@@ -206,7 +206,7 @@ export default {
       const key = url.searchParams.get("key") || "";
       const uploadId = url.searchParams.get("uploadId") || "";
       const partNumber = Number(url.searchParams.get("partNumber") || "0");
-      if (!validKey(key) || !canWrite(claims, key) || !uploadId || partNumber < 1) {
+      if (!validKey(key) || !canWrite(claims, key) || !uploadId || !Number.isInteger(partNumber) || partNumber < 1) {
         return json({ error: "bad request" }, 400);
       }
       const mp = bucket.resumeMultipartUpload(key, uploadId);
