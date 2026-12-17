@@ -23,8 +23,11 @@ same lines streaming, tool calls included), so every reader of it (`qa/costs.py`
                                              agent guide and the tool schemas on every run, so a session of twenty
                                              turns is past that. Lewis raised it to 2M on 24 Nov 2026.
                         --tools/--allowedTools/--disallowedTools   written as opencode 2.x's ordered permission
-                                             rules. --allowedTools is a closed set in Claude, and opencode's base
-                                             policy allows everything, so a closed set is a deny-all rule first and
+                                             rules. --tools is the built-in set in hand at all, so an allow list
+                                             opens only what is in it (MCP tools are the allow list's alone), and
+                                             on its own it is a closed set too. --allowedTools is a closed set in
+                                             Claude, and opencode's base policy allows everything, so a closed set
+                                             is a deny-all rule first and
                                              the allowed ones after it. A name with a pattern (`Read(/tmp/**)`) is
                                              that action with the pattern for its resource. MCP tools are
                                              `<server>_<tool>` in 2.x, `<server>_*` for a whole server. `write` and
@@ -158,7 +161,8 @@ def parse(argv: list[str]) -> dict:
             elif key == "--mcp-config":
                 out["mcp"] = value
             elif key == "--tools":
-                out["tools"] = [t.strip() for t in value.split(",") if t.strip()]
+                # Claude's `default` is the whole built-in set, which is no narrowing at all.
+                out["tools"] = None if value.strip() == "default" else [t.strip() for t in value.split(",") if t.strip()]
             elif key == "--allowedTools":
                 out["allowed"] = [t.strip() for t in value.split(",") if t.strip()]
             elif key == "--disallowedTools":
@@ -183,6 +187,9 @@ def parse(argv: list[str]) -> dict:
         else:
             out["prompt"] = (out["prompt"] + " " + a).strip()
         i += 1
+    # A standalone --tools list is closed. Use it for both permissions and discovery.
+    if out["allowed"] is None and out["tools"] is not None:
+        out["allowed"] = out["tools"].copy()
     if not out["prompt"]:
         raise SystemExit("agent_cli: no prompt (-p)")
     return out
@@ -212,8 +219,14 @@ def rules(args: dict) -> list[dict]:
     def bare(tool: str) -> str:
         return tool.partition("(")[0].strip().lower()
 
+    # `--tools` is the built-in set in hand at all: an allow list can only open what is in it, and on its own it
+    # is a closed set too. It says nothing of MCP tools, which the allow list alone governs.
+    tools = args.get("tools")
+    named = None if tools is None else {bare(t) for t in tools}
     allowed = []
     for t in args["allowed"] or []:
+        if named is not None and not bare(t).startswith("mcp__") and bare(t) not in named:
+            continue
         action, resource = target(t)
         allowed.append((action, resource, bare(t)))
     out: list[dict] = []
@@ -376,10 +389,12 @@ def mcp_tools(servers: dict, said: list[str], base_env: dict[str, str] | None = 
 
 
 def init_tools(args: dict, servers: dict, said: list[str], discovered: list[str] | None = None) -> list[str]:
-    """The tools in hand, in Claude's vocabulary, for the `system/init` every stream reader expects."""
-    if args["allowed"] is not None:
+    """The tools in hand, in Claude's vocabulary, for the `system/init` every stream reader expects. That is the
+    `--tools` set (the allow list only says which of them run unasked), else the allow list's own names."""
+    named = args.get("tools") if args.get("tools") is not None else args["allowed"]
+    if named is not None:
         base = []
-        for t in args["allowed"]:
+        for t in named:
             bare = t.partition("(")[0].strip()
             if bare and not bare.lower().startswith("mcp__") and bare not in base:
                 base.append(bare)
@@ -387,7 +402,21 @@ def init_tools(args: dict, servers: dict, said: list[str], discovered: list[str]
         base = list(DEFAULT_TOOLS)
     denied = {t.partition("(")[0].strip().lower() for t in args["disallowed"] or []}
     extra = discovered if discovered is not None else mcp_tools(servers, said)
-    return [t for t in base if t.lower() not in denied] + extra
+    return [t for t in base if t.lower() not in denied] + visible_mcp_tools(extra, args["allowed"], denied)
+
+
+def visible_mcp_tools(discovered: list[str], allowed: list[str] | None, denied: set[str]) -> list[str]:
+    """Report each discovered tool once. A selector names an exact tool or a whole MCP server."""
+    permitted = None if allowed is None else {t.partition("(")[0].strip().lower() for t in allowed}
+    visible = []
+    for tool in dict.fromkeys(discovered):
+        name = tool.lower()
+        server = "__".join(name.split("__", 2)[:2])
+        if name in denied or server in denied:
+            continue
+        if permitted is None or name in permitted or server in permitted:
+            visible.append(tool)
+    return visible
 
 
 def claude_name(tool: str, servers: dict) -> str:

@@ -277,6 +277,43 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertLess(rules.index({"action": "shell", "resource": "*", "effect": "deny"}), len(rules))
             self.assertNotIn("--auto", self.argv(d), "a restricted run is not auto-approved")
 
+    def test_a_tools_list_is_the_built_in_set_an_allow_list_can_open(self):
+        """`--tools` names the built-in tools in hand at all: an allow list opens only what is in it, and on its
+        own it is a closed set, never a flag quietly dropped. The init names that set, as Claude's does."""
+        for argv, opened, in_hand in (
+            (["--tools", "Read", "--allowedTools", "Read,Bash"], {"read"}, ["Read"]),
+            (["--tools", "Read,Grep"], {"read", "grep"}, ["Read", "Grep"]),
+            (["--tools", "Skill,WebFetch,WebSearch", "--allowedTools", "Skill"], {"skill"},
+             ["Skill", "WebFetch", "WebSearch"]),
+        ):
+            with tempfile.TemporaryDirectory() as d:
+                d = pathlib.Path(d)
+                self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+                got = run(self.env(d), ["-p", "x", "--output-format", "stream-json", *argv], cwd=d)
+                self.assertEqual(got.returncode, 0, got.stderr)
+                rules = json.loads((d / "config.json").read_text())["permissions"]
+                self.assertEqual(rules[0], {"action": "*", "resource": "*", "effect": "deny"})
+                self.assertEqual({r["action"] for r in rules if r["effect"] == "allow"}, opened)
+                self.assertNotIn("--auto", self.argv(d), "a restricted run is not auto-approved")
+                events = [json.loads(line) for line in got.stdout.splitlines() if line.startswith("{")]
+                init = next(e for e in events if e.get("type") == "system" and e.get("subtype") == "init")
+                self.assertEqual(init["tools"], in_hand)
+
+    def test_tools_and_mcp_discovery_use_the_same_closed_list_as_the_rules(self):
+        spec = importlib.util.spec_from_file_location("agent_cli", SCRIPT)
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        discovered = ["mcp__mini__lookup", "mcp__mini__other"]
+        for flags, expected in (
+            (["--tools", "Read"], ["Read"]),
+            (["--tools", ""], []),
+            (["--tools", "Read", "--allowedTools", "Read,mcp__mini__lookup"], ["Read", discovered[0]]),
+            (["--tools", "Read", "--allowedTools", "Read,mcp__mini", "--disallowedTools", "mcp__mini"], ["Read"]),
+        ):
+            with self.subTest(flags=flags):
+                args = cli.parse(["-p", "fixture", *flags])
+                self.assertEqual(cli.init_tools(args, {}, [], discovered=discovered), expected)
+
     def test_a_server_prefix_names_each_tool_the_server_lists(self):
         """`mcp__unbrowse` is every tool of that server to Claude. opencode 2.4.1 keeps a prefix as `unbrowse_*`,
         and the gate's clients on PR agent checks 45572219035 (25 Nov 2026) then saw no unbrowse tool once the
@@ -468,6 +505,31 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
                        for b in e["message"]["content"] if b.get("type") == "tool_result")
             self.assertEqual((res["tool_use_id"], res["content"], res["is_error"]), ("call_1", "the answer is banana", False))
             self.assertEqual(events[-1]["type"], "result")
+
+    def test_the_init_names_only_the_mcp_tools_in_hand(self):
+        # A server lists two tools; the closed allow list names one, so the init the readers judge by must
+        # not claim the other is in hand. A deny list takes its tool out of the init the same way.
+        spec = importlib.util.spec_from_file_location("agent_cli", SCRIPT)
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        discovered = ["mcp__mini__echo_answer", "mcp__mini__delete_everything"]
+        allowed = {"allowed": ["Read", "mcp__mini__echo_answer"], "disallowed": None}
+        self.assertEqual(cli.init_tools(allowed, {}, [], discovered=discovered),
+                         ["Read", "mcp__mini__echo_answer"])
+        denied = {"allowed": None, "disallowed": ["mcp__mini__delete_everything"]}
+        tools = cli.init_tools(denied, {}, [], discovered=discovered)
+        self.assertIn("mcp__mini__echo_answer", tools)
+        self.assertNotIn("mcp__mini__delete_everything", tools)
+        # A tool name can itself contain a double underscore. Only the server is a prefix.
+        nested = "mcp__mini__echo_answer__detail"
+        tools = [*discovered, nested, nested, "mcp__other__echo_answer"]
+        filters = {"allowed": ["mcp__mini"], "disallowed": [discovered[0]]}
+        self.assertEqual(cli.init_tools(filters, {}, [], discovered=tools), [discovered[1], nested])
+        filters["disallowed"] = ["mcp__mini"]
+        self.assertEqual(cli.init_tools(filters, {}, [], discovered=tools), [])
+        filters["allowed"] = []
+        filters["disallowed"] = None
+        self.assertEqual(cli.init_tools(filters, {}, [], discovered=tools), [])
 
     def test_a_bare_model_alias_is_claude_vocabulary_and_becomes_the_switchs_model(self):
         with tempfile.TemporaryDirectory() as d:
