@@ -62,6 +62,14 @@ class CoverageTest(unittest.TestCase):
         self.assertTrue(any("check 14 names no journey" in p for p in problems), problems)
         self.assertTrue(any("second-value-is-a-call has no QA step" in p for p in problems), problems)
 
+    def test_a_check_number_listed_twice_fails(self):
+        repo = Repo()
+        text = (repo.qa / "checklist.md").read_text()
+        text = text.replace("\n## Pictures", "\n14. **the same number again.**\n    Journeys: second-value-is-a-call.\n\n## Pictures", 1)
+        (repo.qa / "checklist.md").write_text(text)
+        problems = repo.problems()
+        self.assertTrue(any("check 14 is listed twice" in p for p in problems), problems)
+
     def test_a_step_naming_an_unknown_journey_fails(self):
         repo = Repo()
         plan = json.loads((repo.qa / "mcp-journey.json").read_text())
