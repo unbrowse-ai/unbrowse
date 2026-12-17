@@ -313,6 +313,30 @@ class CollectShotsTest(unittest.TestCase):
         outside.unlink()
         outside.parent.rmdir()
 
+    def test_a_check_url_that_is_not_a_web_page_is_drawn_not_opened(self):
+        import collect_shots
+
+        tmp = Path(tempfile.mkdtemp())
+        chrome = tmp / "chrome"
+        chrome.write_text(CHROME)
+        chrome.chmod(chrome.stat().st_mode | stat.S_IEXEC)
+        local = tmp / "elsewhere.html"
+        local.write_text("<h1>not a check's page</h1>")
+        verdict = tmp / "qa-verdict.json"
+        verdict.write_text(json.dumps({"pass": True, "checks": [
+            {"n": 1, "result": "pass", "url": local.as_uri()},
+            {"n": 2, "result": "pass", "url": "data:text/html,<h1>made up</h1>"},
+            {"n": 3, "result": "pass", "url": "--screenshot=" + str(tmp / "elsewhere.png")},
+            {"n": 4, "result": "pass", "url": "HTTPS://example.com/"},
+        ]}))  # fmt: skip
+        code = collect_shots.main(["--verdict", str(verdict), "--shots", str(tmp / "shots"), "--chrome", str(chrome), "--allow", str(tmp)])
+        rows = json.loads((tmp / "shots/shots.json").read_text())["checks"]
+        self.assertEqual(code, 0)
+        self.assertEqual([r["source"] for r in rows], [
+            "the check's result, drawn", "the check's result, drawn", "the check's result, drawn",
+            "the check's page, straight in Chrome",
+        ], "only a web page is opened for a check's picture; the rest are drawn")  # fmt: skip
+
     def test_a_verdict_with_no_checks_fails(self):
         import collect_shots
 
