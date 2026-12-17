@@ -75,6 +75,10 @@ def record(directory: Path, github_output: Path) -> dict[str, str]:
 
 def verify(directory: Path, expected_json: str, allow_extra: bool = False) -> None:
     expected = json.loads(expected_json)
+    if not isinstance(expected, dict) or not expected:
+        # As in verify_files: an empty recorded map (a job that never ran) proves nothing, and
+        # with allow_extra it would otherwise pass without comparing a single package.
+        raise ValueError("a recorded hash map is empty")
     actual = artifact_hashes(directory)
     missing = sorted(set(expected) - set(actual))
     extra = sorted(set(actual) - set(expected))
