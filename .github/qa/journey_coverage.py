@@ -187,7 +187,7 @@ def step_results(verdict, mcp, bank, jobs):
 
 
 def journey_report(rows, got):
-    order = ("fail", "pass", "blocked", "not run", "nightly", "waived")
+    order = ("fail", "blocked", "not run", "pass", "nightly", "waived")
     tally = dict.fromkeys(order, 0)
     lines = []
     for r in rows:
@@ -204,8 +204,6 @@ def journey_report(rows, got):
                 results.append(result)
                 cells.append(f"{ref}: {result}" + (f" ({note[:80]})" if result != "pass" and note else "") + (f" [{shot}]" if shot else ""))
             status = next((s for s in order if s in results), "not run")
-            if status == "nightly" and "pass" in results:
-                status = "pass"
             detail = "; ".join(cells)
         tally[status] += 1
         mark = {"fail": "**fail**"}.get(status, status)
