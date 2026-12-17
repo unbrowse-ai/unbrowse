@@ -65,7 +65,9 @@ export function toolError(e: unknown): ToolError {
   return { error: e instanceof Error ? e.message : String(e), code: "error" };
 }
 
-/** A string-valued map (a route's inputs): the node takes strings, and a model may send a number or a boolean. */
+/** A string-valued map (a route's inputs): the node takes strings, and a model may send a number or a boolean.
+ * A value that is itself an object or a list goes as its JSON text, as the Python adapter sends it, never as
+ * `[object Object]`. */
 const isStringMap = (s: Record<string, unknown> | undefined) =>
   s?.type === "object" && (s.additionalProperties as { type?: string } | undefined)?.type === "string";
 
@@ -79,7 +81,7 @@ export async function runTool(node: UnbrowseNode, spec: ToolSpec, input: unknown
     for (const [k, v] of Object.entries((input ?? {}) as Record<string, unknown>)) {
       // A model in non-strict mode may send null for an argument it leaves out.
       if (v === null || v === undefined) continue;
-      args[k] = isStringMap(spec.inputSchema.properties[k]) && typeof v === "object" ? Object.fromEntries(Object.entries(v as object).map(([n, x]) => [n, String(x)])) : v;
+      args[k] = isStringMap(spec.inputSchema.properties[k]) && typeof v === "object" ? Object.fromEntries(Object.entries(v as object).map(([n, x]) => [n, typeof x === "string" ? x : (JSON.stringify(x) ?? String(x))])) : v;
     }
     // As the MCP server answers a call missing an argument it needs.
     const absent = (k: string) => args[k] === undefined || args[k] === "";
