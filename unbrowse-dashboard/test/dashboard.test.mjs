@@ -122,6 +122,16 @@ test("a record with junk is refused", () => {
   assert.equal(checkRecord({ ...ok, metrics: [] }).error, "metrics");
 });
 
+test("a record whose sites or metrics are the wrong shape is refused, not a crash in the ingest", () => {
+  const ok = recordFromRun(run, {});
+  assert.equal(checkRecord({ ...ok, sites: {} }).error, "sites");
+  assert.equal(checkRecord({ ...ok, sites: 5 }).error, "sites");
+  assert.equal(checkRecord({ ...ok, sites: "x.com" }).error, "sites");
+  assert.equal(checkRecord({ ...ok, metrics: 5 }).error, "metrics");
+  assert.equal(checkRecord({ ...ok, metrics: [1] }).error, "metrics");
+  assert.equal(checkRecord({ ...ok, metrics: "cost_usd" }).error, "metrics");
+});
+
 test("a signature checks out only with the key, the body and a fresh time", async () => {
   const now = 1_800_000_000;
   const s = await sign(KEY, "{}", now);
