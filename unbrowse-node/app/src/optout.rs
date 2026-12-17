@@ -172,6 +172,7 @@ fn origin(url: &Url) -> Option<String> {
     };
     let host = url.host_str()?;
     let port = url.port_or_known_default()?;
+    // `host_str` keeps an IPv6 literal's brackets, so the origin parses back as a URL when its robots.txt is read.
     Some(format!("{scheme}://{host}:{port}"))
 }
 
@@ -405,6 +406,20 @@ mod tests {
         assert_eq!(judge_with(&cache, &url("https://shop.example/api/public/x"), 1, |_| unreachable!("kept")), None, "Allow overrides inside the group");
         assert_eq!(judge_with(&Cache::default(), &url("https://a.example/api"), 1, says("User-agent: *\nDisallow: /")), None, "a wildcard disallow");
         assert_eq!(judge_with(&Cache::default(), &url("https://a.example/api"), 1, says("User-agent: GPTBot\nDisallow: /")), None);
+    }
+
+    /// A site on an IPv6 literal is read at an origin that parses back as a URL, brackets and all, so its
+    /// robots rules can opt it out like any other host's (`Url::host_str` keeps the brackets; this holds that).
+    #[test]
+    fn an_ipv6_sites_robots_rules_are_read_and_refuse() {
+        let cache = Cache::default();
+        let why = judge_with(&cache, &url("https://[2001:db8::1]/api/items"), 1, |origin| {
+            assert_eq!(origin, "https://[2001:db8::1]:443");
+            assert!(Url::parse(&format!("{origin}/robots.txt")).is_ok(), "the read's address parses");
+            Read::Answered(Some("User-agent: Unbrowse\nDisallow: /api".to_string()))
+        });
+        assert!(why.as_deref().is_some_and(|w| w.contains("[2001:db8::1]'s robots rules ask Unbrowse not to call /api/items")), "{why:?}");
+        assert!(known_with(&cache, &url("https://[2001:db8::1]/api/items")).is_some(), "and it is known without a read");
     }
 
     /// Silence is no opt-out: no file, an unreachable host and a file past the limits all allow.

@@ -159,3 +159,25 @@ fn a_single_value_is_checked_by_format_and_by_name() {
     assert_eq!(value_leaks("item", v.as_bytes()), None, "a random id under a plain name is an id");
     assert_eq!(value_leaks("cookie", synth::value(13, 2).unwrap().as_bytes()), Some(13));
 }
+
+/// A credential longer than a pattern's old length cap is still that credential: the documented shapes
+/// (README) set a floor and no ceiling, and a capped match followed by more of the token reads as part of a
+/// longer run, so the whole token used to pass unseen.
+#[test]
+fn a_credential_longer_than_the_cap_is_still_a_leak() {
+    // Every base-62 symbol in turn: letters and digits, high randomness, no run, no placeholder word.
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let long = |n: usize| alphabet.chars().cycle().take(n).collect::<String>();
+    let payment = ["sk", "_li", "ve_"].concat() + &long(300);
+    assert!(matches(payment.as_bytes(), 3), "payment key past 247");
+    let code_host = ["gl", "pat-"].concat() + &long(100);
+    assert!(matches(code_host.as_bytes(), 7), "code-host token past 64");
+    let chat = ["xo", "xb-"].concat() + "12345678901-" + &long(150);
+    assert!(matches(chat.as_bytes(), 9), "chat token past 96");
+    let bearer = ["Bea", "rer "].concat() + &long(5000);
+    assert!(matches(bearer.as_bytes(), 12), "bearer value past 4096");
+    let cookie = format!(r#"{{"cookie":"sid={}"}}"#, long(5000));
+    assert!(matches(cookie.as_bytes(), 13), "cookie value past 4096");
+    let named = format!(r#"{{"session":"{}"}}"#, long(5000));
+    assert!(matches(named.as_bytes(), 14), "secret-named value past 4096");
+}

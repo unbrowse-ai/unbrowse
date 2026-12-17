@@ -717,7 +717,9 @@ pub fn order<T>(s: &Standings, found: Vec<T>, of: impl Fn(&T) -> Candidate, read
     ranked.sort_by(|a, b| shown_order(&a.0, &b.0));
     let mut explored = None;
     let some_verified = ranked.iter().any(|(st, _, _)| !st.unverified);
-    let unverified: Vec<usize> = (0..ranked.len()).filter(|&k| ranked[k].0.unverified).collect();
+    // A demoted entry goes last, so it is never the exploration pick either: the share goes to an unverified
+    // entry that can actually be tried first, not to one the partition below sends to the back.
+    let unverified: Vec<usize> = (0..ranked.len()).filter(|&k| ranked[k].0.unverified && !demoted(ranked[k].0.entry)).collect();
     if reads && draws.0 < EXPLORATION_SHARE && some_verified && !unverified.is_empty() {
         let weights: Vec<f64> = unverified.iter().map(|&k| s.contributor_rate(ranked[k].0.contributor, &ranked[k].1)).collect();
         let total: f64 = weights.iter().sum();
@@ -1225,6 +1227,39 @@ mod tests {
         let of = |t: &B256| Candidate { entry: *t, contributor: wallet(1), site: "shop.example".into(), fee: FEE };
         let p = order(&st, vec![a, b], of, true, (1.0, 0.0), |e| demotions.demoted(e, now));
         assert_eq!(p.order, vec![b, a]);
+    }
+
+    /// The exploration share is spent on an unverified entry that can go first: one demoted here goes last, so
+    /// drawing it would waste the pick and explore nothing while another unverified entry waits.
+    #[test]
+    fn an_exploration_pick_never_lands_on_a_demoted_entry() {
+        let (x, y, z) = (id(11), id(12), id(13));
+        let mut st = Standings::default();
+        st.routes.push(Route {
+            site: "shop.example".into(),
+            what: "search items".into(),
+            default: Some(x),
+            entries: vec![Standing {
+                entry: x,
+                contributor: wallet(1),
+                fee: FEE,
+                live: true,
+                counted_uses: 40,
+                passes: 40.0,
+                fails: 0.0,
+                pass_rate: rate(40.0, 0.0),
+                default: true,
+                unverified: false,
+                listed_at: (1, 0),
+            }],
+        });
+        st.by_entry.insert(x, (0, 0));
+        let of = |t: &B256| Candidate { entry: *t, contributor: wallet(1), site: "shop.example".into(), fee: FEE };
+        // y and z are unverified (the chain doesn't show them); y is demoted here. A draw of 0 would land on y,
+        // the first unverified in order, so the pick goes to z instead and y still goes last.
+        let p = order(&st, vec![x, y, z], of, true, (0.0, 0.0), |e| e == y);
+        assert_eq!(p.explored, Some(z));
+        assert_eq!(p.order, vec![z, x, y]);
     }
 
     #[test]

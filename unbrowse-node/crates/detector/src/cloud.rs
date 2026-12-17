@@ -35,7 +35,7 @@ pub const FORMATS: &[Format] = &[
         name: "payment-live-secret-key",
         family: "payment",
         // A live-mode secret or restricted key: a two-letter kind, `_live_`, and at least 24 base-62 characters.
-        regex: r"(?-u)(?P<t>(?:sk|rk)_live_(?P<r>[0-9A-Za-z]{24,247}))",
+        regex: r"(?-u)(?P<t>(?:sk|rk)_live_(?P<r>[0-9A-Za-z]{24,}))",
         min_millibits: 3300,
         mixed: true,
         keep: None,
