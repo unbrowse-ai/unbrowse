@@ -175,9 +175,8 @@ def main(argv=None):
         if not args.score_only:
             for record in records(args.out, task["id"], trials):
                 session(args.claude.split(), task["prompt"], args.mcp_config.resolve(), record)
-        found = records(args.out, task["id"])
+        found = scoring_records(args.out, task["id"], trials)
         if not found:
-            print(f"{task['id']}: no session record was produced", file=sys.stderr)
             return 1
         for n, record in enumerate(found, 1):
             text = record.read_text(errors="replace")
