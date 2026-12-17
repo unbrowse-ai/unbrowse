@@ -158,6 +158,16 @@ class LinkPreview:
     routes: List[Route] = field(default_factory=list)
     unavailable: Optional[str] = None
     """Set when the node won't use its chain, saying why: nobody's listing can be proven then."""
+    checked: Optional[bool] = None
+    """Whether more than one owner answered for the network's routes. None when no lookup checked them: the
+    network wasn't asked, or answered with nothing to check."""
+    asked_network: Optional[bool] = None
+    """Whether the peer network was asked what it lists for this site. None from an older node."""
+    not_asked: Optional[str] = None
+    """Set when the network wasn't asked, saying why: an empty ``routes`` then means only this node's own
+    routes were shown, not that nobody lists the site."""
+    next: str = ""
+    """What to do next, in the node's words: nothing was called or paid, and a route is used by calling its id."""
 
     @classmethod
     def of(cls, d: wire.LinkPreview) -> "LinkPreview":
@@ -167,6 +177,10 @@ class LinkPreview:
             entry=d.get("entry"),
             routes=[Route.of(x) for x in d.get("routes") or []],
             unavailable=d.get("unavailable"),
+            checked=d.get("checked") if isinstance(d.get("checked"), bool) else None,
+            asked_network=d.get("asked_network") if isinstance(d.get("asked_network"), bool) else None,
+            not_asked=d.get("not_asked") if isinstance(d.get("not_asked"), str) else None,
+            next=d.get("next") if isinstance(d.get("next"), str) else "",
         )
 
 

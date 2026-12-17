@@ -60,6 +60,20 @@ export type LinkPreview = {
   routes: Route[];
   /** Set when the node won't use its chain, saying why: nobody's listing can be proven then. */
   unavailable?: string;
+  /**
+   * Whether more than one owner answered for the network's routes. Absent when no lookup checked them: the
+   * network wasn't asked, or answered with nothing to check.
+   */
+  checked?: boolean;
+  /** Whether the peer network was asked what it lists for this site. */
+  askedNetwork?: boolean;
+  /**
+   * Set when the network wasn't asked, saying why: an empty `routes` then means only this node's own routes
+   * were shown, not that nobody lists the site.
+   */
+  notAsked?: string;
+  /** What to do next, in the node's words: nothing was called or paid, and a route is used by calling its id. */
+  next?: string;
 };
 
 /**

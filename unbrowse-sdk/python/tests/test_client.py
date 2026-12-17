@@ -153,7 +153,7 @@ def answer(method, path, query, headers, body):
     if route == "POST /v1/routes/paused/call":
         return 503, {"error": "the node is paused by its owner"}
     if route == "GET /v1/open":
-        return 200, {"link": "unbrowse://example.com", "site": "example.com", "routes": [{"id": "0xe", "remote": True, "contributor": "0xc", "fee": 0.5, "listed_as": {"site": "example.com", "what": "flights"}, "link": "unbrowse://example.com/0xe"}], "unavailable": "no chain", "next": "Nothing was called or paid."}
+        return 200, {"link": "unbrowse://example.com", "site": "example.com", "routes": [{"id": "0xe", "remote": True, "contributor": "0xc", "fee": 0.5, "listed_as": {"site": "example.com", "what": "flights"}, "link": "unbrowse://example.com/0xe"}], "unavailable": "no chain", "checked": False, "asked_network": True, "next": "Nothing was called or paid."}
     if route == "GET /v1/logins":
         card = {f: f"vault:card:visa:{f}" for f in ("number", "expiry", "month", "year", "yy", "cvv", "name")}
         return 200, {"logins": [{"ref": "vault:example.com:me", "site": "example.com"}], "cards": [dict(card, label="visa", last4="4242"), {k: v.replace("visa", "mc") for k, v in card.items() if k != "cvv"} | {"label": "mc", "last4": "4444"}]}
@@ -593,6 +593,20 @@ class ClientTest(unittest.TestCase):
         p = self.node().open("unbrowse://example.com")
         self.assertEqual(last()["url"], "/v1/open?q=unbrowse%3A%2F%2Fexample.com")
         self.assertEqual((p.site, p.unavailable, p.routes[0].link, p.routes[0].listed_what), ("example.com", "no chain", "unbrowse://example.com/0xe", "flights"))
+
+    def test_opening_a_link_says_whether_the_network_was_asked_and_checked_it(self):
+        from unbrowse import LinkPreview
+
+        p = self.node().open("unbrowse://example.com")
+        self.assertEqual((p.checked, p.asked_network, p.not_asked), (False, True, None))
+        self.assertEqual(p.next, "Nothing was called or paid.")
+        # A node that could not ask (locked, or another lookup running) says so instead of showing an empty
+        # preview as if nobody lists the site; an older node says none of it.
+        busy = LinkPreview.of({"link": "unbrowse://example.com", "site": "example.com", "routes": [],
+                               "asked_network": False, "not_asked": "another link is being looked up", "next": "open it again"})
+        self.assertEqual((busy.checked, busy.asked_network, busy.not_asked), (None, False, "another link is being looked up"))
+        old = LinkPreview.of({"link": "unbrowse://example.com", "site": "example.com", "routes": []})
+        self.assertEqual((old.checked, old.asked_network, old.not_asked, old.next), (None, None, None, ""))
 
     def test_logins_are_references_only(self):
         [login] = self.node().logins()
