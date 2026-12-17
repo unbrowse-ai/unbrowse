@@ -453,7 +453,7 @@ def refusals(mcp, tools, steps, baseline):
             problems.append("no answer within 60 s")
         elif not (is_error or protocol):
             problems.append(f"answered without {required}: {text[:200]}")
-        elif not any(r in (protocol or text) for r in required):
+        elif not any(re.search(rf"(?<![A-Za-z0-9_]){re.escape(r)}(?![A-Za-z0-9_])", protocol or text) for r in required):
             problems.append(f"the refusal names none of {required}: {(protocol or text)[:200]}")
         how = "protocol error" if protocol else "isError"
         if protocol:
