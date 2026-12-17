@@ -22,7 +22,11 @@ FAILED_RE = re.compile(r"^test (\S+) \.\.\. FAILED$", re.M)
 
 def load_skips(skip_file: pathlib.Path | None, extra: list[str]) -> set[str]:
     skips = set(extra)
-    if skip_file and skip_file.is_file():
+    if skip_file is not None and not skip_file.is_file():
+        # A skip file named on the command line that isn't there is a moved/renamed list, not an
+        # empty one: refuse, rather than run the tests it was meant to keep out.
+        raise FileNotFoundError(f"skip file not found: {skip_file}")
+    if skip_file:
         for raw in skip_file.read_text(encoding="utf-8").splitlines():
             line = raw.strip()
             if not line or line.startswith("#"):
