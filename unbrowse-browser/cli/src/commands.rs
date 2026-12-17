@@ -3908,6 +3908,9 @@ fn parse_storage(rest: &[&str], id: &str) -> Result<Value, ParseError> {
 pub fn shell_words_split(s: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
+    // A quoted empty string (`""` / `''`) is a real argument, so track
+    // whether a token has started separately from whether it has content.
+    let mut started = false;
     let mut in_double = false;
     let mut in_single = false;
     let mut chars = s.chars().peekable();
@@ -3918,19 +3921,30 @@ pub fn shell_words_split(s: &str) -> Vec<String> {
                 if let Some(&next) = chars.peek() {
                     chars.next();
                     current.push(next);
+                    started = true;
                 }
             }
-            '"' if !in_single => in_double = !in_double,
-            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => {
+                in_double = !in_double;
+                started = true;
+            }
+            '\'' if !in_double => {
+                in_single = !in_single;
+                started = true;
+            }
             ' ' if !in_double && !in_single => {
-                if !current.is_empty() {
+                if started {
                     args.push(std::mem::take(&mut current));
+                    started = false;
                 }
             }
-            _ => current.push(c),
+            _ => {
+                current.push(c);
+                started = true;
+            }
         }
     }
-    if !current.is_empty() {
+    if started {
         args.push(current);
     }
     args
@@ -3939,6 +3953,35 @@ pub fn shell_words_split(s: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_shell_words_split_keeps_empty_quoted_arguments() {
+        // Selecting a placeholder option passes value="" explicitly.
+        assert_eq!(
+            shell_words_split(r#"select @e1 """#),
+            vec!["select".to_string(), "@e1".to_string(), String::new()]
+        );
+        assert_eq!(
+            shell_words_split("storage local set k ''"),
+            vec![
+                "storage".to_string(),
+                "local".to_string(),
+                "set".to_string(),
+                "k".to_string(),
+                String::new()
+            ]
+        );
+        // An empty quoted section inside a word does not split the token.
+        assert_eq!(
+            shell_words_split(r#"a""b"#),
+            vec!["ab".to_string()]
+        );
+        // Plain runs of spaces still produce no empty tokens.
+        assert_eq!(
+            shell_words_split("  open   example.com  "),
+            vec!["open".to_string(), "example.com".to_string()]
+        );
+    }
 
     fn default_flags() -> Flags {
         Flags {
