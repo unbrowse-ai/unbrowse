@@ -169,9 +169,9 @@ export type CallOptions = {
   /**
    * Fields of the answer to get besides the ones a call hands back by default, by the paths in `result.fields.more`
    * (`["items[].rating"]`), or `["*"]` for the whole answer. By default a call hands back the fields its goal names
-   * and each record's name.
+   * and each record's name. A single path can be passed as a string.
    */
-  fields?: string[];
+  fields?: string | string[];
   /** @deprecated Ignored and not sent: no call waits for the owner, and the node pays a route's fee itself, up to its
    * owner's per-fetch maximum. Kept so code written for older nodes still compiles. */
   paysUsd?: number;
@@ -462,8 +462,8 @@ export type Judgment = {
   why?: string;
   /** What the answer really is, in plain words, when the route's name says something else. */
   what?: string;
-  /** The paths in the answer that are what you asked for: kept as the route's default fields. */
-  fields?: string[];
+  /** Paths to keep as the route's default fields. A single path can be passed as a string. */
+  fields?: string | string[];
   /** Rewire values `inspect()` shows: `step` as it numbers them (from 1), `at` its name for the value, and `is`
    * what it becomes (`fixed`, `drop`, `session`, `clock`, `input:<name>`, `from:<step>:<...>`, `keep`). Kept
    * only if the walk and the site both answer; alone with `right`, and never on a write. */

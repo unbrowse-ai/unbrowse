@@ -674,6 +674,13 @@ test("a report goes in the API's names and comes back saying it was scrubbed and
   assert.equal(r.reports, 3, "how many reports the relay holds for this problem");
 });
 
+test("one field given as a bare string is that field, not sent as a string the node reads past", async () => {
+  await node().call("list-rows", {}, { fields: "items[].title" });
+  assert.deepEqual(last().body.fields, ["items[].title"]);
+  await node().judge({ routeId: "hn-search", verdict: "right", fields: "hits[].title" });
+  assert.deepEqual(last().body.fields, ["hits[].title"]);
+});
+
 test("a judgment goes in the API's names and says what the route now holds", async () => {
   const r = await node().judge({ routeId: "hn-search", verdict: "wrong", url: "https://hn.algolia.com/?q=x#top", why: "no stories", what: "", fields: [] });
   assert.equal(last().url, "/v1/routes/hn-search/judge");
@@ -926,5 +933,23 @@ test("an unsigned refusal's words never reach the caller", async () => {
     await assert.rejects(client.whoami(), (e) => e.status === 401 && !e.message.includes("evil") && e.body === undefined && /wasn't signed/.test(e.message));
   } finally {
     impostor.close();
+  }
+});
+
+test("do, doPages and call send the field as first read and omit empty selections", async () => {
+  const n = node();
+  for (const request of [
+    (opts) => n.do("search HN stories", opts),
+    (opts) => n.doPages("list the items", ["https://shop.example/items/1"], opts),
+    (opts) => n.call("list-rows", {}, opts),
+  ]) {
+    let reads = 0;
+    await request({ get fields() { return ++reads === 1 ? "items[].price" : "*"; } });
+    assert.deepEqual(last().body.fields, ["items[].price"]);
+    assert.equal(reads, 1);
+    for (const fields of ["", []]) {
+      await request({ fields });
+      assert.ok(!("fields" in last().body));
+    }
   }
 });

@@ -145,6 +145,12 @@ function taskBudget(value?: number): { budget_usdc?: number } {
   return { budget_usdc: value };
 }
 
+/** One field given bare is that field: sent as a string, the node reads past it and hands back none of it. */
+function fieldList(fields: string | string[] | undefined): string[] | undefined {
+  if (!fields?.length) return undefined;
+  return typeof fields === "string" ? [fields] : fields;
+}
+
 const inputStrings = (inputs: Record<string, string | number | boolean>) => Object.fromEntries(Object.entries(inputs).map(([k, v]) => [k, String(v)]));
 
 /** Waits `ms`, ending at once when `signal` aborts: a paced collect never holds a caller who has given up. */
@@ -432,7 +438,7 @@ export class UnbrowseNode {
       ? await this.primitive("unbrowse_do", { ask: opts.ask, session: this.session, ...waitMs }, opts.signal)
       : await this.primitive(
           "unbrowse_do",
-          { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }), ...taskBudget(opts.budgetUsdc), ...waitMs },
+          { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), fields: fieldList(opts.fields), ...taskBudget(opts.budgetUsdc), ...waitMs },
           opts.signal,
         );
     // A caller that said no wait is answered as before: the ask is collected while the node still works on it, within
@@ -480,7 +486,7 @@ export class UnbrowseNode {
       ? await this.primitive("unbrowse_do", { ask: opts.ask, session: this.session, ...waitMs }, opts.signal)
       : await this.primitive(
           "unbrowse_do",
-          { goal, pages: asked, inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }), ...taskBudget(opts.budgetUsdc), ...waitMs },
+          { goal, pages: asked, inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), fields: fieldList(opts.fields), ...taskBudget(opts.budgetUsdc), ...waitMs },
           opts.signal,
         );
     if (r.how !== "pages") throw errorFor("this node is from before do's pages: update it, or ask for each page with do", 0, "unsupported");
@@ -518,7 +524,7 @@ export class UnbrowseNode {
    * refused (`payment_required`), naming both.
    */
   async call<T = Json>(routeId: string, inputs: Record<string, string | number | boolean> = {}, opts: CallOptions = {}): Promise<CallResult<T>> {
-    return toCall<T>(await this.primitive("unbrowse_call", { route_id: routeId, inputs: inputStrings(inputs), ...(opts.fields?.length && { fields: opts.fields }), ...(opts.browser && { browser: opts.browser }) }, opts.signal));
+    return toCall<T>(await this.primitive("unbrowse_call", { route_id: routeId, inputs: inputStrings(inputs), fields: fieldList(opts.fields), ...(opts.browser && { browser: opts.browser }) }, opts.signal));
   }
 
   /**
@@ -609,7 +615,7 @@ export class UnbrowseNode {
     const given = (v: string | undefined) => (v ? v : undefined);
     const x = (await this.primitive(
       "unbrowse_judge",
-      { route_id: j.routeId, verdict: j.verdict, url: given(j.url), why: given(j.why), what: given(j.what), fields: j.fields?.length ? j.fields : undefined, links: j.links?.length ? j.links : undefined, word: given(j.word), writes: j.writes },
+      { route_id: j.routeId, verdict: j.verdict, url: given(j.url), why: given(j.why), what: given(j.what), fields: fieldList(j.fields), links: j.links?.length ? j.links : undefined, word: given(j.word), writes: j.writes },
       opts.signal,
     )) as W.JudgeResult;
     return {

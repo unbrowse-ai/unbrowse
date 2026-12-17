@@ -301,6 +301,25 @@ class Shapes(unittest.TestCase):
         self.assertEqual((got.public, got.next, got.reports), ("p", "n", 3))
 
 
+    def test_one_field_given_as_a_bare_string_is_that_field_not_its_letters(self):
+        seen = []
+        def reply(method, path, query, headers, body):
+            seen.append(body)
+            if path.endswith("/judge"):
+                return 200, {"route": {"id": "r"}, "judged": {}, "next": ""}
+            if (body or {}).get("pages") is not None:
+                return 200, {"how": "pages", "ms": 1, "count": {}, "pages": [], "fields": {}, "pending": []}
+            if (body or {}).get("goal"):
+                return 200, {"how": "called", "route": {"id": "r"}, "result": {"ok": True, "ms": 1, "data": {}, "error": None, "retry": "as_is"}}
+            return 200, {"ok": True, "ms": 1, "data": {}, "error": None, "retry": "as_is"}
+        node = self.stub(reply)
+        node.call("r", fields="items[].price")
+        node.do("search", fields="*")
+        node.do_pages("search", ["https://shop.example/"], fields="items[].price")
+        node.judge("r", "right", fields="hits[].title")
+        self.assertEqual([b.get("fields") for b in seen], [["items[].price"], ["*"], ["items[].price"], ["hits[].title"]])
+
+
 class Failures(WithoutAnyToken, unittest.TestCase):
     def failing(self, status, body):
         stub = StubNode(lambda *a: (status, body))
