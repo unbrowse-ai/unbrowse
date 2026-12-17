@@ -164,7 +164,8 @@ export function forModel(reply: unknown, url: string, goal: string): string {
   let data = JSON.stringify(result.data, null, 1)
   const cut = data.length > MAX_CHARS
   if (cut) data = `${data.slice(0, MAX_CHARS)}\n…`
-  const more = obj(result.fields).more
+  // fields.more names each other field by its path (AnswerField); an older node sent the paths themselves.
+  const more = arr(obj(result.fields).more).map(f => (typeof f === 'string' ? f : str(obj(f).path))).filter((p): p is string => p !== null && p !== '')
   const lines = [
     `The Unbrowse node answered this from the site's own API (how: ${String(r.how)}${rc?.route ? `, route ${rc.route}` : ''}${rc?.ms !== null && rc?.ms !== undefined ? `, ${rc.ms} ms` : ''}, no browser), not from the page's HTML.`,
     `Goal: ${goal}`,
@@ -175,8 +176,8 @@ export function forModel(reply: unknown, url: string, goal: string): string {
     '```',
   ]
   if (cut) lines.push(`(cut at ${MAX_CHARS} characters)`)
-  if (Array.isArray(more) && more.length) {
-    lines.push(`Other fields the answer has: ${more.slice(0, 30).map(String).join(', ')}. Ask unbrowse_do with fields to get them.`)
+  if (more.length) {
+    lines.push(`Other fields the answer has: ${more.slice(0, 30).join(', ')}. Ask unbrowse_do with fields to get them.`)
   }
   lines.push('If this is not what the page shows, say so with unbrowse_judge (verdict wrong, the route, the url, why).')
   return lines.join('\n')
@@ -242,6 +243,15 @@ export function routeIndex(reply: unknown): RouteIndex {
 
 const slug = (s: string, n: number) => s.toLowerCase().replace(/^www\./, '').replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, n)
 
+// Both tool schemas accept JSON scalars. The node takes a string map.
+const ROUTE_INPUT = { type: ['string', 'number', 'boolean'] }
+
+function routeInputs(input: J): Record<string, string> {
+  return Object.fromEntries(Object.entries(input)
+    .filter(([, v]) => ROUTE_INPUT.type.includes(typeof v))
+    .map(([k, v]) => [k, String(v)]))
+}
+
 export type RouteTool = { name: string; routeId: string; site: string; what: string; description: string; inputSchema: J }
 
 /** One tool per local read route: a name the model can tell apart, the route's own inputs as its schema. */
@@ -255,14 +265,20 @@ export function routeTools(reply: unknown, max = MAX_ROUTE_TOOLS): RouteTool[] {
     if (id === null || !site || r.remote === true || r.write === true) continue
     const what = whatOf(r) || 'call'
     let name = `route_${slug(site, 24)}_${slug(what, 28)}`
-    if (seen.has(name)) name = `${name.slice(0, 56)}_${id.slice(0, 6)}`
+    if (seen.has(name)) {
+      // A third route sharing the site, the what and the id's first six characters would take the
+      // second route's name again, and registering it would overwrite that route's tool.
+      const stem = `${name.slice(0, 56)}_${slug(id, 6) || 'route'}`
+      name = stem
+      for (let n = 2; seen.has(name); n++) name = `${stem.slice(0, 62 - String(n).length)}_${n}`
+    }
     seen.add(name)
     const props: J = {}
     for (const i of arr(r.inputs).map(obj)) {
       const n = str(i.name)
       if (n === null || i.secret === true) continue
       const d = str(i.default)
-      props[n] = { type: 'string', description: d !== null ? `e.g. ${d}` : n }
+      props[n] = { ...ROUTE_INPUT, description: d !== null ? `e.g. ${d}` : n }
     }
     out.push({
       name,
@@ -517,8 +533,7 @@ async function pollActivity($: EngineInterface): Promise<void> {
 }
 
 async function serveRoute($: EngineInterface, t: RouteTool, input: J, id: string, o: Opts): Promise<string> {
-  const inputs: Record<string, string> = {}
-  for (const [k, v] of Object.entries(input)) if (typeof v === 'string' || typeof v === 'number') inputs[k] = String(v)
+  const inputs = routeInputs(input)
   const call = await callNode($, 'unbrowse_call', { route_id: t.routeId, inputs }, 120_000)
   if (call === null) return `The Unbrowse node did not answer route ${t.routeId} (${t.what} on ${t.site}). Try unbrowse_do with a url on ${t.site}.`
   await afterReply($, callAsReply(t.routeId, t.site, call), id, null, null, 'tool', o)
@@ -624,8 +639,7 @@ async function addWatch($: EngineInterface, input: J): Promise<string> {
   if (routeId === null) return 'Give route_id (a route id, or a route_<site>_<what> tool name), or url and goal for the node to learn.'
   const when = parseWhen(input.when ?? { kind: 'changed' })
   if (typeof when === 'string') return `when: ${when}`
-  const inputs: Record<string, string> = {}
-  for (const [k, v] of Object.entries(obj(input.inputs))) if (typeof v === 'string' || typeof v === 'number') inputs[k] = String(v)
+  const inputs = routeInputs(obj(input.inputs))
   const meta = routeById.get(routeId)
   const now = await $.clock.now()
   const w: Watch = {
@@ -674,7 +688,7 @@ const WATCH_TOOLS = [
       type: 'object',
       properties: {
         route_id: { type: 'string' },
-        inputs: { type: 'object', additionalProperties: { type: 'string' } },
+        inputs: { type: 'object', additionalProperties: ROUTE_INPUT },
         url: { type: 'string' },
         goal: { type: 'string' },
         name: { type: 'string', description: 'A few words for the watch; the route\'s name otherwise' },

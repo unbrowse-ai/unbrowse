@@ -71,6 +71,14 @@ def inside_repo(p: Path, what: str) -> Path:
     return real
 
 
+def named_inside(p: Path, what: str) -> bool:
+    """A path a marketplace or manifest names stays in the repository, as a link must: a plugin
+    outside the checkout is not in the repository a user installs from, however well it reads here."""
+    before = len(problems)
+    inside_repo(p, what)
+    return len(problems) == before
+
+
 # ---- every JSON file, every link ----
 
 json_files = [REPO / ".claude-plugin" / "marketplace.json", REPO / ".agents" / "plugins" / "marketplace.json"]
@@ -95,6 +103,8 @@ for entry in claude_market.get("plugins", []):
         fail(f".claude-plugin/marketplace.json: {entry.get('name')}'s source should be a ./ path, not {src!r}")
         continue
     plugin = REPO / src
+    if not named_inside(plugin, f"Claude Code plugin {entry.get('name')}'s source"):
+        continue
     if not must_exist(plugin / ".claude-plugin" / "plugin.json", f"Claude Code plugin {entry.get('name')}"):
         continue
     manifest = load_json(plugin / ".claude-plugin" / "plugin.json") or {}
@@ -126,15 +136,19 @@ for entry in codex_market.get("plugins", []):
         fail(f".agents/plugins/marketplace.json: {entry.get('name')}'s source.path should be a ./ path, not {src!r}")
         continue
     plugin = REPO / src
+    if not named_inside(plugin, f"Codex plugin {entry.get('name')}'s source.path"):
+        continue
     if not must_exist(plugin / ".codex-plugin" / "plugin.json", f"Codex plugin {entry.get('name')}"):
         continue
     manifest = load_json(plugin / ".codex-plugin" / "plugin.json") or {}
     if manifest.get("name") != entry.get("name"):
         fail(f"{src}: plugin.json names {manifest.get('name')!r}, the marketplace {entry.get('name')!r}")
     for key in ("skills", "mcpServers"):
-        if key in manifest:
-            must_exist(plugin / manifest[key], f"Codex plugin.json's {key}")
-    for skill in (plugin / manifest.get("skills", "skills")).iterdir():
+        if key in manifest and isinstance(manifest[key], str):
+            if named_inside(plugin / manifest[key], f"Codex plugin.json's {key}"):
+                must_exist(plugin / manifest[key], f"Codex plugin.json's {key}")
+    skills_dir = plugin / manifest.get("skills", "skills") if isinstance(manifest.get("skills", "skills"), str) else plugin / "skills"
+    for skill in skills_dir.iterdir() if skills_dir.is_dir() and REPO in skills_dir.resolve().parents else []:
         if skill.is_symlink():
             fail(f"{rel(skill)}: Codex skips links when it installs a plugin; carry a copy (integrations/sync-skills.py)")
         must_exist(skill / "SKILL.md", f"Codex plugin skill {skill.name}")
@@ -160,10 +174,11 @@ if not served:
 
 openclaw = load_json(HERE / "openclaw" / "openclaw.plugin.json") or {}
 for d in openclaw.get("skills", []):
-    must_exist(HERE / "openclaw" / d, "openclaw.plugin.json's skills")
+    if isinstance(d, str) and named_inside(HERE / "openclaw" / d, "openclaw.plugin.json's skills"):
+        must_exist(HERE / "openclaw" / d, "openclaw.plugin.json's skills")
 openclaw_pkg = load_json(HERE / "openclaw" / "package.json") or {}
 for f in openclaw_pkg.get("files", []):
-    if f != "dist":
+    if f != "dist" and isinstance(f, str) and named_inside(HERE / "openclaw" / f, "openclaw/package.json's files"):
         must_exist(HERE / "openclaw" / f, "openclaw/package.json's files")
 
 # ---- the skill and its copies ----
