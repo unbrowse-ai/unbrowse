@@ -107,11 +107,20 @@ export async function privyUser(token, jwks, appId, nowS) {
   } catch {
     return { why: "not a token" };
   }
+  if (!header || typeof header !== "object" || !claims || typeof claims !== "object") return { why: "not a token" };
   if (header.alg !== "ES256") return { why: "not a Privy token" };
   const jwk = (jwks.keys || []).find((k) => k.kid === header.kid) || ((jwks.keys || []).length === 1 ? jwks.keys[0] : null);
   if (!jwk) return { why: "signed by a key Privy doesn't publish" };
   const key = await crypto.subtle.importKey("jwk", { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y }, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
-  const ok = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, b64url(parts[2]), new TextEncoder().encode(`${parts[0]}.${parts[1]}`));
+  // The signature segment is the sender's to garble: one that isn't base64url is a signature that doesn't hold,
+  // refused like any other, not an exception out of the check (the caller answers the refusal, it doesn't catch).
+  let signature;
+  try {
+    signature = b64url(parts[2]);
+  } catch {
+    return { why: "the token's signature doesn't hold" };
+  }
+  const ok = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, signature, new TextEncoder().encode(`${parts[0]}.${parts[1]}`));
   if (!ok) return { why: "the token's signature doesn't hold" };
   if (claims.iss !== "privy.io") return { why: "not issued by Privy" };
   const aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];

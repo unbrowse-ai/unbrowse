@@ -77,6 +77,11 @@ test("a Privy access token names its user only when Privy signed it for this app
   assert.match((await privyUser(await token(pair, "k1", { ...good, exp: now - 1 }), jwks, app, now)).why, /ran out/);
   assert.match((await privyUser(await token(pair, "k9", good), { keys: [jwk, (await privyKey("k2")).jwk] }, app, now)).why, /doesn't publish/);
   assert.match((await privyUser("a.b", jwks, app, now)).why, /not a token/);
+  // A token anyone can send is refused, never a crash: a signature segment that isn't base64url, and a header
+  // that decodes to no object, both come back as a refusal the caller can answer 401 with.
+  const [head, body] = (await token(pair, "k1", good)).split(".");
+  assert.match((await privyUser(`${head}.${body}.!`, jwks, app, now)).why, /signature/, "a signature that isn't base64url");
+  assert.match((await privyUser(`${b64url(Buffer.from("null"))}.${body}.AAAA`, jwks, app, now)).why, /not a token/, "a header that is no object");
 });
 
 // A node refused a moment before its owner signed in is served at once: a refusal is kept for seconds, a membership
