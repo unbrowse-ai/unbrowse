@@ -205,3 +205,49 @@ test("an ingest body past the cap is refused without being read whole", async ()
   assert.equal(res.status, 413);
   assert.ok(pulls <= 8, `the body was read whole before the cap refused it (${pulls} pulls)`);
 });
+
+test("a newer attempt that reports no hard sites clears the older attempt's sites (#368, #737)", async () => {
+  const env = { DB: fakeD1(), INGEST_KEY: KEY };
+  const bank = { ...run, id: 88, name: "Bank", run_attempt: 2 };
+  const rec = recordFromRun(bank, { "hard-sites-report/hard-sites.json": fx("hard-sites.json") });
+  assert.equal((await post(env, rec)).status, 200);
+  const stale = { ...rec, attempt: 1, sites: [{ site: "stale.example", label: "wrong", seconds: 1 }] };
+  assert.equal((await post(env, stale)).status, 200);
+  let sites = (await (await get(env, "/api/sites?run=88")).json()).sites;
+  assert.equal(sites.length, 3);
+  assert.ok(!sites.some((s) => s.site === "stale.example"));
+  assert.equal((await post(env, { ...rec, attempt: 3, sites: [] })).status, 200);
+  assert.deepEqual((await (await get(env, "/api/sites?run=88")).json()).sites, []);
+});
+
+test("impossible artifact metrics, non-array rows, duplicate sites, and malformed shapes are refused (#650, #723, #747, #761)", () => {
+  const hs = parseHardSites(JSON.stringify({
+    counts: { right: 1, wrong: -1, walled: 1.5 },
+    rows: [
+      { site: "a.example", label: "constructor", seconds: 1 },
+      { site: "b.example", label: "right", seconds: -3 },
+    ],
+  }));
+  assert.deepEqual(hs.metrics, { hard_right: 1 });
+  assert.deepEqual(hs.sites, [{ site: "b.example", label: "right", seconds: null }]);
+  assert.deepEqual(parseHardSites(JSON.stringify({ counts: { right: 1 }, rows: {} })), { metrics: { hard_right: 1 }, sites: [] });
+  assert.equal(parseResultsCost('{"meta":{"total_cost_usd":-2}}\n{"meta":{"total_cost_usd":0.5}}'), 0.5);
+  assert.deepEqual(parseQa('{"pass":true,"checks":[]}', '{"total_cost_usd":-1}'), { qa_pass: 1, qa_checks_total: 0, qa_checks_pass: 0 });
+  assert.deepEqual(parseBankReads("14 of 13 sites still pass"), {});
+  assert.deepEqual(parseCoverage('{"rust_all":{"pct":100.1,"covered":11,"total":10}}'), {});
+  assert.deepEqual(parseCoverage('{"rust_all":{"pct":50,"covered":11,"total":10}}'), {});
+
+  const ok = recordFromRun(run, {});
+  assert.equal(checkRecord({ ...ok, sites: [{ site: "x.com", label: "wrong" }, { site: "x.com", label: "right" }] }).error, "site");
+  for (const badSites of [{}, 5, "x.com"]) assert.equal(checkRecord({ ...ok, sites: badSites }).error, "sites");
+  for (const badMetrics of [5, [1], "cost_usd"]) assert.equal(checkRecord({ ...ok, metrics: badMetrics }).error, "metrics");
+  for (const metrics of [
+    { slice_right: -1 }, { slice_right: 1.5 }, { qa_pass: 2 },
+    { qa_checks_pass: 14, qa_checks_total: 13 }, { bank_pass: 14, bank_total: 13 },
+    { coverage_pct: 100.1 }, { coverage_pct: -0.1 }, { coverage_covered: 11, coverage_total: 10 }, { cost_usd: -0.01 },
+  ]) {
+    const k = Object.keys(metrics)[0];
+    assert.equal(checkRecord({ ...ok, metrics }).error, `metric ${k}`, JSON.stringify(metrics));
+  }
+  assert.equal(checkRecord({ ...ok, sites: [{ site: "x.com", label: "wrong", seconds: -3 }] }).record.sites[0].seconds, null);
+});

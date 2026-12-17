@@ -152,7 +152,9 @@ async function join(request, env) {
   const token = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
   let body;
   try {
-    body = await request.json();
+    const text = await readCapped(request, MAX_RPC_BODY_BYTES);
+    if (text === null) return rpcError(null, -32600, `a JSON-RPC body is at most ${MAX_RPC_BODY_BYTES} bytes`, 413);
+    body = JSON.parse(text);
   } catch {
     return json({ error: "a JSON body with the node's address" }, 400, headers);
   }
@@ -164,6 +166,32 @@ async function join(request, env) {
   if (!done.ok) return json({ error: done.why }, 403, headers);
   memberCache.set(node, { at: Date.now(), yes: true });
   return json({ member: node }, 200, headers);
+}
+
+/** The request's body as text, or null when it is longer than `limit` bytes. */
+async function readCapped(request, limit) {
+  if (Number(request.headers.get("content-length") || 0) > limit) return null;
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(size);
+  let at = 0;
+  for (const c of chunks) {
+    all.set(c, at);
+    at += c.byteLength;
+  }
+  return new TextDecoder().decode(all);
 }
 
 async function relay(request, env, ctx, network, pass) {
