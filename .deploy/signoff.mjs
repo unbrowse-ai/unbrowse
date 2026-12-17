@@ -28,8 +28,10 @@ export function evaluate({ tree, records = [], notes = "", blockers = [], quaran
   const out = [], add = (ok, text) => out.push({ ok: !!ok, text });
   // `tested`: the last environment gated before production (preprod, or staging in a repo with no preprod). Only a
   // deploy counts as its record: a rollback drill or an adoption of what was live is neither.
-  const pre = records.filter((r) => r.env === tested && r.tree === tree && ["ok", "failed", "rolled_back"].includes(r.outcome)).at(-1), gates = Number(String(pre?.gate ?? "").split("/")[0]);
-  add(pre?.outcome === "ok" && gates > 0, pre ? `${tested}'s gates passed on this code (${pre.gate || "no gate ran"}, ${pre.outcome}, ${pre.at})` : `${tested}'s gates passed on this code (there is no record of ${tested} running it)`);
+  const pre = records.filter((r) => r.env === tested && r.tree === tree && ["ok", "failed", "rolled_back"].includes(r.outcome)).at(-1), gate = /^(\d+)\/(\d+)$/.exec(String(pre?.gate ?? "").trim());
+  // The count is passed/total (deploy.mjs records it): a record that says 1/5 is four gates that did not pass,
+  // whatever its outcome says, and a count with no total says nothing about the gates that ran.
+  add(pre?.outcome === "ok" && gate && Number(gate[1]) > 0 && Number(gate[1]) === Number(gate[2]), pre ? `${tested}'s gates passed on this code (${pre.gate || "no gate ran"}, ${pre.outcome}, ${pre.at})` : `${tested}'s gates passed on this code (there is no record of ${tested} running it)`);
   if (bundleDiffers) add(true, `production is not held to ${tested}'s bundle, by the manifest's own word: ${bundleDiffers}`);
   else add(pre && Object.keys(pre.digests ?? {}).length, `the bundle ${tested} tested is written down (ledger.mjs artifact --env ${tested}, before the deploy is recorded)`);
   add(/^- \S/m.test(notes) || /^Also \d+ change/m.test(notes), "the release has notes: at least one change named, or the count of changes with nothing to notice");
