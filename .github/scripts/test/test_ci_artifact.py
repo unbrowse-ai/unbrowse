@@ -85,5 +85,33 @@ class CiArtifactTest(unittest.TestCase):
             self.assertEqual(sorted(seen), [("runs/42/cov-a.tar.gz", "cov-a"), ("runs/42/cov-b.tar.gz", "cov-b")])
 
 
+    def test_a_listed_artifact_that_is_not_there_fails_the_prefix_download(self):
+        # A listed key whose download answers 404 (download_and_extract
+        # returns False) used to be silently dropped: the prefix download
+        # exited 0 with an artifact missing, where cmd_get already fails
+        # on exactly that unless --optional was given.
+        with tempfile.TemporaryDirectory() as tmp:
+            def fake_dl(url_base, token, key, target):
+                return key.endswith("cov-a.tar.gz")
+
+            class Args:
+                prefix = "cov-"
+                path = tmp
+                optional = False
+                per_artifact_dir = True
+
+            with (
+                patch.object(MOD, "oidc_token", return_value="tok"),
+                patch.object(MOD, "base_url", return_value="https://example.test"),
+                patch.object(MOD, "run_id", return_value="42"),
+                patch.object(MOD, "request_json", return_value={"keys": [{"key": "runs/42/cov-a.tar.gz"}, {"key": "runs/42/cov-b.tar.gz"}]}),
+                patch.object(MOD, "download_and_extract", side_effect=fake_dl),
+            ):
+                rc = MOD.cmd_get_prefix(Args())
+                Args.optional = True
+                rc_optional = MOD.cmd_get_prefix(Args())
+            self.assertEqual(rc, 1)
+            self.assertEqual(rc_optional, 0)
+
 if __name__ == "__main__":
     unittest.main()

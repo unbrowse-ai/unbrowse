@@ -321,13 +321,19 @@ def cmd_get_prefix(args: argparse.Namespace) -> int:
         tasks.append((k, target))
     workers = min(DOWNLOAD_WORKERS, len(tasks))
     if workers <= 1:
-        for k, target in tasks:
-            download_and_extract(url_base, token, k, target)
+        missing = [k for k, target in tasks if not download_and_extract(url_base, token, k, target)]
     else:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = [pool.submit(download_and_extract, url_base, token, k, target) for k, target in tasks]
-            for f in futs:
-                f.result()
+            futs = {pool.submit(download_and_extract, url_base, token, k, target): k for k, target in tasks}
+            missing = [k for f, k in futs.items() if not f.result()]
+    if missing:
+        # Listed, then not there (404): the download is incomplete, so it
+        # fails like cmd_get does, unless the caller asked to continue.
+        if args.optional:
+            print(f"artifacts not found, continuing: {', '.join(sorted(missing))}")
+            return 0
+        print(f"::error::artifacts listed under prefix {prefix} not found: {', '.join(sorted(missing))}", file=sys.stderr)
+        return 1
     return 0
 
 
