@@ -24,8 +24,8 @@ test("text with no verdict line gives nothing, not zeros", () => {
   assert.equal(parseResultsCost("not json\n\n"), undefined);
   assert.deepEqual(parseBankReads("nothing here"), {});
   assert.deepEqual(parseCoverage("{"), {});
-  assert.deepEqual(parseCoverage('{"rust_all":{"pct":81.12}}'), {}, "a summary with no covered/total counts is left out, not posted as undefined metrics");
-  assert.deepEqual(parseCoverage('{"rust_all":{"pct":81.12,"covered":"176870","total":218044}}'), {}, "counts that aren't numbers are left out too");
+  assert.deepEqual(parseCoverage('{"rust_all":{"pct":81.12}}'), { coverage_pct: 81.12 }, "a summary with no covered/total counts keeps pct without posting undefined metrics");
+  assert.deepEqual(parseCoverage('{"rust_all":{"pct":81.12,"covered":"176870","total":218044}}'), { coverage_pct: 81.12 }, "counts that aren't numbers are left out while pct stands");
   assert.deepEqual(parseQa("{", ""), {});
 });
 
@@ -116,10 +116,44 @@ test("a record with junk is refused", () => {
   assert.equal(checkRecord({ ...ok, metrics: { cost_usd: "1" } }).error, "metric cost_usd");
   assert.equal(checkRecord({ ...ok, conclusion: "great" }).error, "conclusion");
   assert.equal(checkRecord({ ...ok, sites: [{ site: "x.com", label: "fine" }] }).error, "site label");
+  assert.equal(
+    checkRecord({ ...ok, sites: [{ site: "x.com", label: "wrong" }, { site: "x.com", label: "right" }] }).error,
+    "site",
+  );
   assert.equal(checkRecord({ ...ok, sites: {} }).error, "sites");
   assert.equal(checkRecord({ ...ok, sites: 123 }).error, "sites");
   assert.equal(checkRecord({ ...ok, metrics: 123 }).error, "metrics");
   assert.equal(checkRecord({ ...ok, metrics: [] }).error, "metrics");
+});
+
+test("a metric no run could have is refused, and a reader leaves it out", () => {
+  const ok = recordFromRun(run, {});
+  for (const metrics of [
+    { slice_right: -1 },
+    { slice_right: 1.5 },
+    { qa_pass: 2 },
+    { qa_checks_pass: 14, qa_checks_total: 13 },
+    { bank_pass: 14, bank_total: 13 },
+    { coverage_pct: 100.1 },
+    { coverage_pct: -0.1 },
+    { coverage_covered: 11, coverage_total: 10 },
+    { cost_usd: -0.01 },
+  ]) {
+    const k = Object.keys(metrics)[0];
+    assert.equal(checkRecord({ ...ok, metrics }).error, `metric ${k}`, JSON.stringify(metrics));
+  }
+  assert.equal(checkRecord({ ...ok, metrics: { coverage_pct: 100, cost_usd: 0, qa_pass: 1 } }).error, undefined);
+  assert.equal(checkRecord({ ...ok, sites: [{ site: "x.com", label: "wrong", seconds: -3 }] }).record.sites[0].seconds, null);
+
+  assert.equal(parseResultsCost('{"meta":{"total_cost_usd":-2}}\n{"meta":{"total_cost_usd":0.5}}'), 0.5);
+  assert.deepEqual(parseQa('{"pass":true,"checks":[]}', '{"total_cost_usd":-1}'), { qa_pass: 1, qa_checks_total: 0, qa_checks_pass: 0 });
+  assert.deepEqual(parseBankReads("14 of 13 sites still pass"), {});
+  assert.deepEqual(parseCoverage('{"rust_all":{"pct":100.1,"covered":11,"total":10}}'), {});
+  assert.deepEqual(parseCoverage('{"rust_all":{"pct":50,"covered":11,"total":10}}'), { coverage_pct: 50 });
+  const hard = parseHardSites('{"counts":{"right":-1,"wrong":1.5,"walled":2},"rows":[{"site":"x.com","label":"wrong","seconds":-3}]}');
+  assert.deepEqual(hard.metrics, { hard_walled: 2 });
+  assert.equal(hard.sites[0].seconds, null);
+  assert.deepEqual(parseHardSites('{"counts":{},"rows":"bad"}'), { metrics: {}, sites: [] });
 });
 
 test("a record whose sites or metrics are the wrong shape is refused, not a crash in the ingest", () => {
@@ -180,6 +214,9 @@ test("an older attempt never overwrites a newer one, and hard sites are kept per
   // An older attempt carrying sites of its own must not replace the newer attempt's either.
   assert.equal((await post(env, { ...rec, attempt: 1, sites: [{ site: "stale.example", label: "wrong", seconds: 1 }] })).status, 200);
   assert.deepEqual((await (await get(env, "/api/sites?run=7")).json()).sites, sites);
+  // A newer attempt with no hard sites clears the older attempt's snapshot.
+  assert.equal((await post(env, { ...rec, attempt: 3, sites: [] })).status, 200);
+  assert.deepEqual((await (await get(env, "/api/sites?run=7")).json()).sites, []);
   assert.equal((await get(env, "/api/sites?run=x")).status, 400);
   assert.equal(await get(env, "/nope"), null);
 });
