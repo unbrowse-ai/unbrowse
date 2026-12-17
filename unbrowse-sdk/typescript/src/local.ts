@@ -29,7 +29,7 @@ export function nodePort(home = nodeHome()): number {
   if (Number.isInteger(named) && named > 0 && named < 65536) return named;
   try {
     const port = JSON.parse(readFileSync(join(home, "settings.json"), "utf8")).api_port;
-    return Number.isInteger(port) && port > 0 ? port : DEFAULT_PORT;
+    return Number.isInteger(port) && port > 0 && port < 65536 ? port : DEFAULT_PORT;
   } catch {
     return DEFAULT_PORT;
   }

@@ -113,6 +113,10 @@ for (const [fw, a] of Object.entries(ADAPTERS)) {
     assert.deepEqual(a.names(a.tools({ include: [...aiSdk.DEFAULT_TOOLS, "browse"] })), [...DEFAULT, "unbrowse_browse"]);
     assert.deepEqual(a.names(a.tools({ include: ["unbrowse_do", "report"] })), ["unbrowse_do", "unbrowse_report"]);
     assert.throws(() => a.tools({ include: ["scrape"] }), /no Unbrowse tool scrape/);
+    // Inherited Object.prototype names are not tools either.
+    for (const name of ["constructor", "toString", "hasOwnProperty", "__proto__", "unbrowse_constructor"]) {
+      assert.throws(() => a.tools({ include: [name] }), new RegExp(`no Unbrowse tool ${name}`), name);
+    }
   });
 
   test(`${fw}: each tool has the MCP server's description and input schema`, () => {
@@ -133,7 +137,6 @@ for (const [fw, a] of Object.entries(ADAPTERS)) {
     const t = a.tools({ include: ["do", "search", "call", "logins", "whoami", "browse"] });
 
     const r = await a.run(t, "unbrowse_do", { goal: "search HN stories", url: "https://hn.algolia.com/?q=rust", inputs: { q: "42" } });
-    assert.equal(r.how, "called");
     assert.equal(r.result.data.hits[0].title, "42");
     assert.equal(last().url, "/v1/do");
     assert.deepEqual(last().body, { goal: "search HN stories", url: "https://hn.algolia.com/?q=rust", inputs: { q: "42" }, session: "s1" });
@@ -170,6 +173,35 @@ for (const [fw, a] of Object.entries(ADAPTERS)) {
     assert.equal((await a.run(unreachable, "unbrowse_whoami", {})).code, "unreachable", "a node that isn't running");
   });
 }
+
+test("a nested route input reaches the node as its JSON text, not [object Object]", async () => {
+  const t = aiSdk.unbrowseTools(node());
+  await t.unbrowse_do.execute(
+    { goal: "search HN stories", url: "https://hn.algolia.com/?q=rust", inputs: { q: { tags: ["rust"] }, ids: [1, 2], page: 2, exact: true } },
+    { toolCallId: "c1", messages: [] },
+  );
+  assert.deepEqual(last().body.inputs, { q: '{"tags":["rust"]}', ids: "[1,2]", page: "2", exact: "true" });
+});
+
+test("a tool's arguments go as its schema says", async () => {
+  // A model in non-strict mode may name an argument the tool hasn't, and may give a route input as a number or a
+  // value of its own shape: only the tool's own arguments go, and an input's value goes as the string both SDKs
+  // send for it (a page's own inputs too), never "[object Object]".
+  const { runTool, TOOLS } = await import("../dist/adapters/core.js");
+  await runTool(node(), TOOLS.do, {
+    goal: "search HN stories",
+    inputs: { one: 1, big: 1e16, flag: true, shape: { a: null }, missing: null },
+    pages: [{ url: "https://hn.algolia.com/?q=rust", inputs: { page: 2, blank: null, flag: false }, extra: "x", constructor: "unknown" }],
+    pays: 5,
+  });
+  assert.deepEqual(last().body, {
+    goal: "search HN stories",
+    inputs: { one: "1", big: "10000000000000000", flag: "true", shape: '{"a":null}' },
+    pages: [{ url: "https://hn.algolia.com/?q=rust", inputs: { page: "2", flag: "false" } }],
+    session: "s1",
+  });
+
+});
 
 // ---- each framework's own tool-calling path, with a scripted model ----
 

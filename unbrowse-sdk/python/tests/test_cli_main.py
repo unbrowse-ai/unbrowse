@@ -281,6 +281,60 @@ class Cli(unittest.TestCase):
         (to / "SKILL.md").write_text("edited")
         self.assertFalse(cli.only_ours_at(to), "a file changed")
 
+    def test_an_installed_files_ancestor_folders_are_also_ours(self):
+        to = self.tmp / "nested"
+        folder = to / "examples" / "python"
+        folder.mkdir(parents=True)
+        (folder / "guide.md").write_text("as installed")
+        (to / cli.WRITTEN).write_text(json.dumps(cli._hashes(to)))
+        self.assertTrue(cli.only_ours_at(to))
+        (folder / "notes").mkdir()
+        self.assertFalse(cli.only_ours_at(to))
+
+    def test_a_folder_the_owner_added_inside_an_installed_skill_is_kept_not_deleted(self):
+        to = self.tmp / "claude" / "skills" / "unbrowse"
+        cli.install_skill(str(to))
+        (to / "notes").mkdir()
+        self.assertFalse(cli.only_ours_at(to), "a folder added")
+        _dest, kept = cli.install_skill(str(to))
+        self.assertIsNotNone(kept)
+        self.assertTrue((kept / "notes").is_dir(), "the added folder is kept with the copy it was in")
+
+    def test_a_link_in_place_of_the_record_is_not_an_installs_copy(self):
+        to = self.tmp / "skills" / "unbrowse"
+        cli.install_skill(str(to))
+        marker = to / cli.WRITTEN
+        saved = self.tmp / "saved.json"
+        marker.rename(saved)
+        marker.symlink_to(saved)
+        with mock.patch.object(Path, "read_text", side_effect=AssertionError("read through a link")):
+            self.assertFalse(cli.only_ours_at(to))
+
+    def test_a_link_added_inside_an_install_is_not_read_or_removed(self):
+        to = self.tmp / "skills" / "unbrowse"
+        cli.install_skill(str(to))
+        note = self.tmp / "note"
+        note.write_text("mine")
+        (to / "note").symlink_to(note)
+        read = Path.read_bytes
+
+        def regular_file(path):
+            self.assertFalse(path.is_symlink(), "followed the owner's link")
+            return read(path)
+
+        with mock.patch.object(Path, "read_bytes", regular_file):
+            self.assertFalse(cli.only_ours_at(to))
+        _dest, kept = cli.install_skill(str(to))
+        self.assertIsNotNone(kept)
+        self.assertTrue((kept / "note").is_symlink())
+        self.assertEqual(note.read_text(), "mine")
+
+    def test_an_empty_record_cannot_identify_an_installed_skill(self):
+        to = self.tmp / "empty"
+        to.mkdir()
+        (to / cli.WRITTEN).write_text("{}")
+        self.assertFalse(cli.only_ours_at(to))
+
     def test_a_skill_folder_with_no_record_or_a_broken_one_or_that_is_not_a_folder_is_not_ours(self):
         no_record = self.tmp / "no-record"
         no_record.mkdir()
