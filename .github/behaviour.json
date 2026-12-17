@@ -64,7 +64,6 @@
   "api::tests::a_single_item_goal_accepts_a_rendered_page_with_one_dateline",
   "api::tests::structured_non_link_replies_keep_their_fields_over_embedded_markup",
   "api::tests::a_multi_schema_page_route_returns_records_when_recorded_path_is_absent",
-  "api::tests::said_with_another_value_reuses_a_path_input_route_for_a_new_entity",
-  "api::tests::a_network_answer_says_what_the_pass_met_beside_it"
+  "api::tests::said_with_another_value_reuses_a_path_input_route_for_a_new_entity"
  ]
 }

@@ -22,7 +22,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { accessSync, chmodSync, constants, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -310,16 +310,11 @@ const WRITTEN = ".unbrowse-installed.json";
 
 /** Every file under `dir` but `WRITTEN`, by its path there, with its SHA-256. */
 function hashes(dir: string): Record<string, string> {
-  // Every file name counts, including names inherited by plain objects.
-  const out: Record<string, string> = Object.create(null);
+  const out: Record<string, string> = {};
   const walk = (d: string) => {
-    const entries = readdirSync(d, { withFileTypes: true });
-    // A recorded file accounts for its parent folders. An empty subfolder is always an addition.
-    if (d !== dir && !entries.length) throw new Error("empty folder in skill");
-    for (const e of entries) {
+    for (const e of readdirSync(d, { withFileTypes: true })) {
       const p = join(d, e.name);
       if (e.isDirectory()) walk(p);
-      else if (!e.isFile()) throw new Error("unexpected entry in skill");
       else if (e.name !== WRITTEN || d !== dir) out[relative(dir, p)] = createHash("sha256").update(readFileSync(p)).digest("hex");
     }
   };
@@ -335,13 +330,10 @@ export function onlyOursAt(to: string): boolean {
   if (!there(to)) return true;
   try {
     if (!lstatSync(to).isDirectory()) return false;
-    const marker = join(to, WRITTEN);
-    if (!lstatSync(marker).isFile()) return false;
-    const written = JSON.parse(readFileSync(marker, "utf8"));
-    if (!written || typeof written !== "object" || Array.isArray(written)) return false;
+    const written = JSON.parse(readFileSync(join(to, WRITTEN), "utf8")) as Record<string, string>;
     const now = hashes(to);
     const names = Object.keys(written);
-    return names.length > 0 && names.length === Object.keys(now).length && names.every((n) => now[n] === written[n]);
+    return names.length === Object.keys(now).length && names.every((n) => now[n] === written[n]);
   } catch {
     return false;
   }
@@ -365,7 +357,6 @@ function there(p: string): boolean {
 export function oldCopyAt(to: string): boolean {
   try {
     if (!lstatSync(to).isDirectory()) return false;
-    if (there(join(to, WRITTEN))) return false;
     const now = Object.entries(hashes(to)).map(([n, h]) => [n.split(sep).join("/"), h] as const);
     return now.some(([n]) => n === "SKILL.md") && now.every(([n, h]) => OLD_SKILL_FILES[n]?.includes(h) ?? false);
   } catch {
@@ -495,11 +486,8 @@ function resolveOnPathSkippingSelf(program: string): string | undefined {
   for (const entry of (process.env.PATH ?? "").split(delimiter)) {
     if (!entry) continue;
     const candidate = join(entry, name);
+    if (!existsSync(candidate)) continue;
     try {
-      // A directory or a file that can't run is not the program: it must not shadow one later on PATH,
-      // as the Python command's lookup already has it.
-      if (!statSync(candidate).isFile()) continue;
-      accessSync(candidate, constants.X_OK);
       if (realpathSync(candidate) === selfReal) continue;
     } catch {
       continue;

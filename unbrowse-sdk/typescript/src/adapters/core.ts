@@ -34,8 +34,7 @@ export function chosen(opts: UnbrowseToolsOptions = {}): ToolSpec[] {
   const names = opts.include ?? DEFAULT_TOOLS;
   return names.map((n) => {
     const short = (n.startsWith("unbrowse_") ? n.slice("unbrowse_".length) : n) as ToolName;
-    // Own keys only: "constructor"/"toString" are inherited from Object.prototype, not tools.
-    const spec = Object.hasOwn(TOOLS, short) ? TOOLS[short] : undefined;
+    const spec = TOOLS[short];
     if (!spec) throw new Error(`no Unbrowse tool ${n}: there are ${Object.keys(TOOLS).join(", ")}`);
     return spec;
   });
@@ -65,54 +64,21 @@ export function toolError(e: unknown): ToolError {
   return { error: e instanceof Error ? e.message : String(e), code: "error" };
 }
 
-/** A string-valued map (a route's inputs): the node takes strings, and a model may send a number or a boolean.
- * A value that is itself an object or a list goes as its JSON text, as the Python adapter sends it, never as
- * `[object Object]`. */
+/** A string-valued map (a route's inputs): the node takes strings, and a model may send a number or a boolean. */
 const isStringMap = (s: Record<string, unknown> | undefined) =>
   s?.type === "object" && (s.additionalProperties as { type?: string } | undefined)?.type === "string";
 
 /**
- * An argument as its schema says: a string-valued map's values as strings, and a list of records (a batch's
- * pages) with only each record's own arguments, theirs read the same way, so a page's own inputs are strings as
- * the call's are.
- */
-function asSchema(s: Record<string, unknown> | undefined, v: unknown): unknown {
-  if (isStringMap(s) && typeof v === "object" && v !== null && !Array.isArray(v)) {
-    // Missing inputs use the route defaults. Nulls inside a JSON value remain part of that value.
-    return Object.fromEntries(
-      Object.entries(v)
-        .filter(([, x]) => x !== null && x !== undefined)
-        .map(([n, x]) => [n, asText(x)]),
-    );
-  }
-  const props = (s?.items as { properties?: Record<string, Record<string, unknown>> } | undefined)?.properties;
-  if (props && Array.isArray(v)) {
-    return v.map((page) =>
-      typeof page === "object" && page !== null && !Array.isArray(page)
-        ? Object.fromEntries(
-            Object.entries(page as object)
-              .filter(([n, x]) => Object.hasOwn(props, n) && x !== null && x !== undefined)
-              .map(([n, x]) => [n, asSchema(props[n], x)]),
-          )
-        : page,
-    );
-  }
-  return v;
-}
-
-/**
  * Runs one tool against the node and answers what the MCP server would: the node's own JSON, in its snake case, or
- * `{ error, code }` when the call fails. It never throws for a failed call. A caller that gives up on the call
- * (`signal`, as a framework hands its tools when the run is cancelled) ends it instead: the abort is the caller's,
- * so it is thrown, never answered as the tool's own failure.
+ * `{ error, code }` when the call fails. It never throws for a failed call.
  */
-export async function runTool(node: UnbrowseNode, spec: ToolSpec, input: unknown, signal?: AbortSignal): Promise<unknown> {
+export async function runTool(node: UnbrowseNode, spec: ToolSpec, input: unknown): Promise<unknown> {
   try {
     const args: Record<string, unknown> = {};
     for (const [k, v] of Object.entries((input ?? {}) as Record<string, unknown>)) {
       // A model in non-strict mode may send null for an argument it leaves out.
-      if (!Object.hasOwn(spec.inputSchema.properties, k) || v === null || v === undefined) continue;
-      args[k] = asSchema(spec.inputSchema.properties[k], v);
+      if (v === null || v === undefined) continue;
+      args[k] = isStringMap(spec.inputSchema.properties[k]) && typeof v === "object" ? Object.fromEntries(Object.entries(v as object).map(([n, x]) => [n, String(x)])) : v;
     }
     // As the MCP server answers a call missing an argument it needs.
     const absent = (k: string) => args[k] === undefined || args[k] === "";
@@ -128,9 +94,8 @@ export async function runTool(node: UnbrowseNode, spec: ToolSpec, input: unknown
     // names is one of this client's.
     if ("session" in spec.inputSchema.properties) args.session = args.session ? `${node.session}:${args.session}` : node.session;
     const tool = spec.name as keyof AgentPrimitives;
-    return await node.primitive(tool, args as PrimitiveArgs<typeof tool>, signal);
+    return await node.primitive(tool, args as PrimitiveArgs<typeof tool>);
   } catch (e) {
-    if (signal?.aborted) throw e;
     return toolError(e);
   }
 }

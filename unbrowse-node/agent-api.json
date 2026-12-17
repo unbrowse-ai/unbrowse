@@ -1346,15 +1346,6 @@
             "route_failed": {
               "$ref": "#/types/RouteFailure"
             },
-            "network_skipped": {
-              "$ref": "#/types/NetworkSkipped"
-            },
-            "network_offers": {
-              "$ref": "#/types/NetworkOffers"
-            },
-            "payment_refused": {
-              "$ref": "#/types/PaymentRefused"
-            },
             "explored": {
               "type": "boolean"
             },
@@ -4081,9 +4072,6 @@
               "type": "string"
             },
             "over_max": {
-              "type": "string"
-            },
-            "site_policy": {
               "type": "string"
             },
             "reputation": {

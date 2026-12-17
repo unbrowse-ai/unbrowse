@@ -65,10 +65,8 @@ export function tools(config: () => UnbrowseConfig): Tool[] {
     // One tab per session in a site's browser: steps run in the order given.
     ...(short === "browse" && { executionMode: "sequential" as const }),
     async execute(_id, params, signal) {
-      // The signal is OpenClaw's word that the run was cancelled: it goes to the call itself, so a call the node
-      // is still working on (a walk, a page being learned) is let go at once, not waited out to its own timeout.
       signal?.throwIfAborted();
-      return reply(await runTool(connect(), spec, params, signal));
+      return reply(await runTool(connect(), spec, params));
     },
   }));
 }

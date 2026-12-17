@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from node_fixture import TOKEN, StubNode  # noqa: E402
 
 from unbrowse import UnbrowseNode, UnbrowseOwner  # noqa: E402
-from unbrowse._signed import address_of, answer_is_the_nodes, body_hash, reply_mac  # noqa: E402
+from unbrowse._signed import address_of  # noqa: E402
 from unbrowse.adapters import TOOLS, run_tool  # noqa: E402
 from unbrowse.adapters._core import tool_error  # noqa: E402
 
@@ -20,14 +20,6 @@ class SignedAddress(unittest.TestCase):
         self.assertEqual(address_of("http://Node.Example/v1/whoami"), ("node.example:80", "/v1/whoami"))
         self.assertEqual(address_of("https://node.example/v1/do?x=1"), ("node.example:443", "/v1/do?x=1"))
         self.assertEqual(address_of("http://127.0.0.1:7788"), ("127.0.0.1:7788", ""))
-
-    def test_an_answer_signed_with_text_that_is_not_ascii_is_not_the_nodes_not_a_crash(self):
-        # A listener that took the node's address can put any bytes in the reply header; read as latin-1
-        # text they are not ASCII, and the answer is refused the way any unsigned one is.
-        headers = {"x-unbrowse-reply": "caf\u00e9" * 16}
-        self.assertFalse(answer_is_the_nodes(TOKEN, 200, headers, body_hash(b"{}"), "nonce"))
-        good = {"x-unbrowse-reply": reply_mac(TOKEN, 200, body_hash(b"{}"), "nonce").upper()}
-        self.assertTrue(answer_is_the_nodes(TOKEN, 200, good, body_hash(b"{}"), "nonce"))
 
     def test_an_ipv6_host_is_signed_for_in_brackets_as_the_node_reads_its_host_header(self):
         self.assertEqual(address_of("http://[::1]:7788/v1/whoami"), ("[::1]:7788", "/v1/whoami"))

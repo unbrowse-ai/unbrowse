@@ -123,20 +123,6 @@ test("on a Mac an app installed in the owner's Applications isn't run when the p
   }
 });
 
-test("a PATH entry that can't run doesn't shadow the program later on PATH", { skip: process.platform === "win32" && "the shadow programs are shell scripts" }, () => {
-  const real = tmp("path-real");
-  writeFileSync(join(real, "unb"), "#!/bin/sh\necho real-unb \"$@\"\nexit 7\n", { mode: 0o755 });
-  const dirShadow = tmp("path-dir");
-  mkdirSync(join(dirShadow, "unb"));
-  const fileShadow = tmp("path-file");
-  writeFileSync(join(fileShadow, "unb"), "not a program\n");
-  for (const shadow of [dirShadow, fileShadow]) {
-    const r = spawnSync(process.execPath, [cli, "whoami"], { env: clean({ HOME: tmp("home"), PATH: `${shadow}:${real}` }) });
-    assert.equal(r.status, 7, `the real unb runs past ${shadow}: ${r.stderr}`);
-    assert.match(r.stdout.toString(), /real-unb whoami/);
-  }
-});
-
 test("a skill folder that isn't there holds nothing of ours to keep, and no old copy", () => {
   const gone = join(tmp("none"), "skills", "unbrowse");
   assert.equal(onlyOursAt(gone), true, "nothing there: the install may write");

@@ -106,7 +106,7 @@ class UnbrowseOwner(OwnerCommands):
                         text = "\n".join(data)
                         if nonce and token:
                             place, _, sig = ident.partition(".")
-                            if place != str(seq) or not hmac.compare_digest(event_mac(token, nonce, seq, name, text).encode(), sig.strip().lower().encode()):
+                            if place != str(seq) or not hmac.compare_digest(event_mac(token, nonce, seq, name, text), sig.strip().lower()):
                                 raise error_for(f"an event on the node's stream isn't the node's, or is out of place (expected event {seq}): the stream was dropped", 0, "unreachable")
                             seq += 1
                         try:

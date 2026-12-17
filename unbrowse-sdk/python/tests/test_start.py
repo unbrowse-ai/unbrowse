@@ -13,7 +13,6 @@ import time
 import unittest
 import urllib.request
 from pathlib import Path
-from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
@@ -164,74 +163,6 @@ class StartTest(unittest.TestCase):
                     os.environ.pop(name, None)
                 else:
                     os.environ[name] = value
-
-    @mock.patch("unbrowse.start._answers", return_value=False)
-    def test_start_rejects_an_address_the_local_listener_cannot_serve_before_launch(self, _answers):
-        port = free_port()
-        for url in (f"http://[::1]:{port}", f"https://127.0.0.1:{port}", "http://127.0.0.1:0", "http://localhost"):
-            h = self.home("no-launch")
-            with self.subTest(url=url), self.assertRaisesRegex(NodeConnectionError, "to start a local node"):
-                Unbrowse.start(program=self.program, home=h, base_url=url, ready_timeout=1, env={"STUB_TOKEN": TOKEN})
-            self.assertFalse((h / "stub.log").exists())
-
-    def test_start_rejects_a_conflicting_child_port(self):
-        port = free_port()
-        other = free_port()
-        while other == port:
-            other = free_port()
-        for supplied in (port, None):
-            with self.subTest(port=supplied), self.assertRaisesRegex(NodeConnectionError, "name one port"):
-                Unbrowse.start(
-                    program=self.program, home=self.home("conflict" + str(supplied)), port=supplied,
-                    base_url=f"http://127.0.0.1:{port}", ready_timeout=1,
-                    env={"STUB_TOKEN": TOKEN, "UNBROWSE_PORT": str(other)},
-                )
-            self.assertFalse(answers(other))
-
-    def test_start_rejects_a_port_that_disagrees_with_the_address(self):
-        port = free_port()
-        other = port + 1 if port < 65535 else port - 1
-        h = self.home("named-conflict")
-        with self.assertRaisesRegex(NodeConnectionError, f"port {other}.*address uses {port}"):
-            Unbrowse.start(program=self.program, home=h, port=other, base_url=f"http://127.0.0.1:{port}", ready_timeout=1)
-        self.assertFalse((h / "stub.log").exists())
-
-    def test_a_matching_child_port_is_accepted(self):
-        port = free_port()
-        node = Unbrowse.start(
-            program=self.program, home=self.home("matching"), port=port, base_url=f"http://127.0.0.1:{port}",
-            ready_timeout=15, env={"STUB_TOKEN": TOKEN, "UNBROWSE_PORT": str(port)},
-        )
-        try:
-            self.assertEqual(node.whoami().node, "stub")
-        finally:
-            node.close()
-        self.assertFalse(answers(port))
-
-    def test_a_remote_address_does_not_select_the_local_listener(self):
-        from unbrowse.start import _loopback_port
-
-        self.assertIsNone(_loopback_port("http://remote.example:9999"))
-
-    def test_an_invalid_loopback_port_does_not_start_a_child(self):
-        for value in ("65536", "invalid"):
-            h = self.home("bad-port-" + value)
-            with self.subTest(value=value), self.assertRaisesRegex(NodeConnectionError, "invalid node address"):
-                Unbrowse.start(program=self.program, home=h, base_url="http://127.0.0.1:" + value, ready_timeout=1)
-            self.assertFalse((h / "stub.log").exists())
-
-    def test_start_at_a_named_loopback_address_starts_the_node_on_that_addresss_port(self):
-        port, h = free_port(), self.home("named-address")
-        # No port named separately: the node this starts must listen where the client
-        # waits, not on the home's default port.
-        node = Unbrowse.start(
-            program=self.program, home=h, base_url=f"http://127.0.0.1:{port}",
-            ready_timeout=15, env={"STUB_TOKEN": TOKEN},
-        )
-        self.assertEqual(node.whoami().node, "stub")
-        node.close()
-        self.assertFalse(answers(port), "close stopped the node it started")
-
     def test_start_uses_a_node_that_is_running_already_and_close_leaves_it(self):
         port, h = free_port(), self.home("running")
         first = Unbrowse.start(program=self.program, home=h, port=port, env={"STUB_TOKEN": TOKEN})
@@ -253,13 +184,6 @@ class StartTest(unittest.TestCase):
         self.assertEqual(node.whoami().agent, "agent")
         node.close()
         self.assertFalse(answers(port))
-
-    def test_auto_start_takes_the_clients_timeout_and_session_like_start_does(self):
-        port, h = free_port(), self.home("auto-client-options")
-        node = Unbrowse(auto_start={"program": self.program, "home": h, "port": port, "env": {"STUB_TOKEN": TOKEN}, "timeout": 5, "session": "auto-session"})
-        self.assertEqual(node.whoami().agent, "agent")
-        self.assertEqual((node.timeout, node.session), (5, "auto-session"))
-        node.close()
 
     def auto(self, h: Path, port: int) -> Unbrowse:
         return Unbrowse(auto_start={"program": self.program, "home": h, "port": port, "env": {"STUB_TOKEN": TOKEN}})

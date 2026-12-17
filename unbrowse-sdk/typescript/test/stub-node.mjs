@@ -19,14 +19,8 @@ const home = process.env.UNBROWSE_HOME;
 fs.mkdirSync(home, { recursive: true });
 const log = (what) => fs.appendFileSync(path.join(home, "stub.log"), what + "\\n");
 if (process.argv[2] === "agent" && process.argv[3] === "token") {
-  if (process.env.STUB_KEYLESS === "1") { console.error("no live agent key yet"); process.exit(2); }
   // The first key exists once the node has been up a moment.
   if (!fs.existsSync(path.join(home, "key-made"))) { console.error("no live agent key yet"); process.exit(3); }
-  if (process.env.STUB_TOKEN_MODE === "hanging") {
-    log("token stalled");
-    setInterval(() => {}, 1000);
-    return;
-  }
   console.log(process.env.STUB_TOKEN);
   process.exit(0);
 }

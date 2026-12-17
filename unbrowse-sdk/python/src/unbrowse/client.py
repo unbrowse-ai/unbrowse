@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import io
 import json
-import math
 import os
 import socket
 import threading
@@ -15,7 +14,6 @@ import warnings
 from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Union
 
 from . import _generated as wire
-from ._inputs import float_string
 from ._proof import answer_holds, node_proof, port_of, token_key
 from ._signed import STREAM, answer_is_the_nodes, body_hash, sign_request
 from ._generated import primitive_request
@@ -197,14 +195,7 @@ class UnbrowseNode:
         # The address goes to the start only when it was named; a token only when it was given.
         self._auto: Optional[Dict[str, Any]] = None
         if auto_start:
-            # The dict takes the options ``start`` takes, the client's own included: ``timeout`` and ``session``
-            # are this client's, never the start's, so they are taken out before the rest is kept for ``bring``.
-            auto = dict(auto_start) if isinstance(auto_start, Mapping) else {}
-            if "timeout" in auto:
-                self.timeout = auto.pop("timeout")
-            if "session" in auto:
-                self.session = auto.pop("session") or uuid.uuid4().hex
-            self._auto = {**({"base_url": named} if named else {}), **({"token": token} if token else {}), **auto}
+            self._auto = {**({"base_url": named} if named else {}), **({"token": token} if token else {}), **(dict(auto_start) if isinstance(auto_start, Mapping) else {})}
 
     @classmethod
     def start(cls, **opts: Any) -> "UnbrowseNode":
@@ -283,14 +274,6 @@ class UnbrowseNode:
 
     def _primitive(self, tool: str, args: Dict[str, Any], timeout: Optional[float] = None) -> Any:
         """One agent primitive, as its ``/v1`` route takes it (``_generated.PRIMITIVES``), answering the wire record."""
-        if tool == "unbrowse_do" and args.get("browser") == "never" and not args.get("ask"):
-            # A node from before the option reads past it and may open its browser: "never" isn't sent where it can't
-            # hold, whether one page is asked or several, and however the ask reaches the node (do, do_pages, a tool
-            # adapter). Collecting an ask sends no new work, so it needs no guard.
-            if self._caps is None:
-                self._caps = self.capabilities()
-            if not self._caps.browser_option:
-                raise error_for("this node is from before do's browser option, so it can't keep a call off its browser: update the node, or leave browser unset", 0, "unsupported")
         if tool == "unbrowse_call" and args.get("browser") == "never":
             if (self._primitive("unbrowse_whoami", {}, timeout=timeout) or {}).get("call_browser") is not True:
                 raise error_for("this node does not support browser: never on direct route calls. Update it or leave browser unset", 0, "unsupported")
@@ -327,7 +310,7 @@ class UnbrowseNode:
         """The page in the node's browser as actions, not text: each interactive element with its stable ref, role,
         name, state and the commands it takes (click, fill, type, select, check). Nothing is clicked and nothing is
         paid. Use the same ``site`` and ``session`` with :meth:`browse`."""
-        return self._primitive("unbrowse_observe", {"site": site, "session": session or self.session, "goal": goal})
+        return self._primitive("unbrowse_observe", {"site": site, "session": session, "goal": goal})
 
     def challenge(
         self,
@@ -353,7 +336,7 @@ class UnbrowseNode:
         attachment (it overrides ``action``); ``look`` afterwards."""
         return self._primitive(
             "unbrowse_challenge",
-            {"action": action, "url": url, "site": site, "session": session or self.session, "x": x, "y": y, "to_x": to_x, "to_y": to_y, "text": text, "key": key, "ms": ms, "quick": quick, "steps": steps},
+            {"action": action, "url": url, "site": site, "session": session, "x": x, "y": y, "to_x": to_x, "to_y": to_y, "text": text, "key": key, "ms": ms, "quick": quick, "steps": steps},
         )
 
     def inspect(self, route_id: str) -> Dict[str, Any]:
@@ -379,7 +362,7 @@ class UnbrowseNode:
         keys of the answer, and ``page`` when it is the page itself. With ``pick`` the node keeps that candidate as a
         route, named ``what`` (or ``goal``), and returns it in ``route``, ready for :meth:`call`.
         """
-        return self._primitive("unbrowse_walk", {"url": url, "goal": goal, "pick": pick, "what": what, "session": session or self.session})
+        return self._primitive("unbrowse_walk", {"url": url, "goal": goal, "pick": pick, "what": what, "session": session})
 
     def do(
         self,
@@ -388,10 +371,9 @@ class UnbrowseNode:
         inputs: Optional[Mapping[str, Value]] = None,
         *,
         browser: Optional[str] = None,
-        fields: Optional[Union[str, Sequence[str]]] = None,
+        fields: Optional[Sequence[str]] = None,
         wait_ms: Optional[int] = None,
         ask: Optional[str] = None,
-        budget_usdc: Optional[float] = None,
         pays_usd: Optional[float] = None,
         pays: bool = False,
     ) -> DoResult:
@@ -423,10 +405,6 @@ class UnbrowseNode:
         "working"``) with its ``ask``, and the work goes on: ``do("", ask=r.ask)`` collects it, waiting again. Without
         ``wait_ms`` the client collects it itself, within its own wait, so a caller sees the answer as before.
 
-        ``budget_usdc`` is the most this task pays to fetch one network route (0: only free routes and the node's
-        own). It only lowers the owner's per-fetch maximum, never raises it; a fee over it is passed over and
-        ``network_skipped`` says so. Left out, the owner's maximum alone applies.
-
         ``pays_usd`` and ``pays`` are accepted from older code and ignored: nothing is sent for them.
         """
         _ignored(pays_usd, pays)
@@ -434,64 +412,47 @@ class UnbrowseNode:
             collect: Dict[str, Any] = {"ask": ask, "session": self.session}
             if wait_ms is not None:
                 collect["wait_ms"] = int(wait_ms)
-            return self._collected(collect, wait_ms)
+            return self._collected(self._primitive("unbrowse_do", collect), wait_ms)
         if browser not in (None, "auto", "if_present", "never"):
             raise ValueError(f"browser is auto, if_present or never, not {browser!r}")
+        if browser == "never":
+            # A node from before the option reads past it and may open its browser: "never" isn't sent where it can't hold.
+            if self._caps is None:
+                self._caps = self.capabilities()
+            if not self._caps.browser_option:
+                raise error_for("this node is from before do's browser option, so it can't keep a call off its browser: update the node, or leave browser unset", 0, "unsupported")
         args: wire.DoArgs = {"goal": goal, "url": url or "", "inputs": {k: _str(v) for k, v in (inputs or {}).items()}, "session": self.session}
-        if budget_usdc is not None:
-            args["budget_usdc"] = _budget(budget_usdc)
         if browser in ("if_present", "never"):
             args["browser"] = browser  # type: ignore[typeddict-item]
         if fields:
-            args["fields"] = _fields(fields)  # type: ignore[typeddict-item]
+            args["fields"] = list(fields)  # type: ignore[typeddict-item]
         if wait_ms is not None:
             args["wait_ms"] = int(wait_ms)  # type: ignore[typeddict-item]
-        return self._collected(dict(args), wait_ms)
+        return self._collected(self._primitive("unbrowse_do", dict(args)), wait_ms)
 
-    def _collected(self, args: Dict[str, Any], wait_ms: Optional[int]) -> DoResult:
+    def _collected(self, r: Any, wait_ms: Optional[int]) -> DoResult:
         """A do's answer: as the node gave it when the caller said how long to wait; else, while the node is still
         working on it, collected by its ask until the work ends or the client's own wait runs out."""
-        # Work that hurried its caller (a profile another walk holds) answers a collect at once, still working, for
-        # as long as it goes on: collects are paced half a second apart, so that answer is never asked again in a
-        # tight loop. The first collect goes at once: the answer may already be there.
         until = time.monotonic() + self.timeout
-        r = self._primitive("unbrowse_do", args)
-        next_collect = 0.0
-        while wait_ms is None and isinstance(r, dict) and r.get("how") == "working" and r.get("ask"):
-            if next_collect > 0:
-                delay = min(next_collect, until) - time.monotonic()
-                if delay > 0:
-                    time.sleep(delay)
-            now = time.monotonic()
-            remaining = until - now
-            if remaining <= 0:
-                break
-            next_collect = now + 0.5
-            # Each collect is bounded by what is left of the client's own wait: the node is told to wait no
-            # longer than that (its own default is 45 s, its most 300 s), and the request itself times out
-            # with it, so collecting never runs past the wait the caller set.
-            collect = {"ask": r["ask"], "session": self.session, "wait_ms": min(300_000, max(1, int(remaining * 1000)))}
-            r = self._primitive("unbrowse_do", collect, timeout=remaining)
-        if isinstance(r, dict) and r.get("how") == "pages":
-            raise error_for("this ask is a batch of pages: collect it with do_pages", 0, "unsupported")
+        while wait_ms is None and isinstance(r, dict) and r.get("how") == "working" and r.get("ask") and time.monotonic() < until:
+            r = self._primitive("unbrowse_do", {"ask": r["ask"], "session": self.session})
         return DoResult.of(r)
 
     def do_pages(
         self,
         goal: str,
-        pages: Union[str, Mapping[str, Any], Sequence[Union[str, Mapping[str, Any]]]],
+        pages: Sequence[Union[str, Mapping[str, Any]]],
         inputs: Optional[Mapping[str, Value]] = None,
         *,
         browser: Optional[str] = None,
-        fields: Optional[Union[str, Sequence[str]]] = None,
+        fields: Optional[Sequence[str]] = None,
         wait_ms: Optional[int] = None,
         ask: Optional[str] = None,
-        budget_usdc: Optional[float] = None,
     ) -> PagesResult:
         """Several pages at once, each done as ``do`` does one url, side by side on the node.
 
         ``pages`` are urls, or ``{"url": ..., "goal": ..., "inputs": {...}}`` for a page with a goal or inputs of its
-        own (they win over the call's); one page may be given bare, as its url or its dict. Within a site its first page goes first, so a route learned there answers the
+        own (they win over the call's). Within a site its first page goes first, so a route learned there answers the
         site's other pages (another coin's, item's or user's) in one call each. Each answer is cut to how it went, its
         time and its data; a page that needs clicks or typing says so (``how == "browse"``) and isn't opened: ask
         ``do`` for it alone. At most 100 pages. ``browser`` and ``fields`` are as for ``do``.
@@ -499,8 +460,7 @@ class UnbrowseNode:
         The batch is one ask (``ask``) and each page an ask of its own (each page's ``ask``). Answered within ``wait_ms``
         (the node's 40 s unsaid) while pages are still being learned, it says ``still_working``, with the pages answered
         so far and the rest ``how == "working"``, listed in ``pending``: ``do_pages("", [], ask=r.ask)`` collects the
-        whole batch, and ``do("", ask=page.ask)`` that page alone. ``budget_usdc`` is as for ``do``: the most
-        this task pays to fetch one network route, for every page.
+        whole batch, and ``do("", ask=page.ask)`` that page alone.
         """
         if ask:
             collect: Dict[str, Any] = {"ask": ask, "session": self.session}
@@ -513,9 +473,7 @@ class UnbrowseNode:
         if browser not in (None, "auto", "if_present", "never"):
             raise ValueError(f"browser is auto, if_present or never, not {browser!r}")
         asked: List[Dict[str, Any]] = []
-        # One page given bare is that page: a url is a sequence of its letters, and a page dict a sequence of its
-        # keys, and the node would be asked to do each letter or key as a page of its own.
-        for p in [pages] if isinstance(pages, (str, Mapping)) else pages:
+        for p in pages:
             if isinstance(p, str):
                 asked.append({"url": p})
             else:
@@ -526,12 +484,10 @@ class UnbrowseNode:
                     page["inputs"] = {k: _str(v) for k, v in p["inputs"].items()}
                 asked.append(page)
         args: Dict[str, Any] = {"goal": goal, "pages": asked, "inputs": {k: _str(v) for k, v in (inputs or {}).items()}, "session": self.session}
-        if budget_usdc is not None:
-            args["budget_usdc"] = _budget(budget_usdc)
         if browser in ("if_present", "never"):
             args["browser"] = browser
         if fields:
-            args["fields"] = _fields(fields)
+            args["fields"] = list(fields)
         if wait_ms is not None:
             args["wait_ms"] = int(wait_ms)
         r = self._primitive("unbrowse_do", args)
@@ -544,7 +500,7 @@ class UnbrowseNode:
         route_id: str,
         inputs: Optional[Mapping[str, Value]] = None,
         *,
-        fields: Optional[Union[str, Sequence[str]]] = None,
+        fields: Optional[Sequence[str]] = None,
         browser: Optional[Literal["auto", "never"]] = None,
         pays_usd: Optional[float] = None,
         pays: bool = False,
@@ -562,7 +518,7 @@ class UnbrowseNode:
         _ignored(pays_usd, pays)
         args: wire.CallArgs = {"route_id": route_id, "inputs": {k: _str(v) for k, v in (inputs or {}).items()}}
         if fields:
-            args["fields"] = _fields(fields)
+            args["fields"] = list(fields)
         if browser is not None:
             args["browser"] = browser
         return CallResult.of(self._primitive("unbrowse_call", dict(args)))
@@ -621,9 +577,7 @@ class UnbrowseNode:
         url: Optional[str] = None,
         why: Optional[str] = None,
         what: Optional[str] = None,
-        fields: Optional[Union[str, Sequence[str]]] = None,
-        links: Optional[Sequence[Mapping[str, Any]]] = None,
-        word: Optional[str] = None,
+        fields: Optional[Sequence[str]] = None,
         writes: Optional[bool] = None,
     ) -> JudgeResult:
         """Tell the node what you saw in a route's answer, so its next answers are right.
@@ -632,13 +586,10 @@ class UnbrowseNode:
         ``why``: the answer doesn't do that page (an empty list, another thing, the wrong tab); ``do`` for it then
         passes the route over and learns the page afresh, or opens it for your hands. ``what``: your words for what
         the answer really is, which the route goes by from then on. ``verdict="right"`` with ``fields``: those paths
-        are the answer, kept as the route's defaults. ``links`` rewires a value ``inspect`` shows
-        (``{"step": 1, "at": "header:x-request-id", "is": "drop"}``), with ``word`` another value the site
-        surely answers there; kept only if the walk and the site both answer, and never on a write.
-        ``writes=True``: calling it changes the site whatever its method says (a GET that unsubscribes or adds to
-        a cart), so it is held as a write; ``False`` takes that back.
+        are the answer, kept as the route's defaults. ``writes=True``: calling it changes the site whatever its
+        method says (a GET that unsubscribes or adds to a cart), so it is held as a write; ``False`` takes that back.
         """
-        args: Dict[str, Any] = {"route_id": route_id, "verdict": verdict, "url": url or None, "why": why or None, "what": what or None, "fields": _fields(fields) if fields else None, "links": [dict(link) for link in links] if links else None, "word": word or None, "writes": writes}
+        args: Dict[str, Any] = {"route_id": route_id, "verdict": verdict, "url": url or None, "why": why or None, "what": what or None, "fields": list(fields) if fields else None, "writes": writes}
         r: wire.JudgeResult = self._primitive("unbrowse_judge", args)
         return JudgeResult.of(r or {})
 
@@ -667,31 +618,10 @@ class UnbrowseNode:
         goal: str = "",
         timeout: Optional[float] = None,
         session: Optional[str] = None,
-        wait_ms: Optional[int] = None,
     ) -> BrowseReply:
-        """One raw browse command, as ``POST /v1/browse`` takes it. ``browser()`` is the usual way in.
-
-        ``wait_ms`` is how long the node waits before answering ``still_working`` (``ask_owner`` only; 45 s unsaid,
-        300 s at most): a still-working answer is collected by its ask, within ``timeout``, so the caller hears how
-        the owner answered instead of a reply with no owner in it.
-        """
+        """One raw browse command, as ``POST /v1/browse`` takes it. ``browser()`` is the usual way in."""
         browse: wire.BrowseArgs = {"do": list(args), "site": site, "goal": goal, "session": session or self.session}
-        if wait_ms is not None:
-            browse["wait_ms"] = int(wait_ms)
-        # The initial request and all collections share the caller's deadline.
-        limit = timeout or self.timeout
-        until = time.monotonic() + limit
-        r = self._primitive("unbrowse_browse", dict(browse), timeout=timeout)
-        while isinstance(r, dict) and r.get("outcome") == "still_working" and r.get("ask"):
-            left_ms = int((until - time.monotonic()) * 1000)
-            if left_ms < 1:
-                raise error_for(f"the node didn't answer within {limit} s", 0, "timeout")
-            r = self._primitive(
-                "unbrowse_do",
-                {"ask": r["ask"], "session": session or self.session, "wait_ms": min(300000, left_ms)},
-                timeout=left_ms / 1000,
-            )
-        return BrowseReply.of(r)
+        return BrowseReply.of(self._primitive("unbrowse_browse", dict(browse), timeout=timeout))
 
     def mcp_server(self) -> Dict[str, Any]:
         """The node as an MCP server, for agent frameworks that take one: ``unbrowse mcp`` over stdio.
@@ -772,8 +702,7 @@ def _send(base_url: str, token: Optional[str], method: str, path: str, body: Opt
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         res = _NO_REDIRECT.open(req, timeout=timeout)
-        # A media type is case-insensitive and may carry parameters (RFC 9110): read it as the type it names.
-        streams = (res.headers.get("content-type") or "").split(";")[0].strip().lower() == "text/event-stream"
+        streams = (res.headers.get("content-type") or "").startswith("text/event-stream")
         if raw and streams:
             if token and not answer_is_the_nodes(token, res.status, res.headers, STREAM, nonce):
                 res.close()
@@ -835,12 +764,6 @@ def unsigned_refusal(status: int) -> str:
     return f"{said} (status {status}; the answer wasn't signed, so nothing it said is shown)"
 
 
-def _budget(value: float) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
-        raise ValueError("budget_usdc must be a finite non-negative number")
-    return value
-
-
 def _json(text: str) -> Any:
     try:
         return json.loads(text) if text else None
@@ -848,20 +771,10 @@ def _json(text: str) -> Any:
         return None
 
 
-def _fields(fields: Union[str, Sequence[str]]) -> List[str]:
-    # One field given bare is that field, not its letters: a string is a sequence of characters, and the node
-    # asked for "h", "i", "t" answers with none of what was wanted and says nothing about it.
-    return [fields] if isinstance(fields, str) else list(fields)
-
-
 def _str(v: Value) -> str:
-    # The node takes strings; a bool and a float go as JavaScript would write them, so both SDKs send the same
-    # thing for the same value: Python writes 1.0 as "1.0" and 1e16 as "1e+16", JavaScript as "1" and
-    # "10000000000000000", and a site reading the input sees two different values.
+    # The node takes strings; a bool goes as JavaScript would write it, so both SDKs send the same thing.
     if isinstance(v, bool):
         return "true" if v else "false"
-    if isinstance(v, float):
-        return float_string(v)
     return str(v)
 
 

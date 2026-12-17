@@ -930,11 +930,6 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     if !session_refs.is_empty() {
         out["session_refs"] = json!(session_refs);
     }
-    // The site drifted and was learned again as a new route that answered this call (`run::call_watched`): name it,
-    // so the caller keeps the new id instead of calling the drifted one again. A goal reads it from here too.
-    if let Some(again) = &r.learned_again {
-        out["learned_again"] = json!(again);
-    }
     if let Some(more) = &r.more {
         out["more"] = json!(more);
     }

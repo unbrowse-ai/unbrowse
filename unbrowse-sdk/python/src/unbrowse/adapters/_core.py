@@ -7,7 +7,6 @@ import json
 import re
 from typing import Any, Dict, Iterable, List, Optional
 
-from .._inputs import float_string
 from ..client import UnbrowseError, UnbrowseNode
 from ._tools import TOOLS
 
@@ -67,34 +66,6 @@ def _is_string_map(s: Optional[Dict[str, Any]]) -> bool:
     return bool(s) and s.get("type") == "object" and (s.get("additionalProperties") or {}).get("type") == "string"
 
 
-def _string_value(v: Any) -> str:
-    """One value of a string-valued map (a route's inputs) as the string both SDKs send for it: a float as
-    JavaScript writes it, anything else that isn't a string as its JSON, as the node itself reads a bare
-    value in such a map."""
-    if isinstance(v, str):
-        return v
-    if isinstance(v, float):
-        return float_string(v)
-    return json.dumps(v, ensure_ascii=False, separators=(",", ":"))
-
-
-def _as_schema(s: Optional[Dict[str, Any]], v: Any) -> Any:
-    """An argument as its schema says: a string-valued map's values as strings, and a list of records (a
-    batch's pages) with only each record's own arguments, theirs read the same way, so a page's own inputs
-    are strings as the call's are."""
-    if _is_string_map(s) and isinstance(v, dict):
-        # Missing inputs use the route defaults. Nulls inside a JSON value remain part of that value.
-        return {n: _string_value(x) for n, x in v.items() if x is not None}
-    items = (s or {}).get("items") or {}
-    props = items.get("properties") if isinstance(items, dict) else None
-    if props and isinstance(v, list):
-        return [
-            {n: _as_schema(props[n], x) for n, x in page.items() if n in props and x is not None} if isinstance(page, dict) else page
-            for page in v
-        ]
-    return v
-
-
 def run_tool(node: UnbrowseNode, spec: Dict[str, Any], given: Optional[Dict[str, Any]]) -> Any:
     """Runs one tool against the node and answers what the MCP server would: the node's own JSON, in its snake case, or
     ``{"error", "code"}`` when the call fails. It never raises for a failed call."""
@@ -105,7 +76,7 @@ def run_tool(node: UnbrowseNode, spec: Dict[str, Any], given: Optional[Dict[str,
             # Only the tool's own arguments; a model in non-strict mode may send None for one it leaves out.
             if k not in props or v is None:
                 continue
-            args[k] = _as_schema(props[k], v)
+            args[k] = {n: x if isinstance(x, str) else json.dumps(x) for n, x in v.items()} if _is_string_map(props[k]) and isinstance(v, dict) else v
         # As the MCP server answers a call missing an argument it needs.
         for k in spec["input_schema"].get("required", []):
             if args.get(k) in (None, ""):

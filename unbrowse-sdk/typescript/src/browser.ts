@@ -64,8 +64,8 @@ export class Browser {
     return this.runWaiting(args);
   }
 
-  private async runWaiting(args: string[], timeoutMs?: number, waitMs?: number): Promise<BrowseReply> {
-    const reply = await this.node.browse(args, { site: this.site, goal: this.goal, session: this.session, timeoutMs, waitMs });
+  private async runWaiting(args: string[], timeoutMs?: number): Promise<BrowseReply> {
+    const reply = await this.node.browse(args, { site: this.site, goal: this.goal, session: this.session, timeoutMs });
     if (reply.site) this.site = reply.site;
     for (const r of reply.learned) {
       if (!this.learned.some((l) => l.routeId === r.routeId)) this.learned.push(r);
@@ -186,7 +186,7 @@ export class Browser {
 
   /** Wait for an element (selector or ref), a time in ms, text, a URL pattern, a load state or a JS condition. */
   wait(what: WaitFor): Promise<BrowseReply> {
-    if (typeof what === "number") return this.runWaiting(["wait", String(what)], what > 0 ? what + 30_000 : undefined);
+    if (typeof what === "number") return this.run("wait", String(what));
     if (typeof what === "string") return this.run("wait", what);
     const args = ["wait"];
     if ("text" in what) args.push("--text", what.text);
@@ -194,9 +194,7 @@ export class Browser {
     if ("load" in what) args.push("--load", what.load);
     if ("fn" in what) args.push("--fn", what.fn);
     if (what.timeoutMs !== undefined) args.push("--timeout", String(what.timeoutMs));
-    // The node answers once the wait ends: the request waits a little longer than the wait, as askOwner's does,
-    // so a wait past the client's own timeout isn't cut off before the page can answer it.
-    return this.runWaiting(args, what.timeoutMs !== undefined && what.timeoutMs > 0 ? what.timeoutMs + 30_000 : undefined);
+    return this.run(...args);
   }
 
   back(): Promise<BrowseReply> {
@@ -238,10 +236,8 @@ export class Browser {
   askOwner(why: string, opts: { timeoutS?: number } = {}): Promise<BrowseReply> {
     const args = ["ask_owner", why];
     if (opts.timeoutS !== undefined) args.push("--timeout", String(opts.timeoutS));
-    // The node answers within wait_ms (45 s unsaid, 300 s at most) or still_working, which browse() collects:
-    // ask it to wait as long as one call may, and wait a little longer than the ask ourselves.
-    const waitS = Math.min(opts.timeoutS ?? 300, 1800);
-    return this.runWaiting(args, (waitS + 30) * 1000, Math.min(waitS, 300) * 1000);
+    // The node answers once the owner does: the request waits a little longer than the ask.
+    return this.runWaiting(args, (Math.min(opts.timeoutS ?? 300, 1800) + 30) * 1000);
   }
 
   /** Close the site's browser. The node learns the flow first, while the browser still holds its session. */

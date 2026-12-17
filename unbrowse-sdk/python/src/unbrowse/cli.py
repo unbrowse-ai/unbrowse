@@ -57,8 +57,7 @@ def app_version(app: Path) -> list:
     try:
         m = re.search(r"<key>CFBundleShortVersionString</key>\s*<string>([^<]*)</string>",
                       (app / "Contents" / "Info.plist").read_text())
-    except (OSError, ValueError):
-        # Missing, unreadable, or not text at all (a binary plist): no version to read, not a crash.
+    except OSError:
         return []
     return [int(x) for x in re.findall(r"\d+", m.group(1))[:3]] if m else []
 
@@ -237,23 +236,10 @@ WRITTEN = ".unbrowse-installed.json"
 def _hashes(d: Path) -> Dict[str, str]:
     """Every file under `d` but `WRITTEN`, by its path there (with `/`), with its SHA-256."""
     out = {}
-
-    def walk(folder: Path) -> None:
-        # A recorded file accounts for its parent folders. An empty subfolder is always an addition.
-        entries = sorted(folder.iterdir())
-        if folder != d and not entries:
-            raise OSError("empty folder in skill")
-        for entry in entries:
-            mode = entry.lstat().st_mode
-            if stat.S_ISDIR(mode):
-                walk(entry)
-            elif not stat.S_ISREG(mode):
-                raise OSError("unexpected entry in skill")
-            elif entry != d / WRITTEN:
-                out[entry.relative_to(d).as_posix()] = hashlib.sha256(entry.read_bytes()).hexdigest()
-
-    walk(d)
-    return dict(sorted(out.items()))
+    for f in sorted(d.rglob("*")):
+        if f.is_file() and f != d / WRITTEN:
+            out[f.relative_to(d).as_posix()] = hashlib.sha256(f.read_bytes()).hexdigest()
+    return out
 
 
 def only_ours_at(to: Path) -> bool:
@@ -264,11 +250,7 @@ def only_ours_at(to: Path) -> bool:
     try:
         if to.is_symlink() or not to.is_dir():
             return False
-        marker = to / WRITTEN
-        if not stat.S_ISREG(marker.lstat().st_mode):
-            return False
-        record = json.loads(marker.read_text())
-        return isinstance(record, dict) and bool(record) and record == _hashes(to)
+        return json.loads((to / WRITTEN).read_text()) == _hashes(to)
     except (OSError, ValueError):
         return False
 
@@ -279,8 +261,6 @@ def old_copy_at(to: Path) -> bool:
     knows that copy was ours and isn't the owner's edit (R-I3)."""
     try:
         if to.is_symlink() or not to.is_dir():
-            return False
-        if os.path.lexists(to / WRITTEN):
             return False
         now = _hashes(to)
     except OSError:

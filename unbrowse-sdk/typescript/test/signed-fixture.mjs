@@ -76,13 +76,13 @@ function signAnswer(res, token, nonce) {
     res.statusCode = status;
     const h = rest.find((x) => x && typeof x === "object");
     for (const [k, v] of Object.entries(h ?? {})) setHeader(k, v);
-    stream = String(res.getHeader("content-type") ?? "").split(";")[0].trim().toLowerCase() === "text/event-stream";
+    stream = String(res.getHeader("content-type") ?? "").startsWith("text/event-stream");
     // Signed before anything can send the head (`flushHeaders`, as axum opens a stream before its first event).
     if (stream) startStream();
     return res;
   };
   res.write = (chunk, ...rest) => {
-    stream ||= String(res.getHeader("content-type") ?? "").split(";")[0].trim().toLowerCase() === "text/event-stream";
+    stream ||= String(res.getHeader("content-type") ?? "").startsWith("text/event-stream");
     if (stream) {
       startStream();
       return write(signEvents(Buffer.from(chunk).toString()), ...rest.filter((x) => typeof x === "function"));
