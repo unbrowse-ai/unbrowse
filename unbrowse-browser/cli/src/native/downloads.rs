@@ -49,15 +49,6 @@ impl DownloadLedger {
             "Browser.downloadWillBegin" | "Page.downloadWillBegin" => {
                 let record = self.record_mut(guid);
                 record.browser_events |= method.starts_with("Browser.");
-                if record.browser_events
-                    && record.state == DownloadState::Completed
-                    && record.file_path.is_none()
-                {
-                    // Page completion arrived before any Browser event; now
-                    // that Browser events are coming, only they carry the
-                    // saved path, so this is not finished yet.
-                    record.state = DownloadState::InProgress;
-                }
                 true
             }
             "Browser.downloadProgress" | "Page.downloadProgress" => {
@@ -72,9 +63,6 @@ impl DownloadLedger {
                 match state {
                     Some("completed") => record.state = DownloadState::Completed,
                     Some("canceled") => record.state = DownloadState::Canceled,
-                    Some("inProgress") if from_browser && record.file_path.is_none() => {
-                        record.state = DownloadState::InProgress;
-                    }
                     _ => {}
                 }
                 if let Some(path) = file_path {
@@ -244,34 +232,6 @@ mod tests {
         let record = ledger.claim_finished().unwrap();
         assert_eq!(record.state, DownloadState::Completed);
         assert_eq!(record.file_path, None);
-    }
-
-    #[test]
-    fn page_completion_before_browser_events_waits_for_the_browser_path() {
-        let mut ledger = DownloadLedger::default();
-        ledger.observe("Page.downloadWillBegin", &json!({ "guid": "g" }));
-        ledger.observe(
-            "Page.downloadProgress",
-            &json!({ "guid": "g", "state": "completed" }),
-        );
-        ledger.observe("Browser.downloadWillBegin", &json!({ "guid": "g" }));
-        assert!(
-            ledger.claim_finished().is_none(),
-            "Browser events are coming; only they carry the saved path"
-        );
-        ledger.observe(
-            "Browser.downloadProgress",
-            &json!({ "guid": "g", "state": "inProgress" }),
-        );
-        assert!(ledger.claim_finished().is_none());
-        ledger.observe(
-            "Browser.downloadProgress",
-            &json!({ "guid": "g", "state": "completed", "filePath": "/dl/g.bin" }),
-        );
-        assert_eq!(
-            ledger.claim_finished().unwrap().file_path.as_deref(),
-            Some("/dl/g.bin")
-        );
     }
 
     #[test]

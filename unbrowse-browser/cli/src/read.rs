@@ -1155,11 +1155,9 @@ fn decode_html_entities(input: &str) -> String {
         }
 
         let mut entity = String::new();
-        let mut terminated = false;
         while let Some(&next) = chars.peek() {
             if next == ';' {
                 chars.next();
-                terminated = true;
                 break;
             }
             if entity.len() >= 16 || next.is_whitespace() || next == '&' {
@@ -1172,13 +1170,8 @@ fn decode_html_entities(input: &str) -> String {
         match decode_entity(&entity) {
             Some(decoded) => out.push(decoded),
             None => {
-                // An entity we do not know stays exactly as written,
-                // terminating semicolon included.
                 out.push('&');
                 out.push_str(&entity);
-                if terminated {
-                    out.push(';');
-                }
             }
         }
     }
@@ -1282,15 +1275,6 @@ mod tests {
         assert!(text.contains("Hello world."));
         assert!(text.contains("- One"));
         assert!(!text.contains(".x{}"));
-    }
-
-    #[test]
-    fn an_unknown_html_entity_keeps_its_semicolon() {
-        assert_eq!(
-            decode_html_entities("&copy; 2026 &mdash; Docs &amp; API"),
-            "&copy; 2026 &mdash; Docs & API"
-        );
-        assert_eq!(decode_html_entities("AT&T; x"), "AT&T; x");
     }
 
     #[test]

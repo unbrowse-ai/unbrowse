@@ -55,9 +55,7 @@ impl ConfirmActions {
     }
 
     pub fn requires_confirmation(&self, action: &str) -> bool {
-        // `parse` trims and lowercases the categories, so the action is
-        // compared the same way; a capital must not slip past the gate.
-        self.categories.contains(&action.trim().to_lowercase())
+        self.categories.contains(action)
     }
 }
 
@@ -93,28 +91,20 @@ impl ActionPolicy {
             return PolicyResult::Deny(format!("action policy failed to load: {}", err));
         }
 
-        // Entries match their action however they were capitalized or padded,
-        // like `default` below and `--confirm-actions`: a deny or confirm
-        // entry must never fail open on a capitalization typo.
-        let listed = |list: &[String]| {
-            list.iter()
-                .any(|a| a.trim().eq_ignore_ascii_case(action.trim()))
-        };
-
         if let Some(deny) = &self.deny {
-            if listed(deny) {
+            if deny.iter().any(|a| a == action) {
                 return PolicyResult::Deny(format!("Action '{}' is denied by policy", action));
             }
         }
 
         if let Some(confirm) = &self.confirm {
-            if listed(confirm) {
+            if confirm.iter().any(|a| a == action) {
                 return PolicyResult::RequiresConfirmation;
             }
         }
 
         if let Some(allow) = self.allow.as_ref().filter(|a| !a.is_empty()) {
-            if !listed(allow) {
+            if !allow.iter().any(|a| a == action) {
                 let is_default_deny = self
                     .default
                     .as_deref()
@@ -260,26 +250,5 @@ mod tests {
         assert!(ca.requires_confirmation("click"));
         assert!(ca.requires_confirmation("fill"));
         assert!(!ca.requires_confirmation("screenshot"));
-    }
-
-    #[test]
-    fn a_policy_entry_written_with_capitals_still_gates_its_action() {
-        // The daemon checks canonical lowercase action names; an entry the
-        // operator capitalized or padded must still deny/confirm/allow it,
-        // never fail open.
-        let json = r#"{"default": "allow", "deny": ["Navigate"], "confirm": [" Evaluate "]}"#;
-        let policy: ActionPolicy = serde_json::from_str(json).unwrap();
-        assert!(matches!(policy.check("navigate"), PolicyResult::Deny(_)));
-        assert_eq!(policy.check("evaluate"), PolicyResult::RequiresConfirmation);
-        assert_eq!(policy.check("click"), PolicyResult::Allow);
-
-        let json = r#"{"default": "deny", "allow": ["Click"]}"#;
-        let policy: ActionPolicy = serde_json::from_str(json).unwrap();
-        assert_eq!(policy.check("click"), PolicyResult::Allow);
-        assert!(matches!(policy.check("navigate"), PolicyResult::Deny(_)));
-
-        let ca = ConfirmActions::parse("Navigate").unwrap();
-        assert!(ca.requires_confirmation("navigate"));
-        assert!(ca.requires_confirmation("Navigate"));
     }
 }

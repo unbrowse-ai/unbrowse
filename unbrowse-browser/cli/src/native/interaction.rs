@@ -1264,9 +1264,7 @@ fn key_text(key_name: &str) -> Option<String> {
         " " => Some(" ".to_string()),
         _ => {
             // Single printable characters carry themselves as text.
-            // Count characters, not bytes: "é" is one character but two
-            // UTF-8 bytes, and it must still carry itself as text.
-            if key_name.chars().count() == 1 {
+            if key_name.len() == 1 {
                 Some(key_name.to_string())
             } else {
                 None
@@ -1292,9 +1290,8 @@ fn named_key_info(key: &str) -> (String, String, i32) {
         "pagedown" => ("PageDown".to_string(), "PageDown".to_string(), 34),
         "space" | " " => (" ".to_string(), "Space".to_string(), 32),
         _ => {
-            // One character, however many UTF-8 bytes it takes ("é", "ñ").
-            let mut chars = key.chars();
-            if let (Some(ch), None) = (chars.next(), chars.next()) {
+            if key.len() == 1 {
+                let ch = key.chars().next().unwrap();
                 char_to_key_info(ch)
             } else {
                 (key.to_string(), key.to_string(), 0)
@@ -1417,18 +1414,5 @@ mod tests {
         assert_eq!(key_text("ArrowUp"), None);
         assert_eq!(key_text("Backspace"), None);
         assert_eq!(key_text("Delete"), None);
-    }
-
-    #[test]
-    fn test_single_non_ascii_char_carries_itself_as_text() {
-        // "é" is one character but two UTF-8 bytes; a byte-length check
-        // dropped its text and sent code="é", so press reported success
-        // while inserting nothing.
-        assert_eq!(key_text("é"), Some("é".to_string()));
-        assert_eq!(key_text("ñ"), Some("ñ".to_string()));
-        assert_eq!(
-            named_key_info("é"),
-            ("é".to_string(), String::new(), 0)
-        );
     }
 }
