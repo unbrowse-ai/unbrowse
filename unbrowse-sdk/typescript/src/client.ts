@@ -152,6 +152,10 @@ function toCall<T>(r: W.CallResult): CallResult<T> {
           ...(Array.isArray(r.fields.goal_left_out) && { goalLeftOut: r.fields.goal_left_out }),
         }
       : null,
+    browser: r.browser === true,
+    network: r.network
+      ? { entryId: r.network.entry_id ?? "", contentId: r.network.content_id ?? "", contributor: str(r.network.contributor), servedBy: str(r.network.served_by), cached: r.network.cached === true, listedAs: r.network.listed_as ?? "", ranOn: r.network.ran_on ?? "" }
+      : null,
     ...(r.bounties && { bounties: r.bounties }),
     ...(r.more && { more: r.more }),
     ...(r.records !== undefined && { records: r.records }),

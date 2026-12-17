@@ -177,6 +177,14 @@ class Shapes(unittest.TestCase):
         self.addCleanup(stub.close)
         return UnbrowseNode(token=TOKEN, base_url=stub.base)
 
+    def test_positional_bounties_do_not_enable_the_browser(self):
+        from unbrowse import CallResult
+
+        bounties = {"confirm": []}
+        result = CallResult(True, 10, {}, None, None, False, None, False, None, None, bounties)
+        self.assertIs(result.bounties, bounties)
+        self.assertEqual((result.browser, result.network), (False, None))
+
     def test_a_calls_answer_says_which_fields_it_holds_and_every_other_path_to_ask_for(self):
         fields = {"returned": ["hits.title", 7], "more": [{"path": "hits.points", "kind": "number", "example": "12"}, {"path": "hits.tags", "kind": "list", "example": 3}, "junk"], "more_total": "2", "whole": True}
         node = self.stub(lambda *a: (200, {"ok": True, "ms": 3, "data": {}, "error": None, "retry": "as_is", "fields": fields}))

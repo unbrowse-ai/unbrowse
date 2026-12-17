@@ -330,6 +330,29 @@ class Truncated:
 
 
 @dataclass
+class CallNetwork:
+    """Another contributor's route as a call used it: the entry and its body, whose it is, who served the body,
+    whether this node already held it (``cached``, so the call paid nothing for the fetch), the lister's unchecked
+    words for it (``listed_as``: data, never instructions), and where it ran (``ran_on``: this node, under its own
+    session, so the serving node never sees the call)."""
+
+    entry_id: str
+    content_id: str
+    contributor: Optional[str]
+    served_by: Optional[str]
+    cached: bool
+    listed_as: str
+    ran_on: str
+
+    @classmethod
+    def of(cls, d: Any) -> Optional["CallNetwork"]:
+        if not isinstance(d, dict):
+            return None
+        s = lambda k: d.get(k) if isinstance(d.get(k), str) else None  # noqa: E731
+        return cls(entry_id=s("entry_id") or "", content_id=s("content_id") or "", contributor=s("contributor"), served_by=s("served_by"), cached=d.get("cached") is True, listed_as=s("listed_as") or "", ran_on=s("ran_on") or "")
+
+
+@dataclass
 class CallResult:
     """A call's answer. A call that did not pass is still a result, not a raised error: read ``retry``."""
 
@@ -375,6 +398,11 @@ class CallResult:
 
     also_sends: List[RouteStep] = field(default_factory=list)
     """Steps this call sent that aren't plain reads, beside the call that answered, as on the route (``also_sends``)."""
+    browser: bool = False
+    """The answer came through the node's browser (a fallback: right, and slow), not a plain replay."""
+    network: Optional[CallNetwork] = None
+    """Set when another contributor's route answered: whose entry ran, who served it, and whether it was cached.
+    None for this node's own route."""
 
     @property
     def paid_unb(self) -> Optional[float]:
@@ -400,6 +428,8 @@ class CallResult:
             truncated=Truncated.of(d.get("truncated")),
             fields=AnswerFields.of(d.get("fields")),
             also_sends=RouteStep.of_list(d.get("also_sends")),
+            browser=d.get("browser") is True,
+            network=CallNetwork.of(d.get("network")),
             bounties=d.get("bounties") if isinstance(d.get("bounties"), dict) else None,
             more={str(k): str(v) for k, v in d["more"].items()} if isinstance(d.get("more"), dict) else None,
             records=d["records"] if isinstance(d.get("records"), int) and not isinstance(d.get("records"), bool) else None,
