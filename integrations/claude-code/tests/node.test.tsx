@@ -88,6 +88,17 @@ test('local read routes become tools with their own inputs; writes, remote and s
   expect(promptSection(idx)).toContain('- www.lazada.sg: search products')
 })
 
+test('routes sharing a site, a what and an id prefix each get their own tool name', () => {
+  const route = (id: string) => ({ id, site: 'example.com', what: 'search products', write: false, inputs: [] })
+  const t = routeTools({ routes: [route('abcdef1111111111'), route('abcdef2222222222'), route('abcdef3333333333')] })
+  expect(t.map(x => x.routeId)).toEqual(['abcdef1111111111', 'abcdef2222222222', 'abcdef3333333333'])
+  expect(t.map(x => x.name)).toEqual([
+    'route_example_com_search_products',
+    'route_example_com_search_products_abcdef',
+    'route_example_com_search_products_abcdef_2',
+  ])
+})
+
 test('a reply saved to a file is found by the path its pointer names', () => {
   const pointer = [{ type: 'text', text: '<persisted-output>Output too large (106.3KB). Full output saved to: /Users/me/.claude/projects/p/s/tool-results/mcp-plugin_unbrowse_unbrowse-unbrowse_search-1-abc.txt\nPreview: ...</persisted-output>' }]
   expect(persistedPath(pointer)).toBe('/Users/me/.claude/projects/p/s/tool-results/mcp-plugin_unbrowse_unbrowse-unbrowse_search-1-abc.txt')
