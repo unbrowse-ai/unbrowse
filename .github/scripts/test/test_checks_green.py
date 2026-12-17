@@ -59,6 +59,20 @@ class ARedMergeIsSeen(unittest.TestCase):
         self.assertFalse(got["red"], got.get("bad"))
         self.assertGreater(got["checks"], 10)
 
+    def test_a_merge_no_check_ever_reported_on_is_a_red_merge(self):
+        # A check that did not run is not a pass: the sha reading refuses a commit no run passed, and a merge
+        # whose rollup is empty (or holds only the ignored closing workflow) shows no check passed either.
+        for rollup in ([], [{"__typename": "CheckRun", "workflowName": "Closed pull request",
+                             "name": "Stop the closed pull request's checks", "status": "COMPLETED",
+                             "conclusion": "SUCCESS", "detailsUrl": "", "startedAt": "2026-01-01T00:00:00Z"}]):
+            p = pr(909)
+            p["statusCheckRollup"] = rollup
+            got = cg.red_merge(p, "", OWN)
+            self.assertTrue(got["red"], got["why"])
+            self.assertEqual(got["checks"], 0)
+            self.assertTrue(any("did not run" in b for b in got["bad"]), got["bad"])
+            self.assertIn("no check", got["body"])
+
     def test_a_check_still_running_at_the_merge_is_a_red_merge(self):
         p = pr(909)
         check = next(c for c in p["statusCheckRollup"] if c.get("conclusion") == "SUCCESS")
