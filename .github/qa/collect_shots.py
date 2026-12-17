@@ -70,9 +70,15 @@ def main(argv=None):
         why = "the verdict lists no checks"
     roots = [args.shots, *args.allow, Path(tempfile.gettempdir()), Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir()))]
     rows = []
+    seen = set()
     for c in checks:
         n = int(c.get("n") or len(rows) + 1)
         target = args.shots / f"check-{n:02d}.png"
+        if n in seen:
+            # A repeated number cannot claim the first check's picture.
+            rows.append({"n": n, "result": c.get("result"), "shot": None, "source": None})
+            continue
+        seen.add(n)
         source = None
         shot = str(c.get("shot") or "")
         if is_png(target):
