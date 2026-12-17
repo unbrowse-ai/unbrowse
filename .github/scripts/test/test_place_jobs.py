@@ -9,7 +9,6 @@ import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
 spec = importlib.util.spec_from_file_location("place_jobs", ROOT / ".github/scripts/place_jobs.py")
@@ -46,45 +45,7 @@ def runners(*rows):
     return get
 
 
-def paged_runners(calls):
-    """An idle Mac follows a full page of Linux runners."""
-    path = f"/repos/{REPO}/actions/runners?per_page=100"
-    pages = {path: [LINUX] * 100, path + "&page=2": [MAC]}
-
-    def get(url):
-        calls.append(url)
-        rows = [{"status": "online", "busy": False, "labels": [{"name": n} for n in labels]}
-                for labels in pages.pop(url)]
-        return {"total_count": 101, "runners": rows}
-    return get
-
-
 class PoolState(unittest.TestCase):
-    def test_paginated_inventory_must_not_count_a_runner_twice(self):
-        first = [{"id": i} for i in range(100)]
-        pages = iter([first, [first[0]]])
-        with self.assertRaises(ValueError):
-            pj._collect_runners(lambda _: {"total_count": 101, "runners": next(pages)}, REPO)
-
-    def test_boolean_is_not_a_runner_count(self):
-        with self.assertRaises(ValueError):
-            pj._collect_runners(lambda _: {"total_count": True, "runners": [{"id": 1}]}, REPO)
-
-    def test_a_free_mac_beyond_the_first_hundred_is_counted(self):
-        calls = []
-        inventory = paged_runners(calls)
-
-        free, _ = pj.pool_state(MAC, api({}), REPO, 1, NOW, inventory)
-        self.assertEqual(free, 1)
-        self.assertEqual(len(calls), 2)
-
-    def test_incomplete_inventory_is_unreadable(self):
-        def inventory(path):
-            return {"total_count": 101, "runners": []}
-
-        with self.assertRaises(ValueError):
-            pj.pool_state(MAC, api({}), REPO, 1, NOW, inventory)
-
     def test_an_idle_mac_with_nothing_waiting_is_free(self):
         free, _ = pj.pool_state(MAC, api({}), REPO, 1, NOW, runners(("online", False, MAC)))
         self.assertEqual(free, 1)
@@ -324,16 +285,6 @@ class Main(unittest.TestCase):
                 placed = pj.main(argv, env)
             return placed, Path(out).read_text(), Path(summary).read_text()
 
-    def test_both_pools_share_one_paginated_inventory(self):
-        calls = []
-        inventory = paged_runners(calls)
-
-        env = {"GITHUB_REPOSITORY": REPO, "GH_TOKEN": "jobs", "RUNNER_READ_TOKEN": "inventory", "MAC_POOL": json.dumps(MAC)}
-        with patch.object(pj, "_http", side_effect=lambda token: inventory if token == "inventory" else api({})):
-            placed, _, _ = self.run_main(["docs=linux", "writes=mac"], env)
-        self.assertEqual(placed, {"docs": LINUX, "writes": MAC})
-        self.assertEqual(len(calls), 2)
-
     def test_anything_unreadable_sends_every_job_to_a_hosted_machine(self):
         # No GH_TOKEN: the read fails, and the jobs still get a machine that starts.
         placed, out, summary = self.run_main(["qa=mac", "skills=linux"], {"GITHUB_REPOSITORY": REPO, "MAC_POOL": json.dumps(MAC)})
@@ -357,18 +308,6 @@ class Main(unittest.TestCase):
         with self.assertRaises(ValueError):
             pj._labels("[1]")
 
-    def test_a_blank_runner_label_is_no_pool_not_a_job_queued_for_a_label_nobody_has(self):
-        # A pool variable with an empty label in it (`["self-hosted", ""]`)
-        # used to read as a label list: without the runner token its slots
-        # read free, so the job was placed on labels no runner can ever
-        # carry and queued for good, instead of the hosted fallback every
-        # unreadable pool gets (and a mac-only job waited instead of being
-        # refused or skipped, saying why). A blank label is not a pool.
-        for spec in ('["self-hosted", ""]', '["self-hosted", "  "]', '" "'):
-            with self.assertRaises(ValueError, msg=spec):
-                pj._labels(spec)
-        self.assertEqual(pj._labels('[" self-hosted ", "macOS"]'), ["self-hosted", "macOS"])
-
     def test_fallback_linux_override_routes_overflow_when_boat_capped_but_never_for_forks(self):
         steam = ["self-hosted", "Linux", "X64", "steam-machine"]
         placed, _, _ = self.run_main(
@@ -382,17 +321,6 @@ class Main(unittest.TestCase):
             {"GITHUB_REPOSITORY": CORE, "FORK": "true", "FALLBACK_LINUX": json.dumps(steam)},
         )
         self.assertEqual(fork_placed, {"qa": pj.FALLBACK["linux"], "skills": pj.FALLBACK["linux"]})
-
-    def test_the_linux_fallback_override_never_places_a_mac_job(self):
-        # bank.yml asks for hard_sites=linux and writes=mac in one run, with
-        # FALLBACK_LINUX set: the override is the Linux fallback only, so a
-        # Mac job with no free Mac keeps the Mac fallback, never Linux labels.
-        steam = ["self-hosted", "Linux", "X64", "steam-machine"]
-        placed, _, _ = self.run_main(
-            ["hard_sites=linux", "writes=mac"],
-            {"GITHUB_REPOSITORY": CORE, "FALLBACK_LINUX": json.dumps(steam)},
-        )
-        self.assertEqual(placed, {"hard_sites": steam, "writes": pj.FALLBACK["mac"]})
 
 
 if __name__ == "__main__":

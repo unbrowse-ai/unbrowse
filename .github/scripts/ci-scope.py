@@ -118,12 +118,8 @@ QA_SKIP_PREFIXES = (
 
 
 def reaches(path):
-    """The jobs a changed path can reach. A table entry ending in `/` is a folder and matches under it; any
-    other entry names one file and matches that file alone, never a longer name that starts with it."""
-    for prefix, jobs in TABLE:
-        if path.startswith(prefix) if prefix.endswith("/") else path == prefix:
-            return jobs
-    return DEFAULT
+    """The jobs a changed path can reach."""
+    return next((jobs for prefix, jobs in TABLE if path.startswith(prefix)), DEFAULT)
 
 
 def qa_scope(paths, event):

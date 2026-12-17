@@ -17,14 +17,6 @@ class RenewalError extends Error {
   }
 }
 
-function nonblank(value) {
-  return typeof value === 'string' && value.trim().length > 0;
-}
-
-function validSession(session) {
-  return nonblank(session?.clientID) && nonblank(session.access) && nonblank(session.refresh);
-}
-
 async function matches(supplied, expected) {
   if (!expected || !supplied) return false;
   const [left, right] = await Promise.all([supplied, `Bearer ${expected}`].map(async (value) =>
@@ -70,25 +62,21 @@ export class ChatGPTSession {
     if (this.seed) {
       const seed = JSON.parse(this.seed);
       if (!session || (seed.generation && seed.generation !== session.generation)) {
-        // Validate a replacement before displacing the last renewable session.
-        if (!validSession(seed)) throw new Error('incomplete OAuth seed');
         session = seed;
         await this.storage.put('oauth', session);
       }
     }
-    if (!validSession(session)) throw new Error('missing OAuth seed');
-    // An unknown expiry can trigger renewal, but never authorizes a fallback.
-    const expiresAt = Number.isFinite(session.expiresAt) ? session.expiresAt : 0;
-    if (expiresAt - Date.now() >= MIN_LIFETIME) return session.access;
+    if (!session?.access || !session.refresh || !session.clientID) throw new Error('missing OAuth seed');
+    if (session.expiresAt - Date.now() >= MIN_LIFETIME) return session.access;
 
-    if (Date.now() < this.retryAfter && expiresAt > Date.now()) return session.access;
+    if (Date.now() < this.retryAfter && session.expiresAt > Date.now()) return session.access;
     try {
       session = await this.renew(session);
       this.renewalStatus = undefined;
     } catch (error) {
       this.renewalStatus = error.detail ?? 'exchange_unavailable';
-      if (expiresAt <= Date.now()) throw error;
-      this.retryAfter = Math.min(expiresAt, Date.now() + 60_000);
+      if (session.expiresAt <= Date.now()) throw error;
+      this.retryAfter = Math.min(session.expiresAt, Date.now() + 60_000);
     }
     return session.access;
   }
@@ -124,7 +112,7 @@ export class ChatGPTSession {
         'too_early_to_refresh', 'temporarily_unavailable'];
       throw new RenewalError(`exchange_${response.status}${safe.includes(code) ? `_${code}` : ''}`);
     }
-    if (!nonblank(next?.access_token) || !nonblank(next?.refresh_token)) {
+    if (typeof next?.access_token !== 'string' || typeof next.refresh_token !== 'string') {
       throw new RenewalError('exchange_incomplete');
     }
     const lifetime = Number(next.expires_in);

@@ -30,7 +30,7 @@ import sys
 from pathlib import Path
 
 from costs import cost_of, table
-from tool_choice import events, records, scoring_records, tools_called
+from tool_choice import events, records, tools_called
 
 HERE = Path(__file__).resolve().parent
 OTHER = ("WebFetch", "WebSearch")
@@ -154,8 +154,9 @@ def main(argv=None):
     ours = {p.parent.name for p in args.skills.glob("*/SKILL.md")}
     results, spent = [], []
     for task in plan["tasks"]:
-        found = scoring_records(args.score, task["id"], trials)
+        found = records(args.score, task["id"])
         if not found:
+            print(f"{task['id']}: no session record", file=sys.stderr)
             return 1
         for record in found:
             text = record.read_text(errors="replace")

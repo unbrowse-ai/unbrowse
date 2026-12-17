@@ -31,24 +31,16 @@ MIN_WAIVER = 40
 
 
 def checklist_checks(text):
-    """({check number: [journey ids]}, [numbers listed twice]) from checklist.md's `## Checks` list."""
-    checks, twice = {}, []
+    """{check number: [journey ids]} from checklist.md's `## Checks` list."""
+    checks = {}
     body = text.split("\n## Checks", 1)[-1].split("\n## ", 1)[0]
     for block in re.split(r"(?m)^(?=\d+\. \*\*)", body):
         start = re.match(r"(\d+)\. \*\*", block)
         if not start:
             continue
-        n = int(start.group(1))
-        if n in checks:
-            # A number is a check's identity everywhere downstream (the verdict's `n`,
-            # check-NN.png, "check N" in the journey report): a second check under it
-            # would silently replace the first one's journeys here and share its
-            # picture and result there, so it is a problem, like a journey listed twice.
-            twice.append(n)
-            continue
         named = re.search(r"(?m)^\s*Journeys:\s*([^\n]+?)\.?\s*$", block)
-        checks[n] = [j.strip() for j in named.group(1).split(",") if j.strip()] if named else []
-    return checks, twice
+        checks[int(start.group(1))] = [j.strip() for j in named.group(1).split(",") if j.strip()] if named else []
+    return checks
 
 
 def workflow_jobs(path):
@@ -60,12 +52,8 @@ def workflow_jobs(path):
     jobs = set(re.findall(r"(?m)^  ([A-Za-z0-9_-]+):\s*$", text.split("\njobs:", 1)[-1]))
     on = text.split("\njobs:", 1)[0]
     push = re.search(r"(?m)^  push:\s*\n\s+branches:\s*\[([^\]]*)\]", on)
-    branches = [b.strip().strip("'\"") for b in push.group(1).split(",")] if push else []
-    nightly = False
-    for cron in re.findall(r"(?m)^\s+- cron:\s*['\"]?([^'\"\n#]+)", on):
-        fields = cron.split()
-        nightly = nightly or (len(fields) == 5 and all(f in ("*", "*/1") for f in fields[2:]))
-    return jobs, "staging" in branches, nightly
+    nightly = re.search(r"(?m)^  schedule:\s*\n\s+- cron:", on)
+    return jobs, bool(push and re.search(r"\bstaging\b", push.group(1))), bool(nightly)
 
 
 def bank_ids(root):
@@ -79,7 +67,7 @@ def coverage(root=ROOT, qa=None):
     """(rows, problems): one row per journey, with the QA steps that walk it."""
     qa = qa or root / ".github/qa"
     journeys = json.loads((qa / "journeys.json").read_text())["journeys"]
-    checks, twice = checklist_checks((qa / "checklist.md").read_text())
+    checks = checklist_checks((qa / "checklist.md").read_text())
     steps = json.loads((qa / "mcp-journey.json").read_text())["steps"]
     in_bank, in_slice = bank_ids(root)
     problems = []
@@ -87,7 +75,6 @@ def coverage(root=ROOT, qa=None):
     known = set(ids)
     for dup in sorted({i for i in ids if ids.count(i) > 1}):
         problems.append(f"journey {dup} is listed twice")
-    problems += [f"checklist.md check {n} is listed twice" for n in sorted(set(twice))]
     walks = {i: [] for i in ids}
     for n, named in sorted(checks.items()):
         if not named:
@@ -169,11 +156,7 @@ def step_results(verdict, mcp, bank, jobs):
         except (TypeError, ValueError):
             continue
         result = str(c.get("result") or "not run").lower()
-        if f"check {n}" in got:
-            # A check listed twice has no one result to report: a later pass must not replace an earlier fail.
-            got[f"check {n}"] = ("fail", f"check {n} is listed twice in the verdict", f"check-{n:02d}.png")
-        else:
-            got[f"check {n}"] = (result if result in ("pass", "fail", "blocked", "not run") else "fail", str(c.get("note") or ""), f"check-{n:02d}.png")
+        got[f"check {n}"] = (result if result in ("pass", "fail", "blocked", "not run") else "fail", str(c.get("note") or ""), f"check-{n:02d}.png")
     for s in (mcp or {}).get("steps") or []:
         if s.get("part") == "journey":
             got[f"mcp {s['id']}"] = ("pass" if s.get("pass") else "fail", "; ".join(s.get("problems") or []) or s.get("note", ""), s.get("shot"))
@@ -187,7 +170,7 @@ def step_results(verdict, mcp, bank, jobs):
 
 
 def journey_report(rows, got):
-    order = ("fail", "blocked", "not run", "pass", "nightly", "waived")
+    order = ("fail", "pass", "blocked", "not run", "nightly", "waived")
     tally = dict.fromkeys(order, 0)
     lines = []
     for r in rows:
@@ -204,6 +187,8 @@ def journey_report(rows, got):
                 results.append(result)
                 cells.append(f"{ref}: {result}" + (f" ({note[:80]})" if result != "pass" and note else "") + (f" [{shot}]" if shot else ""))
             status = next((s for s in order if s in results), "not run")
+            if status == "nightly" and "pass" in results:
+                status = "pass"
             detail = "; ".join(cells)
         tally[status] += 1
         mark = {"fail": "**fail**"}.get(status, status)

@@ -18,7 +18,6 @@ review that failed is not a pull request that failed.
     code_review.py --events events.jsonl --diff review.diff --pr 12 --head <sha> --tree pr --out /tmp/review
 """
 import argparse
-import codecs
 import json
 import os
 import re
@@ -26,7 +25,7 @@ import sys
 
 SEVERITIES = {"important": "normal", "normal": "normal", "nit": "nit", "pre-existing": "pre_existing", "pre_existing": "pre_existing"}
 MARK = {"normal": "🔴 Important", "nit": "🟡 Nit", "pre_existing": "🟣 Pre-existing"}
-HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
 def _events(lines):
@@ -105,76 +104,38 @@ def object_in(text):
     return json.loads(text[start:end + 1])
 
 
-def git_path(name):
-    if len(name) >= 2 and name[0] == name[-1] == '"':
-        try:
-            return codecs.escape_decode(name[1:-1].encode())[0].decode("utf-8")
-        except ValueError:
-            return name
-    return name
-
-
 def changed_lines(diff):
     """Every path the diff touches, and the lines of the new file a finding may sit on: `+` lines and context, not
     under a `-` line. A deleted file has no lines to put a comment on."""
     paths, lines, path, new = {}, {}, None, 0
-    old_left = new_left = 0
-    # Git counts LF-delimited records. Unicode text separators belong to the file.
-    for raw in diff.removesuffix("\n").split("\n"):
-        if old_left or new_left:
-            # Inside a hunk (its header said how many lines each side holds) every line is body, even an added
-            # line whose own text starts with "++ ", which otherwise reads as the next file's "+++ " header.
-            if raw.startswith("\\"):
-                continue
-            if raw.startswith("+"):
-                if path is not None:
-                    paths[path].add(new)
-                    lines[path].add(new)
-                new += 1
-                new_left -= 1
-            elif raw.startswith("-"):
-                old_left -= 1
-            elif raw.startswith(" ") or not raw:
-                if path is not None:
-                    lines[path].add(new)
-                new += 1
-                old_left -= 1
-                new_left -= 1
-            else:
-                # No hunk body line starts like this, so the hunk ended early (a truncated diff): read the
-                # line as a header below instead of swallowing the next file.
-                old_left = new_left = 0
-            if raw.startswith(("+", "-", " ", "\\")) or not raw:
-                continue
+    for raw in diff.splitlines():
         if raw.startswith("+++ "):
-            name = git_path(raw[4:].strip())
+            name = raw[4:].strip()
             path = None if name == "/dev/null" else re.sub(r"^b/", "", name)
             if path:
                 paths.setdefault(path, set())
                 lines.setdefault(path, set())
             continue
-        if raw.startswith(("rename to ", "copy to ")):
-            path = git_path(raw.split(" to ", 1)[1])
-            paths.setdefault(path, set())
-            lines.setdefault(path, set())
-            continue
         hunk = HUNK.match(raw)
         if hunk:
-            old_left = int(hunk.group(1)) if hunk.group(1) is not None else 1
-            new = int(hunk.group(2))
-            new_left = int(hunk.group(3)) if hunk.group(3) is not None else 1
+            new = int(hunk.group(1))
             continue
+        if path is None:
+            continue
+        if raw.startswith("+"):
+            paths[path].add(new)
+            lines[path].add(new)
+            new += 1
+        elif raw.startswith(" "):
+            lines[path].add(new)
+            new += 1
     return paths, lines
 
 
 def place(finding, paths, lines, tree):
     """Where the finding goes: an inline line the change touched, the file on its own, or the body only."""
-    path = str(finding.get("path") or "").strip()
-    while path.startswith("./"):
-        path = path[2:]
+    path = str(finding.get("path") or "").strip().lstrip("./")
     path = re.sub(r"^(?:pr/)+", "", path)
-    while path.startswith("./"):
-        path = path[2:]
     severity = SEVERITIES.get(str(finding.get("severity") or "").strip().lower())
     if not severity:
         return None, path, None, None, f"severity {finding.get('severity')!r} is not one of Important, Nit, Pre-existing"
@@ -242,7 +203,7 @@ def main(argv=None):
     p.add_argument("--out", required=True)
     a = p.parse_args(argv)
 
-    with open(a.diff, encoding="utf-8", errors="replace", newline="\n") as f:
+    with open(a.diff, encoding="utf-8", errors="replace") as f:
         diff = f.read()
     with open(a.events, encoding="utf-8", errors="replace") as f:
         events = f.readlines()
@@ -255,10 +216,6 @@ def main(argv=None):
     else:
         try:
             said = object_in(text)
-            if not isinstance(said.get("findings") or [], list) or not all(isinstance(raw, dict) for raw in said.get("findings") or []):
-                raise ValueError("findings is not a list of objects")
-            if said.get("summary") is not None and not isinstance(said["summary"], str):
-                raise ValueError("summary is not text")
             paths, lines = changed_lines(diff)
             findings, unplaced = [], []
             for raw in said.get("findings") or []:

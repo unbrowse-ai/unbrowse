@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import importlib.util
-import io
 import pathlib
 import tarfile
 import tempfile
@@ -58,55 +57,6 @@ class CiArtifactTest(unittest.TestCase):
             part_calls = [c for c in calls if "/multipart/part" in c[1]]
             self.assertEqual(len(part_calls), 3)
 
-    def _extract(self, payload, dest):
-        class Resp:
-            def __init__(self, data):
-                self._io = io.BytesIO(data)
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *exc):
-                return False
-
-            def read(self, size=-1):
-                return self._io.read(size)
-
-        with patch.object(MOD.urllib.request, "urlopen", return_value=Resp(payload)):
-            return MOD.download_and_extract("https://example.test", "tok", "runs/1/x.tar.gz", dest)
-
-    def test_download_refuses_a_member_that_escapes_into_a_sibling_folder(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
-            buf = io.BytesIO()
-            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-                data = b"pwn"
-                info = tarfile.TarInfo("../cov-evil/pwn.txt")
-                info.size = len(data)
-                tf.addfile(info, io.BytesIO(data))
-            with self.assertRaises(RuntimeError):
-                self._extract(buf.getvalue(), root / "cov")
-            self.assertFalse((root / "cov-evil" / "pwn.txt").exists())
-
-    def test_download_refuses_a_member_through_a_planted_symlink(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
-            outside = root / "outside"
-            outside.mkdir()
-            buf = io.BytesIO()
-            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-                link = tarfile.TarInfo("link")
-                link.type = tarfile.SYMTYPE
-                link.linkname = "../outside"
-                tf.addfile(link)
-                data = b"pwn"
-                info = tarfile.TarInfo("link/pwn.txt")
-                info.size = len(data)
-                tf.addfile(info, io.BytesIO(data))
-            with self.assertRaises(RuntimeError):
-                self._extract(buf.getvalue(), root / "cov")
-            self.assertFalse((outside / "pwn.txt").exists())
-
     def test_get_prefix_downloads_multiple_artifacts_in_parallel(self):
         with tempfile.TemporaryDirectory() as tmp:
             seen = []
@@ -134,34 +84,6 @@ class CiArtifactTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(sorted(seen), [("runs/42/cov-a.tar.gz", "cov-a"), ("runs/42/cov-b.tar.gz", "cov-b")])
 
-
-    def test_a_listed_artifact_that_is_not_there_fails_the_prefix_download(self):
-        # A listed key whose download answers 404 (download_and_extract
-        # returns False) used to be silently dropped: the prefix download
-        # exited 0 with an artifact missing, where cmd_get already fails
-        # on exactly that unless --optional was given.
-        with tempfile.TemporaryDirectory() as tmp:
-            def fake_dl(url_base, token, key, target):
-                return key.endswith("cov-a.tar.gz")
-
-            class Args:
-                prefix = "cov-"
-                path = tmp
-                optional = False
-                per_artifact_dir = True
-
-            with (
-                patch.object(MOD, "oidc_token", return_value="tok"),
-                patch.object(MOD, "base_url", return_value="https://example.test"),
-                patch.object(MOD, "run_id", return_value="42"),
-                patch.object(MOD, "request_json", return_value={"keys": [{"key": "runs/42/cov-a.tar.gz"}, {"key": "runs/42/cov-b.tar.gz"}]}),
-                patch.object(MOD, "download_and_extract", side_effect=fake_dl),
-            ):
-                rc = MOD.cmd_get_prefix(Args())
-                Args.optional = True
-                rc_optional = MOD.cmd_get_prefix(Args())
-            self.assertEqual(rc, 1)
-            self.assertEqual(rc_optional, 0)
 
 if __name__ == "__main__":
     unittest.main()

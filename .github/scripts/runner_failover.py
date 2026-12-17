@@ -118,28 +118,17 @@ def count_online_steam(
     return online, idle
 
 
-def _labels(value: str | None) -> set[str]:
-    """A runs-on value may be one JSON string or a list of exact labels."""
+def _is_steam(value: str | None) -> bool:
     if not value:
-        return set()
+        return False
     try:
         parsed = json.loads(value)
-    except (TypeError, ValueError):
-        # Older state may contain an unquoted runner name.
-        parsed = value
-    if isinstance(parsed, str):
-        parsed = [parsed]
-    if not isinstance(parsed, list) or not all(isinstance(label, str) for label in parsed):
-        return set()
-    return {label.lower() for label in parsed}
-
-
-def _is_steam(value: str | None) -> bool:
-    return bool(_labels(value) & {"self-hosted", "steam-machine", "steam-machine-heavy"})
-
-
-def _is_steam_heavy(value: str | None) -> bool:
-    return "steam-machine-heavy" in _labels(value)
+    except (ValueError, TypeError):
+        return "steam-machine" in str(value) or "self-hosted" in str(value)
+    if isinstance(parsed, list):
+        low = {str(x).lower() for x in parsed}
+        return "self-hosted" in low or "steam-machine" in low
+    return "steam-machine" in str(parsed).lower()
 
 
 def decide_targets(
@@ -157,7 +146,7 @@ def decide_targets(
     cur_small = current.get("CI_LINUX_SMALL") or BOAT_SMALL_JSON
     cur_med = current.get("CI_LINUX_MEDIUM") or BOAT_MEDIUM_JSON
     cur_lrg = current.get("CI_LINUX_LARGE") or BOAT_LARGE_JSON
-    already_heavy_pinned = _is_steam_heavy(cur_med) or _is_steam_heavy(cur_lrg)
+    already_heavy_pinned = (cur_med == STEAM_HEAVY_JSON) or (cur_lrg == STEAM_HEAVY_JSON)
     steam_heavy_target = STEAM_HEAVY_JSON if (steam_heavy_online > 0 or already_heavy_pinned) else STEAM_JSON
 
     if not boat_ok and not steam_ok:
@@ -246,44 +235,19 @@ def probe_boat(boat_bin: str, min_day_headroom: int = 10) -> tuple[bool, str]:
 
 def probe_steam(gh_bin: str, repo: str) -> tuple[int, int, int, str]:
     try:
-        runners: list = []
-        seen = set()
-        total = None
-        page = 1
-        while True:
-            proc = subprocess.run(
-                [gh_bin, "api", f"repos/{repo}/actions/runners?per_page=100&page={page}"],
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=25,
-                check=False,
-            )
-            if proc.returncode != 0:
-                err = (proc.stderr or proc.stdout).strip().splitlines()[-1:] or ["non-zero exit"]
-                return 0, 0, 0, f"gh runners api exit {proc.returncode}: {err[0]}"
-            data = json.loads(proc.stdout)
-            batch = data["runners"]
-            count = data.get("total_count")
-            if not isinstance(batch, list) or len(batch) > 100:
-                raise ValueError("invalid runner page")
-            if page == 1 and count is None and len(batch) < 100:
-                count = len(batch)
-            if type(count) is not int or count < 0:
-                raise ValueError("invalid runner count")
-            if total is None:
-                total = count
-            if count != total or len(batch) != min(100, total - len(runners)):
-                raise ValueError("incomplete or changing runner inventory")
-            for runner in batch:
-                if "id" in runner:
-                    if runner["id"] in seen:
-                        raise ValueError("duplicate runner")
-                    seen.add(runner["id"])
-            runners.extend(batch)
-            if len(runners) == total:
-                break
-            page += 1
+        proc = subprocess.run(
+            [gh_bin, "api", f"repos/{repo}/actions/runners?per_page=100"],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=25,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip().splitlines()[-1:] or ["non-zero exit"]
+            return 0, 0, 0, f"gh runners api exit {proc.returncode}: {err[0]}"
+        data = json.loads(proc.stdout)
+        runners = data.get("runners") or []
         online, idle = count_online_steam(runners)
         heavy_online, _ = count_online_steam(runners, ("self-hosted", "linux", "x64", "steam-machine-heavy"))
         return online, idle, heavy_online, f"{online} online ({heavy_online} heavy), {idle} idle"
@@ -319,17 +283,9 @@ def load_state(path: Path) -> dict:
     if not path.is_file():
         return {}
     try:
-        state = json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    return state if isinstance(state, dict) else {}
-
-
-def recovery_streak(state: dict) -> int:
-    """The saved Boat recovery streak, or 0 when the state file doesn't hold one as saved: a streak that
-    can't be read restarts the hysteresis, it never stops the controller."""
-    streak = state.get("boat_recovery_streak", 0)
-    return streak if isinstance(streak, int) and not isinstance(streak, bool) and streak >= 0 else 0
 
 
 def save_state(path: Path, data: dict) -> None:
@@ -430,7 +386,7 @@ def main(argv: list[str] | None = None) -> int:
     steam_online, steam_idle, steam_heavy_online, steam_why = probe_steam(gh_bin, args.repo)
     current = read_repo_vars(gh_bin, args.repo)
     state = load_state(args.state_file)
-    prev_streak = recovery_streak(state)
+    prev_streak = int(state.get("boat_recovery_streak", 0))
 
     desired, next_streak, decision = decide_targets(
         boat_ok,

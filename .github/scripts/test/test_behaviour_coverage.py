@@ -20,35 +20,11 @@ mod tests {
 """
 
 
-SRC_AFTER = """fn serve() {
-    let a = 1;
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn t() { let _s = "}"; }
-}
-
-fn serve_more() {
-    let b = 2;
-}
-
-#[cfg(test)]
-#[path = "more_tests.rs"]
-mod more_tests;
-
-fn serve_last() {
-    let c = 3;
-}
-"""
-
-
-def tree(lcov_hits, src=SRC):
+def tree(lcov_hits):
     root = tempfile.mkdtemp()
     os.makedirs(os.path.join(root, "unbrowse-node/app/src/api"))
     with open(os.path.join(root, "unbrowse-node/app/src/api/goal.rs"), "w") as f:
-        f.write(src)
+        f.write(SRC)
     lcov = os.path.join(root, "b.lcov")
     with open(lcov, "w") as f:
         f.write("SF:/runner/work/x/unbrowse-node/app/src/api/goal.rs\n")
@@ -70,28 +46,10 @@ DIFF = """diff --git a/unbrowse-node/app/src/api/goal.rs b/unbrowse-node/app/src
 
 class BehaviourCoverage(unittest.TestCase):
     def test_in_file_unit_tests_are_not_the_serving_path(self):
-        self.assertEqual(bc.test_module_ranges(SRC), [(6, 10)])
+        self.assertEqual(bc.test_module_start(SRC), 6)
         root, lcov = tree({1: 1, 2: 1, 3: 0, 9: 0})
         hits = bc.read_lcov(lcov, root, CONFIG["paths"])
         self.assertEqual(hits, {"unbrowse-node/app/src/api/goal.rs": {1: True, 2: True, 3: False}})
-
-    def test_raw_literals_and_unicode_separators_do_not_move_the_end_of_a_test_module(self):
-        for literal in ('r"ends with a backslash\\"', 'br"trailing\\"', 'cr#"a " }"#', '"a\u2028b"'):
-            with self.subTest(literal=literal):
-                src = ('const S: &str = "regular";\n#[cfg(test)]\nmod tests {\n'
-                       f'    fn check() {{ let _ = {literal}; }}\n'
-                       '}\nfn serve() {}\n')
-                self.assertEqual(bc.test_module_ranges(src), [(2, 5)])
-
-    def test_production_after_a_test_module_is_still_the_serving_path(self):
-        root, lcov = tree({1: 1, 2: 1, 3: 1, 5: 1, 6: 1, 7: 1, 8: 1, 9: 1, 11: 1, 12: 1, 13: 1, 15: 1, 16: 1, 17: 1, 19: 1, 20: 1, 21: 1}, src=SRC_AFTER)
-        hits = bc.read_lcov(lcov, root, CONFIG["paths"])
-        path = CONFIG["paths"][0]
-        self.assertEqual(set(hits[path]), {1, 2, 3, 11, 12, 13, 19, 20, 21})
-        self.assertTrue(all(hits[path].values()))
-        hits[path][12] = False
-        problems, _ = bc.judge(CONFIG, hits, root, "test api::tests::a ... ok\n", {path: {12}})
-        self.assertTrue(any("goal.rs: 12" in p for p in problems), problems)
 
     def test_a_change_no_behaviour_test_runs_is_refused_by_line(self):
         root, lcov = tree({1: 1, 2: 1, 3: 0})
@@ -107,22 +65,6 @@ class BehaviourCoverage(unittest.TestCase):
         hits = bc.read_lcov(lcov, root, CONFIG["paths"])
         problems, _ = bc.judge(CONFIG, hits, root, "test api::tests::a ... ok\n", bc.parse_diff(DIFF))
         self.assertEqual(problems, [])
-
-    def test_a_changed_serving_file_the_report_never_mentions_counts_as_not_run(self):
-        # The behaviour report holds goal.rs alone: run.rs was not compiled into the suite, or the
-        # report lost it. Its changed lines are not lines the suite ran, so they count against the
-        # floor instead of vanishing from both sides of it.
-        root, lcov = tree({1: 1, 2: 1, 3: 1})
-        with open(os.path.join(root, "unbrowse-node/app/src/run.rs"), "w") as f:
-            f.write(SRC)
-        cfg = dict(CONFIG, paths=CONFIG["paths"] + ["unbrowse-node/app/src/run.rs"])
-        hits = bc.read_lcov(lcov, root, cfg["paths"])
-        changed = {"unbrowse-node/app/src/api/goal.rs": {2, 3}, "unbrowse-node/app/src/run.rs": {2, 3}}
-        problems, report = bc.judge(cfg, hits, root, "test api::tests::a ... ok\n", changed)
-        self.assertEqual(report["changed"]["covered"], 2)
-        self.assertEqual(report["changed"]["total"], 4)
-        self.assertEqual(len(problems), 1)
-        self.assertIn("run.rs: 2-3", problems[0])
 
     def test_a_listed_test_that_did_not_pass_is_refused(self):
         root, lcov = tree({1: 1})

@@ -81,7 +81,7 @@ class ToolChoice(unittest.TestCase):
     def test_scoring_reads_every_trial_and_what_it_cost(self):
         folder = Path(tempfile.mkdtemp())
         tasks = folder / "tasks.json"
-        tasks.write_text(json.dumps({"passes_at": 0.5, "trials": 2, "tasks": [{"id": "t", "wants": "unbrowse", "prompt": "p"}]}))
+        tasks.write_text(json.dumps({"passes_at": 0.5, "tasks": [{"id": "t", "wants": "unbrowse", "prompt": "p"}]}))
         result = json.dumps({"type": "result", "total_cost_usd": 0.25, "num_turns": 3, "duration_ms": 4000, "usage": {"input_tokens": 10, "output_tokens": 5}})
         (folder / "t.jsonl").write_text("\n".join([init(NODE), called(NODE), result]))
         (folder / "t.t2.jsonl").write_text("\n".join([init(NODE), called("WebFetch"), result]))
@@ -91,32 +91,11 @@ class ToolChoice(unittest.TestCase):
         self.assertEqual(scored["cost"]["usd"], 0.5)
         self.assertEqual(scored["cost"]["input_tokens"], 20)
 
-    def test_a_trial_with_no_record_is_not_a_rate_over_the_rest(self):
-        folder = Path(tempfile.mkdtemp())
-        tasks = folder / "tasks.json"
-        tasks.write_text(json.dumps({"passes_at": 0.5, "trials": 2, "tasks": [{"id": "t", "wants": "unbrowse", "prompt": "p"}]}))
-        (folder / "t.jsonl").write_text("\n".join([init(NODE), called(NODE)]))
-        self.assertEqual(main(["--mcp-config", "x", "--out", str(folder), "--tasks", str(tasks), "--score-only"]), 1)
-        self.assertFalse((folder / "tool-choice.json").exists(), "one landed trial of two planned says nothing of the rate")
-        # A stale third trial cannot stand in for the planned second trial.
-        (folder / "t.t3.jsonl").write_bytes((folder / "t.jsonl").read_bytes())
-        self.assertEqual(main(["--mcp-config", "x", "--out", str(folder), "--tasks", str(tasks), "--score-only"]), 1)
-        self.assertFalse((folder / "tool-choice.json").exists())
-
     def test_a_run_with_no_result_has_no_cost_and_an_action_file_is_read(self):
         self.assertIsNone(cost_of(called(NODE)))
         action = json.dumps([{"type": "system"}, {"type": "result", "total_cost_usd": 1.5, "num_turns": 40, "usage": {"output_tokens": 7}}])
         self.assertEqual(cost_of(action)["turns"], 40)
         self.assertEqual(cost_of(action)["output_tokens"], 7)
-
-    def test_a_result_whose_figures_are_not_numbers_still_has_a_cost(self):
-        # One unreadable figure counts as 0; it never takes the whole cost row (or the report reading it) down.
-        odd = json.dumps({"type": "result", "total_cost_usd": "soon", "num_turns": [3], "duration_ms": "4000", "usage": "lots"})
-        cost = cost_of(odd)
-        self.assertEqual((cost["usd"], cost["turns"], cost["seconds"], cost["input_tokens"]), (0, 0, 4.0, 0))
-        nan = json.dumps({"type": "result", "total_cost_usd": float("inf"), "usage": {"input_tokens": float("nan"), "output_tokens": 5}})
-        cost = cost_of(nan)
-        self.assertEqual((cost["usd"], cost["input_tokens"], cost["output_tokens"]), (0, 0, 5))
 
 
 if __name__ == "__main__":

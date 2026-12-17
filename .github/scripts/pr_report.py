@@ -73,27 +73,12 @@ def pull_of_run(repo: str, run_id: int) -> tuple[int | None, str]:
 
 def latest_runs(repo: str, sha: str, names: list[str]) -> list[dict]:
     """The newest run of each named workflow on one commit."""
-    # A less frequent workflow may have its newest run beyond the first page.
-    runs = []
-    page = 1
-    while True:
-        data = api(f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100&page={page}")
-        batch = data.get("workflow_runs") or []
-        runs.extend(batch)
-        if len(batch) < 100 or len(runs) >= data.get("total_count", float("inf")):
-            break
-        page += 1
-    newest: dict[str, tuple[tuple, dict]] = {}
+    runs = api(f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100").get("workflow_runs") or []
+    newest: dict[str, dict] = {}
     for r in runs:
-        if r["name"] not in names:
-            continue
-        # Compare the whole key: a rerun of an older run has a higher
-        # run_attempt but an earlier created_at and a lower id, so comparing
-        # attempt or id alone would report the rerun instead of the newest run.
-        key = (r.get("created_at") or "", r["id"], r.get("run_attempt") or 1)
-        if r["name"] not in newest or key > newest[r["name"]][0]:
-            newest[r["name"]] = (key, r)
-    return [newest[n][1] for n in names if n in newest]
+        if r["name"] in names and (r["name"] not in newest or r["run_attempt"] > newest[r["name"]]["run_attempt"] or r["id"] > newest[r["name"]]["id"]):
+            newest[r["name"]] = r
+    return [newest[n] for n in names if n in newest]
 
 
 def failed_jobs(repo: str, run_id: int) -> list[dict]:
@@ -246,13 +231,6 @@ def concluded(run: dict) -> bool | None:
     return run.get("conclusion") in ("success", "skipped", "neutral")
 
 
-def shot_in(folder: pathlib.Path, name: object) -> pathlib.Path | None:
-    """A shot named in a run's JSON, inside its artifact folder: the writers name a bare file (`shot.name`), so an
-    absolute or climbing name is read as that file's name there, never as a path elsewhere on the runner."""
-    base = pathlib.Path(str(name or "")).name
-    return folder / base if base else None
-
-
 def picture_cell(url: str | None) -> str:
     return f'<a href="{url}"><img src="{url}" width="280"></a>' if url else ""
 
@@ -276,8 +254,8 @@ def qa_section(arts: pathlib.Path, picture) -> str:
     by_n = {c.get("n"): c.get("shot") for c in ((read_json(shots / "shots.json") or {}).get("checks") or [])}
 
     def pic_path(c):
-        name = by_n.get(c.get("n")) or c.get("shot")
-        for p in (shot_in(shots, name), shot_in(arts / c["shard"] / "shots", name)):
+        name = by_n.get(c.get("n")) or pathlib.Path(str(c.get("shot") or "")).name
+        for p in (shots / name if name else None, arts / c["shard"] / "shots" / name if name else None):
             if p and p.is_file():
                 return p
         return None
@@ -309,14 +287,14 @@ def mcp_section(arts: pathlib.Path, picture) -> str:
     steps = report["steps"]
     shots = arts / "qa-mcp-check" / "shots"
     if hasattr(picture, "prefetch"):
-        picture.prefetch([p for s in steps if (p := shot_in(shots, s.get("shot"))) is not None])
+        picture.prefetch([shots / s["shot"] for s in steps if s.get("shot")])
     bad = [s for s in steps if not s.get("pass")]
     good = [s for s in steps if s.get("pass")]
     head = "| Part | Step | Result | Note | Picture |\n| --- | --- | --- | --- | --- |\n"
 
     def row(s):
         why = "; ".join(str(p) for p in s.get("problems") or [])
-        pic = picture(shot_in(shots, s.get("shot")))
+        pic = picture(shots / s["shot"]) if s.get("shot") else None
         return f"| {quiet(s.get('part'))} | {quiet(s.get('id'))} | {mark(bool(s.get('pass')))} | {quiet(why or s.get('note'), 260)} | {picture_cell(pic)} |\n"
 
     out = f"**MCP check: {len(good)} of {len(steps)} steps pass**, no model in the loop.\n\n"

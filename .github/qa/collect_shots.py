@@ -20,30 +20,11 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
-from urllib.parse import urlsplit
 
 # The report job runs this with `python3 -I`, which leaves the script's own folder off the import path: put it back
 # (only this trusted checkout's .github/qa), or the import below fails and no check gets a picture (UNB-235).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mcp_check import chrome_shot, draw_card, is_png  # noqa: E402
-
-
-def page_url(value):
-    """The check's page, if the verdict named a web page: only http(s) is opened.
-
-    The verdict is the agent's own writing, and `shot` is already fenced to the allowed folders so a path
-    outside them is never read. An unfenced `url` undid that: `file:` (or `view-source:file:`) had Chrome
-    screenshot a file on the report runner into the uploaded pictures, `data:`/`chrome:` opened pages no
-    check visited, and a leading `--` was read as a Chrome switch, not a page. Anything that is not a web
-    page answers "" here and the check is pictured by its result, drawn, like a check with no url. The
-    drawn card is a `file:` page this script makes, so the fence is on the verdict's url, not chrome_shot.
-    """
-    url = str(value or "").strip()
-    try:
-        scheme = urlsplit(url).scheme.lower()
-    except ValueError:
-        return ""
-    return url if scheme in ("http", "https") else ""
 
 
 def allowed(path, roots):
@@ -63,31 +44,16 @@ def main(argv=None):
     args = parser.parse_args(argv)
     args.shots.mkdir(parents=True, exist_ok=True)
     try:
-        verdict = json.loads(args.verdict.read_text())
+        checks = json.loads(args.verdict.read_text()).get("checks") or []
     except (OSError, ValueError) as e:
         checks, why = [], str(e)
     else:
-        # The verdict is the agent's file, read as data: one that is not an object listing check objects
-        # lists no checks, and fails as an empty one does, instead of crashing before any report is written.
-        checks = verdict.get("checks") if isinstance(verdict, dict) else None
-        if not isinstance(checks, list) or not all(isinstance(c, dict) for c in checks):
-            checks, why = [], "the verdict is not an object listing checks"
-        elif any(type(c.get("n")) is not int or c["n"] <= 0 for c in checks):
-            # Match the shard merger. Do not assign a different check's picture by coercing or inventing an ID.
-            checks, why = [], "the verdict has an invalid check number"
-        else:
-            why = "the verdict lists no checks"
+        why = "the verdict lists no checks"
     roots = [args.shots, *args.allow, Path(tempfile.gettempdir()), Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir()))]
     rows = []
-    seen = set()
     for c in checks:
-        n = c["n"]
+        n = int(c.get("n") or len(rows) + 1)
         target = args.shots / f"check-{n:02d}.png"
-        if n in seen:
-            # A repeated number cannot claim the first check's picture.
-            rows.append({"n": n, "result": c.get("result"), "shot": None, "source": None})
-            continue
-        seen.add(n)
         source = None
         shot = str(c.get("shot") or "")
         if is_png(target):
@@ -96,7 +62,7 @@ def main(argv=None):
             if Path(shot).resolve() != target.resolve():
                 shutil.copyfile(shot, target)
             source = "the agent's screenshot, through the node"
-        elif chrome_shot(args.chrome, page_url(c.get("url")), target, args.shots / ".profile"):
+        elif chrome_shot(args.chrome, str(c.get("url") or ""), target, args.shots / ".profile"):
             source = "the check's page, straight in Chrome"
         elif chrome_shot(args.chrome, draw_card(args.shots / f".{n:02d}.html", f"check {n}: {c.get('result', '?')}", "", c.get("note", "")), target, args.shots / ".profile"):
             source = "the check's result, drawn"

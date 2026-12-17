@@ -39,26 +39,19 @@ SHA256 = {
 }
 
 
-def _is_pinned(binary):
-    """Whether this binary reports the pinned gitleaks version."""
-    try:
-        out = subprocess.run([binary, "version"], capture_output=True, text=True).stdout.strip()
-    except OSError:
-        return False
-    return out.lstrip("v") == VERSION
-
-
 def gitleaks():
     """A gitleaks binary of the pinned version: GITLEAKS, else one on PATH at VERSION, else the pinned download."""
     if os.environ.get("GITLEAKS"):
         return os.environ["GITLEAKS"]
     found = shutil.which("gitleaks")
-    if found and _is_pinned(found):
-        return found
+    if found:
+        out = subprocess.run([found, "version"], capture_output=True, text=True).stdout.strip()
+        if out.lstrip("v") == VERSION:
+            return found
     plat, digest = SHA256[(platform.system(), platform.machine())]
     cache = pathlib.Path(os.environ.get("XDG_CACHE_HOME", pathlib.Path.home() / ".cache")) / "unbrowse-gitleaks" / VERSION
     binary = cache / "gitleaks"
-    if binary.is_file() and _is_pinned(str(binary)):
+    if binary.is_file():
         return str(binary)
     url = f"https://github.com/gitleaks/gitleaks/releases/download/v{VERSION}/gitleaks_{VERSION}_{plat}.tar.gz"
     data = urllib.request.urlopen(url, timeout=120).read()
