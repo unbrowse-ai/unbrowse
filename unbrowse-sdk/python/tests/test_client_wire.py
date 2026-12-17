@@ -207,6 +207,50 @@ class Shapes(unittest.TestCase):
         self.assertEqual((bare.payment_refused.entry_id, bare.payment_refused.error, bare.payment_refused.why), ("7", "", ""))
         self.assertIsNone(self.stub(lambda *a: (200, dict(reply, payment_refused="no"))).do("search hotels", url="https://hotels.example").payment_refused)
 
+    def test_asking_the_owner_waits_within_the_call_and_collects_a_still_working_ask(self):
+        # The node answers ask_owner within wait_ms (45 s unsaid, 300 s at most) or still_working with an ask to
+        # collect; the SDK promises to wait for the owner (5 min unsaid, timeout_s up to 1800).
+        seen = []
+        def reply(method, path, query, headers, body):
+            seen.append((path, body))
+            if path == "/v1/browse":
+                return 200, {"how": "working", "ask": "ask_owner_1", "outcome": "still_working"}
+            if path == "/v1/do" and body.get("ask") == "ask_owner_1":
+                return 200, {"site": "shop.example", "output": "done", "owner": "done", "url": "https://shop.example/inbox"}
+            return 404, {"error": "no such route"}
+        stub = StubNode(reply)
+        self.addCleanup(stub.close)
+        key = TOKEN
+        r = UnbrowseNode(token=key, base_url=stub.base, session="s1").browser(site="shop.example").ask_owner("a code", timeout_s=600)
+        self.assertEqual(r.owner, "done")
+        self.assertEqual(seen[0][1]["wait_ms"], 300000, "one call waits at most the node's 300 s")
+        self.assertEqual(seen[1][0], "/v1/do")
+        self.assertEqual(seen[1][1]["ask"], "ask_owner_1")
+        self.assertGreater(seen[1][1]["wait_ms"], 0)
+
+    def test_browse_collects_only_with_the_time_left_after_the_first_request(self):
+        from unittest.mock import patch
+
+        node = UnbrowseNode(token=TOKEN, timeout=2)
+        for timeout, limit in ((None, 2), (1, 1)):
+            with self.subTest(timeout=timeout), patch("unbrowse.client.time") as clock:
+                clock.monotonic.return_value = 10
+                calls = []
+
+                def send(tool, args, timeout=None):
+                    calls.append((tool, args, timeout))
+                    clock.monotonic.return_value += 0.75
+                    return {"outcome": "still_working", "ask": "pending"} if len(calls) < 3 else {"owner": "done"}
+
+                with patch.object(node, "_primitive", send):
+                    if limit == 1:
+                        with self.assertRaises(NodeTimeoutError):
+                            node.browse(["ask_owner", "sign in"], timeout=timeout)
+                    else:
+                        self.assertEqual(node.browse(["ask_owner", "sign in"]).owner, "done")
+                waits = [(args["wait_ms"], wait) for _, args, wait in calls[1:]]
+                self.assertEqual(waits, [(250, 0.25)] if limit == 1 else [(1250, 1.25), (500, 0.5)])
+
     def test_a_browse_reply_names_the_next_command_as_a_tool_call_or_bare(self):
         step = lambda nxt: self.stub(lambda *a: (200, {"site": "shop.example", "output": "clicked", "next": nxt})).browse(["click", "@e1"]).next
         self.assertEqual(step({"tool": "unbrowse_browse", "args": {"do": ["ask_owner", "a code", 3]}}), ["ask_owner", "a code"])

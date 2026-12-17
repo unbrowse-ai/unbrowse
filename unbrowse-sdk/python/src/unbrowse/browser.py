@@ -44,8 +44,8 @@ class Browser:
         """Any command the node's browser takes, word by word: ``run("get", "attr", "@e2", "href")``."""
         return self._run(list(args))
 
-    def _run(self, args: List[str], timeout: Optional[float] = None) -> BrowseReply:
-        reply = self._node.browse(args, site=self.site, goal=self.goal, timeout=timeout, session=self.session)
+    def _run(self, args: List[str], timeout: Optional[float] = None, wait_ms: Optional[int] = None) -> BrowseReply:
+        reply = self._node.browse(args, site=self.site, goal=self.goal, timeout=timeout, session=self.session, wait_ms=wait_ms)
         if reply.site:
             self.site = reply.site
         for r in reply.learned:
@@ -245,8 +245,10 @@ class Browser:
         args = ["ask_owner", why]
         if timeout_s is not None:
             args += ["--timeout", str(timeout_s)]
-        # The node answers once the owner does: the request waits a little longer than the ask.
-        return self._run(args, timeout=min(timeout_s or 300, 1800) + 30)
+        # The node answers within wait_ms (45 s unsaid, 300 s at most) or still_working, which browse() collects:
+        # ask it to wait as long as one call may, and wait a little longer than the ask ourselves.
+        wait_s = min(timeout_s or 300, 1800)
+        return self._run(args, timeout=wait_s + 30, wait_ms=min(wait_s, 300) * 1000)
 
     def close(self) -> BrowseReply:
         """Close the site's browser. The node learns the flow first, while the browser still holds its session."""
