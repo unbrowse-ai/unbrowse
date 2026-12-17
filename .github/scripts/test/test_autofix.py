@@ -208,6 +208,25 @@ class Guard(unittest.TestCase):
             self.assertIn("+fn fixed() {}", changes["src/fix.rs"]["diff"])
             self.assertEqual(autofix.refusals(changes), ["src/lib.rs: takes assertions out of a test (assert_eq!(1, 1);)"])
 
+    def test_the_guard_reads_a_changed_file_whose_name_holds_a_space(self):
+        # A name is one path however it is spelled: split on whitespace, the guard reads fragments of it, finds
+        # neither the file nor its diff, and an assertion taken out of it (or a skip added in a new one) goes through.
+        with tempfile.TemporaryDirectory() as d:
+            run = lambda *a: subprocess.run(a, cwd=d, check=True, capture_output=True)
+            run("git", "init", "-q")
+            pathlib.Path(d, "src").mkdir()
+            pathlib.Path(d, "src/my lib.rs").write_text("pub fn a() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        assert_eq!(1, 1);\n    }\n}\n")
+            run("git", "add", "-A")
+            run("git", "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "-m", "base")
+            pathlib.Path(d, "src/my lib.rs").write_text("pub fn a() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n    }\n}\n")
+            pathlib.Path(d, "src/my test.py").write_text("import unittest\n\n\n@unittest.skip('later')\ndef t():\n    pass\n")
+            changes = autofix.changed("HEAD", where=d)
+            self.assertEqual(sorted(changes), ["src/my lib.rs", "src/my test.py"])
+            self.assertEqual(autofix.refusals(changes), [
+                "src/my lib.rs: takes assertions out of a test (assert_eq!(1, 1);)",
+                "src/my test.py: adds a line that switches a check off",
+            ])
+
 class Steer(unittest.TestCase):
     """PR Steward's asks that are not a failed run: a review's findings, and a person's dispatch."""
 
