@@ -147,6 +147,45 @@ test("the same problem again bumps its count and comments at most once a day; an
   assert.equal((await r.json()).number, 102);
 });
 
+test("two reports of one problem at once still comment at most once that day", async () => {
+  const { gh, send, db } = setup();
+  assert.equal((await send(wrongRepo())).status, 201);
+  // Hold the comment open, so the second report is read while the first is still being filed: both see a
+  // last_comment_day before today, and only one of them may comment.
+  const real = gh.fetcher;
+  let comments = 0;
+  gh.fetcher = async (url, init) => {
+    if (init.method === "POST" && url.endsWith("/comments")) {
+      comments += 1;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return real(url, init);
+  };
+  const [a, b] = await Promise.all([send(wrongRepo(), NOW + DAY), send(wrongRepo({ got: "firecrawl again" }), NOW + DAY)]);
+  assert.deepEqual([a.status, b.status], [200, 200]);
+  assert.equal(comments, 1, "one seen-again comment that day, however the reports race");
+  assert.equal(db.rows("SELECT reports FROM report_issues")[0].reports, 3);
+});
+
+test("a seen-again comment GitHub refuses is tried again by a later report that day", async () => {
+  const { gh, send, db } = setup();
+  assert.equal((await send(wrongRepo())).status, 201);
+  const real = gh.fetcher;
+  let attempts = 0;
+  gh.fetcher = async (url, init) => {
+    if (init.method === "POST" && url.endsWith("/comments")) {
+      attempts += 1;
+      if (attempts === 1) return new Response(JSON.stringify({ message: "Server Error" }), { status: 500 });
+    }
+    return real(url, init);
+  };
+  assert.equal((await send(wrongRepo(), NOW + DAY)).status, 200);
+  assert.equal((await send(wrongRepo(), NOW + DAY + 60_000)).status, 200);
+  assert.equal(attempts, 2, "the refused comment does not spend the day's one comment");
+  assert.equal(gh.calls.filter((c) => c.url.endsWith("/comments")).length, 1);
+  assert.equal(db.rows("SELECT last_comment_day FROM report_issues")[0].last_comment_day, Math.floor((NOW + DAY) / DAY));
+});
+
 test("text is scrubbed again before it goes public, whatever the node sent", async () => {
   const { gh, send } = setup();
   const r = await send(
