@@ -52,8 +52,12 @@ def workflow_jobs(path):
     jobs = set(re.findall(r"(?m)^  ([A-Za-z0-9_-]+):\s*$", text.split("\njobs:", 1)[-1]))
     on = text.split("\njobs:", 1)[0]
     push = re.search(r"(?m)^  push:\s*\n\s+branches:\s*\[([^\]]*)\]", on)
-    nightly = re.search(r"(?m)^  schedule:\s*\n\s+- cron:", on)
-    return jobs, bool(push and re.search(r"\bstaging\b", push.group(1))), bool(nightly)
+    branches = [b.strip().strip("'\"") for b in push.group(1).split(",")] if push else []
+    nightly = False
+    for cron in re.findall(r"(?m)^\s+- cron:\s*['\"]?([^'\"\n#]+)", on):
+        fields = cron.split()
+        nightly = nightly or (len(fields) == 5 and all(f in ("*", "*/1") for f in fields[2:]))
+    return jobs, "staging" in branches, nightly
 
 
 def bank_ids(root):
