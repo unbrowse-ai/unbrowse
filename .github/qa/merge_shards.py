@@ -82,7 +82,10 @@ def merge(shard_dirs, numbers, shards, out):
                 elif owner.get(n) != shard:
                     problems.append(f"shard {shard} answered check {n}, which it wasn't given")
                 elif n in results:
-                    problems.append(f"shard {shard} answered check {n} twice")
+                    note = f"shard {shard} answered check {n} twice"
+                    problems.append(note)
+                    # Only one row reaches the journey report. Neither of the two answers can stand for it.
+                    results[n] = {"n": n, "result": "fail", "note": note}
                 else:
                     if check.get("result") not in ("pass", "fail", "blocked", "not run"):
                         # Downstream journey reports read checks even when the overall verdict failed.
