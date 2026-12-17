@@ -126,6 +126,17 @@ def records(folder, task_id, trials=None):
     return found + sorted(extra, key=lambda p: int(p.name[len(task_id) + 2 : -6]))
 
 
+def scoring_records(folder, task_id, trials):
+    """Require exactly the files the planner named. A stale trial cannot fill a gap."""
+    planned = records(folder, task_id, trials)
+    landed = sum(p.is_file() for p in planned)
+    if trials < 1 or landed != trials or records(folder, task_id) != planned:
+        print(f"{task_id}: {landed} of {trials} planned records landed. "
+              "Scoring requires exactly the planned trial files.", file=sys.stderr)
+        return []
+    return planned
+
+
 def session(claude, prompt, mcp_config, record):
     """One fresh session. No shell and no file tools: it reads pages anyone can write, and has nothing to hand on."""
     command = claude + [
