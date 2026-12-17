@@ -96,10 +96,11 @@ function count(counts, k) {
   counts[k] = (counts[k] || 0) + 1;
 }
 
+/** An IPv4 address, a part of it as a URL parser also reads one: decimal, octal (`0177`) or hex (`0x7f`). */
 export function isIpv4(s) {
   const bare = s.replace(/:[0-9]+$/, "");
   const parts = bare.split(".");
-  return parts.length === 4 && parts.every((p) => /^[0-9]{1,3}$/.test(p));
+  return parts.length === 4 && parts.every((p) => /^[0-9]{1,3}$/.test(p) || /^0[0-7]{3}$/.test(p) || /^0[xX][0-9A-Fa-f]{1,2}$/.test(p));
 }
 
 /** An IPv6 address: groups of 1 to 4 hex digits split by `:`, eight of them, or fewer with one `::`. */

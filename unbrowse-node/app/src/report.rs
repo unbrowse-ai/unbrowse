@@ -208,7 +208,17 @@ fn is_ipv4(s: &str) -> bool {
         _ => s,
     };
     let parts: Vec<&str> = bare.split('.').collect();
-    parts.len() == 4 && parts.iter().all(|p| (1..=3).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+    // A part as a URL parser also reads one: decimal, octal (`0177`) or hex (`0x7f`).
+    parts.len() == 4
+        && parts.iter().all(|p| {
+            let b = p.as_bytes();
+            ((1..=3).contains(&p.len()) && b.iter().all(|c| c.is_ascii_digit()))
+                || (p.len() == 4 && b[0] == b'0' && b[1..].iter().all(|c| (b'0'..=b'7').contains(c)))
+                || ((3..=4).contains(&p.len())
+                    && b[0] == b'0'
+                    && (b[1] == b'x' || b[1] == b'X')
+                    && b[2..].iter().all(|c| c.is_ascii_hexdigit()))
+        })
 }
 
 /// An IPv6 address: groups of 1 to 4 hex digits split by `:`, eight of them, or fewer with one `::`.
