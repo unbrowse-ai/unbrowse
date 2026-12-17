@@ -175,6 +175,14 @@ export async function send(line: Line, method: "GET" | "POST", path: string, opt
   const url = `${line.baseUrl}${path}`;
   const bytes = opts.body === undefined ? new Uint8Array() : new TextEncoder().encode(JSON.stringify(opts.body));
   const signedBy = token ? await signRequest(token, method, url, bytes) : undefined;
+  // How a request that never lands is said, whether it fails before the answer's headers or while its body is
+  // still arriving: the caller's own abort as it is, this client's timeout as a timeout, anything else as
+  // unreachable with why.
+  const failed = (e: unknown): never => {
+    if (opts.signal?.aborted) throw e;
+    if (timeout?.aborted) throw errorFor(`the node didn't answer within ${limit} ms`, 0, "timeout");
+    throw errorFor(`couldn't reach the node at ${line.baseUrl || "this page's origin"}: is the Unbrowse app running? (${(e as Error).message})`, 0, "unreachable");
+  };
   let res: Response;
   try {
     res = await line.fetch(url, {
@@ -191,9 +199,7 @@ export async function send(line: Line, method: "GET" | "POST", path: string, opt
       redirect: "manual",
     });
   } catch (e) {
-    if (opts.signal?.aborted) throw e;
-    if (timeout?.aborted) throw errorFor(`the node didn't answer within ${limit} ms`, 0, "timeout");
-    throw errorFor(`couldn't reach the node at ${line.baseUrl || "this page's origin"}: is the Unbrowse app running? (${(e as Error).message})`, 0, "unreachable");
+    return failed(e);
   }
   if (redirected(res)) {
     await res.body?.cancel().catch(() => undefined);
@@ -208,7 +214,12 @@ export async function send(line: Line, method: "GET" | "POST", path: string, opt
     if (signedBy) signedNonce.set(res, signedBy.nonce);
     return res;
   }
-  const body = new Uint8Array(await res.arrayBuffer());
+  let body: Uint8Array<ArrayBuffer>;
+  try {
+    body = new Uint8Array(await res.arrayBuffer());
+  } catch (e) {
+    return failed(e);
+  }
   const text = new TextDecoder().decode(body);
   const verified = !token || !signedBy || (await answerIsTheNodes(token, res.status, res.headers, await bodyHash(body), signedBy.nonce));
   // A success is used only when it is the node's. A refusal isn't signed when the node couldn't tell whose it was, and
