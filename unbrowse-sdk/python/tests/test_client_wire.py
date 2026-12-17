@@ -81,6 +81,12 @@ class Options(unittest.TestCase):
         self.assertEqual(r.ask, "ask_batch")
         self.assertTrue(r.still_working)
 
+    def test_one_page_given_bare_to_do_pages_is_that_page_not_its_letters_or_its_keys(self):
+        self.node().do_pages("read the price", PAGES[0])
+        self.assertEqual(self.stub.last()["body"]["pages"], [{"url": PAGES[0]}])
+        self.node().do_pages("read the price", {"url": PAGES[1], "goal": "read the stock"})
+        self.assertEqual(self.stub.last()["body"]["pages"], [{"url": PAGES[1], "goal": "read the stock"}])
+
     def test_do_pages_collects_a_batch_by_its_ask_waiting_as_long_as_it_is_told(self):
         r = self.node().do_pages("", [], ask="ask_batch", wait_ms=10)
         self.assertEqual(self.stub.last()["body"], {"ask": "ask_batch", "session": "s1", "wait_ms": 10})
