@@ -643,6 +643,13 @@ class TaskGate(unittest.TestCase):
         problems, _ = self.check([result("a", "right"), result("b", "right"), result("c", "infra")])
         self.assertTrue(any("not run" in p and "c" in p for p in problems), problems)
 
+    def test_a_verdict_nobody_knows_is_not_measured_never_a_pass(self):
+        # c was honest_fail on the baseline and a/b still meet the floor, so only a rule for the outcome
+        # itself can refuse this: a verdict the gate has no rule for measured nothing.
+        problems, stats = self.check([result("a", "right"), result("b", "right"), result("c", "mystery")])
+        self.assertEqual(stats["error"], 1)
+        self.assertTrue(any("outcome nobody knows" in p and "c" in p for p in problems), problems)
+
     def test_no_recorded_baseline_refuses(self):
         problems, _ = self.check([result(t, "right") for t in self.BANK],
                                  baseline={"build": None, "pass_count": None, "verdicts": {}})
