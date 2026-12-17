@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 
-FAILED_RE = re.compile(r"^test (\S+) \.\.\. FAILED$", re.M)
+RESULT_RE = re.compile(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED)$", re.M)
 
 
 def load_skips(skip_file: pathlib.Path | None, extra: list[str]) -> set[str]:
@@ -60,13 +60,14 @@ def shard_round_robin(items: list[str], jobs: int) -> list[list[str]]:
     return [b for b in buckets if b]
 
 
-def parse_failures(output: str) -> list[str]:
-    seen: list[str] = []
-    for m in FAILED_RE.finditer(output):
-        name = m.group(1)
-        if name not in seen:
-            seen.append(name)
-    return seen
+def unsuccessful(tests: list[str], code: int, output: str) -> list[str]:
+    """A started test may abort after printing its name. Only a completed ok counts."""
+    # Captured test output printed after the results can itself contain result-like lines.
+    results = re.split(r"^(?:successes|failures):$", output, maxsplit=1, flags=re.M)[0]
+    passed = {name for name, status in RESULT_RE.findall(results) if status == "ok"}
+    failed = [name for name in tests if name not in passed]
+    # An unexplained process failure must not be hidden by another shard's successful retry.
+    return tests if code and not failed else failed
 
 
 def run_batch(
@@ -81,7 +82,8 @@ def run_batch(
     try:
         if tmp_ctx is not None:
             env["TMPDIR"] = tmp_ctx.name
-        cmd = [binary, "--ignored", "--exact", "--test-threads=1", "--nocapture", *tests]
+        # Keep diagnostics, but do not interleave them with libtest result lines.
+        cmd = [binary, "--ignored", "--exact", "--test-threads=1", "--show-output", *tests]
         proc = subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         return proc.returncode, proc.stdout
     finally:
@@ -104,37 +106,21 @@ def run_sharded(
     shards = shard_round_robin(tests, jobs)
     chunks: list[str] = []
     initial_failed: list[str] = []
-    rc = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(shards)) as pool:
         futs = [pool.submit(run_batch, binary, shard, cwd=cwd) for shard in shards]
         for idx, fut in enumerate(futs):
             code, out = fut.result()
             chunks.append(f"=== shard {idx + 1}/{len(shards)} (exit {code}, {len(shards[idx])} tests) ===\n{out}\n")
-            if code != 0:
-                rc = 1
-                failed = parse_failures(out)
-                if failed:
-                    for name in failed:
-                        if name not in initial_failed:
-                            initial_failed.append(name)
-                else:
-                    # Process aborted/panicked without naming a single test: keep whole shard as failed.
-                    for name in shards[idx]:
-                        if name not in initial_failed:
-                            initial_failed.append(name)
+            initial_failed.extend(unsuccessful(shards[idx], code, out))
 
     final_failed = list(initial_failed)
-    if rc != 0 and retry_once and initial_failed:
+    if retry_once and initial_failed:
         print(f"retrying {len(initial_failed)} failed test(s) once serially: {', '.join(initial_failed)}", flush=True)
         retry_code, retry_out = run_batch(binary, initial_failed, cwd=cwd)
         chunks.append(f"=== retry-once ({len(initial_failed)} tests, exit {retry_code}) ===\n{retry_out}\n")
-        if retry_code == 0:
-            rc = 0
-            final_failed = []
-        else:
-            parsed = parse_failures(retry_out)
-            final_failed = parsed if parsed else initial_failed
+        final_failed = unsuccessful(initial_failed, retry_code, retry_out)
 
+    rc = int(bool(final_failed))
     combined = "".join(chunks)
     if log_path is not None:
         log_path.parent.mkdir(parents=True, exist_ok=True)
