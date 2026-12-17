@@ -217,6 +217,8 @@ function selfTest() {
     ['graph-nodes', [join(fx, 'docs', 'table.md')], true, { UNBROWSE_GRAPH: join(fx, 'graph') }],
     ['graph-nodes', [join(fx, 'docs', 'unknown-node.md')], false, { UNBROWSE_GRAPH: join(fx, 'graph') }],
     ['graph-nodes', [join(fx, 'docs', 'no-nodes.md')], false, { UNBROWSE_GRAPH: join(fx, 'graph') }],
+    ['constructor', [], false],
+    ['toString', [], false],
   ];
   const wrong = [];
   for (const [mode, args, shouldPass, env] of cases) {
@@ -242,7 +244,7 @@ const modes = {
 };
 
 const [mode, ...args] = process.argv.slice(2);
-if (!modes[mode]) {
+if (!Object.hasOwn(modes, mode)) {
   process.stderr.write(`usage: check.mjs <${Object.keys(modes).join('|')}> ...\n`);
   process.exit(2);
 }
