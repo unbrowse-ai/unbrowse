@@ -212,5 +212,17 @@ class TheReview(unittest.TestCase):
         self.assertEqual(json.loads(files["findings.json"])["findings"], [])
 
 
+    def test_an_answer_whose_shape_is_not_the_one_asked_for_is_unreadable_not_a_crash(self):
+        for answer in (
+            {"summary": "Sound.", "findings": {"severity": "nit"}},
+            {"summary": "Sound.", "findings": ["off by one"]},
+            {"summary": ["Sound."], "findings": []},
+        ):
+            files, out = self.run_it(json.dumps(answer))
+            self.assertIn("could not be read", files["review.json"])
+            self.assertIn("ok=false", out)
+            self.assertEqual(json.loads(files["findings.json"])["findings"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
