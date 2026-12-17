@@ -172,13 +172,8 @@ fn origin(url: &Url) -> Option<String> {
     };
     let host = url.host_str()?;
     let port = url.port_or_known_default()?;
-    // An IPv6 literal's host has no brackets (`host_str` strips them), and the origin is parsed back as a URL
-    // when its robots.txt is read (`fetch`), so it carries them again or that read can never be made.
-    if host.contains(':') {
-        Some(format!("{scheme}://[{host}]:{port}"))
-    } else {
-        Some(format!("{scheme}://{host}:{port}"))
-    }
+    // `host_str` keeps an IPv6 literal's brackets, so the origin parses back as a URL when its robots.txt is read.
+    Some(format!("{scheme}://{host}:{port}"))
 }
 
 /// What the caller is told of a path the site opted out of.
@@ -414,7 +409,7 @@ mod tests {
     }
 
     /// A site on an IPv6 literal is read at an origin that parses back as a URL, brackets and all, so its
-    /// robots rules can opt it out like any other host's.
+    /// robots rules can opt it out like any other host's (`Url::host_str` keeps the brackets; this holds that).
     #[test]
     fn an_ipv6_sites_robots_rules_are_read_and_refuse() {
         let cache = Cache::default();
