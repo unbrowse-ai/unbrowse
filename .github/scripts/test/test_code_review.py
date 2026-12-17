@@ -80,6 +80,35 @@ class Reading(unittest.TestCase):
 
 
 class Placing(unittest.TestCase):
+    def test_an_added_line_that_looks_like_a_file_header_stays_in_its_file(self):
+        diff = """diff --git a/notes.md b/notes.md
+--- a/notes.md
++++ b/notes.md
+@@ -1,2 +1,3 @@
+ context one
++++ a line whose text starts with two pluses
+ context three
+diff --git a/other.md b/other.md
+--- a/other.md
++++ b/other.md
+@@ -5,1 +5,1 @@
+-old five
++new five
+"""
+        paths, lines = code_review.changed_lines(diff)
+        self.assertEqual(paths, {"notes.md": {2}, "other.md": {5}})
+        self.assertEqual(lines["notes.md"], {1, 2, 3})
+
+    def test_unicode_separators_in_the_added_text_do_not_end_a_hunk(self):
+        diff = "+++ b/notes.md\n@@ -0,0 +1,2 @@\n+two\u2028parts\n+++ still content\n"
+        paths, lines = code_review.changed_lines(diff)
+        self.assertEqual(paths, {"notes.md": {1, 2}})
+        self.assertEqual(lines, paths)
+
+    def test_a_truncated_hunk_has_no_extra_line_after_its_final_newline(self):
+        _, lines = code_review.changed_lines("+++ b/a\n@@ -0,0 +1,2 @@\n+one\n")
+        self.assertEqual(lines, {"a": {1}})
+
     def test_a_line_the_change_added_or_the_context_of_one_is_where_a_comment_may_go(self):
         paths, lines = code_review.changed_lines(DIFF)
         self.assertIn("app/src/lib.rs", paths)
