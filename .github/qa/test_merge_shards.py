@@ -132,6 +132,16 @@ class MergeTest(unittest.TestCase):
                 self.assertEqual(len(verdict["checks"]), 3)
                 self.assertIn("Across the shards", report)
 
+    def test_a_report_that_is_not_utf8_is_shown_damaged_not_a_crash(self):
+        def build(root):
+            folder = shard(root, 1, {"pass": True, "checks": [{"n": 1, "result": "pass"}, {"n": 2, "result": "pass"}]})
+            (folder / "qa-report.md").write_bytes(b"all good \xff\xfe here")
+            shard(root, 2, {"pass": True, "checks": [{"n": 3, "result": "pass"}]})
+        verdict, _, report = self.run_merge(build)
+        self.assertTrue(verdict["pass"], verdict["problems"])
+        self.assertIn("all good", report)
+        self.assertIn("\ufffd", report)
+
     def test_a_planted_link_is_not_followed(self):
         def build(root):
             secret = root / "secret.json"
