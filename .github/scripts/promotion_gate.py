@@ -899,6 +899,13 @@ def cmd_record(a):
     bank_ids = [t["id"] for t in _load_json(a.bank)["tasks"]]
     results = load_results(a.bank_results)
     verdicts = {i: results[i]["outcome"] for i in bank_ids if i in results}
+    # The baseline is the floor later promotions are held to, so a partial run must not replace it: a task it never
+    # measured would leave the verdicts (no regression is read against it) and lower the pass count. record-1k
+    # refuses the same run for the bench's floor.
+    unmeasured = sum(verdicts.get(i) not in MEASURED for i in bank_ids)
+    if not bank_ids or unmeasured:
+        raise SystemExit(f"record: refusing an incomplete baseline: {unmeasured} of {len(bank_ids)} tasks "
+                         "missing or unmeasured")
     record = {"build": a.build, "recorded": time.strftime("%Y-%m-%d", time.gmtime()),
               "pass_count": sum(v == "right" for v in verdicts.values()), "verdicts": verdicts}
     with open(a.out, "w") as f:
