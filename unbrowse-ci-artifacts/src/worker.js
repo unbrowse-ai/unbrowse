@@ -6,6 +6,10 @@ const GITHUB_ISSUER = "https://token.actions.githubusercontent.com";
 const JWKS_URL = `${GITHUB_ISSUER}/.well-known/jwks`;
 
 let jwksCache = { keys: null, fetchedAt: 0 };
+// A kid the cache doesn't hold earns one refresh a minute at most: the claims that reach
+// getJwk are read before the signature is checked, so anyone can name a fresh kid on
+// every request, and each must not become a fetch of GitHub's JWKS.
+const JWKS_REFRESH_MIN_MS = 60_000;
 
 function b64urlToBytes(s) {
   const pad = s.length % 4 === 0 ? "" : "=".repeat(4 - (s.length % 4));
@@ -25,7 +29,7 @@ async function getJwk(kid) {
     jwksCache = { keys: data.keys || [], fetchedAt: now };
   }
   let key = jwksCache.keys.find((k) => k.kid === kid);
-  if (!key) {
+  if (!key && now - jwksCache.fetchedAt >= JWKS_REFRESH_MIN_MS) {
     const res = await fetch(JWKS_URL);
     if (!res.ok) throw new Error(`jwks refresh failed: ${res.status}`);
     const data = await res.json();
