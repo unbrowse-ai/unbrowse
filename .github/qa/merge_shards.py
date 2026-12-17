@@ -84,6 +84,11 @@ def merge(shard_dirs, numbers, shards, out):
                 elif n in results:
                     problems.append(f"shard {shard} answered check {n} twice")
                 else:
+                    if check.get("result") not in ("pass", "fail", "blocked", "not run"):
+                        # Downstream journey reports read checks even when the overall verdict failed.
+                        note = f"shard {shard} gave check {n} no valid result (expected pass, fail, blocked or not run)"
+                        problems.append(note)
+                        check = {"n": n, "result": "fail", "note": note}
                     results[n] = check
         if folder:
             report = folder / "qa-report.md"
