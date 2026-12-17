@@ -15,7 +15,7 @@
 // is logged.
 
 import { DurableObject } from "cloudflare:workers";
-import { NETWORKS, MAX_BATCH, privyUser, readPass, refusal, cachedMember, withinRate } from "./gate.js";
+import { NETWORKS, MAX_BATCH, MAX_RPC_BODY_BYTES, readRpcBody, privyUser, readPass, refusal, cachedMember, withinRate } from "./gate.js";
 import { CLEF_SCOPE, CLEF_MODEL, readClefInput } from "./clef.js";
 import { DRIP_WEI, day, dripCost, feeCap, send, withheld } from "./drip.js";
 import { SOLVER, CALLS, MAX_BODY_BYTES, taskRefusal, taskIdOf, forSolver, overCap, solverError } from "./captcha.js";
@@ -180,12 +180,13 @@ async function relay(request, env, ctx, network, pass) {
   }
   // One unit before the body is read, so a request that never parses still costs one; the batch's other calls after.
   if (env.PER_NODE && !(await withinRate(env.PER_NODE, p.node, [null]))) return rpcError(null, -32005, "rate limit exceeded", 429);
-  let body;
-  try {
-    body = await request.json();
-  } catch {
-    return rpcError(null, -32700, "parse error", 400);
+  const read = await readRpcBody(request);
+  if (!("body" in read)) {
+    return read.status === 413
+      ? rpcError(null, -32600, `a request is at most ${MAX_RPC_BODY_BYTES} bytes`, 413)
+      : rpcError(null, -32700, "parse error", 400);
   }
+  const body = read.body;
   const calls = Array.isArray(body) ? body : [body];
   if (calls.length === 0 || calls.length > MAX_BATCH) return rpcError(null, -32600, `1 to ${MAX_BATCH} calls a request`, 400);
   if (env.PER_NODE && !(await withinRate(env.PER_NODE, p.node, calls.slice(1)))) return rpcError(null, -32005, "rate limit exceeded", 429);
