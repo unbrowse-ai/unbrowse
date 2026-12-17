@@ -14,6 +14,7 @@ import warnings
 from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Union
 
 from . import _generated as wire
+from ._inputs import float_string
 from ._proof import answer_holds, node_proof, port_of, token_key
 from ._signed import STREAM, answer_is_the_nodes, body_hash, sign_request
 from ._generated import primitive_request
@@ -786,9 +787,13 @@ def _json(text: str) -> Any:
 
 
 def _str(v: Value) -> str:
-    # The node takes strings; a bool goes as JavaScript would write it, so both SDKs send the same thing.
+    # The node takes strings; a bool and a float go as JavaScript would write them, so both SDKs send the same
+    # thing for the same value: Python writes 1.0 as "1.0" and 1e16 as "1e+16", JavaScript as "1" and
+    # "10000000000000000", and a site reading the input sees two different values.
     if isinstance(v, bool):
         return "true" if v else "false"
+    if isinstance(v, float):
+        return float_string(v)
     return str(v)
 
 

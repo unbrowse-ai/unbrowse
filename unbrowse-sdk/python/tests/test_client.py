@@ -457,6 +457,17 @@ class ClientTest(unittest.TestCase):
         self.assertIsNone(r.paid_usdc)
         self.assertIsNone(r.truncated)
 
+    def test_a_float_input_is_written_as_javascript_writes_it_so_both_sdks_send_the_same_thing(self):
+        # The node takes strings, and a value means what the site reads: 1.0 sent as "1.0" is not the "1" the
+        # TypeScript SDK sends for the same number, and 1e16 sent as "1e+16" is not its "10000000000000000".
+        self.node().call("hn-search", {"q": "tauri", "one": 1.0, "half": 2.5, "big": 1e16, "bigger": 1e21,
+                                       "small": 1e-7, "smaller": 0.000001, "zero": -0.0, "inf": float("inf"),
+                                       "nan": float("nan"), "long": 123456789.123456789})
+        self.assertEqual(last()["body"], {"inputs": {"q": "tauri", "one": "1", "half": "2.5",
+                                                     "big": "10000000000000000", "bigger": "1e+21",
+                                                     "small": "1e-7", "smaller": "0.000001", "zero": "0",
+                                                     "inf": "Infinity", "nan": "NaN", "long": "123456789.12345679"}})
+
     def test_a_call_whose_answer_was_cut_down_says_where_how_much_and_where_the_whole_is(self):
         r = self.node().call("list-rows")
         self.assertIsNotNone(r.truncated)
