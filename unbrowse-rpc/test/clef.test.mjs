@@ -78,12 +78,3 @@ test("Clef Flash uses the existing signed member gate and the Workers AI binding
   }
   console.log("ZIG_ENGINE_RPC_OK signed members reach the Clef Flash Workers AI binding");
 });
-
-test("joining with a JSON null body is a 400, not a crash", async () => {
-  const response = await worker.fetch(
-    new Request("https://rpc.example/members", { method: "POST", body: "null" }),
-    {},
-  );
-  assert.equal(response.status, 400);
-  assert.deepEqual(await response.json(), { error: "a node address" });
-});

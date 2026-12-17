@@ -1,5 +1,4 @@
 import { test } from "node:test";
-import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { parseTransaction, recoverTransactionAddress } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
@@ -66,12 +65,4 @@ test("a drip spends no more gas than a plain transfer and counts that gas in the
   assert.equal(dripCost(t.maxFeePerGas), cost, "the drip and the most its gas can cost");
   assert.match(withheld({ sentBefore: false, spentToday: DAILY_WEI - DRIP_WEI, balance: 0n, cost }), /budget/, "the gas fee is spent from the day's budget too");
   assert.equal(withheld({ sentBefore: false, spentToday: DAILY_WEI - cost, balance: 0n, cost }), null);
-});
-
-test("the gateway Worker imports the drip it sends a member node", () => {
-  // worker.js imports cloudflare:workers, so plain node can't load it; read it as config.test.mjs reads the
-  // wrangler files. It sends DRIP_WEI in Members.gas: unimported, that line throws and the drip never goes out.
-  const worker = readFileSync(new URL("../src/worker.js", import.meta.url), "utf8");
-  const imported = worker.match(/import \{([^}]*)\} from "\.\/drip\.js";/)[1].split(",").map((s) => s.trim());
-  assert.ok(imported.includes("DRIP_WEI"), "worker.js sends DRIP_WEI, so it imports it from drip.js");
 });

@@ -29,10 +29,9 @@ function answer(status, body) {
   });
 }
 
-/** Whether the request says its body is JSON: the media type itself, parameters aside — a type that merely
- * starts with the same letters (`application/jsonx`) is another type, not JSON. */
+/** Whether the request says its body is JSON. */
 function isJson(request) {
-  return (request.headers.get("content-type") || "").split(";", 1)[0].trim().toLowerCase() === "application/json";
+  return (request.headers.get("content-type") || "").toLowerCase().startsWith("application/json");
 }
 
 /** The request's body as text, or null when it is longer than `limit` bytes. */
@@ -298,29 +297,14 @@ async function relay(request, env, now, fetcher) {
       const known = await json(github(env, fetcher, `/issues/${row.issue_number}`));
       if (known && known.state === "closed") {
         // Closed means fixed, or not a bug: the problem seen again is a new issue, pointing at the old one.
-        const { issue, capped } = await file(row.issue_number);
+        const { issue } = await file(row.issue_number);
         if (issue) return answer(201, { issue: issue.html_url, number: issue.number, new: true, reports: 1, fingerprint: fp });
-        // The cap is checked before GitHub is asked, so nothing was opened: answer as a first report past the
-        // cap is answered, or the node marks the problem sent to the closed issue and never retries it that day.
-        if (capped) return answer(429, { error: "the relay has opened as many issues as it opens in a day; the node tries tomorrow" });
       } else {
-        // Claim the day's comment before filing it, in one update only one report can win: two reports read
-        // together both see a last_comment_day before today, so marking it only after the comment lands lets
-        // both comment. A claim that doesn't become a comment (the day's cap, or GitHub refusing) is given
-        // back, so a later report that day can still make it.
-        const claimed = await db
-          .prepare("UPDATE report_issues SET last_comment_day = ? WHERE fingerprint = ? AND last_comment_day < ? RETURNING last_comment_day")
-          .bind(day, fp, day)
-          .first();
-        if (claimed) {
-          const giveBack = () =>
-            db.prepare("UPDATE report_issues SET last_comment_day = ? WHERE fingerprint = ? AND last_comment_day = ?").bind(row.last_comment_day, fp, day).run();
-          const said = await db.prepare(BUMP).bind(`comments:${day}`, day).first();
-          if (said.count > report.COMMENTS_PER_DAY) {
-            await giveBack();
-          } else {
-            const commented = await github(env, fetcher, `/issues/${row.issue_number}/comments`, { body: report.seenAgainBody(r, row.reports) }).catch(() => null);
-            if (!commented || !commented.ok) await giveBack();
+        const said = await db.prepare(BUMP).bind(`comments:${day}`, day).first();
+        if (said.count <= report.COMMENTS_PER_DAY) {
+          const commented = await github(env, fetcher, `/issues/${row.issue_number}/comments`, { body: report.seenAgainBody(r, row.reports) }).catch(() => null);
+          if (commented && commented.ok) {
+            await db.prepare("UPDATE report_issues SET last_comment_day = ? WHERE fingerprint = ?").bind(day, fp).run();
           }
         }
       }

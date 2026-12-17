@@ -520,9 +520,7 @@ export function check(r) {
     if (typeof r[k] !== "string") return `${k} is a string`;
     if (Array.from(r[k]).length > MAX_CHARS[k]) return `${k} is at most ${MAX_CHARS[k]} characters`;
   }
-  // Judged as it would read in the issue: a summary of invisible or control characters alone, or of encoded
-  // spaces, scrubs to nothing and would file an issue whose summary is empty.
-  if (!clean(scrub(r.summary), true)) return "summary says what went wrong";
+  if (!r.summary.trim()) return "summary says what went wrong";
   if ("tool" in r && !TOOLS.includes(r.tool)) return "tool is not an allowed value";
   if ("url" in r) {
     if (typeof r.url !== "string" || r.url.length > MAX_CHARS.url) return `url is a string of at most ${MAX_CHARS.url} characters`;

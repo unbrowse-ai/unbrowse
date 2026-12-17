@@ -25,29 +25,17 @@ export function checkRecord(input) {
   if (!/^[0-9a-f]{7,40}$/.test(r.sha)) return { error: "sha" };
   if (!CONCLUSIONS.includes(r.conclusion)) return { error: "conclusion" };
   if (!isIso(r.started_at) || !isIso(r.finished_at)) return { error: "times" };
-  if (r.metrics != null && (typeof r.metrics !== "object" || Array.isArray(r.metrics))) return { error: "metrics" };
   const metrics = {};
   for (const [k, v] of Object.entries(r.metrics ?? {})) {
     if (!METRICS.includes(k)) return { error: `metric ${k}` };
-    const fits =
-      k === "cost_usd"
-        ? Number.isFinite(v) && v >= 0
-        : k === "coverage_pct"
-          ? Number.isFinite(v) && v >= 0 && v <= 100
-          : Number.isSafeInteger(v) && v >= 0 && (k !== "qa_pass" || v <= 1);
-    if (typeof v !== "number" || !fits) return { error: `metric ${k}` };
+    if (typeof v !== "number" || !Number.isFinite(v)) return { error: `metric ${k}` };
     metrics[k] = v;
   }
-  for (const [part, whole] of [["qa_checks_pass", "qa_checks_total"], ["bank_pass", "bank_total"], ["coverage_covered", "coverage_total"]]) {
-    if (metrics[part] !== undefined && metrics[whole] !== undefined && metrics[part] > metrics[whole]) return { error: `metric ${part}` };
-  }
-  if (r.sites != null && !Array.isArray(r.sites)) return { error: "sites" };
   const sites = [];
   for (const s of r.sites ?? []) {
     if (typeof s?.site !== "string" || !s.site || s.site.length > 200) return { error: "site" };
-    if (sites.some((kept) => kept.site === s.site)) return { error: "site" };
     if (!HARD_LABELS.includes(s.label)) return { error: "site label" };
-    sites.push({ site: s.site, label: s.label, seconds: Number.isFinite(s.seconds) && s.seconds >= 0 ? s.seconds : null });
+    sites.push({ site: s.site, label: s.label, seconds: Number.isFinite(s.seconds) ? s.seconds : null });
   }
   if (sites.length > 100) return { error: "sites" };
   const wall = (Date.parse(r.finished_at) - Date.parse(r.started_at)) / 1000;
