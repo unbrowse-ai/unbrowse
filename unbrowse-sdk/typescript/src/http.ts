@@ -94,7 +94,7 @@ const CLASSES: Record<string, typeof UnbrowseError> = Object.fromEntries(ERRORS.
 
 /** The error for a failure: the class its `code` names, else a plain `UnbrowseError`. */
 export function errorFor(message: string, status: number, code: string, body?: unknown): UnbrowseError {
-  return new (CLASSES[code] ?? UnbrowseError)(message, status, code, body);
+  return new (Object.hasOwn(CLASSES, code) ? CLASSES[code] : UnbrowseError)(message, status, code, body);
 }
 
 /** Each status the node answers with, as its code: the first `ERRORS` names for it (422 is `unprocessable` unless the
@@ -236,7 +236,7 @@ export async function send(line: Line, method: "GET" | "POST", path: string, opt
   if (!res.ok) {
     const why = typeof parsed?.error === "string" ? parsed.error : text || res.statusText;
     // A code the node names (`browser_missing`) says more than the status; a node from before codes names none.
-    const code = typeof parsed?.code === "string" && parsed.code in CLASSES ? parsed.code : CODES[res.status] ?? `http_${res.status}`;
+    const code = typeof parsed?.code === "string" && Object.hasOwn(CLASSES, parsed.code) ? parsed.code : CODES[res.status] ?? `http_${res.status}`;
     throw errorFor(why, res.status, code, parsed ?? text);
   }
   return parsed;
