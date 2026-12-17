@@ -26,6 +26,14 @@ Retry = Literal["as_is", "check_first", "never"]
 
 
 @dataclass
+class RouteInputOption:
+    """One value a route input offers, by the value to send and the words the page shows for it."""
+
+    value: str
+    label: Optional[str] = None
+
+
+@dataclass
 class RouteInput:
     """One of a route's inputs, by the name the page gave it."""
 
@@ -38,6 +46,15 @@ class RouteInput:
     """``text``, or ``file`` for a file the route uploads: pass the file's path as the value. The path must be inside
     the node's file root (``~/.agent-browser/files`` unless ``AGENT_BROWSER_FILE_ROOT`` says otherwise); a relative
     path is taken from there. A node that predates file inputs lists every input as ``text``."""
+    optional: bool = False
+    """The call may leave this input out: the route runs without it."""
+    supply: bool = False
+    """The caller must supply this input: the value the walk used came from the owner's own session, so the node
+    withholds it and sends no ``default`` for it."""
+    description: Optional[str] = None
+    """What the input is for, in the words written from the walk, when the node has them."""
+    options: List[RouteInputOption] = field(default_factory=list)
+    """The values the page offers for this input, when it offers a choice."""
 
     @property
     def file(self) -> bool:
@@ -52,6 +69,11 @@ class RouteInput:
             default=d.get("default"),
             secret=d.get("secret") is True,
             kind=kind if isinstance(kind, str) and kind else "text",
+            optional=d.get("optional") is True,
+            supply=d.get("supply") is True,
+            description=d.get("description") if isinstance(d.get("description"), str) else None,
+            options=[RouteInputOption(value=str(o.get("value", "")), label=o.get("label") if isinstance(o.get("label"), str) else None)
+                     for o in d.get("options") or [] if isinstance(o, dict)],
         )
 
 

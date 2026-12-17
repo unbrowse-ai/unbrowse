@@ -3,6 +3,9 @@ import type * as W from "./generated.js";
 /** Any JSON value: what a site answers is its own shape. */
 export type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
 
+/** One value a route input offers, by the value to send and the words the page shows for it. */
+export type RouteInputOption = { value: string; label?: string };
+
 /** One of a route's inputs, by the name the page gave it. */
 export type RouteInput = {
   name: string;
@@ -10,6 +13,22 @@ export type RouteInput = {
   default?: string | null;
   /** A password, one-time code or card number: typed by hand, never shown back. */
   secret?: boolean;
+  /**
+   * `text`, or `file` for a file the route uploads: pass the file's path as the value, inside the node's file
+   * root. A node that predates file inputs lists every input as `text`, or says nothing.
+   */
+  kind?: "text" | "file";
+  /** The call may leave this input out: the route runs without it. */
+  optional?: boolean;
+  /**
+   * The caller must supply this input: the value the walk used came from the owner's own session, so the node
+   * withholds it and sends no `default` for it.
+   */
+  supply?: boolean;
+  /** What the input is for, in the words written from the walk, when the node has them. */
+  description?: string;
+  /** The values the page offers for this input, when it offers a choice. */
+  options?: RouteInputOption[];
 };
 
 /**

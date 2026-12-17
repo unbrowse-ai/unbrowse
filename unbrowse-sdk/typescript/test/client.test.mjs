@@ -59,6 +59,10 @@ function answer(req, body) {
       if (url.searchParams.get("q") === "listed local") {
         return [200, { routes: [{ id: "hn-search", site: "hn.algolia.com", what: "search HN stories", method: "GET", path: "/api/v1/search", write: false, listed: true, yours: true, inputs: [], link: "unbrowse://hn.algolia.com/hn-search" }] }];
       }
+      if (url.searchParams.get("q") === "sort rows") return [200, { routes: [{ id: "sort-rows", site: "rows.example", what: "list rows", write: false, inputs: [
+        { name: "sort", default: null, secret: false, kind: "text", supply: true, optional: true, description: "how to order the rows", options: [{ value: "new", label: "Newest" }, { value: "top" }] },
+        { name: "file", default: null, secret: false, kind: "file" },
+      ] }] }];
       if (url.searchParams.get("q") === "flights") {
         return [200, { routes: [
           { id: "0x" + "a".repeat(64), site: "example-air.com", what: "search flights", contributor: "0xdef", fee: 0.4, remote: true, over_max: "it costs 0.4 USDC to fetch, over the owner's maximum of 0.05 USDC a fetch, and the node never pays more" },
@@ -228,6 +232,14 @@ test("a listed local route keeps the link it can be shared by", async () => {
   assert.equal(route.remote, false);
   assert.equal(route.listed, true);
   assert.equal(route.link, "unbrowse://hn.algolia.com/hn-search");
+});
+
+test("a route input says what the caller must supply and may leave out", async () => {
+  const routes = await node().search("sort rows");
+  assert.deepEqual(routes[0].inputs, [
+    { name: "sort", default: null, secret: false, kind: "text", supply: true, optional: true, description: "how to order the rows", options: [{ value: "new", label: "Newest" }, { value: "top" }] },
+    { name: "file", default: null, secret: false, kind: "file" },
+  ]);
 });
 
 test("search returns network routes with their fee, and says which are over the owner's maximum", async () => {

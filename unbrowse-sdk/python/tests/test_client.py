@@ -324,6 +324,24 @@ class ClientTest(unittest.TestCase):
         self.assertFalse(reel.inputs[1].file)
         self.assertFalse(RouteInput.of({"name": "q", "default": "rust", "secret": False}).file)
 
+    def test_a_route_input_says_what_the_caller_must_supply_and_may_leave_out(self):
+        from unbrowse import RouteInput
+
+        # The node withholds a default the owner's own session gave (`supply`), marks an input the call may
+        # leave out (`optional`), and says what the page offers for it (`description`, `options`).
+        sort = RouteInput.of({"name": "sort", "default": None, "secret": False, "kind": "text", "supply": True,
+                              "optional": True, "description": "how to order the rows",
+                              "options": [{"value": "new", "label": "Newest"}, {"value": "top"}]})
+        self.assertTrue(sort.supply)
+        self.assertTrue(sort.optional)
+        self.assertEqual(sort.description, "how to order the rows")
+        self.assertEqual([(o.value, o.label) for o in sort.options], [("new", "Newest"), ("top", None)])
+        plain = RouteInput.of({"name": "q", "default": "rust", "secret": False})
+        self.assertFalse(plain.supply)
+        self.assertFalse(plain.optional)
+        self.assertIsNone(plain.description)
+        self.assertEqual(plain.options, [])
+
     def test_search_returns_network_routes_with_their_fee_and_which_are_over_the_owners_maximum(self):
         over, under = self.node().search("flights")
         self.assertTrue(over.remote)
