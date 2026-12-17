@@ -175,9 +175,25 @@ def changed(base, where="."):
     """The files the agent changed against `base` in the work tree `where`: each one's text at `base` (empty for a new
     file) and its diff with no context, leaving out the agent's own notes."""
     git = lambda *a: subprocess.run(["git", "-C", where, *a], capture_output=True, text=True)
-    # `-z`: a name is one path however it is spelled. Splitting the listing on whitespace would hand the guard
-    # fragments of a name holding a space, and git quotes a name holding a non-ASCII letter without it.
-    names = [n for n in git("diff", "--name-only", "-z", base).stdout.split("\0") if n]
+    # `-z`: a name is one path however it is spelled; `-M` reports renames with both old and new paths
+    # so a workflow moved out of `.github/` is still guarded like one edited in place.
+    tokens = git("diff", "--name-status", "-M", "-z", base).stdout.split("\0")
+    names = []
+    i = 0
+    while i < len(tokens):
+        st = tokens[i]
+        if not st:
+            i += 1
+            continue
+        if st[:1] in ("R", "C") and i + 2 < len(tokens):
+            names.extend([tokens[i + 1], tokens[i + 2]])
+            i += 3
+        elif i + 1 < len(tokens):
+            names.append(tokens[i + 1])
+            i += 2
+        else:
+            break
+    names = list(dict.fromkeys(n for n in names if n))
     untracked = [n for n in git("ls-files", "--others", "--exclude-standard", "-z").stdout.split("\0") if n]
     out = {}
     for f in [n for n in names + untracked if not n.startswith(".autofix/")]:

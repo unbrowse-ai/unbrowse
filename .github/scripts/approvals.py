@@ -54,7 +54,10 @@ def glob(pattern, path):
     out, i = ["^"], 0
     while i < len(pattern):
         c = pattern[i]
-        if pattern[i:i + 3] == "**/":
+        if pattern[i:i + 4] == "/**/":
+            out.append("/(?:.*/)?")
+            i += 4
+        elif pattern[i:i + 3] == "**/":
             # `**/` crosses any number of folders, including none: `**/*.rs` names a root file too.
             out.append("(?:.*/)?")
             i += 3
