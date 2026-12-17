@@ -32,6 +32,27 @@ export function nodeProgram(program?: string): string | undefined {
   return [program, dir && join(dir, name)].find((p): p is string => !!p && existsSync(p));
 }
 
+/** The port a loopback address names, when it names one: a node started for that address listens there. */
+function loopbackPort(base: string): number | undefined {
+  let url: URL;
+  try {
+    url = new URL(base);
+  } catch {
+    throw errorFor("invalid node address: check the host and port", 0, "unreachable");
+  }
+  if (!["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)) return undefined;
+  // The local listener binds IPv4 and checks the HTTP Host including its port.
+  // URL normalizes the default HTTP port to an empty string.
+  if (url.hostname === "[::1]" || url.protocol !== "http:" || !Number(url.port)) {
+    throw errorFor(
+      "to start a local node, use http://127.0.0.1 or http://localhost with an explicit port such as 7788",
+      0,
+      "unreachable",
+    );
+  }
+  return Number(url.port);
+}
+
 /** Whether anything answers HTTP at `base`. */
 async function answers(base: string, f: typeof fetch): Promise<boolean> {
   try {
@@ -146,6 +167,30 @@ export async function bring(opts: StartOptions = {}): Promise<{ baseUrl: string;
         0,
         "unreachable",
       );
+    }
+    // A node this starts must listen at the address being waited on: when that address is
+    // loopback and names a port (a named baseUrl / UNBROWSE_NODE) and no port was named
+    // separately, the started node takes that port instead of the home's default, which
+    // nothing here would ever answer on. A separately named port that disagrees can
+    // never come up at the address, so it is said now rather than after the timeout.
+    const namedPort = loopbackPort(baseUrl);
+    if (namedPort !== undefined) {
+      const childPort = opts.env?.UNBROWSE_PORT;
+      if (childPort !== undefined && childPort.replace(/^0+/, "") !== String(namedPort)) {
+        throw errorFor(
+          `UNBROWSE_PORT must match the loopback address's port ${namedPort}: name one port, not two`,
+          0,
+          "unreachable",
+        );
+      }
+      if (opts.port && opts.port !== namedPort) {
+        throw errorFor(
+          `the node would listen on port ${opts.port}, but the address uses ${namedPort}: name one port, not two`,
+          0,
+          "unreachable",
+        );
+      }
+      nodeEnv.UNBROWSE_PORT = String(namedPort);
     }
     const l = launch(program, nodeEnv, opts.output ?? "ignore");
     started = l.started;
