@@ -131,7 +131,8 @@ export function trimBase(url: string): string {
  * the token is never sent at all, each request is signed with it (`signed.ts`). The proof keeps what a request says
  * from a listener that took the node's port while it was away and can't reach the node.
  */
-export async function proveNode(line: Line, token: string, timeoutMs: number): Promise<void> {
+export async function proveNode(line: Line, token: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
   const port = portOf(line.baseUrl);
   // From here the token isn't accepted, as a 401 says: the listener isn't the node it is for, or the node no longer
   // holds it (revoked, expired, an owner token from before a restart). Which, a client can't tell, and needn't.
@@ -143,10 +144,17 @@ export async function proveNode(line: Line, token: string, timeoutMs: number): P
   const timeout = AbortSignal.timeout(timeoutMs);
   let answer: unknown;
   try {
-    // A redirect is never followed: whatever answers here proves itself here, or not at all.
-    const res = await line.fetch(`${line.baseUrl}/v1/node/proof?challenge=${hex(challenge)}&key=${tokenKey(token)}`, { signal: timeout, redirect: "manual" });
-    answer = redirected(res) ? undefined : await res.json().catch(() => undefined);
+    // A redirect is never followed: whatever answers here proves itself here, or not at all. The caller's own signal
+    // ends the proof too: a caller who has given up (or an owner stream being closed) isn't held for the proof's
+    // whole wait, and a signal already aborted sends nothing.
+    const res = await line.fetch(`${line.baseUrl}/v1/node/proof?challenge=${hex(challenge)}&key=${tokenKey(token)}`, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout, redirect: "manual" });
+    answer = redirected(res) ? undefined : await res.json().catch((e) => {
+      // A proof cut short by the caller's abort or its own wait is that, not a refusal.
+      if (signal?.aborted || timeout.aborted) throw e;
+      return undefined;
+    });
   } catch (e) {
+    signal?.throwIfAborted();
     if (timeout.aborted) throw errorFor(`the node didn't answer within ${timeoutMs} ms`, 0, "timeout");
     throw errorFor(`couldn't reach the node at ${line.baseUrl}: is the Unbrowse app running? (${(e as Error).message})`, 0, "unreachable");
   }
@@ -173,7 +181,7 @@ export async function send(line: Line, method: "GET" | "POST", path: string, opt
   const token = line.token;
   // What answers there proves first it is the node the token is for, so nothing a request says goes to a listener that
   // can't reach the node.
-  if (token) await proveNode(line, token, limit);
+  if (token) await proveNode(line, token, limit, opts.signal);
   const url = `${line.baseUrl}${path}`;
   const bytes = opts.body === undefined ? new Uint8Array() : new TextEncoder().encode(JSON.stringify(opts.body));
   const signedBy = token ? await signRequest(token, method, url, bytes) : undefined;
