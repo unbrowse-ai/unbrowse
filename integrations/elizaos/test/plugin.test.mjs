@@ -179,6 +179,17 @@ test("parameters the planner gives are used as they are, with no model call", as
   assert.equal(result.data.reply.how, "learned");
 });
 
+test("a boolean parameter given as false reaches the node", async () => {
+  const judge = plugin.actions.find((a) => a.name === "UNBROWSE_JUDGE");
+  const rt = await runtime();
+  await run(judge, rt, message("r1 is not a write", { actionParams: { route_id: "r1", verdict: "right", writes: false } }));
+  assert.equal(last().url, "/v1/routes/r1/judge");
+  assert.equal(last().body.writes, false, "writes: false undoes a write marking; it is a value, not an omission");
+  const said = await runtime({ model: "<response><route_id>r1</route_id><verdict>right</verdict><writes>false</writes></response>" });
+  await run(judge, said, message("r1 is not a write"));
+  assert.equal(last().body.writes, false, "the model's <writes>false</writes> is sent as false too");
+});
+
 test("a number the conversation never named is not sent", async () => {
   const judge = plugin.actions.find((a) => a.name === "UNBROWSE_JUDGE");
   const said = "<response><route_id>r1</route_id><verdict>right</verdict><bounty>4</bounty><entry>e1</entry></response>";
