@@ -37,6 +37,8 @@ def plan(workflow_text):
 
 def plan_problems(shards, numbers):
     problems, given = [], {}
+    for n in sorted({n for n in numbers if numbers.count(n) > 1}):
+        problems.append(f"check {n} is listed twice in checklist.md")
     for shard, checks in sorted(shards.items()):
         for n in checks:
             if n in given:
