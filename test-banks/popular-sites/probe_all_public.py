@@ -35,15 +35,26 @@ def now_iso():
     return datetime.now(timezone.utc).isoformat()
 
 
+def host_port(parsed):
+    host = parsed.hostname or ""
+    if ":" in host:  # IPv6 literal
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    return f"{host}:{port}" if port else host
+
+
 def origin(url):
     parsed = urlparse(url)
-    return f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else None
+    return f"{parsed.scheme}://{host_port(parsed)}" if parsed.scheme and parsed.hostname else None
 
 
 def safe_url(url):
-    """Do not persist query strings or fragments that may carry auth state."""
+    """Do not persist userinfo, query strings or fragments that may carry auth state."""
     parsed = urlparse(url)
-    return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
+    return urlunparse((parsed.scheme, host_port(parsed), parsed.path, "", "", ""))
 
 
 def public_redirect_host(url):
