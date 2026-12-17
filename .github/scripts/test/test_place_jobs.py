@@ -322,6 +322,17 @@ class Main(unittest.TestCase):
         )
         self.assertEqual(fork_placed, {"qa": pj.FALLBACK["linux"], "skills": pj.FALLBACK["linux"]})
 
+    def test_the_linux_fallback_override_never_places_a_mac_job(self):
+        # bank.yml asks for hard_sites=linux and writes=mac in one run, with
+        # FALLBACK_LINUX set: the override is the Linux fallback only, so a
+        # Mac job with no free Mac keeps the Mac fallback, never Linux labels.
+        steam = ["self-hosted", "Linux", "X64", "steam-machine"]
+        placed, _, _ = self.run_main(
+            ["hard_sites=linux", "writes=mac"],
+            {"GITHUB_REPOSITORY": CORE, "FALLBACK_LINUX": json.dumps(steam)},
+        )
+        self.assertEqual(placed, {"hard_sites": steam, "writes": pj.FALLBACK["mac"]})
+
 
 if __name__ == "__main__":
     unittest.main()
