@@ -187,10 +187,12 @@ def summarize(rows, idle, after, idle_res, after_res):
         return round(statistics.median(xs), 3) if xs else None
 
     counted = [r for r in rows if not r.get("set_aside")]
-    firsts = [r["first_s"] if r.get("first_ok") else max(r["first_s"], NO_ANSWER_FIRST_S)
-              for r in counted if "first_s" in r]
+    # A row that errored before a time was recorded has no answer either: it counts at the floor,
+    # never out of the median, or failing fast would improve the goal it failed.
+    firsts = [r["first_s"] if r.get("first_ok") else max(r.get("first_s", 0), NO_ANSWER_FIRST_S)
+              for r in counted]
     answered = [r for r in counted if r.get("warm_ok") and r.get("warm_how") in ("called", "network", "learned")]
-    warms = [r["warm_ms"] if r in answered else max(r["warm_ms"], NO_ANSWER_WARM_MS) for r in counted if "warm_ms" in r]
+    warms = [r["warm_ms"] if r in answered else max(r.get("warm_ms", 0), NO_ANSWER_WARM_MS) for r in counted]
     return {
         "first_reply_s": med(firsts),
         "warm_call_ms": med(warms),

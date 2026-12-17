@@ -80,6 +80,35 @@ class Reading(unittest.TestCase):
 
 
 class Placing(unittest.TestCase):
+    def test_an_added_line_that_looks_like_a_file_header_stays_in_its_file(self):
+        diff = """diff --git a/notes.md b/notes.md
+--- a/notes.md
++++ b/notes.md
+@@ -1,2 +1,3 @@
+ context one
++++ a line whose text starts with two pluses
+ context three
+diff --git a/other.md b/other.md
+--- a/other.md
++++ b/other.md
+@@ -5,1 +5,1 @@
+-old five
++new five
+"""
+        paths, lines = code_review.changed_lines(diff)
+        self.assertEqual(paths, {"notes.md": {2}, "other.md": {5}})
+        self.assertEqual(lines["notes.md"], {1, 2, 3})
+
+    def test_unicode_separators_in_the_added_text_do_not_end_a_hunk(self):
+        diff = "+++ b/notes.md\n@@ -0,0 +1,2 @@\n+two\u2028parts\n+++ still content\n"
+        paths, lines = code_review.changed_lines(diff)
+        self.assertEqual(paths, {"notes.md": {1, 2}})
+        self.assertEqual(lines, paths)
+
+    def test_a_truncated_hunk_has_no_extra_line_after_its_final_newline(self):
+        _, lines = code_review.changed_lines("+++ b/a\n@@ -0,0 +1,2 @@\n+one\n")
+        self.assertEqual(lines, {"a": {1}})
+
     def test_a_line_the_change_added_or_the_context_of_one_is_where_a_comment_may_go(self):
         paths, lines = code_review.changed_lines(DIFF)
         self.assertIn("app/src/lib.rs", paths)
@@ -101,6 +130,19 @@ class Placing(unittest.TestCase):
     def test_a_path_the_agent_prefixed_with_pr_is_read_as_the_repository_s(self):
         paths, lines = code_review.changed_lines(DIFF)
         self.assertEqual(code_review.place({"severity": "nit", "path": "pr/app/src/lib.rs", "line": 11}, paths, lines, "pr")[0], "inline")
+
+    def test_a_finding_in_a_dot_directory_is_placed_inline_at_its_touched_line(self):
+        diff = ("diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n"
+                "--- a/.github/workflows/ci.yml\n"
+                "+++ b/.github/workflows/ci.yml\n"
+                "@@ -1,1 +1,2 @@\n"
+                " name: CI\n"
+                "+on: push\n")
+        paths, lines = code_review.changed_lines(diff)
+        for said in (".github/workflows/ci.yml", "./.github/workflows/ci.yml", "pr/.github/workflows/ci.yml"):
+            where, path, number, _, why = code_review.place(
+                {"severity": "nit", "path": said, "line": 2}, paths, lines, "pr")
+            self.assertEqual((where, path, number, why), ("inline", ".github/workflows/ci.yml", 2, None), said)
 
 
 class TheReview(unittest.TestCase):
@@ -168,6 +210,18 @@ class TheReview(unittest.TestCase):
         self.assertEqual(json.loads(files["review.json"])["comments"], [])
         self.assertIn("ok=false", out)
         self.assertEqual(json.loads(files["findings.json"])["findings"], [])
+
+
+    def test_an_answer_whose_shape_is_not_the_one_asked_for_is_unreadable_not_a_crash(self):
+        for answer in (
+            {"summary": "Sound.", "findings": {"severity": "nit"}},
+            {"summary": "Sound.", "findings": ["off by one"]},
+            {"summary": ["Sound."], "findings": []},
+        ):
+            files, out = self.run_it(json.dumps(answer))
+            self.assertIn("could not be read", files["review.json"])
+            self.assertIn("ok=false", out)
+            self.assertEqual(json.loads(files["findings.json"])["findings"], [])
 
 
 if __name__ == "__main__":

@@ -16,8 +16,8 @@ repository root). The job runs only those tests under llvm-cov and gives this sc
   - a pull request whose added or changed lines on the serving path are under `changed_floor` percent run by the
     behaviour suite (with --diff), naming each file and line: a change to how an agent is answered comes with a test
     that asks as an agent does.
-Lines of a file's in-file unit tests (from `#[cfg(test)]` before `mod` to the end) are left out: they are tests, not
-the path. Whole-file numbers are reported, never refused.
+Lines of a file's in-file unit tests (the `#[cfg(test)]` `mod` ranges themselves) are left out:
+production code after a test module is still the serving path. Whole-file numbers are reported, never refused.
 
 Standard library only, as promotion_gate.py is.
 """
@@ -34,17 +34,87 @@ from promotion_gate import parse_diff, _read_lines, _ranges  # noqa: E402
 
 TEST_MODULE = re.compile(r"^\s*#\[cfg\(test\)\]\s*$")
 MOD_LINE = re.compile(r"^\s*(pub(\([^)]*\))?\s+)?mod\s+\w+")
+RAW_STRING = re.compile(r'(?<!\w)[bc]?r(#*)"')
 
 
-def test_module_start(text):
-    """The 1-based line where a file's in-file unit tests begin (`#[cfg(test)]` followed by a `mod`), or None."""
-    lines = text.splitlines()
-    for i, line in enumerate(lines):
-        if TEST_MODULE.match(line):
-            nxt = next((l for l in lines[i + 1:] if l.strip() and not l.strip().startswith("#[")), "")
-            if MOD_LINE.match(nxt):
+def _module_end(text, at):
+    """Offset just past a `mod` declaration starting at `at`: past its `;`, or past the brace that
+    closes its body. Comments, strings, raw strings and char literals are skipped, so a brace
+    inside one of those does not open or close the module."""
+    i, depth, seen_brace = at, 0, False
+    while i < len(text):
+        pair = text[i:i + 2]
+        if pair == "//":
+            end = text.find(chr(10), i)
+            i = len(text) if end < 0 else end
+            continue
+        if pair == "/*":
+            depth_comment, i = 1, i + 2
+            while i < len(text) and depth_comment:
+                if text[i:i + 2] == "/*":
+                    depth_comment, i = depth_comment + 1, i + 2
+                elif text[i:i + 2] == "*/":
+                    depth_comment, i = depth_comment - 1, i + 2
+                else:
+                    i += 1
+            continue
+        raw = RAW_STRING.match(text, i)
+        if raw:
+            close = '"' + raw.group(1)
+            end = text.find(close, raw.end())
+            i = len(text) if end < 0 else end + len(close)
+            continue
+        if text[i] == '"' or pair == 'b"':
+            i += 2 if pair == 'b"' else 1
+            while i < len(text):
+                if text[i] == chr(92):
+                    i += 2
+                elif text[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            continue
+        if text[i] == "'" or pair == "b'":
+            j = i + (2 if pair == "b'" else 1)
+            if j < len(text):
+                j += 2 if text[j] == chr(92) else 1
+            if j < len(text) and text[j] == "'":
+                i = j + 1
+                continue
+        if text[i] == ";" and not seen_brace:
+            return i + 1
+        if text[i] == "{":
+            depth, seen_brace = depth + 1, True
+        elif text[i] == "}":
+            depth -= 1
+            if seen_brace and depth == 0:
                 return i + 1
-    return None
+        i += 1
+    return len(text)
+
+
+def test_module_ranges(text):
+    """(first, last) line of each in-file `#[cfg(test)]` module, 1-based and inclusive. Only the
+    module itself is a test: production code after it is still the serving path, so a file whose
+    tests sit in the middle keeps the lines below them."""
+    # LCOV numbers source lines by LF. Unicode separators in a Rust string are data.
+    lines = text.split("\n")
+    offsets, at = [], 0
+    for line in lines:
+        offsets.append(at)
+        at += len(line) + 1
+    ranges = []
+    for i, line in enumerate(lines):
+        if not TEST_MODULE.match(line):
+            continue
+        j = i + 1
+        while j < len(lines) and (not lines[j].strip() or lines[j].lstrip().startswith("#[")):
+            j += 1
+        if j < len(lines) and MOD_LINE.match(lines[j]):
+            end = _module_end(text, offsets[j])
+            ranges.append((i + 1, text.count(chr(10), 0, end) + 1))
+    return ranges
 
 
 def relative(name, root):
@@ -73,9 +143,9 @@ def read_lcov(path, root, paths):
             mine[n] = mine.get(n, False) or ran
     for rel, hits in out.items():
         src = os.path.join(root, rel)
-        start = test_module_start(open(src).read()) if os.path.exists(src) else None
-        if start:
-            for n in [n for n in hits if n >= start]:
+        ranges = test_module_ranges(open(src).read()) if os.path.exists(src) else None
+        if ranges:
+            for n in [n for n in hits if any(start <= n <= end for start, end in ranges)]:
                 del hits[n]
     return out
 
@@ -107,12 +177,16 @@ def judge(config, hits, root, log_text=None, changed=None):
     if changed is not None:
         new = {"covered": 0, "total": 0, "files": {}}
         for rel, numbers in sorted(changed.items()):
-            if not on_path(rel, paths) or rel not in hits:
+            if not on_path(rel, paths):
                 continue
-            counted = sorted(n for n in numbers if n in hits[rel])
+            # A serving-path file the report never mentions was not run by the suite at all, so every
+            # line the change adds to it counts as not run; leaving it out would shrink both sides of
+            # the floor and let the change through unmeasured.
+            ran = hits.get(rel)
+            counted = sorted(numbers) if ran is None else sorted(n for n in numbers if n in ran)
             if not counted:
                 continue
-            missed = [n for n in counted if not hits[rel][n]]
+            missed = counted if ran is None else [n for n in counted if not ran[n]]
             new["files"][rel] = {"covered": len(counted) - len(missed), "total": len(counted), "missed": missed}
             new["covered"] += len(counted) - len(missed)
             new["total"] += len(counted)

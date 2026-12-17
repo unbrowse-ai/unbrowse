@@ -93,6 +93,29 @@ class AnvilTests(unittest.TestCase):
         pids = {line.split("pid=")[1] for line in body.splitlines() if "pid=" in line}
         self.assertEqual(len(pids), 4, "each test must run in its own OS process")
 
+    def test_the_run_command_fails_when_a_test_it_ran_failed(self):
+        # coverage.yml guards this command with `|| { status=1; ...; }`: a failed Anvil test must
+        # reach it as a non-zero exit, not only as a warning line, or the coverage job stays green.
+        import io
+        import stat
+        from contextlib import redirect_stdout
+
+        binary = os.path.join(self.root, "fake-test-bin")
+        with open(binary, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\nif [ \"$3\" = bad_test ]; then exit 1; fi\nexit 0\n")
+        os.chmod(binary, os.stat(binary).st_mode | stat.S_IEXEC)
+        log = os.path.join(self.root, "out.log")
+
+        def run(names):
+            tests = os.path.join(self.root, "tests.txt")
+            with open(tests, "w", encoding="utf-8") as f:
+                f.write("\n".join(names) + "\n")
+            with redirect_stdout(io.StringIO()):
+                return at.main(["--run", "--binary", binary, "--tests", tests, "--log", log])
+
+        self.assertEqual(run(["good_test"]), 0)
+        self.assertEqual(run(["good_test", "bad_test"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
