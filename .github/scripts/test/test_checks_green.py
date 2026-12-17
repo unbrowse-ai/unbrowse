@@ -43,13 +43,16 @@ def message(n: int) -> str:
 
 
 class ARedMergeIsSeen(unittest.TestCase):
-    def test_884_merged_with_failed_and_cancelled_checks_is_a_red_merge(self):
+    def test_884_merged_while_its_checks_were_still_running_is_a_red_merge(self):
         got = cg.red_merge(pr(884), message(884), OWN)
         self.assertTrue(got["red"], got["why"])
         self.assertEqual(got["merged_by"], "lekt9")
         self.assertIn("`lekt9`", got["body"])
-        self.assertTrue(any("failed" in b for b in got["bad"]), got["bad"])
-        self.assertTrue(any("cancelled" in b for b in got["bad"]), got["bad"])
+        # The fixture was recorded after the merge: the failures and cancellations in it all completed
+        # after mergedAt (the cancellations are the merge closing the pull request), so at the merge
+        # those checks were still running, and the ones that only started after it are not read at all.
+        self.assertTrue(any("still running" in b for b in got["bad"]), got["bad"])
+        self.assertFalse(any("failed" in b or "cancelled" in b for b in got["bad"]), got["bad"])
         self.assertFalse(any("Stop the closed pull request" in b for b in got["bad"]),
                          "the closing workflow's own jobs are not the pull request's checks")
         self.assertIn("Agent (merge commit trailer): none", got["body"], "no trailer is said as none, not dropped")
@@ -83,6 +86,36 @@ class ARedMergeIsSeen(unittest.TestCase):
                                                  "url": check["detailsUrl"], "state": "running"})])
         self.assertIn("still running", got["bad"][0])
 
+    def test_a_check_is_read_as_it_stood_at_the_merge_not_as_it_ended_after_it(self):
+        # pr-closed reads the rollup after the merge, so a check that was still running at the merge can
+        # already show the pass it reached later, and a check that only started after the merge (the
+        # fixture's own Claude Approvals check did) was never a check on the merge at all.
+        p = pr(909)
+        check = next(c for c in p["statusCheckRollup"] if c.get("conclusion") == "SUCCESS")
+        check["completedAt"] = "2999-01-01T00:00:00Z"
+        got = cg.red_merge(p, "", OWN)
+        self.assertTrue(got["red"], "a check that finished after the merge was still running at it")
+        self.assertEqual(len(got["bad"]), 1, got["bad"])
+        self.assertIn("still running", got["bad"][0])
+
+        p = pr(909)
+        late = dict(next(c for c in p["statusCheckRollup"] if c.get("conclusion") == "SUCCESS"),
+                    name="Started after the merge", conclusion="FAILURE",
+                    startedAt="2999-01-01T00:00:00Z", completedAt="2999-01-01T00:01:00Z")
+        p["statusCheckRollup"].append(late)
+        self.assertFalse(cg.red_merge(p, "", OWN)["red"],
+                         "a check that started after the merge does not make the merge red")
+
+        p = pr(909)
+        failed = next(c for c in p["statusCheckRollup"] if c.get("conclusion") == "SUCCESS")
+        failed["conclusion"] = "FAILURE"
+        rerun = dict(failed, conclusion="SUCCESS", startedAt="2999-01-01T00:00:00Z",
+                     completedAt="2999-01-01T00:01:00Z")
+        p["statusCheckRollup"].append(rerun)
+        got = cg.red_merge(p, "", OWN)
+        self.assertTrue(got["red"], "a rerun after the merge does not replace the failure at the merge")
+        self.assertTrue(any("failed" in b for b in got["bad"]), got["bad"])
+
     def test_a_queued_check_and_a_pending_status_are_running(self):
         self.assertEqual(cg.reading("QUEUED", None), "running")
         self.assertEqual(cg.reading("COMPLETED", None), "red", "completed with no conclusion is not a pass")
@@ -100,7 +133,7 @@ class ARedMergeIsSeen(unittest.TestCase):
         failed = dict(check, conclusion="FAILURE", startedAt="2000-01-01T00:00:00Z")
         p["statusCheckRollup"].insert(0, failed)
         self.assertFalse(cg.red_merge(p, "", OWN)["red"])
-        newer = dict(check, conclusion="FAILURE", startedAt="2999-01-01T00:00:00Z")
+        newer = dict(check, conclusion="FAILURE", startedAt="2026-11-24T10:00:00Z", completedAt="2026-11-24T10:01:00Z")
         p["statusCheckRollup"].append(newer)
         self.assertTrue(cg.red_merge(p, "", OWN)["red"], "a newer failure is the check's state")
 
