@@ -109,6 +109,19 @@ class BrowserState(unittest.TestCase):
             out["route_for_goal"] = ROUTE
         return 200, out
 
+    def test_a_next_that_is_not_a_command_is_no_command_not_its_letters(self):
+        for nxt in ("ask_owner", {"tool": "unbrowse_browse", "args": "ask_owner"}, {"tool": "unbrowse_browse", "args": {"do": "ask_owner"}}):
+            with self.subTest(next=nxt):
+                self.stub.reply = lambda m, p, q, h, body, nxt=nxt: (200, {"site": "chat.example.com", "output": "held", "needs_owner": True, "next": nxt})
+                self.assertIsNone(self.browser.click("@e1").next)
+        self.stub.reply = lambda m, p, q, h, body: (200, {"site": "chat.example.com", "output": "held", "needs_owner": True,
+                                                           "next": {"tool": "unbrowse_browse", "args": {"do": ["ask_owner", "a code"]}}})
+        self.assertEqual(self.browser.click("@e1").next, ["ask_owner", "a code"])
+
+    def test_next_still_accepts_a_bare_command_from_an_older_node(self):
+        self.stub.reply = lambda *args: (200, {"site": "chat.example.com", "output": "held", "next": ["click", "@e1"]})
+        self.assertEqual(self.browser.click("@e1").next, ["click", "@e1"])
+
     def test_what_a_step_learns_is_kept_once_and_the_site_it_names_is_remembered(self):
         self.assertEqual(self.browser.site, "")
         self.browser.click("@e1")
