@@ -206,6 +206,16 @@ fn decrypt_profile(data: &[u8]) -> Result<AuthProfile, String> {
         let iv = STANDARD
             .decode(&payload.iv)
             .map_err(|e| format!("Invalid base64 iv: {}", e))?;
+        // `Nonce::from_slice` panics on a wrong length, and the iv comes from
+        // a file on disk: a corrupt profile must be an error the caller can
+        // report (credentials_list marks it "Failed to decrypt"), not a panic
+        // that takes down the whole list.
+        if iv.len() != 12 {
+            return Err(format!(
+                "Invalid iv length {}: expected 12 bytes",
+                iv.len()
+            ));
+        }
         let auth_tag = STANDARD
             .decode(&payload.auth_tag)
             .map_err(|e| format!("Invalid base64 authTag: {}", e))?;
@@ -460,6 +470,24 @@ mod tests {
             let decrypted = decrypt_profile(encrypted_json.as_bytes()).unwrap();
             assert_eq!(decrypted.name, "roundtrip");
             assert_eq!(decrypted.password, "s3cret!");
+        });
+    }
+
+    #[test]
+    fn a_profile_with_a_wrong_length_iv_is_an_error_not_a_panic() {
+        with_test_key(|| {
+            // Valid envelope and base64, but a 3-byte iv: `Nonce::from_slice`
+            // panicked on this, so one corrupt profile file took down
+            // credentials_list instead of being reported as failed to decrypt.
+            let payload = json!({
+                "version": 1,
+                "encrypted": true,
+                "iv": STANDARD.encode([1u8, 2, 3]),
+                "authTag": STANDARD.encode([0u8; 16]),
+                "data": STANDARD.encode([0u8; 4]),
+            });
+            let err = decrypt_profile(payload.to_string().as_bytes()).unwrap_err();
+            assert!(err.contains("Invalid iv length 3"), "{err}");
         });
     }
 
