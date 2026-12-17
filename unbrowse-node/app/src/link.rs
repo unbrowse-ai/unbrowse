@@ -45,9 +45,20 @@ pub fn sites() -> Vec<String> {
 }
 
 fn sites_from(env: Option<&str>, built: Option<&str>) -> Vec<String> {
-    let mut all: Vec<String> = env.into_iter().chain(built).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
+    // A site is an address the node can open and append paths to (`{site}/link/`, `{site}/tower/v1`): a value that
+    // is no http(s) address with a host, or carries a query, fragment or credentials those paths would land after,
+    // is no site and is left out, so the public sites still answer instead of a broken first one being tried and
+    // then handed to the owner as the fallback (`reachable_site`).
+    let mut all: Vec<String> = env
+        .into_iter()
+        .chain(built)
+        .filter_map(|s| {
+            let s = s.trim().trim_end_matches('/');
+            let u = url::Url::parse(s).ok()?;
+            (matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| !h.is_empty()) && u.username().is_empty() && u.password().is_none() && u.query().is_none() && u.fragment().is_none()).then(|| s.to_string())
+        })
+        .collect();
     all.extend(["https://unbrowse.ai".to_string(), "https://unbrowse.si".to_string()]);
-    all.iter_mut().for_each(|s| *s = s.trim_end_matches('/').to_string());
     let mut seen = std::collections::HashSet::new();
     all.retain(|s| seen.insert(s.clone()));
     all
@@ -1064,6 +1075,11 @@ mod tests {
         assert_eq!(sites_from(Some("http://127.0.0.1:8787"), Some("https://staging.unbrowse.ai")), ["http://127.0.0.1:8787", "https://staging.unbrowse.ai", "https://unbrowse.ai", "https://unbrowse.si"]);
         assert_eq!(sites_from(Some("https://unbrowse.ai"), None), ["https://unbrowse.ai", "https://unbrowse.si"], "each once");
         assert_eq!(sites_from(Some(""), None).len(), 2, "an empty one is none");
+        // A value no path can be appended to is no site: it neither leads the list nor becomes the fallback.
+        for bad in ["/", "unbrowse.ai", "https://", "https://unbrowse.ai/?next=/link/", "https://unbrowse.ai/#link", "https://owner@unbrowse.ai"] {
+            assert_eq!(sites_from(Some(bad), None), ["https://unbrowse.ai", "https://unbrowse.si"], "{bad}");
+        }
+        assert_eq!(sites_from(Some("https://staging.unbrowse.ai/base/"), None)[0], "https://staging.unbrowse.ai/base", "a site under a path still leads");
     }
 
     /// The sign-in page names the node and the nonce, and the chain to fund the node on when it can't pay its gas,
