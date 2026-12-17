@@ -436,6 +436,8 @@ class UnbrowseNode:
         until = time.monotonic() + self.timeout
         while wait_ms is None and isinstance(r, dict) and r.get("how") == "working" and r.get("ask") and time.monotonic() < until:
             r = self._primitive("unbrowse_do", {"ask": r["ask"], "session": self.session})
+        if isinstance(r, dict) and r.get("how") == "pages":
+            raise error_for("this ask is a batch of pages: collect it with do_pages", 0, "unsupported")
         return DoResult.of(r)
 
     def do_pages(
