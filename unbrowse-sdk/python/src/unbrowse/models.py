@@ -532,8 +532,11 @@ def _browse_command(nxt: object) -> Optional[List[str]]:
     """The browse command a reply's ``next`` names (``{"tool": "unbrowse_browse", "args": {"do": [...]}}``); a node
     from before ``next`` was a call sent the command bare."""
     if isinstance(nxt, dict):
-        nxt = (nxt.get("args") or {}).get("do") if nxt.get("tool") == "unbrowse_browse" else None
-    return [x for x in nxt or [] if isinstance(x, str)] or None
+        args = nxt.get("args")
+        nxt = args.get("do") if nxt.get("tool") == "unbrowse_browse" and isinstance(args, dict) else None
+    if not isinstance(nxt, list):
+        return None
+    return [x for x in nxt if isinstance(x, str)] or None
 
 
 @dataclass
