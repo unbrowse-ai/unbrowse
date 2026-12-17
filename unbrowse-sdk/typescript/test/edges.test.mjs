@@ -76,6 +76,42 @@ test("an answer that points elsewhere is never followed, and the request that go
   await assert.rejects(node().whoami(), (e) => e instanceof NodeConnectionError && /pointed elsewhere \(status 302\)/.test(e.message));
 });
 
+test("a malformed proof without cancellation is a refusal and no call follows", async () => {
+  const sent = [];
+  const n = new UnbrowseNode({ token: TOKEN, baseUrl: fake.base, fetch: async (url) => {
+    sent.push(new URL(url).pathname);
+    return new Response("{");
+  } });
+  await assert.rejects(n.call("hn-search"), (e) => e.status === 401 && e.code === "unauthorized");
+  assert.deepEqual(sent, ["/v1/node/proof"]);
+});
+
+test("an already aborted call makes no proof request", async () => {
+  let requests = 0;
+  const n = new UnbrowseNode({ token: TOKEN, baseUrl: fake.base, fetch: async (_url, init) => {
+    requests++;
+    throw init.signal.reason;
+  } });
+  await assert.rejects(n.call("hn-search", {}, { signal: AbortSignal.abort() }), (e) => e.name === "AbortError");
+  assert.equal(requests, 0);
+});
+
+test("a caller can abort while waiting for proof headers or body", { timeout: 2000 }, async () => {
+  for (const body of [false, true]) {
+    const stop = new AbortController();
+    const reason = new Error("caller stopped");
+    const hangs = (_url, init) => {
+      const wait = () => new Promise((_, reject) => {
+        init.signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+        stop.abort(reason);
+      });
+      return body ? Promise.resolve({ status: 200, json: wait }) : wait();
+    };
+    const n = new UnbrowseNode({ token: TOKEN, baseUrl: fake.base, fetch: hangs });
+    await assert.rejects(n.call("hn-search", {}, { signal: stop.signal }), (e) => e === reason);
+  }
+});
+
 test("a node that proves itself but doesn't sign its event stream is never listened to", async () => {
   // An address that answers the proof as the node does and then streams without the node's signature.
   const server = http.createServer((req, res) => {
