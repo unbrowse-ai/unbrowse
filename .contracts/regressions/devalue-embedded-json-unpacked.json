@@ -1,0 +1,22 @@
+{
+  "claim": "A devalue flat-reference embedded JSON state table unpacks into standard nested JSON through the shared reader, leaving ordinary JSON arrays untouched",
+  "test": [
+    "sh",
+    ".contracts/regressions/devalue_embedded_json.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/crates/learn/src/trace.rs"
+  ],
+  "role": "source",
+  "against": "c5788703",
+  "verifier_inputs": [
+    ".contracts/regressions/learn_test.sh",
+    ".contracts/regressions/devalue_embedded_json.sh"
+  ],
+  "repair": "review",
+  "qualified": {
+    "at": "2026-12-06T00:34:46.881523+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

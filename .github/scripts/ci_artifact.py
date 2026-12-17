@@ -7,11 +7,14 @@ GitHub's artifact storage quota. Uses only Python stdlib.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import glob
 import io
 import json
 import os
 import pathlib
+import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -22,6 +25,8 @@ import urllib.request
 
 AUDIENCE = "unbrowse-ci-artifacts"
 CHUNK_BYTES = 40 * 1024 * 1024  # 40 MiB (safely under Cloudflare Workers 100 MiB request limit)
+UPLOAD_WORKERS = 4
+DOWNLOAD_WORKERS = 4
 RETRY_CODES = {429, 500, 502, 503, 504}
 MAX_ATTEMPTS = 4
 
@@ -101,17 +106,48 @@ def pack_paths(patterns: list[str], archive_path: pathlib.Path) -> int:
     if not matched:
         return 0
     count = 0
-    with tarfile.open(archive_path, "w:gz", compresslevel=3) as tf:
-        for item in matched:
-            if item.is_dir():
-                for child in sorted(item.rglob("*")):
-                    if child.is_file():
-                        tf.add(child, arcname=str(child.relative_to(item)))
-                        count += 1
-            elif item.is_file():
-                tf.add(item, arcname=item.name)
-                count += 1
+    files: list[tuple[pathlib.Path, str]] = []
+    for item in matched:
+        if item.is_dir():
+            for child in sorted(item.rglob("*")):
+                if child.is_file():
+                    files.append((child, str(child.relative_to(item))))
+        elif item.is_file():
+            files.append((item, item.name))
+    count = len(files)
+    if count == 0:
+        return 0
+    pigz = shutil.which("pigz")
+    if pigz and sum(p.stat().st_size for p, _ in files) >= 8 * 1024 * 1024:
+        with archive_path.open("wb") as out_fh:
+            proc = subprocess.Popen([pigz, "-1", "-c"], stdin=subprocess.PIPE, stdout=out_fh)
+            assert proc.stdin is not None
+            try:
+                with tarfile.open(fileobj=proc.stdin, mode="w|") as tf:
+                    for src, arcname in files:
+                        tf.add(src, arcname=arcname)
+            finally:
+                proc.stdin.close()
+                rc = proc.wait()
+            if rc != 0:
+                raise RuntimeError(f"pigz failed with exit code {rc}")
+        return count
+    with tarfile.open(archive_path, "w:gz", compresslevel=1) as tf:
+        for src, arcname in files:
+            tf.add(src, arcname=arcname)
     return count
+
+
+def _upload_part(url_base: str, token: str, key: str, upload_id: str, part_num: int, chunk: bytes) -> dict:
+    q = urllib.parse.urlencode({"key": key, "uploadId": upload_id, "partNumber": part_num})
+    res = request_json(
+        "PUT",
+        f"{url_base}/v1/multipart/part?{q}",
+        token,
+        body=chunk,
+        content_type="application/octet-stream",
+    )
+    return {"partNumber": res["partNumber"], "etag": res["etag"]}
 
 
 def upload_file(url_base: str, token: str, key: str, path: pathlib.Path) -> None:
@@ -135,23 +171,22 @@ def upload_file(url_base: str, token: str, key: str, path: pathlib.Path) -> None
         body=b"{}",
     )
     upload_id = created["uploadId"]
-    parts = []
+    chunks: list[tuple[int, bytes]] = []
     with path.open("rb") as fh:
         part_num = 1
         while True:
             chunk = fh.read(CHUNK_BYTES)
             if not chunk:
                 break
-            q = urllib.parse.urlencode({"key": key, "uploadId": upload_id, "partNumber": part_num})
-            res = request_json(
-                "PUT",
-                f"{url_base}/v1/multipart/part?{q}",
-                token,
-                body=chunk,
-                content_type="application/octet-stream",
-            )
-            parts.append({"partNumber": res["partNumber"], "etag": res["etag"]})
+            chunks.append((part_num, chunk))
             part_num += 1
+    workers = min(UPLOAD_WORKERS, len(chunks))
+    if workers <= 1:
+        parts = [_upload_part(url_base, token, key, upload_id, n, c) for n, c in chunks]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_upload_part, url_base, token, key, upload_id, n, c) for n, c in chunks]
+            parts = sorted((f.result() for f in futs), key=lambda p: p["partNumber"])
     q = urllib.parse.urlencode({"key": key, "uploadId": upload_id})
     request_json(
         "POST",
@@ -212,11 +247,19 @@ def download_and_extract(url_base: str, token: str | None, key: str, dest: pathl
                     continue
                 raise
         with tarfile.open(tmp_path, "r:gz") as tf:
+            root = dest.resolve()
             for member in tf.getmembers():
                 target = (dest / member.name).resolve()
-                if not str(target).startswith(str(dest.resolve())):
+                if target != root and not target.is_relative_to(root):
                     raise RuntimeError(f"unsafe tar path: {member.name}")
-            tf.extractall(dest)
+                if member.issym() or member.islnk():
+                    base = target.parent if member.issym() else root
+                    linked = (base / member.linkname).resolve()
+                    if linked != root and not linked.is_relative_to(root):
+                        raise RuntimeError(f"unsafe tar link: {member.name}")
+                elif not (member.isfile() or member.isdir()):
+                    raise RuntimeError(f"unsafe tar member: {member.name}")
+                tf.extract(member, dest)
         print(f"downloaded {key} -> {dest}")
         return True
     finally:
@@ -275,6 +318,7 @@ def cmd_get_prefix(args: argparse.Namespace) -> int:
         print(f"::error::no artifacts matched prefix {prefix}", file=sys.stderr)
         return 1
     dest = pathlib.Path(args.path)
+    tasks: list[tuple[str, pathlib.Path]] = []
     for k in keys:
         target = dest
         if args.per_artifact_dir:
@@ -282,7 +326,22 @@ def cmd_get_prefix(args: argparse.Namespace) -> int:
             if name.endswith(".tar.gz"):
                 name = name[:-7]
             target = dest / name
-        download_and_extract(url_base, token, k, target)
+        tasks.append((k, target))
+    workers = min(DOWNLOAD_WORKERS, len(tasks))
+    if workers <= 1:
+        missing = [k for k, target in tasks if not download_and_extract(url_base, token, k, target)]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {pool.submit(download_and_extract, url_base, token, k, target): k for k, target in tasks}
+            missing = [k for f, k in futs.items() if not f.result()]
+    if missing:
+        # Listed, then not there (404): the download is incomplete, so it
+        # fails like cmd_get does, unless the caller asked to continue.
+        if args.optional:
+            print(f"artifacts not found, continuing: {', '.join(sorted(missing))}")
+            return 0
+        print(f"::error::artifacts listed under prefix {prefix} not found: {', '.join(sorted(missing))}", file=sys.stderr)
+        return 1
     return 0
 
 

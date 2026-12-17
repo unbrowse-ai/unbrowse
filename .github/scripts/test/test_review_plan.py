@@ -42,5 +42,23 @@ class ThePullRequestOfARun(unittest.TestCase):
         self.assertEqual(review_plan.pull_for_run(7, "o/r", gh=gh), (None, "the run is not a pull request's"))
 
 
+class AReviewThatAlreadyRan(unittest.TestCase):
+    def already_with(self, runs):
+        gh, _ = fake_gh({"repos/o/r/commits/0be336bf47ad/check-runs?per_page=100": {"check_runs": runs}})
+        return review_plan.already(12, "0be336bf47ad", "o/r", gh=gh)
+
+    def test_the_neutral_check_the_review_posts_is_the_review_that_ran(self):
+        runs = [{"name": "Code review", "status": "completed", "conclusion": "neutral"}]
+        self.assertTrue(self.already_with(runs))
+
+    def test_a_review_job_that_failed_before_posting_is_no_review_that_ran(self):
+        # The job itself is also a check run named "Code review": one that failed or was
+        # cancelled before it posted its neutral check left no review, so the next signal
+        # for the same commit must still be able to run one.
+        for conclusion in ("failure", "cancelled", "timed_out"):
+            runs = [{"name": "Code review", "status": "completed", "conclusion": conclusion}]
+            self.assertFalse(self.already_with(runs), conclusion)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -133,6 +133,9 @@ pub const App = struct {
     /// The per-fetch maximum as the owner types it, seeded from the node's settings (`seed`).
     max_fetch_field: ui.TextBuffer = .{},
     max_fetch_seen: Text = .{},
+    /// The optional daily route-listing USDC budget as the owner types it, seeded from the node's settings (`seed`).
+    listing_budget_field: ui.TextBuffer = .{},
+    listing_budget_seen: Text = .{},
     /// The first buy the node launches the owner's entries' coins with, as the owner types it, seeded from the node's
     /// settings (`seed`).
     dev_buy_field: ui.TextBuffer = .{},
@@ -165,11 +168,13 @@ pub const App = struct {
     welcomed: bool = false,
     terms_open: bool = false,
     finish_due: bool = false,
-    /// First-run sign-in (screens/sign_in.zig): due once a node that had never answered the terms is opened, until the
-    /// owner signs in or skips it; whether it has read the node's sign-in yet; the sign-in page when the node couldn't
-    /// open the browser itself.
+    /// First-run account step (screens/sign_in.zig): due once a node that had never answered the terms is opened, until
+    /// the owner signs up, logs in, or skips it; whether it has read the node's link status yet; the last auth mode
+    /// started; and the page URL returned by `link_start` (with whether the browser opened it).
     sign_in_due: bool = false,
     sign_in_asked: bool = false,
+    sign_in_mode: SignInMode = .none,
+    sign_in_opened: bool = false,
     sign_in_page: ?[]u8 = null,
 
     /// Connect your agents (screens/connect.zig). The clients the owner has unticked, by their place in the node's list.
@@ -208,7 +213,8 @@ pub const App = struct {
             .picture = .{ .gpa = gpa },
             .hands_pic = .{ .gpa = gpa },
             .hands = undefined,
-            .toaster = .{ .gpa = gpa },
+            // Wide enough that single-line ask titles (`<agent> needs you on <long-hostname>`) never clip on any OS font.
+            .toaster = .{ .gpa = gpa, .width = 460 },
             .exe_dir = if (net) |n| n.exe_dir else "",
         };
         // Nothing the window starts may run from a disk image that is about to be ejected.
@@ -659,7 +665,8 @@ pub const App = struct {
             .link_start => {
                 const r = std.json.parseFromSliceLeaky(types.LinkStart, d.arena, d.text, types.parse_options) catch return;
                 a.wipe(&a.sign_in_page);
-                if (!r.opened and r.url.len > 0) a.sign_in_page = a.gpa.dupe(u8, r.url) catch null;
+                a.sign_in_opened = r.opened;
+                if (r.url.len > 0) a.sign_in_page = a.gpa.dupe(u8, r.url) catch null;
             },
             .open_link => {
                 if (!mine) return;
@@ -1055,29 +1062,41 @@ pub const App = struct {
         a.store.actWith(.settings, "accept_terms", "accept_terms", .{ .keep_off = a.keepOff() });
     }
 
-    /// Whether the first-run sign-in stands in front of the screens: due, the terms answered, and no wallet linked yet.
-    /// A wallet linked, here or by the node's own `sign-in`, ends it and says so.
+    pub const SignInMode = enum { none, signup, login };
+
+    /// Whether the first-run account step stands in front of the screens: due, the terms answered, and no wallet linked
+    /// yet. A wallet linked, here or by the node's own `sign-up` / `login` / `sign-in`, ends it and says so.
     pub fn signInDue(a: *App) bool {
         if (!a.sign_in_due or a.termsDue()) return false;
         const l = a.store.get(.link_status) orelse return true;
         const owner = l.owner orelse return true;
         a.sign_in_due = false;
+        a.sign_in_mode = .none;
+        a.sign_in_opened = false;
         a.wipe(&a.sign_in_page);
         a.toaster.push(.{ .status = .success, .title = "Signed in", .message = owner, .duration = 6 });
         return false;
     }
 
-    /// Opens the sign-in page in the owner's browser; the node waits on it (`link_start`), and opens it anew if asked
-    /// again.
-    pub fn startSignIn(a: *App) void {
+    /// Opens the sign-up or login page in the owner's browser; the node waits on it (`link_start`), and opens it anew
+    /// if asked again.
+    pub fn startSignIn(a: *App, mode: SignInMode) void {
         a.err.len = 0;
-        a.store.act(.link_start, "link_start", "link_start", "{}");
+        a.sign_in_mode = mode;
+        switch (mode) {
+            .signup => a.store.actWith(.link_start, "link_start", "link_start", .{ .mode = "signup" }),
+            .login => a.store.actWith(.link_start, "link_start", "link_start", .{ .mode = "login" }),
+            .none => a.store.act(.link_start, "link_start", "link_start", "{}"),
+        }
     }
 
-    /// Past the first-run sign-in with nothing linked: the window as it is for any node with no wallet of the owner's.
+    /// Past the first-run sign-up / login step with nothing linked: the window as it is for any node with no wallet of
+    /// the owner's.
     pub fn skipSignIn(a: *App) void {
         a.onboard_dir = 1;
         a.sign_in_due = false;
+        a.sign_in_mode = .none;
+        a.sign_in_opened = false;
         a.wipe(&a.sign_in_page);
         a.err.len = 0;
         a.screen = .access;

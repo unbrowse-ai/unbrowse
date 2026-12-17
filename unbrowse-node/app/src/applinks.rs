@@ -10,6 +10,7 @@
 //! in any request, and each app is asked about once per import however many of its logins the export holds.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -20,6 +21,17 @@ use crate::vault::App;
 /// Where an Android app is listed by its package. The listing links to its developer's website.
 const LISTING: &str = "https://play.google.com/store/apps/details";
 const LOGIN_CREDS: &str = "delegate_permission/common.get_login_creds";
+
+/// The most of a listing or a links file that is read: both are a page and a small JSON file, so a body past
+/// this is not either, and reading it whole would let a linked site spend the node's memory during an import.
+const MAX_BODY_BYTES: u64 = 8 * 1024 * 1024;
+
+/// A body read as text, at most `max` bytes; None past that, or when it is not UTF-8.
+fn read_capped(body: impl Read, max: u64) -> Option<String> {
+    let mut bytes = Vec::new();
+    body.take(max + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= max).then(|| String::from_utf8(bytes).ok()).flatten()
+}
 
 /// A page's body, for a GET that answered 2xx; None for anything else.
 type Get = Box<dyn Fn(&str) -> Option<String>>;
@@ -37,7 +49,7 @@ impl AppSites {
         let http = reqwest::blocking::Client::builder().timeout(Duration::from_secs(8)).redirect(reqwest::redirect::Policy::none()).build().ok();
         Self::with(Box::new(move |url| {
             let r = http.as_ref()?.get(url).send().ok()?;
-            r.status().is_success().then(|| r.text().ok()).flatten()
+            r.status().is_success().then(|| read_capped(r, MAX_BODY_BYTES)).flatten()
         }))
     }
 
@@ -184,6 +196,17 @@ mod tests {
         assert_eq!(sites.site(&app("com.links.only", None)), None, "a site that names the app for links only");
         assert_eq!(sites.site(&app("com.twice.claimed", None)), None, "two sites claim it: the export can't say which");
         assert_eq!(sites.site(&app("com.not.listed", None)), None, "no listing");
+    }
+
+    /// A listing or links file is read only up to the cap: a linked site answering with a body past it is
+    /// not read whole into the node's memory, and a body at the cap still reads.
+    #[test]
+    fn a_body_past_the_cap_is_not_read_whole() {
+        let at_cap = vec![b'x'; MAX_BODY_BYTES as usize];
+        assert_eq!(read_capped(&at_cap[..], MAX_BODY_BYTES).map(|s| s.len()), Some(MAX_BODY_BYTES as usize));
+        let past_cap = vec![b'x'; MAX_BODY_BYTES as usize + 1];
+        assert_eq!(read_capped(&past_cap[..], MAX_BODY_BYTES), None);
+        assert_eq!(read_capped(&b"not utf-8 \xff"[..], MAX_BODY_BYTES), None);
     }
 
     /// Against the live web: an app whose site names it for its logins resolves to that site, from the store listing

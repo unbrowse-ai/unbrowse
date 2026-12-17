@@ -34,7 +34,7 @@ TOOL_NAMES = (
 
 NO_SDK = (
     "the unbrowse Python SDK isn't installed where Hermes runs: install it into Hermes's Python with "
-    "pip install \"unbrowse @ git+https://github.com/unbrowse-ai/unbrowse#subdirectory=unbrowse-sdk/python\""
+    "pip install unbrowse-py"
 )
 
 # One browsing session for every call this plugin makes, so the page an unbrowse_browse step opens is the one the
@@ -76,23 +76,30 @@ def _handler(name: str) -> Callable[..., str]:
         spec = next((s for s in adapters.TOOLS.values() if s["name"] == name), None)
         if spec is None:
             return json.dumps({"error": f"this unbrowse SDK has no tool {name}: update it", "code": "unavailable"}, ensure_ascii=False)
+        given = _args(args)
+        if given is None:
+            return json.dumps({"error": f"{name} arguments are not a JSON object", "code": "bad_request"}, ensure_ascii=False)
         # A fresh client each call: it reads UNBROWSE_NODE and UNBROWSE_AGENT_TOKEN as they are now.
         from unbrowse import UnbrowseNode
 
-        return json.dumps(adapters.run_tool(UnbrowseNode(session=SESSION), spec, _args(args)), ensure_ascii=False)
+        return json.dumps(adapters.run_tool(UnbrowseNode(session=SESSION), spec, given), ensure_ascii=False)
 
     handle.__name__ = name
     return handle
 
 
-def _args(v: Any) -> Dict[str, Any]:
-    """The model's arguments. Some models send the object as a JSON string; that is read as the object."""
+def _args(v: Any) -> Optional[Dict[str, Any]]:
+    """The model's arguments, or None when they are not an object. Some models send the object as a JSON string;
+    that is read as the object. No arguments at all is an empty object; arguments that are not an object are
+    answered, never run as none."""
+    if v is None:
+        return {}
     if isinstance(v, str):
         try:
             v = json.loads(v)
         except ValueError:
-            return {}
-    return v if isinstance(v, dict) else {}
+            return None
+    return v if isinstance(v, dict) else None
 
 
 def tools() -> List[Tuple[Dict[str, Any], Callable[..., str]]]:

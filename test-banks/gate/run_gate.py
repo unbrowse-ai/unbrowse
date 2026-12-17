@@ -381,6 +381,16 @@ def rate_limit_words(lines, err):
     A rate limit is the one refusal a wait fixes: a per-minute window, a burst of 12 parallel asks, an `overloaded`. A
     spent usage window (`usage limit reached`) matches nothing here and is not waited for — no wait brings it back.
     """
+    # An ask the provider answered is not asked again: a site's own 429 sits in a tool reply in these lines, and
+    # only a result the provider marked an error is its refusal. As with a site's 401, the site's words are a verdict
+    # on the site, never the provider asking for time.
+    for line in lines or []:
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(ev, dict) and ev.get("type") == "result" and not ev.get("is_error"):
+            return ""
     text = "\n".join((lines or [])[-20:]) + "\n" + (err or "")
     found = RATE_LIMIT.search(text)
     return found.group(0) if found else ""
@@ -909,8 +919,20 @@ def cmd_prepare(args):
     os.makedirs(args.dir, exist_ok=True)  # the folder the next steps read, even when nothing is left to run
     todo = _todo(args)
     cold = [t for t in todo if not t.get("after")]
-    paired = {t["after"] for t in todo if t.get("after")} if args.slice else set()
-    rounds = [cold[i:i + args.per] for i in range(0, len(cold), args.per)]
+    has_warm = {t["after"] for t in todo if t.get("after")}
+    paired = has_warm if args.slice else set()
+    n_rounds = (len(cold) + args.per - 1) // args.per if cold else 0
+    rounds = [[] for _ in range(n_rounds)]
+    # Spread cold tasks that have warm followers across distinct rounds and run them after standalone cold tasks,
+    # so short-lived session clearances do not expire waiting behind unrelated long cold tasks.
+    for i, t in enumerate(t for t in cold if t["id"] in has_warm):
+        rounds[i % n_rounds].append(t)
+    r_idx = 0
+    for t in (t for t in cold if t["id"] not in has_warm):
+        while len(rounds[r_idx]) >= args.per:
+            r_idx += 1
+        warm_count = sum(1 for x in rounds[r_idx] if x["id"] in has_warm)
+        rounds[r_idx].insert(len(rounds[r_idx]) - warm_count, t)
     if len(rounds) > len(args.mcp):
         raise SystemExit(f"{len(rounds)} rounds of {args.per} need {len(rounds)} nodes; {len(args.mcp)} given")
     round_of = {t["id"]: r for r, tasks in enumerate(rounds) for t in tasks}
@@ -919,6 +941,8 @@ def cmd_prepare(args):
         os.makedirs(folder, exist_ok=True)
         for k, t in enumerate(tasks):
             _write_args(os.path.join(folder, f"{k:03}.args"), client_argv(args, t, args.mcp[r], paired_cold=t["id"] in paired))
+            if t["id"] in has_warm:
+                open(os.path.join(folder, f"{k:03}.has-warm"), "w").close()
             with open(os.path.join(folder, f"{k:03}.task.json"), "w") as f:
                 json.dump(t, f)
         # The warm wave: run after the round's cold wave, before its node stops (the workflow waits between them).
@@ -1178,7 +1202,9 @@ def pick_sites(tasks, first=None, shard="0/1"):
     the site at position p (in the bank's order) is in shard p % n, so each task is in exactly one shard of n."""
     i, n = parse_shard(shard)
     order = list(dict.fromkeys(t.get("after") or t["id"] for t in tasks))
-    if first:
+    if first is not None:
+        if first < 0:
+            raise SystemExit(f"--first {first}: want 0 or more")
         order = order[:first]
     keep = {s for p, s in enumerate(order) if p % n == i}
     return [t for t in tasks if (t.get("after") or t["id"]) in keep]
@@ -1347,6 +1373,7 @@ def main(argv=None):
     ag = sub.add_parser("again", help="write the tasks to run once more: a verdict that measured nothing or changed")
     ag.add_argument("--out", required=True)
     ag.add_argument("--floor", help="the floor's verdicts (promoted-1k.json); none: only what measured nothing")
+    ag.add_argument("--slice")
     ag.add_argument("--write", required=True)
     for p in (left, pr):
         p.add_argument("--again", help="a file of task ids (`again --write`): run exactly those, whatever is finished")

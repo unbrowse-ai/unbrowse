@@ -591,7 +591,8 @@ pub fn run_mcp(args: &[String]) -> Result<(), String> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 
-    for line in stdin.lock().lines() {
+    // Unbrowse fork: skip tool calls cancelled while waiting for the previous command.
+    for line in crate::native::unbrowse::mcp_queue::requests(move || stdin.lock().lines()) {
         let mut exit_after_response = false;
         let response = match line {
             Ok(line) => handle_line(&line, &config, &mut exit_after_response),

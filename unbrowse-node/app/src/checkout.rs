@@ -140,7 +140,9 @@ pub fn controls_of(snapshot: &Value) -> Vec<Control> {
         };
         for (i, n) in names.iter().enumerate() {
             let tag = s(n).to_ascii_uppercase();
-            if !matches!(tag.as_str(), "FORM" | "INPUT" | "SELECT" | "OPTION" | "TEXTAREA" | "BUTTON") {
+            // A fieldset is kept with the controls: its `disabled` decides whether every control inside it is sent at
+            // all, though no control's own attributes change when it is switched.
+            if !matches!(tag.as_str(), "FORM" | "FIELDSET" | "INPUT" | "SELECT" | "OPTION" | "TEXTAREA" | "BUTTON") {
                 continue;
             }
             let raw: Vec<&str> = nodes["attributes"][i].as_array().map(|a| a.iter().map(&s).collect()).unwrap_or_default();
@@ -496,6 +498,26 @@ mod tests {
         assert!(same_order(&tip_before, &tip_after, &filled_by(&tip_before, &tip_after, "2028", false)).is_err());
         let script_changed_it = page("12.00", "4242424242424242", "/pay");
         assert!(same_order(&approved, &script_changed_it, &typed).is_err());
+    }
+
+    /// A fieldset's `disabled` decides whether the controls inside it are sent, and switching it changes no
+    /// control's own attributes: a group the owner approved switched off (an extra item, a subscription) must not
+    /// be switched on after approval, nor the approved group switched off, without the comparison failing.
+    #[test]
+    fn a_fieldset_switched_after_approval_is_another_order() {
+        let measured = |off: bool| {
+            let fieldset = if off { json!(["disabled", ""]) } else { json!([]) };
+            let snap = snapshot(json!([{ "frame": "F1", "nodes": [
+                { "tag": "FORM", "attrs": ["action", "/pay", "method", "post"] },
+                { "tag": "FIELDSET", "attrs": fieldset },
+                { "tag": "INPUT", "attrs": ["type", "hidden", "name", "extra"], "value": "50.00" },
+                { "tag": "INPUT", "attrs": ["name", "pan", "autocomplete", "cc-number"], "value": "" },
+            ] }]));
+            Measured { document: "document:L1".into(), frame: "F1".into(), url: "https://pay.example/checkout".into(), controls: controls_of(&snap), frames: Vec::new(), frame_tree: vec!["https://pay.example".into()] }
+        };
+        assert_eq!(same_order(&measured(true), &measured(true), &[]), Ok(()));
+        assert!(same_order(&measured(true), &measured(false), &[]).is_err(), "the group the owner approved switched off is sent");
+        assert!(same_order(&measured(false), &measured(true), &[]).is_err(), "the group the owner approved is no longer sent");
     }
 
     /// A live checkout in the real browser, measured by the node over the browser's own protocol. The page replaces

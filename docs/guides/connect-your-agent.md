@@ -121,16 +121,19 @@ no file of the machine's to write: add `@unbrowse/plugin-unbrowse` to the charac
 
 Each entry is `unb mcp --agent first` with `UNBROWSE_NODE` in its environment, written in the client's own shape.
 
-## ChatGPT and Claude on the web
+## ChatGPT, Claude and Gemini on the web
 
 A chat in a browser or a phone can't start a program on this machine, so it reaches the node by a URL: the node's own
 remote MCP address, `https://unbrowse.ai/p/<this node's peer ID>/mcp` (`app/src/remote.rs`). The node dials out to the
 gateway, so no port opens here, and only an app the owner allows gets in: the app signs in by OAuth (PKCE, dynamic
 client registration), the node asks its owner in its own dialog, and a yes makes that app a remote key ($5 a day, 30
-days, revocable in Settings). A sign-in asks the owner only for 10 minutes after the address is turned on or "Adding it
-now? Let a sign-in ask" is pressed; any other time it is refused without a dialog.
+days, revocable in Settings). A sign-in asks the owner whenever the node can show a dialog, with nothing to press first
+(graph `gateway.sign-in-asks`): one at a time, at most three an hour that the owner didn't start, and none for an hour
+after a no. With no dialog possible (no screen), the sign-in is refused and the page the person waits on says why; the
+owner turns the address off and on again (Settings, "Use this node from anywhere"), which lets one ask for the next 10
+minutes.
 
-In the window: Agents, **ChatGPT and Claude on the web**, **Turn on the address**, **Copy address** (the first run
+In the window: Agents, **ChatGPT, Claude and Gemini on the web**, **Turn on the address**, **Copy address** (the first run
 offers the same as its second step). From a shell: `unbrowse-node remote on`, which prints the address.
 
 - **Claude** (claude.ai, Claude Desktop, the phone app): Customize, Connectors, **+**, **Add custom connector**; name it
@@ -140,9 +143,13 @@ offers the same as its second step). From a shell: `unbrowse-node remote on`, wh
 - **ChatGPT** (web): chatgpt.com/plugins, **+**, **Add custom MCP server**; name and address, OAuth, tick the box,
   Create; allow the sign-in; in a new chat type `@` and pick Unbrowse. ChatGPT takes custom MCP servers on Business,
   Enterprise and Edu workspaces, added by an admin; other plans may not show the option.
+- **Gemini** (gemini.google.com): Customize, Connectors, **Create custom app**; name it Unbrowse, paste the address and
+  leave the client ID and secret empty; allow the sign-in when Unbrowse asks; in a chat type `@` and pick Unbrowse.
+  Custom apps need a personal Google account with Google AI Pro or Ultra. If Gemini says it has no access to the tools,
+  pick another mode in the menu by the prompt box.
 - **Claude Code on another machine**: `claude mcp add --transport http unbrowse-remote <address>`.
 
-The steps follow each app's own help pages as of November 2026; their menus move, the address and the sign-in don't.
+The steps follow each app's own help pages as of November 2026 (Gemini's, December 2026); their menus move, the address and the sign-in don't.
 
 Then give Claude Code the skill: a global npm install puts it in `~/.claude/skills/unbrowse`; otherwise
 `unbrowse skill` ([the-skill.md](../reference/the-skill.md)).

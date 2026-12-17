@@ -1,0 +1,22 @@
+{
+  "claim": "A page whose first step has a caller input in its path or query is fetched live for its span, and a fixed URL that contains a brace stays carried.",
+  "test": [
+    "sh",
+    ".contracts/regressions/page_address.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/crates/learn/src/replay.rs"
+  ],
+  "role": "source",
+  "against": "1912cf4e",
+  "verifier_inputs": [
+    ".contracts/regressions/learn_test.sh",
+    ".contracts/regressions/page_address.sh"
+  ],
+  "repair": "review",
+  "qualified": {
+    "at": "2026-12-05T14:25:12.026282+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

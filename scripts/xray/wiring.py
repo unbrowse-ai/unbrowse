@@ -1698,7 +1698,7 @@ def doors_of(home):
         return out
     for site, d in (raw.items() if isinstance(raw, dict) else []):
         if isinstance(d, dict):
-            out[site] = {k: d.get(k) for k in ('kind', 'earn', 'credential', 'ttl', 'at') if d.get(k) is not None}
+            out[site] = {k: d.get(k) for k in ('kind', 'earn', 'credential', 'ttl', 'at', 'press') if d.get(k) is not None}
     return out
 
 

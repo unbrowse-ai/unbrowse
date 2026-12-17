@@ -643,6 +643,13 @@ class TaskGate(unittest.TestCase):
         problems, _ = self.check([result("a", "right"), result("b", "right"), result("c", "infra")])
         self.assertTrue(any("not run" in p and "c" in p for p in problems), problems)
 
+    def test_a_verdict_nobody_knows_is_not_measured_never_a_pass(self):
+        # c was honest_fail on the baseline and a/b still meet the floor, so only a rule for the outcome
+        # itself can refuse this: a verdict the gate has no rule for measured nothing.
+        problems, stats = self.check([result("a", "right"), result("b", "right"), result("c", "mystery")])
+        self.assertEqual(stats["error"], 1)
+        self.assertTrue(any("outcome nobody knows" in p and "c" in p for p in problems), problems)
+
     def test_no_recorded_baseline_refuses(self):
         problems, _ = self.check([result(t, "right") for t in self.BANK],
                                  baseline={"build": None, "pass_count": None, "verdicts": {}})
@@ -955,6 +962,28 @@ class TheBenchCommands(unittest.TestCase):
         self.assertIn('"gate-1k-$tree"', sh)
         self.assertIn('--top1k-results "$dir/gate-1k-$tree/results.jsonl"', sh)
         self.assertIn('--top1k-meta "$dir/gate-1k-$tree/meta.json"', sh)
+
+
+class TheBaselineRecord(unittest.TestCase):
+    """`record` writes promoted.json, the floor every later promotion is held to (test-banks/gate/README.md)."""
+
+    def test_a_partial_or_unmeasured_run_cannot_replace_the_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            top = pathlib.Path(tmp)
+            bank = top / "bank.json"
+            bank.write_text(json.dumps({"tasks": [{"id": "a"}, {"id": "b"}]}))
+            results, out = top / "results.jsonl", top / "promoted.json"
+            out.write_text("previous baseline")
+            for verdict in (None, "error", "infra", "unknown"):
+                with self.subTest(verdict=verdict):
+                    rows = [result("a", "right")]
+                    if verdict is not None:
+                        rows.append(result("b", verdict))
+                    results.write_text("".join(json.dumps(r) + "\n" for r in rows))
+                    with self.assertRaisesRegex(SystemExit, "1 of 2 tasks .*unmeasured"):
+                        gate.main(["record", "--bank-results", str(results), "--bank", str(bank),
+                                   "--build", "v13.18.1", "--out", str(out)])
+                    self.assertEqual(out.read_text(), "previous baseline")
 
 
 class TheBaselineDryRun(unittest.TestCase):

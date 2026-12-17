@@ -46,15 +46,60 @@ pub(crate) const SHORTEST: usize = 4;
 /// A session value at least this long is masked wherever it stands, inside a longer word too; a shorter one only where
 /// it stands whole.
 pub(crate) const ANYWHERE: usize = unbrowse_learn::trace::WRITTEN_ANYWHERE;
-/// What an agent reads where a session value stood.
+/// Fallback placeholder when no vault `Keep` or registrable domain is available; with a vault and issuing site,
+/// held values are emitted as `vault:session:<site>:<handle>` (`credential.reference`, `decide.session-references`).
 pub(crate) const SAID: &str = "{session}";
 
 /// The most values [`note_trace`] keeps; the oldest go first.
 const NOTED_MOST: usize = 4096;
-/// What the walks' captures held as credentials: what sat in a credential's own place (a cookie, a credential field, a
-/// token-shaped header), and what a walk was handed and sent back that no one could have written ([`unguessable`]),
-/// the newest last.
-static NOTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Upper bound on the in-process `(vault_file, origin, value) -> vault:session:<site>:<handle>` cache.
+const REF_CACHE_MOST: usize = 8192;
+type RefCacheKey = (std::path::PathBuf, String, String, String, String);
+type RefCacheSig = (u64, Option<std::time::SystemTime>);
+/// What the walks' captures held as credentials: `(registrable_site, value)` pairs, the newest last.
+static NOTED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+/// In-process lookup cache keyed by vault file signature so repeated matches avoid re-reading `vault.sealed.*`
+/// while any vault write/delete immediately invalidates cached handles.
+static REF_CACHE: Mutex<Option<std::collections::HashMap<RefCacheKey, (String, RefCacheSig)>>> = Mutex::new(None);
+
+/// Where a held session value came from, so lazy masking emits a `vault:session:<site>:<handle>` bound to its
+/// issuing site (and live jar cookie when jar-backed, `credential.reference`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Origin {
+    JarCookie { site: String, jar: String, name: String },
+    Held { site: String },
+}
+
+impl Origin {
+    fn site(&self) -> &str {
+        match self {
+            Origin::JarCookie { site, .. } | Origin::Held { site } => site,
+        }
+    }
+
+    fn rank(&self) -> u8 {
+        match self {
+            Origin::JarCookie { site, .. } if !site.is_empty() => 2,
+            Origin::Held { site } if !site.is_empty() => 1,
+            _ => 0,
+        }
+    }
+
+    fn key(&self) -> (&str, &str, &str) {
+        match self {
+            Origin::JarCookie { site, jar, name } => (site, jar, name),
+            Origin::Held { site } => (site, "", ""),
+        }
+    }
+
+    fn beats(&self, other: &Origin) -> bool {
+        (self.rank(), std::cmp::Reverse(self.key())) > (other.rank(), std::cmp::Reverse(other.key()))
+    }
+}
+
+fn norm_site(host: &str) -> String {
+    crate::vault::canonical_session_site(host).unwrap_or_default()
+}
 
 /// The fewest characters of a value no one could have written ([`unguessable`]).
 const UNGUESSABLE_SHORTEST: usize = 12;
@@ -258,9 +303,13 @@ fn layered(kept: &[std::sync::Arc<Layer>], values: &[String]) -> Result<Vec<std:
 }
 
 /// The session values the node holds now, ready to mask an answer with: the layers that hold them between them, and
-/// for each, which of its values are still held (none said: all of them).
+/// for each, which of its values are still held (none said: all of them). When attached to the node's vault
+/// ([`Held::with_keep`]), each matched value is minted/reused lazily as `vault:session:<site>:<handle>`
+/// (`credential.reference`, `decide.session-references`).
 pub(crate) struct Held {
     layers: Vec<(std::sync::Arc<Layer>, Option<Vec<bool>>)>,
+    origins: std::sync::Arc<std::collections::HashMap<String, Origin>>,
+    keep: Option<std::sync::Arc<crate::vault::Keep>>,
     /// Held values this answer leaves as they are: the caller's own words ([`Held::sparing`]).
     spared: std::collections::BTreeSet<String>,
 }
@@ -271,12 +320,22 @@ impl Held {
     /// what a test holds a layered mask against.
     #[cfg(test)]
     pub(crate) fn of(values: impl IntoIterator<Item = String>) -> Result<Held, String> {
-        Ok(Held { layers: vec![(std::sync::Arc::new(Layer::of(values.into_iter().collect())?), None)], spared: Default::default() })
+        Ok(Held {
+            layers: vec![(std::sync::Arc::new(Layer::of(values.into_iter().collect())?), None)],
+            origins: Default::default(),
+            keep: None,
+            spared: Default::default(),
+        })
     }
 
     /// `layers` as the mask of `values` (in order): a value a layer was built for and the node no longer holds is not
     /// masked by it.
+    #[cfg(test)]
     fn over(layers: Vec<std::sync::Arc<Layer>>, values: &[String]) -> Held {
+        Self::over_with(layers, values, std::collections::HashMap::new())
+    }
+
+    fn over_with(layers: Vec<std::sync::Arc<Layer>>, values: &[String], origins: std::collections::HashMap<String, Origin>) -> Held {
         let layers = layers
             .into_iter()
             .map(|layer| {
@@ -285,21 +344,31 @@ impl Held {
                 (layer, (!all).then_some(still))
             })
             .collect();
-        Held { layers, spared: Default::default() }
+        Held { layers, origins: std::sync::Arc::new(origins), keep: None, spared: Default::default() }
+    }
+
+    /// Attaches the vault `keep` used lazily on hit to emit `vault:session:<site>:<handle>` references.
+    pub(crate) fn with_keep(&self, keep: Option<std::sync::Arc<crate::vault::Keep>>) -> Held {
+        Held { layers: self.layers.clone(), origins: self.origins.clone(), keep, spared: self.spared.clone() }
     }
 
     /// This mask for an answer to a caller who sent `words` ([`callers_words`]): a held value equal to one of them is
     /// left as it is. The caller sent it, so saying it back tells the caller nothing it lacked; a value only partly
     /// equal to a word is masked as ever, so no piece of a credential is told.
     pub(crate) fn sparing(&self, words: &[String]) -> Held {
-        Held { layers: self.layers.clone(), spared: words.iter().filter(|w| w.chars().count() >= SHORTEST).cloned().collect() }
+        Held {
+            layers: self.layers.clone(),
+            origins: self.origins.clone(),
+            keep: self.keep.clone(),
+            spared: words.iter().filter(|w| w.chars().count() >= SHORTEST).cloned().collect(),
+        }
     }
 
     /// Where a value still held stands in `text`, by one finder of each layer (`pick`), where `counts` lets it: the
-    /// longest at each place, then left to right without overlap, as one finder of every form would read it.
-    fn stands<'a>(&'a self, text: &str, pick: impl Fn(&'a Layer) -> Option<&'a Finder>, counts: impl Fn(usize, usize) -> bool) -> Vec<(usize, usize)> {
-        let mut hits: Vec<(usize, usize)> = Vec::new();
-        for (layer, still) in &self.layers {
+    /// longest at each place, then left to right without overlap, returning `(start, end, layer_idx, value_idx)`.
+    fn stands<'a>(&'a self, text: &str, pick: impl Fn(&'a Layer) -> Option<&'a Finder>, counts: impl Fn(usize, usize) -> bool) -> Vec<(usize, usize, usize, usize)> {
+        let mut hits: Vec<(usize, usize, usize, usize)> = Vec::new();
+        for (li, (layer, still)) in self.layers.iter().enumerate() {
             // Nothing is listed for a text that holds none: an answer of a page's state is tens of thousands of texts.
             let Some(finder) = pick(layer).filter(|f| f.ac.is_match(text)) else { continue };
             hits.extend(
@@ -310,13 +379,13 @@ impl Held {
                         let of = finder.of[m.pattern().as_usize()] as usize;
                         still.as_ref().is_none_or(|still| still[of]) && !self.spared.contains(&layer.values[of])
                     })
-                    .map(|m| (m.start(), m.end()))
-                    .filter(|(s, e)| counts(*s, *e)),
+                    .map(|m| (m.start(), m.end(), li, finder.of[m.pattern().as_usize()] as usize))
+                    .filter(|(s, e, _, _)| counts(*s, *e)),
             );
         }
         hits.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
         let mut last = 0;
-        hits.retain(|(s, e)| {
+        hits.retain(|(s, e, _, _)| {
             let stands = *s >= last;
             if stands {
                 last = *e;
@@ -326,31 +395,72 @@ impl Held {
         hits
     }
 
-    /// `text` with each of `hits` (in order, apart) said as [`SAID`].
-    fn said(text: &str, hits: &[(usize, usize)]) -> String {
+    /// Resolves `canonical_value` to its per-value `vault:session:<site>:<handle>` reference lazily via the vault's
+    /// reference layer, failing closed to [`SAID`] if no vault or registrable domain is available.
+    fn replacement(&self, canonical_value: &str) -> String {
+        let (Some(keep), Some(origin)) = (&self.keep, self.origins.get(canonical_value)) else {
+            return SAID.to_string();
+        };
+        if origin.site().is_empty() {
+            return SAID.to_string();
+        }
+        let (site, jar, name) = origin.key();
+        let file = keep.file_path();
+        let sig = std::fs::metadata(file).ok().map(|m| (m.len(), m.modified().ok()));
+        let cache_key = (file.to_path_buf(), site.to_string(), jar.to_string(), name.to_string(), canonical_value.to_string());
+        if let Some(cur_sig) = sig {
+            if let Some((hit, cached_sig)) = REF_CACHE.locked().as_ref().and_then(|m| m.get(&cache_key).cloned()) {
+                if cached_sig == cur_sig {
+                    return hit;
+                }
+            }
+        }
+        let minted = match origin {
+            Origin::JarCookie { site, jar, name } => crate::vault::remember_session(keep, site, jar, name, canonical_value),
+            Origin::Held { site } => crate::vault::remember_held_session(keep, site, canonical_value),
+        };
+        match minted {
+            Ok(reference) => {
+                if let Some(new_sig) = std::fs::metadata(file).ok().map(|m| (m.len(), m.modified().ok())) {
+                    let mut guard = REF_CACHE.locked();
+                    let map = guard.get_or_insert_with(std::collections::HashMap::new);
+                    if map.len() >= REF_CACHE_MOST {
+                        map.clear();
+                    }
+                    map.insert(cache_key, (reference.clone(), new_sig));
+                }
+                reference
+            }
+            Err(_) => SAID.to_string(),
+        }
+    }
+
+    /// `text` with every held session value replaced in one non-overlapping pass (`vault:session:<site>:<handle>`
+    /// when a vault and registrable site are attached, else [`SAID`]).
+    pub(crate) fn text(&self, text: &str) -> String {
+        // Compute `anywhere` hits, then non-overlapping `whole` hits on the original `text`, and splice in one pass
+        // so inserted `vault:session:<site>:<handle>` references are never re-scanned by `whole`.
+        let mut hits = self.stands(text, |l| l.anywhere.as_ref(), |_, _| true);
+        let alnum_at = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+        let whole = self.stands(text, |l| l.whole.as_ref(), |s, e| {
+            !alnum_at(text[..s].chars().next_back())
+                && !alnum_at(text[e..].chars().next())
+                && !hits.iter().any(|(as_, ae, _, _)| s < *ae && e > *as_)
+        });
+        if hits.is_empty() && whole.is_empty() {
+            return text.to_string();
+        }
+        hits.extend(whole);
+        hits.sort_by_key(|(s, _, _, _)| *s);
         let mut out = String::with_capacity(text.len());
         let mut last = 0;
-        for (s, e) in hits {
-            out.push_str(&text[last..*s]);
-            out.push_str(SAID);
-            last = *e;
+        for (s, e, li, vi) in hits {
+            out.push_str(&text[last..s]);
+            out.push_str(&self.replacement(&self.layers[li].0.values[vi]));
+            last = e;
         }
         out.push_str(&text[last..]);
         out
-    }
-
-    /// `text` with every session value said as [`SAID`].
-    pub(crate) fn text(&self, text: &str) -> String {
-        // A long value, or a form that sits inside longer text by nature, wherever it stands; then, in what that
-        // left, a short one where it stands whole. The text is copied only where something is found.
-        let anywhere = self.stands(text, |l| l.anywhere.as_ref(), |_, _| true);
-        let out = if anywhere.is_empty() { std::borrow::Cow::Borrowed(text) } else { std::borrow::Cow::Owned(Held::said(text, &anywhere)) };
-        let alnum_at = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
-        let whole = self.stands(&out, |l| l.whole.as_ref(), |s, e| !alnum_at(out[..s].chars().next_back()) && !alnum_at(out[e..].chars().next()));
-        if whole.is_empty() {
-            return out.into_owned();
-        }
-        Held::said(&out, &whole)
     }
 
     /// `v` with every string in it, keys too, said through [`Held::text`].
@@ -367,34 +477,62 @@ impl Held {
     }
 }
 
-/// The session values the node holds now ([`Held`]). Fails closed: a running browser whose cookies can't be read
-/// can't be hidden, so the answer isn't given.
+/// The session values the node holds now ([`Held`]), with each value's issuing origin so replies emit
+/// `vault:session:<site>:<handle>` references (`credential.reference`). Fails closed: a running browser whose cookies
+/// can't be read can't be hidden, so the answer isn't given.
 pub(crate) fn read() -> Result<std::sync::Arc<Held>, String> {
-    let mut values = jar_values()?;
-    values.extend(route_values());
-    values.extend(NOTED.locked().iter().cloned());
-    values.extend(crate::browse::session_cookies()?);
+    let mut entries = jar_entries()?;
+    entries.extend(route_entries());
+    entries.extend(NOTED.locked().iter().map(|(s, v)| (v.clone(), Origin::Held { site: s.clone() })));
+    entries.extend(crate::browse::session_cookies_with_sites()?.into_iter().map(|(d, v)| (v, Origin::Held { site: norm_site(&d) })));
+    let mut origins: std::collections::HashMap<String, Origin> = std::collections::HashMap::with_capacity(entries.len());
+    let mut values: Vec<String> = Vec::with_capacity(entries.len());
+    for (v, origin) in entries {
+        match origins.get_mut(&v) {
+            Some(cur) if origin.beats(cur) => *cur = origin,
+            Some(_) => {}
+            None => {
+                values.push(v.clone());
+                origins.insert(v, origin);
+            }
+        }
+    }
     values.sort_unstable();
-    values.dedup();
     // The layers of the last answer mask what they were built for; only what the node has come to hold since is
     // built ([`layered`]). One answer builds at a time: the next finds the layers this one made.
     let mut kept = KEPT.locked();
     let layers = layered(&kept, &values)?;
     *kept = layers.clone();
-    Ok(std::sync::Arc::new(Held::over(layers, &values)))
+    Ok(std::sync::Arc::new(Held::over_with(layers, &values, origins)))
+}
+
+/// Whether the node currently holds `bytes` for registrable domain `site`, so a `vault:session:<site>:<handle>`
+/// sealed from a non-cookie source dies immediately when rotated, evicted, or dropped (`credential.reference`).
+pub(crate) fn holds_value_for_site(site: &str, bytes: &str) -> bool {
+    let target = norm_site(site);
+    if target.is_empty() || bytes.is_empty() {
+        return false;
+    }
+    if NOTED.locked().iter().any(|(s, v)| s == &target && v == bytes) {
+        return true;
+    }
+    // Only non-cookie jar entries (`.json.only`, `.json.storage`) keep an unscoped `SessionHeldRecord` alive;
+    // `.json` cookies carry their own `SessionCookieRecord` verified live with `cookie_is_alive` and `HeldScope`.
+    if jar_entries().is_ok_and(|xs| xs.into_iter().any(|(v, o)| matches!(o, Origin::Held { .. }) && v == bytes && o.site() == target)) {
+        return true;
+    }
+    if route_entries().into_iter().any(|(v, o)| v == bytes && o.site() == target) {
+        return true;
+    }
+    crate::browse::session_cookies_with_sites().is_ok_and(|xs| xs.into_iter().any(|(d, v)| v == bytes && norm_site(&d) == target))
 }
 
 /// The layers [`read`] masked the last answer with.
 static KEPT: Mutex<Vec<std::sync::Arc<Layer>>> = Mutex::new(Vec::new());
 
-/// The credentials of every jar the node keeps: every value of `<name>.json` (name to value: the cookies, and what the
-/// learner moved there from a header or the page's storage) and `<name>.json.only` (name to a value and how long it
-/// lasts), each in a credential's own place; and of `<name>.json.storage` (the page's storage), what no one could have
-/// written ([`stored_credentials`]). The jar's other files say where and how a cookie goes, never a value. No jar folder, or no such file, is nothing held. A folder or a file that is there and can't be
-/// read, isn't JSON, or was written by a newer build is an error: what it holds can't be hidden, so the answer isn't
-/// given. A file of the right name whose JSON isn't a jar's shape (a stale file of another kind left in the folder) is
-/// no jar: nothing this build sends as a session comes from it, and it is passed over.
-fn jar_values() -> Result<Vec<String>, String> {
+/// The credentials of every jar the node keeps, tagged with their issuing site (and `(jar_host, cookie_name)` for
+/// `.json` entries so `vault::remember_session` shares one handle with `api::call`).
+fn jar_entries() -> Result<Vec<(String, Origin)>, String> {
     use serde_json::Value;
     let unread = |what: &str, e: String| format!("the node couldn't read {what} ({e}), so it can't keep the session it holds out of this answer");
     let dir = match std::fs::read_dir(crate::store::jars_dir()) {
@@ -409,67 +547,88 @@ fn jar_values() -> Result<Vec<String>, String> {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let kind = [".json", ".json.only", ".json.storage"].into_iter().find(|k| name.ends_with(k));
         let Some(kind) = kind else { continue };
+        let jar_host = name.strip_suffix(kind).unwrap_or_default();
+        let site = norm_site(jar_host);
         let v: Option<Value> = unbrowse_files::JAR.read_at(&path).map_err(|e| unread(&format!("the jar {name}"), e.message(&path)))?;
         let Some(v) = v else { continue };
-        let found = match kind {
-            ".json" => texts(Some(&v)),
-            ".json.only" => v.as_object().and_then(|m| m.values().map(|o| o.get("value").and_then(Value::as_str).map(String::from)).collect()),
+        match kind {
+            ".json" => {
+                if let Some(map) = v.as_object() {
+                    if let Some(pairs) = map.iter().map(|(k, x)| x.as_str().map(|s| (k.clone(), s.to_string()))).collect::<Option<Vec<_>>>() {
+                        for (ck, val) in pairs {
+                            out.push((val, Origin::JarCookie { site: site.clone(), jar: jar_host.to_string(), name: ck }));
+                        }
+                    }
+                }
+            }
+            ".json.only" => {
+                if let Some(vals) = v.as_object().and_then(|m| m.values().map(|o| o.get("value").and_then(Value::as_str).map(String::from)).collect::<Option<Vec<_>>>()) {
+                    out.extend(vals.into_iter().map(|val| (val, Origin::Held { site: site.clone() })));
+                }
+            }
             // What the page kept in its storage when the session was minted: the browser sends none of it by itself, so
             // it is held where no one could have written it (a token a page keeps in `localStorage`), and a search it
             // saved, a setting or a count is left alone.
-            _ => match (texts(v.get("local")), texts(v.get("session"))) {
-                (Some(mut l), Some(s)) => {
-                    l.extend(s);
-                    Some(stored_credentials(l))
-                }
-                (Some(l), None) if v.get("session").is_none() => Some(stored_credentials(l)),
-                (None, Some(s)) if v.get("local").is_none() => Some(stored_credentials(s)),
-                _ => None,
-            },
-        };
-        out.extend(found.unwrap_or_default());
+            _ => {
+                let found = match (texts(v.get("local")), texts(v.get("session"))) {
+                    (Some(mut l), Some(s)) => {
+                        l.extend(s);
+                        Some(stored_credentials(l))
+                    }
+                    (Some(l), None) if v.get("session").is_none() => Some(stored_credentials(l)),
+                    (None, Some(s)) if v.get("local").is_none() => Some(stored_credentials(s)),
+                    _ => None,
+                };
+                out.extend(found.unwrap_or_default().into_iter().map(|val| (val, Origin::Held { site: site.clone() })));
+            }
+        }
     }
     Ok(out)
 }
 
-/// What the routes this node keeps carry as a fixed session value: a cookie, or a value in HTTP's own credential
-/// fields (`recipe::credential_field`).
-fn route_values() -> Vec<String> {
+/// What the routes this node keeps carry as a fixed session value, tagged with the route's registrable site.
+fn route_entries() -> Vec<(String, Origin)> {
     use unbrowse_learn::slots::Loc;
     use unbrowse_learn::Class;
     crate::store::load_routes()
         .into_iter()
-        .flat_map(|r| r.graph.steps.into_iter().flat_map(|s| s.fields))
-        .filter_map(|f| match (&f.loc, f.class) {
-            (loc, Class::Constant { value, .. } | Class::Unconfirmed { value }) if matches!(loc, Loc::Cookie(_)) || crate::recipe::credential_field(loc) => Some(value),
-            _ => None,
+        .flat_map(|r| {
+            let site = norm_site(&r.site);
+            r.graph.steps.into_iter().flat_map(move |s| {
+                let site = site.clone();
+                s.fields.into_iter().filter_map(move |f| match (&f.loc, f.class) {
+                    (loc, Class::Constant { value, .. } | Class::Unconfirmed { value }) if matches!(loc, Loc::Cookie(_)) || crate::recipe::credential_field(loc) => {
+                        Some((value, Origin::Held { site: site.clone() }))
+                    }
+                    _ => None,
+                })
+            })
         })
         .collect()
 }
 
-/// Notes what a walk's capture held as credentials, for [`read`]: what sat in a credential's own place (each cookie the
-/// walk's browser sent or was set, what sat in HTTP's credential fields, the token alone too after its scheme, and a
-/// token-shaped value of any other request header but HTTP's representation fields, `recipe::session_shaped`); and
-/// what the walk was handed by an answer and sent back in a named place, a query's value, a body or a header
-/// (`provenance::session_values`, the learner's own reading), where no one could have written it ([`unguessable`]): a
-/// token the site minted, not a piece of the page's own paths, an item's number or a search word, which every answer
-/// of the site may say.
+/// Notes what a walk's capture held as credentials, tagged with each exchange's registrable domain (`credential.reference`).
 pub(crate) fn note_trace(trace: &unbrowse_learn::Trace) {
-    let mut own: Vec<String> = Vec::new();
+    let mut own: Vec<(String, String)> = Vec::new();
     for ex in &trace.exchanges {
-        own.extend(ex.cookies().into_iter().map(|(_, v)| v.trim().to_string()));
+        let ex_site = ex.url.host_str().map(norm_site).unwrap_or_default();
+        own.extend(ex.cookies().into_iter().map(|(_, v)| (ex_site.clone(), v.trim().to_string())));
         for (k, v) in &ex.response_headers {
             if k.eq_ignore_ascii_case("set-cookie") {
-                own.extend(v.lines().filter_map(|line| line.split(';').next()?.split_once('=').map(|(_, v)| v.trim().to_string())));
+                // Always bind to `ex_site`: any valid RFC 6265 `Domain=` shares the exchange's registrable domain,
+                // while a spoofed cross-site `Domain=` must not re-tag a token onto another site.
+                own.extend(v.lines().filter_map(|line| {
+                    line.split(';').next()?.split_once('=').map(|(_, v)| (ex_site.clone(), v.trim().to_string()))
+                }));
             }
         }
         // What sat in a header no answer explains: HTTP's credential fields, and a token-shaped value elsewhere.
         for (k, v) in &ex.request_headers {
             if crate::recipe::credential_field(&unbrowse_learn::slots::Loc::Header(k.to_ascii_lowercase())) {
-                own.push(v.trim().to_string());
-                own.extend(v.trim().split_once(' ').map(|(_, t)| t.trim().to_string()));
+                own.push((ex_site.clone(), v.trim().to_string()));
+                own.extend(v.trim().split_once(' ').map(|(_, t)| (ex_site.clone(), t.trim().to_string())));
             } else if !k.eq_ignore_ascii_case("cookie") && crate::recipe::session_shaped(k, v) {
-                own.push(v.trim().to_string());
+                own.push((ex_site.clone(), v.trim().to_string()));
             }
         }
     }
@@ -488,12 +647,31 @@ pub(crate) fn note_trace(trace: &unbrowse_learn::Trace) {
     let in_a_script = |v: &str| scripts.iter().any(|s| s.contains(v));
     let answers: Vec<Value> = trace.exchanges.iter().filter_map(unbrowse_learn::trace::Exchange::own_json).collect();
     let listed = |v: &str| answers.iter().any(|a| listed_among_others(v, a));
-    let back: Vec<String> = unbrowse_learn::provenance::session_values(trace)
+    let site_for = |v: &str| -> String {
+        trace
+            .exchanges
+            .iter()
+            .find(|ex| ex.response_body.as_deref().is_some_and(|b| b.contains(v)) || ex.response_headers.iter().any(|(_, hv)| hv.contains(v)))
+            .or_else(|| {
+                trace.exchanges.iter().find(|ex| {
+                    ex.url.as_str().contains(v)
+                        || percent_encoding::percent_decode_str(ex.url.as_str()).decode_utf8_lossy().contains(v)
+                        || ex.request_headers.iter().any(|(_, hv)| hv.contains(v))
+                        || ex.request_body.as_deref().is_some_and(|b| b.contains(v))
+                })
+            })
+            .or_else(|| trace.exchanges.first())
+            .and_then(|ex| ex.url.host_str())
+            .map(norm_site)
+            .unwrap_or_default()
+    };
+    let back: Vec<(String, String)> = unbrowse_learn::provenance::session_values(trace)
         .into_iter()
-        .filter(|v| !own.contains(v) && !in_a_path(v) && unguessable(v) && !in_a_script(v) && !listed(v))
+        .filter(|v| !own.iter().any(|(_, ov)| ov == v) && !in_a_path(v) && unguessable(v) && !in_a_script(v) && !listed(v))
+        .map(|v| (site_for(&v), v))
         .collect();
-    note(own);
-    note(back);
+    note_entries(own);
+    note_entries(back);
 }
 
 /// Whether `ex` is a script the site serves alike to everyone who loads it: one a cache shared between visitors may
@@ -544,15 +722,15 @@ fn kept_by_none(v: &str) -> bool {
     unbrowse_learn::slots::bound_by_key(v) || v.chars().count() < SHORTEST
 }
 
-/// Keeps `values` for [`read`], the newest last, at most [`NOTED_MOST`].
-pub(crate) fn note(values: impl IntoIterator<Item = String>) {
+/// Keeps `(site, value)` pairs for [`read`], the newest last, at most [`NOTED_MOST`].
+fn note_entries(values: impl IntoIterator<Item = (String, String)>) {
     let mut noted = NOTED.locked();
-    for v in values {
+    for (s, v) in values {
         if kept_by_none(&v) {
             continue;
         }
-        noted.retain(|n| *n != v);
-        noted.push(v);
+        noted.retain(|(ns, nv)| !(nv == &v && (ns == &s || ns.is_empty())));
+        noted.push((s, v));
     }
     let over = noted.len().saturating_sub(NOTED_MOST);
     noted.drain(..over);

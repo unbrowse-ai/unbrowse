@@ -284,7 +284,7 @@ impl Area {
     }
 }
 
-/// Where in a reply a value is found.
+/// Where a value is found: in an earlier reply, or in an earlier request's header or body.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "from", rename_all = "snake_case")]
 pub enum At {
@@ -300,6 +300,14 @@ pub enum At {
         #[serde(default)]
         nth: usize,
     },
+    /// A header the earlier request sent. The answer's own header is [`At::Header`].
+    RequestHeader { name: String },
+    /// A JSON leaf of the earlier request's body.
+    RequestJson { pointer: String },
+    /// A form field of the earlier request's body.
+    RequestForm { name: String },
+    /// A multipart part of the earlier request's body. `pointer` is empty when the part's whole text is the value.
+    RequestPart { name: String, pointer: String },
 }
 
 /// Which reading of the clock an id is.
@@ -553,9 +561,23 @@ pub trait World {
         host?;
         self.cookie(name)
     }
+    /// A session value (cookie or token) for `place` on `host`: defaults to [`Self::cookie_for`] when `here` is set,
+    /// else [`Self::cookie`]. Callers that enforce per-slot and per-host scoping override this so cookies, header
+    /// tokens, and script-embedded cookies never cross their host or slot boundary.
+    fn session_for(&self, name: &str, host: Option<&str>, _place: Option<&crate::body::Place>, here: bool) -> Option<String> {
+        if here { self.cookie_for(name, host) } else { self.cookie(name) }
+    }
+    /// A script-readable cookie embedded into a non-cookie field (`Class::CookieIn`), scoped to `host`.
+    fn script_cookie_for(&self, name: &str, host: Option<&str>) -> Option<String> {
+        self.cookie_for(name, host)
+    }
     /// A value the page keeps in its storage.
     fn stored(&self, _area: Area, _key: &str) -> Option<String> {
         None
+    }
+    /// A value the page keeps in its storage, scoped to `host` (origin-bound).
+    fn stored_for(&self, area: Area, key: &str, _host: Option<&str>) -> Option<String> {
+        self.stored(area, key)
     }
     /// The value at a place of the reply to an earlier step of this call. None when the step has no reply yet or
     /// its reply does not hold the place.
@@ -876,6 +898,12 @@ impl Expr {
 
     /// Works the expression out.
     pub fn eval(&self, cx: &mut Cx<'_>) -> Result<Outcome, Why> {
+        self.eval_in(cx, None)
+    }
+
+    /// Works the expression out for a concrete target `place` (so session and storage lookups know the destination
+    /// slot as well as the target host).
+    pub(crate) fn eval_in(&self, cx: &mut Cx<'_>, place: Option<&crate::body::Place>) -> Result<Outcome, Why> {
         use Outcome::{Absent, Is, Unset};
         Ok(match self {
             Expr::Text { is } => Is(is.clone()),
@@ -885,18 +913,18 @@ impl Expr {
                 None => return Err(Why::Slot(name.clone())),
             },
             Expr::Given { name } => Is(cx.world.slot(name).ok_or_else(|| Why::Slot(name.clone()))?),
-            Expr::Cookie { name, here } => match if *here { cx.world.cookie_for(name, cx.host) } else { cx.world.cookie(name) } {
+            Expr::Cookie { name, here } => match cx.world.session_for(name, cx.host, place, *here) {
                 Some(v) => Is(v),
                 None => Absent,
             },
-            Expr::Stored { area, key } => match cx.world.stored(*area, key) {
+            Expr::Stored { area, key } => match cx.world.stored_for(*area, key, cx.host) {
                 Some(v) => Is(v),
                 None => Absent,
             },
             Expr::Read { step, at } => Is(cx.world.read(step, at).ok_or_else(|| Why::Source { step: step.clone() })?),
             Expr::Pick { step, list, fits, take } => {
                 let items = cx.world.list(step, list).ok_or_else(|| Why::Source { step: step.clone() })?;
-                let wanted = match fits.is().eval(cx)? {
+                let wanted = match fits.is().eval_in(cx, place)? {
                     Is(v) => v,
                     other => return Ok(other),
                 };
@@ -929,7 +957,7 @@ impl Expr {
             Expr::Join { parts, with } => {
                 let mut out: Vec<String> = Vec::with_capacity(parts.len());
                 for part in parts {
-                    match part.eval(cx)? {
+                    match part.eval_in(cx, place)? {
                         Is(v) => out.push(v),
                         // A whole with a part missing is not sent in pieces.
                         other => return Ok(other),
@@ -937,11 +965,17 @@ impl Expr {
                 }
                 Is(out.join(with))
             }
-            Expr::Else { of, or } => match of.eval(cx)? {
-                Absent => Is(or.clone()),
-                other => other,
+            Expr::Else { of, or } => match of.as_ref() {
+                Expr::Cookie { name, .. } if or.is_empty() => match cx.world.script_cookie_for(name, cx.host) {
+                    Some(v) => Is(v),
+                    None => Is(or.clone()),
+                },
+                _ => match of.eval_in(cx, place)? {
+                    Absent => Is(or.clone()),
+                    other => other,
+                },
             },
-            Expr::Slice { of, from, len } => match of.eval(cx)? {
+            Expr::Slice { of, from, len } => match of.eval_in(cx, place)? {
                 Is(v) => {
                     let piece: String = v.chars().skip(*from).take(*len).collect();
                     if piece.chars().count() < *len {
@@ -951,28 +985,28 @@ impl Expr {
                 }
                 other => other,
             },
-            Expr::Piece { of, split, index } => match of.eval(cx)? {
+            Expr::Piece { of, split, index } => match of.eval_in(cx, place)? {
                 Is(v) => Is(v.split(split.as_str()).nth(*index).ok_or(Why::Short)?.to_string()),
                 other => other,
             },
-            Expr::Written { of, how } => match of.eval(cx)? {
+            Expr::Written { of, how } => match of.eval_in(cx, place)? {
                 Is(v) => Is(how.write(&v)),
                 other => other,
             },
-            Expr::Wrapped { of, how } => match of.eval(cx)? {
+            Expr::Wrapped { of, how } => match of.eval_in(cx, place)? {
                 Is(v) => Is(how.close(&v)),
                 other => other,
             },
-            Expr::Unwrapped { of, how } => match of.eval(cx)? {
+            Expr::Unwrapped { of, how } => match of.eval_in(cx, place)? {
                 Is(v) => Is(how.open(&v).ok_or(Why::NotWrapped)?),
                 other => other,
             },
             Expr::Swap { within, was, now, inside } => {
-                let value = match within.eval(cx)? {
+                let value = match within.eval_in(cx, place)? {
                     Is(value) => value,
                     other => return Ok(other),
                 };
-                let now = match now.eval(cx) {
+                let now = match now.eval_in(cx, place) {
                     Ok(Is(now)) => now,
                     // The caller gave nothing to put there: the value goes as it is.
                     Ok(_) | Err(Why::Slot(_)) => return Ok(Is(value)),
@@ -1008,15 +1042,15 @@ impl Expr {
                 };
                 let blank = cx.sent.filter(|_| !absent.is_empty()).map(|built| built.with_blank_cookies(&absent));
                 let made = match &blank {
-                    Some(built) => of.eval(&mut Cx { world: &mut *cx.world, host: cx.host, sent: Some(built) })?,
-                    None => of.eval(cx)?,
+                    Some(built) => of.eval_in(&mut Cx { world: &mut *cx.world, host: cx.host, sent: Some(built) }, place)?,
+                    None => of.eval_in(cx, place)?,
                 };
                 match made {
                     Is(v) => Is(algo.hash(&v)),
                     other => other,
                 }
             }
-            Expr::Hmac { algo, key, of } => match (key.eval(cx)?, of.eval(cx)?) {
+            Expr::Hmac { algo, key, of } => match (key.eval_in(cx, place)?, of.eval_in(cx, place)?) {
                 (Is(k), Is(v)) => Is(algo.keyed(&k, &v)),
                 (Is(_), other) | (other, _) => other,
             },
@@ -1029,7 +1063,7 @@ impl Expr {
                 let mut given = Vec::with_capacity(args.len());
                 for arg in args {
                     let mut inner = Cx { world: &mut *cx.world, host: cx.host, sent: Some(sent) };
-                    given.push(match arg.eval(&mut inner)? {
+                    given.push(match arg.eval_in(&mut inner, None)? {
                         Is(v) => v,
                         // The page's code hands what it has: an absent part is an empty one.
                         Unset | Absent => String::new(),
@@ -1039,7 +1073,7 @@ impl Expr {
             }
             Expr::Recalled { was } => Is(was.clone()),
             Expr::Lookup { rows, fits, take } => {
-                let wanted = match fits.is().eval(cx)? {
+                let wanted = match fits.is().eval_in(cx, place)? {
                     Is(v) => v,
                     other => return Ok(other),
                 };
@@ -1047,7 +1081,7 @@ impl Expr {
                 let taken = if take.is_empty() { Some(row) } else { row.pointer(take) };
                 Is(taken.and_then(text_of).ok_or(Why::Short)?)
             }
-            Expr::Format { of, read, write } => match of.eval(cx)? {
+            Expr::Format { of, read, write } => match of.eval_in(cx, place)? {
                 Is(v) => Is(crate::format::reformat(&v, read, write).ok_or_else(|| Why::Unread(v.chars().take(40).collect()))?),
                 other => other,
             },
@@ -1056,14 +1090,14 @@ impl Expr {
                 let mut fed = Vec::with_capacity(reads.len());
                 for feed in reads {
                     let mut inner = Cx { world: &mut *cx.world, host: cx.host, sent: Some(sent) };
-                    fed.push((feed.read.clone(), match feed.from.eval(&mut inner)? {
+                    fed.push((feed.read.clone(), match feed.from.eval_in(&mut inner, None)? {
                         Is(v) => Some(v),
                         Unset | Absent => None,
                     }));
                 }
                 Is(cx.world.program_reading(source, sent, &fed).ok_or(Why::Needs(2))?)
             }
-            Expr::Solve { algo, before, after, zeros } => match (before.eval(cx)?, after.eval(cx)?) {
+            Expr::Solve { algo, before, after, zeros } => match (before.eval_in(cx, place)?, after.eval_in(cx, place)?) {
                 (Is(b), Is(a)) => Is(solve(*algo, &b, &a, *zeros).ok_or(Why::Needs(2))?.to_string()),
                 (Is(_), other) | (other, _) => other,
             },

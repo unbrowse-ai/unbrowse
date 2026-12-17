@@ -208,20 +208,37 @@ fn is_ipv4(s: &str) -> bool {
         _ => s,
     };
     let parts: Vec<&str> = bare.split('.').collect();
-    parts.len() == 4 && parts.iter().all(|p| (1..=3).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+    // A part as a URL parser also reads one: decimal, octal (`0177`) or hex (`0x7f`).
+    parts.len() == 4
+        && parts.iter().all(|p| {
+            let b = p.as_bytes();
+            ((1..=3).contains(&p.len()) && b.iter().all(|c| c.is_ascii_digit()))
+                || (p.len() == 4 && b[0] == b'0' && b[1..].iter().all(|c| (b'0'..=b'7').contains(c)))
+                || ((3..=4).contains(&p.len())
+                    && b[0] == b'0'
+                    && (b[1] == b'x' || b[1] == b'X')
+                    && b[2..].iter().all(|c| c.is_ascii_hexdigit()))
+        })
 }
 
-/// An IPv6 address: groups of 1 to 4 hex digits split by `:`, eight of them, or fewer with one `::`.
+/// An IPv6 address: groups of 1 to 4 hex digits split by `:`, eight of them, or fewer with one `::`. The last
+/// 32 bits may be written as an IPv4 address (`::ffff:192.0.2.1`), counting as two groups.
 fn is_ipv6(s: &str) -> bool {
     let halves: Vec<&str> = s.split("::").collect();
     if halves.len() > 2 {
         return false;
     }
     let all: Vec<&str> = halves.iter().flat_map(|h| if h.is_empty() { Vec::new() } else { h.split(':').collect() }).collect();
-    if !all.iter().all(|g| (1..=4).contains(&g.len()) && g.bytes().all(|b| b.is_ascii_hexdigit())) {
+    let embedded = all.last().is_some_and(|g| g.contains('.'));
+    if embedded && !is_ipv4(all.last().unwrap()) {
         return false;
     }
-    if halves.len() == 2 { all.len() < 8 } else { all.len() == 8 }
+    let hex = if embedded { &all[..all.len() - 1] } else { &all[..] };
+    if !hex.iter().all(|g| (1..=4).contains(&g.len()) && g.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return false;
+    }
+    let count = hex.len() + if embedded { 2 } else { 0 };
+    if halves.len() == 2 { count < 8 } else { count == 8 }
 }
 
 /// A `.` followed by two letters or more, anywhere: what an email's domain ends with.
@@ -318,7 +335,7 @@ pub fn classify(s: &str, in_path: bool) -> Option<&'static str> {
 
 /// A key names a secret (or a person) when a word of its name says so: part of it (`access_token`, `x-api-key`,
 /// `jsessionid`), or the whole of one of its words (`code`, `pin`, `sig`). Stated as a rule of names, never of sites.
-const SECRET_IN_NAME: &[&str] = &["token", "secret", "passw", "session", "sessid", "apikey", "auth", "cookie", "signature", "credential", "csrf", "xsrf", "bearer", "private"];
+const SECRET_IN_NAME: &[&str] = &["token", "secret", "passw", "passcode", "passphrase", "session", "sessid", "apikey", "auth", "cookie", "signature", "credential", "csrf", "xsrf", "bearer", "private"];
 const SECRET_NAME_WORDS: &[&str] = &["key", "code", "pwd", "pass", "sig", "sid", "otp", "jwt", "pin", "ssn", "email", "phone", "nonce", "ticket"];
 
 /// Whether a key's name says its value is a secret or a person's.
@@ -353,10 +370,45 @@ fn is_plain_value(v: &str) -> bool {
     ((1..=3).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_digit())) || ["true", "false", "null"].contains(&v.to_lowercase().as_str())
 }
 
+/// A cookie key (`cookie`, `set-cookie`): its value is every `name=value` pair that follows, split by `;`, not
+/// the first pair alone, so a later pair's value is masked like the first.
+fn is_auth_scheme(v: &str) -> bool {
+    ["bearer", "basic", "digest", "negotiate", "ntlm", "token"].contains(&v.to_lowercase().as_str())
+}
+
+fn is_cookie_key(name: &str) -> bool {
+    let k = name.trim_start_matches('-');
+    k.chars().count() <= 40 && k.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)) && k.to_ascii_lowercase().contains("cookie")
+}
+
 /// A host as a report keeps it, read from the name alone: an address is `[ip]`; a single name, or a host on a port
 /// other than the web's (80, 443), is a machine's, `[internal]`; and the labels left of the site's own name (the
 /// last two, or three under a short second level such as co.uk) are `*`, since a company's or a person's name is
 /// what goes there. Masks are kept.
+const SHORT_SECOND: &[&str] = &[
+    "co.uk", "org.uk", "me.uk", "net.uk", "ac.uk", "gov.uk", "sch.uk", "nhs.uk", "police.uk", "mod.uk", "ltd.uk",
+    "plc.uk", "com.au", "net.au", "org.au", "edu.au", "gov.au", "asn.au", "id.au", "co.nz", "org.nz", "net.nz",
+    "ac.nz", "govt.nz", "school.nz", "geek.nz", "gen.nz", "co.jp", "or.jp", "ne.jp", "ac.jp", "go.jp", "ed.jp",
+    "gr.jp", "lg.jp", "co.kr", "or.kr", "ne.kr", "ac.kr", "go.kr", "com.br", "org.br", "gov.br", "edu.br",
+    "net.br", "mil.br", "com.mx", "org.mx", "gob.mx", "edu.mx", "net.mx", "com.ar", "org.ar", "gob.ar", "net.ar",
+    "edu.ar", "co.za", "org.za", "gov.za", "ac.za", "net.za", "edu.za", "co.in", "firm.in", "net.in", "org.in",
+    "gen.in", "ind.in", "ac.in", "edu.in", "gov.in", "res.in", "com.sg", "org.sg", "net.sg", "edu.sg", "gov.sg",
+    "com.hk", "org.hk", "net.hk", "edu.hk", "gov.hk", "idv.hk", "com.tw", "org.tw", "net.tw", "edu.tw", "gov.tw",
+    "idv.tw", "com.cn", "org.cn", "net.cn", "edu.cn", "gov.cn", "ac.cn", "co.il", "org.il", "net.il", "ac.il",
+    "gov.il", "muni.il", "com.tr", "org.tr", "net.tr", "edu.tr", "gov.tr", "mil.tr", "bel.tr", "com.pl", "org.pl",
+    "net.pl", "edu.pl", "gov.pl", "com.ua", "org.ua", "net.ua", "edu.ua", "gov.ua", "in.ua", "co.id", "or.id",
+    "ac.id", "go.id", "sch.id", "web.id", "my.id", "com.my", "org.my", "net.my", "edu.my", "gov.my", "mil.my",
+    "co.th", "or.th", "ac.th", "go.th", "net.th", "in.th", "com.vn", "org.vn", "net.vn", "edu.vn", "gov.vn",
+    "com.ph", "org.ph", "net.ph", "edu.ph", "gov.ph", "mil.ph", "com.pk", "org.pk", "net.pk", "edu.pk", "gov.pk",
+    "com.bd", "org.bd", "net.bd", "edu.bd", "gov.bd", "ac.bd", "com.lk", "org.lk", "net.lk", "edu.lk", "gov.lk",
+    "ac.lk", "com.np", "org.np", "net.np", "edu.np", "gov.np", "co.ke", "or.ke", "ac.ke", "go.ke", "ne.ke",
+    "com.ng", "org.ng", "gov.ng", "edu.ng", "net.ng", "com.eg", "org.eg", "net.eg", "edu.eg", "gov.eg", "com.co",
+    "org.co", "gov.co", "edu.co", "net.co", "mil.co", "com.pe", "org.pe", "gob.pe", "edu.pe", "net.pe", "mil.pe",
+    "nom.pe", "com.ve", "org.ve", "gob.ve", "edu.ve", "net.ve", "mil.ve", "com.ec", "org.ec", "gob.ec", "edu.ec",
+    "net.ec", "com.py", "org.py", "gov.py", "edu.py", "net.py", "mil.py", "com.uy", "org.uy", "gub.uy", "edu.uy",
+    "net.uy", "mil.uy", "com.bo", "org.bo", "gob.bo", "edu.bo", "net.bo",
+];
+
 pub fn mask_host(host: &str, c: &mut Counts, with_port: bool) -> String {
     let lower = host.to_lowercase();
     let mut h = lower.strip_suffix('.').unwrap_or(&lower).to_string();
@@ -388,7 +440,8 @@ pub fn mask_host(host: &str, c: &mut Counts, with_port: bool) -> String {
         count(c, "internal");
         return "[internal]".into();
     }
-    let keep = if labels.len() >= 3 && labels[labels.len() - 2].chars().count() <= 3 { 3 } else { 2 };
+    let second = if labels.len() >= 3 { format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]) } else { String::new() };
+    let keep = if SHORT_SECOND.contains(&second.as_str()) { 3 } else { 2 };
     if labels.len() > keep {
         if labels[0] != "*" || labels.len() > keep + 1 {
             count(c, "subdomain");
@@ -414,11 +467,15 @@ pub fn drop_query(core: &str, c: &mut Counts) -> String {
     core.to_string()
 }
 
-/// What a word ends on, for the word after it: a secret key's name, or a secret key and its `=` or `:`.
+/// What a word ends on, for the word after it: a secret key's name, or a secret key and its `=` or `:`; the same
+/// for a cookie key, and a cookie value masked with more pairs possibly following.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Ends {
     Key,
     Value,
+    CookieKey,
+    Cookie,
+    CookiePairs,
 }
 
 /// Pieces of a word, split at `/ : & = ? |`, each classified, the value after a secret key masked.
@@ -433,7 +490,7 @@ fn scrub_pieces(core: &str, c: &mut Counts, in_path: bool) -> (String, Option<En
         }
     }
     let mask = |k: &str| if in_path { format!("{{{k}}}") } else { format!("[{k}]") };
-    let (mut out, mut ends, mut k) = (String::new(), None, 0);
+    let (mut out, mut ends, mut pending, mut k) = (String::new(), None, None, 0);
     while k < pieces.len() {
         let p = &pieces[k];
         let kind = classify(p, in_path);
@@ -445,7 +502,9 @@ fn scrub_pieces(core: &str, c: &mut Counts, in_path: bool) -> (String, Option<En
         }
         if k == pieces.len() - 1 {
             if kind.is_none() && is_secret_key(p) {
-                ends = Some(Ends::Key);
+                ends = Some(if p.starts_with('-') { if is_cookie_key(p) { Ends::Cookie } else { Ends::Value } } else if is_cookie_key(p) { Ends::CookieKey } else { Ends::Key });
+            } else {
+                ends = pending;
             }
             break;
         }
@@ -460,6 +519,11 @@ fn scrub_pieces(core: &str, c: &mut Counts, in_path: bool) -> (String, Option<En
                 m += 1;
             }
             if value.is_empty() && m == pieces.len() - 1 {
+                ends = Some(if is_cookie_key(p) { Ends::Cookie } else { Ends::Value });
+                break;
+            }
+            if is_auth_scheme(&value) && m == pieces.len() - 1 {
+                out.push_str(&value);
                 ends = Some(Ends::Value);
                 break;
             }
@@ -467,11 +531,17 @@ fn scrub_pieces(core: &str, c: &mut Counts, in_path: bool) -> (String, Option<En
                 count(c, "secret");
                 out.push_str(&mask("secret"));
                 if m >= delims.len() {
+                    if is_cookie_key(p) {
+                        ends = Some(Ends::CookiePairs);
+                    }
                     break;
                 }
                 out.push(delims[m]);
                 k = m + 1;
                 continue;
+            }
+            if is_cookie_key(p) && m >= delims.len() {
+                pending = Some(Ends::CookiePairs);
             }
         }
         k += 1;
@@ -539,8 +609,20 @@ fn scrub_word(w: &str, c: &mut Counts) -> (String, Option<Ends>) {
         count(c, "ip");
         return (format!("[ip]{tail}"), None);
     }
-    let lower = core.to_ascii_lowercase();
-    let at = (0..lower.len()).filter(|i| lower.is_char_boundary(*i)).find(|i| ["http://", "https://", "ws://", "wss://"].iter().any(|s| lower[*i..].starts_with(s)));
+    // A URL is read from its shape, not from a list of web schemes: a connection string (`redis://…@host`,
+    // `mysql://user:pass@host`) carries a login the same way, and only reducing it keeps that login out.
+    let at = (0..core.len()).filter(|i| core.is_char_boundary(*i)).find(|&i| {
+        let rest = &core[i..];
+        let mut end = 0;
+        for (j, ch) in rest.char_indices() {
+            let scheme_char = if j == 0 { ch.is_ascii_alphabetic() } else { ch.is_ascii_alphanumeric() || "+.-".contains(ch) };
+            if !scheme_char {
+                break;
+            }
+            end = j + ch.len_utf8();
+        }
+        end > 0 && rest[end..].starts_with("://")
+    });
     if let Some(at) = at {
         let before = if at > 0 { scrub_word(&core[..at], c).0 } else { String::new() };
         return (format!("{before}{}{tail}", reduce_url(&core[at..], c)), None);
@@ -555,14 +637,22 @@ fn scrub_word(w: &str, c: &mut Counts) -> (String, Option<Ends>) {
     let state = match ends {
         Some(Ends::Key) if tail.starts_with(':') => Some(Ends::Value),
         Some(Ends::Key) if !tail.is_empty() => None,
+        Some(Ends::CookieKey) if tail.starts_with(':') => Some(Ends::Cookie),
+        Some(Ends::CookieKey) if !tail.is_empty() => None,
         e => e,
     };
     (format!("{lead}{out}{tail}"), state)
 }
 
-/// Whether a separator keeps a key's value coming: spaces, tabs and quotes only.
+/// Whether a separator keeps a key's value coming: whitespace (a pretty-printed value sits on the next line) and
+/// quotes only.
 fn carries(sep: &str) -> bool {
-    sep.chars().all(|ch| " \t\"'`".contains(ch))
+    sep.chars().all(|ch| " \t\n\r\"'`".contains(ch))
+}
+
+/// Whether a separator keeps a cookie's pairs coming: those, and the `;` between pairs.
+fn carries_cookie(sep: &str) -> bool {
+    sep.chars().all(|ch| "; \t\"'`".contains(ch))
 }
 
 /// Text as a report keeps it: steps 1 to 4 above.
@@ -592,14 +682,37 @@ pub fn scrub(text: &str, c: &mut Counts) -> String {
     let (mut out, mut state) = (String::new(), None);
     for (p, is_sep) in parts {
         if is_sep {
-            if !carries(&p) {
+            let kept = if matches!(state, Some(Ends::Cookie) | Some(Ends::CookiePairs)) { carries_cookie(&p) } else { carries(&p) };
+            if !kept {
                 state = None;
             }
             out.push_str(&p);
             continue;
         }
+        if matches!(state, Some(Ends::Cookie) | Some(Ends::CookiePairs)) {
+            let (core, tail) = split_tail(&p);
+            // The first word is the value whatever it holds; after it, only a `name=value` pair is still the
+            // cookie's, so the words of the sentence after it are kept.
+            let pair = core.split_once('=').is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|ch| ch.is_ascii_alphanumeric() || "_.-".contains(ch)));
+            if state == Some(Ends::Cookie) || pair {
+                state = Some(Ends::CookiePairs);
+                if !core.is_empty() && !is_plain_value(core) {
+                    count(c, "secret");
+                    out.push_str("[secret]");
+                    out.push_str(tail);
+                } else {
+                    out.push_str(&p);
+                }
+                continue;
+            }
+            state = None;
+        }
         if state == Some(Ends::Value) {
             let (core, tail) = split_tail(&p);
+            if is_auth_scheme(core) {
+                out.push_str(&p);
+                continue;
+            }
             state = None;
             if !core.is_empty() && !is_plain_value(core) {
                 count(c, "secret");
@@ -608,10 +721,16 @@ pub fn scrub(text: &str, c: &mut Counts) -> String {
                 continue;
             }
         }
-        if state == Some(Ends::Key) && (p.starts_with(':') || p.starts_with('=')) {
+        if matches!(state, Some(Ends::Key) | Some(Ends::CookieKey)) && (p.starts_with(':') || p.starts_with('=')) {
+            let cookie = state == Some(Ends::CookieKey);
             state = None;
             let rest = &p[1..];
             if rest.is_empty() {
+                out.push_str(&p);
+                state = Some(if cookie { Ends::Cookie } else { Ends::Value });
+                continue;
+            }
+            if !cookie && is_auth_scheme(rest) {
                 out.push_str(&p);
                 state = Some(Ends::Value);
                 continue;
@@ -620,6 +739,14 @@ pub fn scrub(text: &str, c: &mut Counts) -> String {
                 count(c, "secret");
                 out.push_str(&p[..1]);
                 out.push_str("[secret]");
+                if cookie {
+                    state = Some(Ends::CookiePairs);
+                }
+                continue;
+            }
+            if cookie {
+                out.push_str(&p);
+                state = Some(Ends::CookiePairs);
                 continue;
             }
         }
@@ -1295,7 +1422,7 @@ pub fn waiting_text(fp: &str) -> Option<String> {
 /// report goes, within the day's limits.
 pub async fn send_waiting(fp: &str) -> Result<Value, String> {
     let off = Config::off();
-    let cfg = filed_under(GLOBAL.get().map(|g| &g.cfg), &off, crate::link::on_network_now().is_some());
+    let cfg = filed_under(GLOBAL.get().map(|g| &g.cfg), &off);
     send_waiting_under(cfg, fp, store::now()).await
 }
 
@@ -1696,11 +1823,10 @@ fn last_of(agent: &str) -> Option<Last> {
 // ---- the primitive ----
 
 /// `unbrowse_report`: an agent's report, scrubbed, enriched and filed.
-/// What an agent's report is filed under: the owner's own choice while the node is on the network, and otherwise a choice
-/// that sends nothing. A report is a public issue, and off the network nothing leaves the machine (R1.35), so the agent
-/// is shown it as it would go, as it is with reports off.
-fn filed_under<'a>(global: Option<&'a Config>, off: &'a Config, on_network: bool) -> &'a Config {
-    global.filter(|_| on_network).unwrap_or(off)
+/// What an agent's report is filed under: the owner's own choice, regardless of peer-network membership, or a choice
+/// that sends nothing when reports never started.
+fn filed_under<'a>(global: Option<&'a Config>, off: &'a Config) -> &'a Config {
+    global.unwrap_or(off)
 }
 
 /// An agent's report that would go, kept for the owner to read, scrubbed, and send or not; what the agent hears is that
@@ -1738,8 +1864,7 @@ pub async fn from_agent(node: &Arc<Node>, agent: &str, args: &Value) -> Result<V
         return Err((StatusCode::BAD_REQUEST, format!("kind is one of {}", KINDS.join(", "))));
     }
     let off = Config::off();
-    let on_network = crate::link::on_network_now().is_some();
-    let cfg = filed_under(GLOBAL.get().map(|g| &g.cfg), &off, on_network);
+    let cfg = filed_under(GLOBAL.get().map(|g| &g.cfg), &off);
     let known = Known::here(&node.info.name);
     let now = store::now();
     // A node with reports off has no install id to hand: the report is shown as it would go, and nothing goes.
@@ -1751,11 +1876,7 @@ pub async fn from_agent(node: &Arc<Node>, agent: &str, args: &Value) -> Result<V
     if let Some(waits) = for_the_owner(cfg, &report, &counts, now) {
         return Ok(waits);
     }
-    let mut out = file(cfg, report, counts, "agent", now).await;
-    if !on_network && out["report"] == "off" {
-        out["why"] = json!("this node is off the network, so nothing leaves it: nothing was sent");
-    }
-    Ok(out)
+    Ok(file(cfg, report, counts, "agent", now).await)
 }
 
 // ---- starting ----
@@ -1796,13 +1917,11 @@ pub fn start(version: &str, dev: bool, node_name: &str) {
     let wake = Arc::new(tokio::sync::Notify::new());
     let _ = WAKE.set(wake.clone());
     tokio::spawn(async move {
-        // Once the node is up, then on every report the node queues itself, and every quarter hour. Nothing is sent
-        // while the node is local: a node off the network sends nothing (R1.35), and what it queued waits.
+        // Once the node is up, then on every report the node queues itself, and every quarter hour,
+        // regardless of peer-network membership.
         tokio::time::sleep(Duration::from_secs(30)).await;
         loop {
-            if crate::link::on_network_now().is_some() {
-                flush(&cfg, store::now()).await;
-            }
+            flush(&cfg, store::now()).await;
             let _ = tokio::time::timeout(Duration::from_secs(900), wake.notified()).await;
         }
     });
@@ -1839,13 +1958,35 @@ mod tests {
         assert!(k.verify(&changed, &sig).is_err(), "a changed body fails");
     }
 
-    /// An agent's report is a public issue, so a node off the network files none, whatever its owner chose for reports.
+    // Lewis, 4 Dec 2026: bug report from an off-network node went nowhere (UNB-366).
     #[test]
-    fn a_node_off_the_network_files_no_agents_report() {
-        let (on, off) = (Config { on: true, ..Config::off() }, Config::off());
-        assert!(std::ptr::eq(filed_under(Some(&on), &off, true), &on), "on the network, the owner's choice");
-        assert!(std::ptr::eq(filed_under(Some(&on), &off, false), &off), "off it, nothing goes");
-        assert!(std::ptr::eq(filed_under(None, &off, true), &off), "reports never started");
+    fn a_bug_report_from_a_node_off_the_network_is_filed() {
+        let home = store::scratch_home("report-off-network-filed");
+        store::save_settings(&crate::terms::acknowledged(store::Settings::default(), true)).unwrap();
+        assert!(!crate::network_on(), "node is off the peer network");
+        assert!(crate::link::on_network_now().is_none(), "off the network");
+        store::write_json(&saved_path(), &unbrowse_files::REPORTS, &Saved { on: true }).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (url, got) = relay(201, json!({ "issue": "https://github.com/unbrowse-ai/unbrowse/issues/42", "number": 42, "new": true, "reports": 1 }));
+        let (on, off) = (cfg(&url), Config::off());
+        assert!(std::ptr::eq(filed_under(None, &off), &off), "reports never started");
+        let active = filed_under(Some(&on), &off);
+        assert!(active.on, "reports config must stay active while off the peer network");
+        let (report, counts) = wrong_data();
+        let now = store::now();
+        let reply = for_the_owner(active, &report, &counts, now).expect("off-network agent report must wait for owner, not be dropped");
+        assert_eq!(reply["report"], "waiting_for_owner", "{reply}");
+        let fp = reply["fingerprint"].as_str().unwrap().to_string();
+        let sent = rt.block_on(send_waiting_under(active, &fp, now)).unwrap();
+        assert_eq!(sent["report"], "sent", "{sent}");
+        assert_eq!(got.locked().len(), 1, "relay must receive the filed report from an off-network node");
+
+        // Queued reports flush while off the peer network too.
+        let queued_report = build(&Asked { kind: "slow".into(), summary: "queued off-network".into(), ..Asked::default() }, &cx(&Known::none(), None)).0;
+        enqueue(&queued_report, now);
+        assert_eq!(rt.block_on(flush(active, now)), 1, "queued report must flush off-network");
+        assert_eq!(got.locked().len(), 2);
+        let _ = std::fs::remove_dir_all(home);
     }
     /// B8 (UNB-158): reports are filed on unbrowse-ai/unbrowse, the public repository core becomes at the cutover, and
     /// every place that names it says the same: the node, the relay that files them, and what agents are told.
@@ -1889,6 +2030,26 @@ mod tests {
         }
         for e in s["fingerprint_examples"].as_array().unwrap() {
             assert_eq!(fingerprint(&e["report"]), e["fingerprint"].as_str().unwrap(), "{}", e["report"]);
+        }
+    }
+
+    /// The scrub's carried states, each read the way the relay reads the same text: a scheme word after a key keeps
+    /// its token masked, a cookie's pairs after the first are masked, a plain value stays, and a key followed by
+    /// punctuation that is not a separator carries nothing.
+    #[test]
+    fn a_key_carries_its_value_across_words_as_the_relay_reads_it() {
+        for (text, want, secrets) in [
+            ("authorization=Bearer abc123def456ghi789jkl", "authorization=Bearer [secret]", 1),
+            ("cookie=abc other=thing", "cookie=[secret] [secret]", 2),
+            ("cookie=1 other=thing", "cookie=1 [secret]", 1),
+            ("cookie: 1", "cookie: 1", 0),
+            ("cookie, abc", "cookie, abc", 0),
+            ("cookie :abc123def456", "cookie :[secret]", 1),
+            ("cookie :1 next=zzzzzzzz", "cookie :1 [secret]", 1),
+        ] {
+            let mut c = Counts::new();
+            assert_eq!(scrub(text, &mut c), want, "{text}");
+            assert_eq!(c.get("secret").copied().unwrap_or(0), secrets, "{text}");
         }
     }
 

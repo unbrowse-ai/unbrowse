@@ -54,6 +54,9 @@ class Cli(unittest.TestCase):
         self.assertEqual(route(["network", "off"]), ("unbrowse-node", ["network", "off"]))
         self.assertEqual(route(["share", "all"]), ("unbrowse-node", ["share", "all"]))
         self.assertEqual(route(["sign-in"]), ("unbrowse-node", ["sign-in"]))
+        self.assertEqual(route(["sign-up"]), ("unbrowse-node", ["sign-up"]))
+        self.assertEqual(route(["login"]), ("unbrowse-node", ["login"]))
+        self.assertEqual(route(["onboard", "--skip-sign-in"]), ("unbrowse-node", ["onboard", "--skip-sign-in"]))
         # The most the node pays to fetch one route is the owner's setting, shown or set on the node.
         self.assertEqual(route(["max-fetch"]), ("unbrowse-node", ["max-fetch"]))
         self.assertEqual(route(["max-fetch", "0.1"]), ("unbrowse-node", ["max-fetch", "0.1"]))
@@ -313,3 +316,19 @@ class NewestApp(unittest.TestCase):
             self.assertEqual(newest_app([none, old]), old)
             self.assertEqual(newest_app([old, Path(d) / "no-such" / "Unbrowse.app"]), old)
             self.assertIsNone(newest_app([]))
+
+    def test_an_app_whose_info_plist_is_not_text_has_no_version_instead_of_crashing(self):
+        from unbrowse.cli import newest_app, app_version
+        with tempfile.TemporaryDirectory() as d:
+            def app(name, plist):
+                a = Path(d) / name / "Unbrowse.app"
+                (a / "Contents" / "MacOS").mkdir(parents=True)
+                (a / "Contents" / "MacOS" / "unbrowse-window").write_text("")
+                (a / "Contents" / "Info.plist").write_bytes(plist)
+                return a
+            # A binary plist, as macOS itself writes: not UTF-8 text.
+            binary = app("binary", b"bplist00\xd0\x01\x02\x03\xff\xfe")
+            cur = app("cur", b"<plist><dict><key>CFBundleShortVersionString</key><string>13.9.0</string></dict></plist>")
+            self.assertEqual(app_version(binary), [])
+            self.assertEqual(newest_app([binary, cur]), cur)
+            self.assertEqual(newest_app([cur, binary]), cur)

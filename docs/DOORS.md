@@ -48,6 +48,29 @@ A refusal with `earn: Recompute` never opens a browser: the refresh is the whole
 with a device-bound credential opens one browser in the site's profile, takes the credential it issues, and retries
 the same chain browserless — one visit per TTL, not one per call.
 
+## The solver, when the owner configures one
+
+A check for a person is cleared by what the wall's own list names, in order (`refusal::Wall::sources`): the node's
+solver first — it asks nobody — then the owner's browser session, then the node's own engine, and the owner last.
+The solver is a pointer, not a payload: `UNBROWSE_CAPTCHA_SOLVER="<url>|<key>"`, `~/.config/unbrowse/solver.json`, or
+for a node whose owner signed in on unbrowse.ai, Unbrowse's gateway (`unbrowse-rpc/src/captcha.js`), which puts
+Unbrowse's own key in. No vendor is named in the engine; the protocol it speaks is the de-facto
+`createTask`/`getTaskResult` one.
+
+That order holds on every path that meets a wall, including a **learn**: a walk that ends at a check has the solver
+asked for it before the owner is, and the pass it earns is kept in the site's jar so the walk runs again with it
+(`learn::meet_the_check_with_the_solver`). It held on the call path only until 2026-12-07, so a node with a solver
+still reported a walled learn as an honest wall — the QA report that found it is the reason this section exists.
+
+Two walls the solver cannot do anything about, and the node says so instead of pretending:
+
+- **A page that shows no check.** A site that turns a caller away with a page that holds no widget (a rate-limit or
+  "come back later" interstitial) is the site's word. No token passes it; only time, a cleared session or another
+  address does. The log says exactly that, and nothing is spent on it.
+- **A challenge page solved from the solver's own address.** A proxyless solve earns a clearance bound to the solver's
+  client and address, so the pass may be refused when the node sends it from its own. The answer is the site's, and
+  the honest result is a wall that still stands.
+
 ## Reading a failed call
 
 `UNBROWSE_REPLAY_DEBUG=1` prints, per step, every field's location and where it came from:

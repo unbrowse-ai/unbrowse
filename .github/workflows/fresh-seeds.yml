@@ -26,7 +26,7 @@ jobs:
       contents: read
     name: Settlement contracts, fresh seed
     if: github.repository == 'unbrowse-ai/unbrowse-core'
-    runs-on: boat-small
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     timeout-minutes: 150
     env:
       FOUNDRY_VERSION: v1.8.5

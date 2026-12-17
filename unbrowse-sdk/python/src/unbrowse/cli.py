@@ -32,15 +32,15 @@ from unbrowse._old_skills import OLD_SKILL_FILES
 HERE = Path(__file__).resolve().parent
 PROGRAMS = ("unbrowse-node", "unb", "agent-browser")
 NODE_COMMANDS = {
-    "agent", "browser", "chain", "bounty", "coin", "domain", "earnings", "max-fetch", "money", "network", "nodes", "onboard", "passkey", "reports", "restart", "session", "share", "sign-in", "telemetry", "terms", "update",
-    "vault", "wallet", "agent-user", "checkout", "confirm", "passphrase", "remote",
+    "agent", "browser", "chain", "bounty", "coin", "domain", "earnings", "login", "max-fetch", "money", "network", "nodes", "onboard", "passkey", "reports", "restart", "session", "share", "sign-in", "sign-up", "telemetry", "terms", "update",
+    "vault", "wallet", "agent-user", "checkout", "confirm", "passphrase", "remote", "yolo",
 }
 WINDOWS = sys.platform == "win32"
 
-USAGE = """usage: unbrowse app | unbrowse start | unbrowse do <goal> [--url <page>] | unbrowse browse <command...> | unbrowse search [words]
+USAGE = """usage: unbrowse app | unbrowse start | unbrowse onboard | unbrowse do <goal> [--url <page>] | unbrowse browse <command...> | unbrowse search [words]
        unbrowse call <id> [name=value ...] | unbrowse logins | unbrowse whoami | unbrowse connect
        unbrowse agent new | unbrowse vault ... | unbrowse session ... | unbrowse passkey ... | unbrowse wallet ... | unbrowse max-fetch [usdc] | unbrowse coin ... | unbrowse bounty post|confirm|settle|release|refund|list|show|auto ... | unbrowse nodes [grant]
-       unbrowse share used|all|off|status | unbrowse share route <id> on|off | unbrowse sign-in [--wallet <address>]
+       unbrowse share used|all|off|status | unbrowse share route <id> on|off | unbrowse sign-up | unbrowse login | unbrowse sign-in [--wallet <address>]
        unbrowse browser [status] | unbrowse browser install [--from <path>] | unbrowse browser remove [--chromium] | unbrowse browser fetch on|off
        unbrowse skill [dir] | unbrowse where
 The node runs without a browser: search, call and whoami need none. Learning a page or browsing one needs it, and the
@@ -57,7 +57,8 @@ def app_version(app: Path) -> list:
     try:
         m = re.search(r"<key>CFBundleShortVersionString</key>\s*<string>([^<]*)</string>",
                       (app / "Contents" / "Info.plist").read_text())
-    except OSError:
+    except (OSError, ValueError):
+        # Missing, unreadable, or not text at all (a binary plist): no version to read, not a crash.
         return []
     return [int(x) for x in re.findall(r"\d+", m.group(1))[:3]] if m else []
 
@@ -236,10 +237,23 @@ WRITTEN = ".unbrowse-installed.json"
 def _hashes(d: Path) -> Dict[str, str]:
     """Every file under `d` but `WRITTEN`, by its path there (with `/`), with its SHA-256."""
     out = {}
-    for f in sorted(d.rglob("*")):
-        if f.is_file() and f != d / WRITTEN:
-            out[f.relative_to(d).as_posix()] = hashlib.sha256(f.read_bytes()).hexdigest()
-    return out
+
+    def walk(folder: Path) -> None:
+        # A recorded file accounts for its parent folders. An empty subfolder is always an addition.
+        entries = sorted(folder.iterdir())
+        if folder != d and not entries:
+            raise OSError("empty folder in skill")
+        for entry in entries:
+            mode = entry.lstat().st_mode
+            if stat.S_ISDIR(mode):
+                walk(entry)
+            elif not stat.S_ISREG(mode):
+                raise OSError("unexpected entry in skill")
+            elif entry != d / WRITTEN:
+                out[entry.relative_to(d).as_posix()] = hashlib.sha256(entry.read_bytes()).hexdigest()
+
+    walk(d)
+    return dict(sorted(out.items()))
 
 
 def only_ours_at(to: Path) -> bool:
@@ -250,7 +264,11 @@ def only_ours_at(to: Path) -> bool:
     try:
         if to.is_symlink() or not to.is_dir():
             return False
-        return json.loads((to / WRITTEN).read_text()) == _hashes(to)
+        marker = to / WRITTEN
+        if not stat.S_ISREG(marker.lstat().st_mode):
+            return False
+        record = json.loads(marker.read_text())
+        return isinstance(record, dict) and bool(record) and record == _hashes(to)
     except (OSError, ValueError):
         return False
 
@@ -261,6 +279,8 @@ def old_copy_at(to: Path) -> bool:
     knows that copy was ours and isn't the owner's edit (R-I3)."""
     try:
         if to.is_symlink() or not to.is_dir():
+            return False
+        if os.path.lexists(to / WRITTEN):
             return False
         now = _hashes(to)
     except OSError:
@@ -346,11 +366,46 @@ def open_app() -> int:
     return 0
 
 
+def _is_self_wrapper(candidate: Path, argv0: Optional[Path]) -> bool:
+    try:
+        if argv0 is not None and candidate.resolve() == argv0:
+            return True
+        if candidate.stat().st_size < 4096:
+            head = candidate.read_bytes()
+            if b"\x00" not in head and b"unbrowse.cli" in head:
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def _which_skipping_self(program: str) -> Optional[str]:
+    """Looks up `program` on PATH, skipping any entry that resolves to this CLI entrypoint itself."""
+    argv0 = Path(sys.argv[0]).resolve() if sys.argv and sys.argv[0] else None
+    name = exe(program)
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not entry:
+            continue
+        candidate = Path(entry) / name
+        if not candidate.is_file() or not os.access(candidate, os.X_OK):
+            continue
+        if _is_self_wrapper(candidate, argv0):
+            continue
+        return str(candidate)
+    return None
+
+
 def run(program: str, args: List[str]) -> int:
     d = bin_dir()
-    path = str(d / exe(program)) if d else (shutil.which(program) or program)
     if d:
+        path = str(d / exe(program))
         make_runnable(d, PROGRAMS)
+    else:
+        found = _which_skipping_self(program)
+        if found is None and sys.argv and sys.argv[0] and Path(sys.argv[0]).stem == program:
+            print(f"unbrowse: can't run {program} (not found on PATH).{passed_over()} {missing(program)}", file=sys.stderr)
+            return 127
+        path = found or program
     try:
         # Windows has no exec: the program runs as a child, and its exit code is this one's.
         if WINDOWS:
@@ -369,6 +424,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(unchecked, file=sys.stderr)
     if not args or args[0] in ("help", "--help", "-h"):
         print(USAGE)
+        return 0
+    if args[0] in ("--version", "-V"):
+        from . import __version__
+        print(f"unbrowse {__version__}")
         return 0
     if args[0] == "where":
         d = bin_dir()

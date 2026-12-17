@@ -281,6 +281,60 @@ class Cli(unittest.TestCase):
         (to / "SKILL.md").write_text("edited")
         self.assertFalse(cli.only_ours_at(to), "a file changed")
 
+    def test_an_installed_files_ancestor_folders_are_also_ours(self):
+        to = self.tmp / "nested"
+        folder = to / "examples" / "python"
+        folder.mkdir(parents=True)
+        (folder / "guide.md").write_text("as installed")
+        (to / cli.WRITTEN).write_text(json.dumps(cli._hashes(to)))
+        self.assertTrue(cli.only_ours_at(to))
+        (folder / "notes").mkdir()
+        self.assertFalse(cli.only_ours_at(to))
+
+    def test_a_folder_the_owner_added_inside_an_installed_skill_is_kept_not_deleted(self):
+        to = self.tmp / "claude" / "skills" / "unbrowse"
+        cli.install_skill(str(to))
+        (to / "notes").mkdir()
+        self.assertFalse(cli.only_ours_at(to), "a folder added")
+        _dest, kept = cli.install_skill(str(to))
+        self.assertIsNotNone(kept)
+        self.assertTrue((kept / "notes").is_dir(), "the added folder is kept with the copy it was in")
+
+    def test_a_link_in_place_of_the_record_is_not_an_installs_copy(self):
+        to = self.tmp / "skills" / "unbrowse"
+        cli.install_skill(str(to))
+        marker = to / cli.WRITTEN
+        saved = self.tmp / "saved.json"
+        marker.rename(saved)
+        marker.symlink_to(saved)
+        with mock.patch.object(Path, "read_text", side_effect=AssertionError("read through a link")):
+            self.assertFalse(cli.only_ours_at(to))
+
+    def test_a_link_added_inside_an_install_is_not_read_or_removed(self):
+        to = self.tmp / "skills" / "unbrowse"
+        cli.install_skill(str(to))
+        note = self.tmp / "note"
+        note.write_text("mine")
+        (to / "note").symlink_to(note)
+        read = Path.read_bytes
+
+        def regular_file(path):
+            self.assertFalse(path.is_symlink(), "followed the owner's link")
+            return read(path)
+
+        with mock.patch.object(Path, "read_bytes", regular_file):
+            self.assertFalse(cli.only_ours_at(to))
+        _dest, kept = cli.install_skill(str(to))
+        self.assertIsNotNone(kept)
+        self.assertTrue((kept / "note").is_symlink())
+        self.assertEqual(note.read_text(), "mine")
+
+    def test_an_empty_record_cannot_identify_an_installed_skill(self):
+        to = self.tmp / "empty"
+        to.mkdir()
+        (to / cli.WRITTEN).write_text("{}")
+        self.assertFalse(cli.only_ours_at(to))
+
     def test_a_skill_folder_with_no_record_or_a_broken_one_or_that_is_not_a_folder_is_not_ours(self):
         no_record = self.tmp / "no-record"
         no_record.mkdir()
@@ -459,6 +513,15 @@ class Cli(unittest.TestCase):
         self.assertEqual(execv.call_args_list[0].args, (str(found), [str(found), "whoami"]))
         self.assertEqual(execv.call_args_list[1].args, ("unbrowse-node", ["unbrowse-node"]), "found nowhere: its bare name, for the system to say")
 
+    def test_unb_wrapper_on_path_never_self_execs_when_no_programs_folder_exists(self):
+        path_dir = self.tmp / "shim"
+        wrapper = self.script(path_dir / "unb", "exit 0\n")
+        os.environ["PATH"] = str(path_dir)
+        with mock.patch.object(cli.sys, "argv", [str(wrapper), "mcp"]):
+            code, out, err = self.main("mcp")
+        self.assertEqual((code, out), (127, ""))
+        self.assertIn("unbrowse: can't run unb", err)
+
     def test_a_program_that_is_not_there_is_said_plainly_with_the_exit_code_127(self):
         os.environ["UNBROWSE_BIN"] = str(self.tmp / "nowhere")
         code, out, err = self.main("whoami")
@@ -485,6 +548,15 @@ class Cli(unittest.TestCase):
                 self.assertEqual((code, err), (0, ""))
                 self.assertEqual(out, cli.USAGE + "\n")
         self.assertIn("usage: unbrowse app | unbrowse start", cli.USAGE)
+
+    # 4 Dec 2026 fresh-install benchmark (UNB-372), Fix A item 1:
+    def test_version_flag_prints_version_and_returns_0_without_an_agent_token(self):
+        from unbrowse import __version__
+        for flag in ("--version", "-V"):
+            with self.subTest(flag):
+                code, out, err = self.main(flag)
+                self.assertEqual((code, err), (0, ""))
+                self.assertEqual(out, f"unbrowse {__version__}\n")
 
     def test_an_unchecked_app_is_warned_of_on_every_run_even_one_that_only_prints_the_usage(self):
         os.environ["UNBROWSE_UNCHECKED_APP"] = str(self.app("mine", "2.0.0"))

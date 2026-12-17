@@ -43,10 +43,13 @@ jobs:
     # forks in any case (AGENTS.md).
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'workflow_run' && github.event.workflow_run.head_repository.full_name == github.repository) ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       !startsWith(github.event.workflow_run.head_branch, 'revert/')) ||
       (github.event_name != 'workflow_run' && github.event_name != 'workflow_dispatch' &&
-       github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: boat-small
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       !startsWith(github.event.pull_request.head.ref, 'revert/'))
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     timeout-minutes: 15
     permissions:
       actions: read

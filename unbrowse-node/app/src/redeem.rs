@@ -144,8 +144,9 @@ pub fn keep(site: &str, r: Redemption) {
     }
 }
 
-/// The cookies an answer set, by name, with each one's `Max-Age` where it gave one.
-fn cookies_set(headers: &[(String, String)]) -> Vec<(String, String, Option<u64>)> {
+/// The cookies an answer set, by name, with each one's `Max-Age` where it gave one: none or less is the site
+/// deleting the cookie, not setting it.
+fn cookies_set(headers: &[(String, String)]) -> Vec<(String, String, Option<i64>)> {
     headers
         .iter()
         .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
@@ -160,9 +161,14 @@ fn cookies_set(headers: &[(String, String)]) -> Vec<(String, String, Option<u64>
         .collect()
 }
 
-/// The names of the cookies set by `set-cookie` header values (`name=value; attributes`, one cookie a value).
+/// The names of the cookies set by `set-cookie` header values (`name=value; attributes`, one cookie a value): a
+/// cookie the answer deletes (`Max-Age` of none or less) is not one it set.
 pub fn names_set(values: &[String]) -> Vec<String> {
-    cookies_set(&values.iter().map(|v| ("set-cookie".to_string(), v.clone())).collect::<Vec<_>>()).into_iter().map(|(n, _, _)| n).collect()
+    cookies_set(&values.iter().map(|v| ("set-cookie".to_string(), v.clone())).collect::<Vec<_>>())
+        .into_iter()
+        .filter(|(_, _, age)| age.is_none_or(|a| a > 0))
+        .map(|(n, _, _)| n)
+        .collect()
 }
 
 /// The most documents read on the way to the check: the page the wall named, and the frames of its site under it.
@@ -185,10 +191,22 @@ impl Visit<'_> {
         let req = Request { method: method.into(), url: url.clone(), exchange: 0, headers, body: body.map(String::into_bytes) };
         let got = self.net.fetch(&req).map_err(|e| eprintln!("   [redeem] {url}: {e}")).ok()?;
         for (name, value, age) in cookies_set(&got.response_headers) {
-            if let Some(a) = age {
-                self.ages.insert(name.clone(), a);
+            match age {
+                // Deleted, as a browser deletes it: gone from the jar, and no life of an earlier setting stands.
+                Some(a) if a <= 0 => {
+                    self.jar.remove(&name);
+                    self.ages.remove(&name);
+                }
+                Some(a) => {
+                    self.ages.insert(name.clone(), a as u64);
+                    self.jar.insert(name, value);
+                }
+                // Set again with no life said: a session cookie now, whatever life an earlier setting gave it.
+                None => {
+                    self.ages.remove(&name);
+                    self.jar.insert(name, value);
+                }
             }
-            self.jar.insert(name, value);
         }
         Some(got)
     }
@@ -266,7 +284,12 @@ pub fn clearer_with(
             return None;
         }
         let kept = load(&site);
-        let mut token = solver()?;
+        // No solver is a source the node lacks, and the wall's own order passes over it (`Wall::sources`): say so,
+        // so a report of a wall never has to be read as "the solver failed" when there was none.
+        let Some(mut token) = solver() else {
+            eprintln!("   [redeem] {site}: no captcha solver is configured, and the site's check is one a solver answers: the wall stands (UNBROWSE_CAPTCHA_SOLVER, or a node signed in on unbrowse.ai)");
+            return None;
+        };
         // With no redemption that earns the pass, the check is met in the node's own browser where the call may open it.
         let mut in_browser = |url: &str| -> Option<Cleared> {
             match meet(url) {
@@ -312,12 +335,19 @@ fn in_the_browser(cookies: Vec<(String, String, Option<f64>)>, earns: &[String],
 /// tried with the token until the site sets what one earned before; and, where none earns it and `in_browser` is
 /// given, the check met there instead.
 pub fn clear_with(wall: &Wall, kept: &[Redemption], net: &mut dyn Fetch, token: &mut dyn FnMut(&crate::solver::Check) -> Option<String>, in_browser: Option<&mut dyn FnMut(&str) -> Option<Cleared>>) -> Option<Cleared> {
-    let Wall::Check { url } = wall else { return None };
+    // A wall names the check's page, or is a page that shows the check: either way the address to solve is the wall's
+    // own. A widget is drawn by the page's script, which the transport doesn't run, so a page whose markup holds no
+    // key is read in the node's browser instead (below).
+    let (Wall::Check { url } | Wall::Person { url }) = wall else { return None };
     let start = Url::parse(url).ok()?;
     let mut visit = Visit { net, jar: BTreeMap::new(), ages: HashMap::new() };
     // The page is read before anything is spent on it: one that holds no check is the site's word that it won't
     // answer this caller, which no token passes and only time clears.
     let Some((check, at)) = visit.find(&start) else {
+        if matches!(wall, Wall::Person { .. }) {
+            eprintln!("   [redeem] {}: the page's markup holds no check, and its widget is drawn by its own script: the node's browser runs that", start.host_str().unwrap_or_default());
+            return in_browser.and_then(|meet| meet(url));
+        }
         eprintln!("   [redeem] {}: the page the call was sent to holds no check to pass: the site said no, and only time clears that", start.host_str().unwrap_or_default());
         return None;
     };
@@ -341,7 +371,9 @@ fn redeemed(visit: &mut Visit, check: &crate::solver::Check, at: &Url, kept: &[R
         ];
         let Some(got) = visit.send(&r.method, &to, headers, Some(body)) else { continue };
         let set: Vec<String> = cookies_set(&got.response_headers).into_iter().map(|(n, _, _)| n).collect();
-        if !r.earns.iter().any(|e| set.contains(e)) {
+        // Earned only where the answer left the pass in the jar: one it deleted (`Max-Age` of none or less, as a
+        // site clearing the cookie on a token it refused) is no pass, however its name was in the answer.
+        if !r.earns.iter().any(|e| set.contains(e) && visit.jar.contains_key(e)) {
             eprintln!("   [redeem] {}: the site took the token at {to} and set nothing it set before ({})", at.host_str().unwrap_or_default(), got.status);
             continue;
         }

@@ -708,7 +708,8 @@ pub fn state_rename(old_path: &str, new_name: &str) -> Result<Value, String> {
 
     let fallback = PathBuf::from(".");
     let dir = old.parent().unwrap_or(&fallback);
-    let new_path = dir.join(format!("{}.json", new_name));
+    let ending = if is_encrypted_state(&old) { ".json.enc" } else { ".json" };
+    let new_path = dir.join(format!("{new_name}{ending}"));
 
     fs::rename(&old, &new_path).map_err(|e| format!("Failed to rename state: {}", e))?;
 
@@ -948,6 +949,18 @@ mod tests {
         assert!(!sessions.join("auth-test.json").exists());
         assert!(!sessions.join("auth-test.json.previous").exists());
         assert!(!sessions.join("auth-test.json.enc.previous").exists());
+    }
+
+    #[test]
+    fn test_state_rename_keeps_encrypted_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("original.json.enc");
+        fs::write(&old, b"encrypted fixture").unwrap();
+        state_rename(old.to_str().unwrap(), "renamed").unwrap();
+        assert!(!old.exists());
+        assert!(!dir.path().join("renamed.json").exists());
+        let renamed = dir.path().join("renamed.json.enc");
+        assert_eq!(fs::read(renamed).unwrap(), b"encrypted fixture");
     }
 
     #[test]

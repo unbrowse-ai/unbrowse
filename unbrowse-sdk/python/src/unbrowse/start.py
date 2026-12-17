@@ -5,6 +5,7 @@ and fetches its browser only when a goal needs it (or never, when its owner says
 from __future__ import annotations
 
 import atexit
+import http.client
 import os
 import subprocess
 import threading
@@ -14,6 +15,7 @@ import urllib.request
 from collections import deque
 from pathlib import Path
 from typing import Deque, Dict, Mapping, Optional, Tuple, Union
+from urllib.parse import urlsplit
 
 from .cli import bin_dir, exe
 from .client import error_for
@@ -29,6 +31,25 @@ def node_program(program: Union[str, Path, None] = None) -> Optional[Path]:
     return None
 
 
+def _loopback_port(base_url: str) -> Optional[int]:
+    """The port a loopback address names, when it names one: a node started for that address listens there."""
+    try:
+        parts = urlsplit(base_url)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        raise error_for("invalid node address: check the host and port", 0, "unreachable") from None
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        return None
+    # The local listener binds IPv4 and checks the HTTP Host including its port.
+    if host == "::1" or parts.scheme != "http" or not port:
+        raise error_for(
+            "to start a local node, use http://127.0.0.1 or http://localhost with an explicit port such as 7788",
+            0,
+            "unreachable",
+        )
+    return port
+
+
 def _answers(base_url: str) -> bool:
     """Whether anything answers HTTP at ``base_url``."""
     try:
@@ -36,7 +57,7 @@ def _answers(base_url: str) -> bool:
             return True
     except urllib.error.HTTPError:
         return True
-    except (urllib.error.URLError, OSError):
+    except (urllib.error.URLError, OSError, ValueError, OverflowError, http.client.InvalidURL):
         return False
 
 
@@ -94,7 +115,23 @@ def _launch(program: Path, env: Mapping[str, str], output: str) -> Started:
 def _agent_token(program: Path, env: Mapping[str, str], deadline: float) -> str:
     """Runs ``unbrowse-node agent token`` until the node has made its first agent key, and answers its token."""
     while True:
-        r = subprocess.run([str(program), "agent", "token"], env=dict(env), capture_output=True, text=True)
+        # One attempt gets only the time left: a command that never answers (a locked keystore) is ended at the
+        # deadline, not waited on past the ready timeout the caller set.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise error_for(
+                "couldn't get an agent token from the node: `unbrowse-node agent token` didn't answer before the ready timeout",
+                401,
+                "unauthorized",
+            )
+        try:
+            r = subprocess.run([str(program), "agent", "token"], env=dict(env), capture_output=True, text=True, timeout=remaining)
+        except subprocess.TimeoutExpired:
+            raise error_for(
+                "couldn't get an agent token from the node: `unbrowse-node agent token` didn't answer before the ready timeout",
+                401,
+                "unauthorized",
+            ) from None
         token = r.stdout.strip()
         if r.returncode == 0 and token:
             return token
@@ -136,6 +173,27 @@ def bring(
                 0,
                 "unreachable",
             )
+        # A node this starts must listen at the address being waited on: when that address is
+        # loopback and names a port (a named base_url / UNBROWSE_NODE) and no port was named
+        # separately, the started node takes that port instead of the home's default, which
+        # nothing here would ever answer on. A separately named port that disagrees can
+        # never come up at the address, so it is said now rather than after the timeout.
+        named_port = _loopback_port(url)
+        if named_port is not None:
+            child_port = (env or {}).get("UNBROWSE_PORT")
+            if child_port is not None and (child_port.lstrip("0") != str(named_port)):
+                raise error_for(
+                    f"UNBROWSE_PORT must match the loopback address's port {named_port}: name one port, not two",
+                    0,
+                    "unreachable",
+                )
+            if port and port != named_port:
+                raise error_for(
+                    f"the node would listen on port {port}, but the address uses {named_port}: name one port, not two",
+                    0,
+                    "unreachable",
+                )
+            node_env["UNBROWSE_PORT"] = str(named_port)
         started = _launch(found, node_env, output)
         while not _answers(url):
             gone = started.exited

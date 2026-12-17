@@ -20,7 +20,14 @@ export function getPath(root: unknown, path: string | undefined): unknown {
   let cur: unknown = root
   for (const part of path.replace(/\[(\d+)\]/g, '.$1').split('.').filter(Boolean)) {
     if (cur === null || cur === undefined) return undefined
-    cur = Array.isArray(cur) ? cur[Number(part)] : obj(cur)[part]
+    // Own fields only: an inherited name ("constructor", "toString") is a
+    // field the answer does not have, not the function every object inherits.
+    const o = obj(cur)
+    cur = Array.isArray(cur)
+      ? cur[Number(part)]
+      : Object.prototype.hasOwnProperty.call(o, part)
+        ? o[part]
+        : undefined
   }
   return cur
 }
@@ -56,8 +63,16 @@ export function label(item: unknown): string {
 
 function test(v: unknown, op: WatchOp, want: string | number): boolean {
   if (op === 'contains') return preview(v, 1_000_000).toLowerCase().includes(String(want).toLowerCase())
-  const a = typeof v === 'number' ? v : Number(typeof v === 'string' ? v.replace(/[^0-9.+-eE]/g, '') : NaN)
-  const b = typeof want === 'number' ? want : Number(want)
+  // A value with no digits in it ('', '$', 'sold out') is not a number: stripped bare it would be '', and
+  // Number('') is 0, so a price that stopped being a price would cross every line below it.
+  const num = (x: unknown): number => {
+    if (typeof x === 'number') return x
+    if (typeof x !== 'string') return NaN
+    const bare = x.replace(/[^0-9.+-eE]/g, '')
+    return /\d/.test(bare) ? Number(bare) : NaN
+  }
+  const a = num(v)
+  const b = num(want)
   if (op === '==' || op === '!=') {
     const same = Number.isFinite(a) && Number.isFinite(b) ? a === b : String(v) === String(want)
     return op === '==' ? same : !same
@@ -87,11 +102,21 @@ export function evaluate(w: Pick<Watch, 'when' | 'last'>, data: unknown): Verdic
   }
   const list = getPath(data, when.path)
   const items = Array.isArray(list) ? list : []
-  const keyOf = (it: unknown) => (when.key ? String(getPath(it, when.key)) : hash(it))
+  const keyOf = (it: unknown) => {
+    if (!when.key) return hash(it)
+    const k = getPath(it, when.key)
+    return typeof k === 'string' || typeof k === 'number' || typeof k === 'boolean' ? String(k) : hash(it)
+  }
   const keys = items.map(keyOf)
   const seen = Array.isArray(w.last) ? new Set(w.last) : null
   const fresh = seen === null ? [] : items.filter((_, i) => !seen.has(keys[i] ?? ''))
-  const kept = [...new Set([...keys, ...(Array.isArray(w.last) ? w.last : [])])].slice(0, KEEP_KEYS)
+  // The cap trims keys of items that have left the list, never keys still in it: a still-listed
+  // item whose key was dropped reads as new on the next check, so a list longer than the cap
+  // would fire on every check for an answer that never changed.
+  const current = [...new Set(keys)]
+  const inList = new Set(current)
+  const gone = (Array.isArray(w.last) ? w.last : []).filter(k => !inList.has(k))
+  const kept = [...current, ...gone].slice(0, Math.max(KEEP_KEYS, current.length))
   const names = fresh.slice(0, 3).map(label).join('; ')
   return {
     fired: fresh.length > 0,

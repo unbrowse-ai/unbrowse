@@ -132,6 +132,9 @@ pub async fn hover(
     .await?;
     let offset =
         session_viewport_offset(client, session_id, &effective_session_id, iframe_sessions).await?;
+    // Like a click, dispatch in the element's renderer so an OOPIF receives
+    // the trusted move that paints its recording cursor. Only the position
+    // returned to the daemon is in the top-level viewport.
     client
         .send_command_typed::<_, Value>(
             "Input.dispatchMouseEvent",
@@ -1261,7 +1264,9 @@ fn key_text(key_name: &str) -> Option<String> {
         " " => Some(" ".to_string()),
         _ => {
             // Single printable characters carry themselves as text.
-            if key_name.len() == 1 {
+            // Count characters, not bytes: "é" is one character but two
+            // UTF-8 bytes, and it must still carry itself as text.
+            if key_name.chars().count() == 1 {
                 Some(key_name.to_string())
             } else {
                 None
@@ -1287,8 +1292,9 @@ fn named_key_info(key: &str) -> (String, String, i32) {
         "pagedown" => ("PageDown".to_string(), "PageDown".to_string(), 34),
         "space" | " " => (" ".to_string(), "Space".to_string(), 32),
         _ => {
-            if key.len() == 1 {
-                let ch = key.chars().next().unwrap();
+            // One character, however many UTF-8 bytes it takes ("é", "ñ").
+            let mut chars = key.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
                 char_to_key_info(ch)
             } else {
                 (key.to_string(), key.to_string(), 0)
@@ -1411,5 +1417,18 @@ mod tests {
         assert_eq!(key_text("ArrowUp"), None);
         assert_eq!(key_text("Backspace"), None);
         assert_eq!(key_text("Delete"), None);
+    }
+
+    #[test]
+    fn test_single_non_ascii_char_carries_itself_as_text() {
+        // "é" is one character but two UTF-8 bytes; a byte-length check
+        // dropped its text and sent code="é", so press reported success
+        // while inserting nothing.
+        assert_eq!(key_text("é"), Some("é".to_string()));
+        assert_eq!(key_text("ñ"), Some("ñ".to_string()));
+        assert_eq!(
+            named_key_info("é"),
+            ("é".to_string(), String::new(), 0)
+        );
     }
 }

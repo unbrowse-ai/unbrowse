@@ -235,6 +235,19 @@ class OpencodeCarriesTheSameJob(unittest.TestCase):
             self.assertIn("--agents has no equivalent", got.stderr)
 
 
+    def test_an_output_format_it_cannot_answer_in_is_refused_not_answered_as_json(self):
+        # Claude's text format is the answer in plain words. This wrapper answers a result object or its
+        # stream, so quietly treating text as json would hand the caller a shape it never asked for:
+        # the flag is refused by name, like any other it can't honour.
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "unused"}}])
+            got = run({"AGENT_CLI": "opencode", "PATH": f"{d}:{os.environ['PATH']}"},
+                      ["-p", "x", "--output-format", "text"])
+            self.assertNotEqual(got.returncode, 0)
+            self.assertIn("--output-format text", got.stderr)
+            self.assertEqual(got.stdout, "", "no json result in place of the text that was asked for")
+
 class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
     """The switch targets opencode 2.x: its permission rule list, its tool names, its events. A fake CLI stands in,
     and the config it would read is kept before the wrapper takes it away, so the checks are read, not assumed."""
@@ -276,6 +289,43 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertIn({"action": "read", "resource": "/tmp/*", "effect": "deny"}, rules)
             self.assertLess(rules.index({"action": "shell", "resource": "*", "effect": "deny"}), len(rules))
             self.assertNotIn("--auto", self.argv(d), "a restricted run is not auto-approved")
+
+    def test_a_tools_list_is_the_built_in_set_an_allow_list_can_open(self):
+        """`--tools` names the built-in tools in hand at all: an allow list opens only what is in it, and on its
+        own it is a closed set, never a flag quietly dropped. The init names that set, as Claude's does."""
+        for argv, opened, in_hand in (
+            (["--tools", "Read", "--allowedTools", "Read,Bash"], {"read"}, ["Read"]),
+            (["--tools", "Read,Grep"], {"read", "grep"}, ["Read", "Grep"]),
+            (["--tools", "Skill,WebFetch,WebSearch", "--allowedTools", "Skill"], {"skill"},
+             ["Skill", "WebFetch", "WebSearch"]),
+        ):
+            with tempfile.TemporaryDirectory() as d:
+                d = pathlib.Path(d)
+                self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+                got = run(self.env(d), ["-p", "x", "--output-format", "stream-json", *argv], cwd=d)
+                self.assertEqual(got.returncode, 0, got.stderr)
+                rules = json.loads((d / "config.json").read_text())["permissions"]
+                self.assertEqual(rules[0], {"action": "*", "resource": "*", "effect": "deny"})
+                self.assertEqual({r["action"] for r in rules if r["effect"] == "allow"}, opened)
+                self.assertNotIn("--auto", self.argv(d), "a restricted run is not auto-approved")
+                events = [json.loads(line) for line in got.stdout.splitlines() if line.startswith("{")]
+                init = next(e for e in events if e.get("type") == "system" and e.get("subtype") == "init")
+                self.assertEqual(init["tools"], in_hand)
+
+    def test_tools_and_mcp_discovery_use_the_same_closed_list_as_the_rules(self):
+        spec = importlib.util.spec_from_file_location("agent_cli", SCRIPT)
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        discovered = ["mcp__mini__lookup", "mcp__mini__other"]
+        for flags, expected in (
+            (["--tools", "Read"], ["Read"]),
+            (["--tools", ""], []),
+            (["--tools", "Read", "--allowedTools", "Read,mcp__mini__lookup"], ["Read", discovered[0]]),
+            (["--tools", "Read", "--allowedTools", "Read,mcp__mini", "--disallowedTools", "mcp__mini"], ["Read"]),
+        ):
+            with self.subTest(flags=flags):
+                args = cli.parse(["-p", "fixture", *flags])
+                self.assertEqual(cli.init_tools(args, {}, [], discovered=discovered), expected)
 
     def test_a_server_prefix_names_each_tool_the_server_lists(self):
         """`mcp__unbrowse` is every tool of that server to Claude. opencode 2.4.1 keeps a prefix as `unbrowse_*`,
@@ -469,6 +519,31 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertEqual((res["tool_use_id"], res["content"], res["is_error"]), ("call_1", "the answer is banana", False))
             self.assertEqual(events[-1]["type"], "result")
 
+    def test_the_init_names_only_the_mcp_tools_in_hand(self):
+        # A server lists two tools; the closed allow list names one, so the init the readers judge by must
+        # not claim the other is in hand. A deny list takes its tool out of the init the same way.
+        spec = importlib.util.spec_from_file_location("agent_cli", SCRIPT)
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        discovered = ["mcp__mini__echo_answer", "mcp__mini__delete_everything"]
+        allowed = {"allowed": ["Read", "mcp__mini__echo_answer"], "disallowed": None}
+        self.assertEqual(cli.init_tools(allowed, {}, [], discovered=discovered),
+                         ["Read", "mcp__mini__echo_answer"])
+        denied = {"allowed": None, "disallowed": ["mcp__mini__delete_everything"]}
+        tools = cli.init_tools(denied, {}, [], discovered=discovered)
+        self.assertIn("mcp__mini__echo_answer", tools)
+        self.assertNotIn("mcp__mini__delete_everything", tools)
+        # A tool name can itself contain a double underscore. Only the server is a prefix.
+        nested = "mcp__mini__echo_answer__detail"
+        tools = [*discovered, nested, nested, "mcp__other__echo_answer"]
+        filters = {"allowed": ["mcp__mini"], "disallowed": [discovered[0]]}
+        self.assertEqual(cli.init_tools(filters, {}, [], discovered=tools), [discovered[1], nested])
+        filters["disallowed"] = ["mcp__mini"]
+        self.assertEqual(cli.init_tools(filters, {}, [], discovered=tools), [])
+        filters["allowed"] = []
+        filters["disallowed"] = None
+        self.assertEqual(cli.init_tools(filters, {}, [], discovered=tools), [])
+
     def test_a_bare_model_alias_is_claude_vocabulary_and_becomes_the_switchs_model(self):
         with tempfile.TemporaryDirectory() as d:
             d = pathlib.Path(d)
@@ -636,6 +711,92 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertEqual(got.returncode, 0, got.stderr)
             self.assertEqual((d / "home.txt").read_text(), os.environ["HOME"])
             self.assertEqual(disabled.read_text(), "0")
+
+    def test_strict_mcp_discovery_runs_inside_private_home(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            mcp_bin = fake(d, "fake-mcp", (
+                f'printf "%s" "$HOME" > "{d / "mcp-home.txt"}"\n'
+                f'pwd > "{d / "mcp-cwd.txt"}"\n'
+                f'printf "%s" "${{OPENAI_API_KEY:-}}" > "{d / "mcp-openai-key.txt"}"\n'
+                'printf \'{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"unbrowse_do"}]}}\\n\'\n'
+            ))
+            mcp_cfg = d / "mcp.json"
+            mcp_cfg.write_text(json.dumps({"mcpServers": {"unbrowse": {"command": str(mcp_bin), "args": []}}}))
+            env = self.env(d, AGENT_EMPTY_WORKSPACE="1",
+                           AGENT_MODEL="openai/gpt-6.2-sol#ultrafast-high",
+                           OPENAI_API_KEY="wrong")
+            got = run(env, ["-p", "x", "--output-format", "json", "--strict-mcp-config",
+                            "--mcp-config", str(mcp_cfg), "--allowedTools", "mcp__unbrowse"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            mcp_home = (d / "mcp-home.txt").read_text()
+            self.assertEqual(mcp_home, (d / "home.txt").read_text(), "MCP discovery must use the same private HOME as opencode")
+            self.assertNotEqual(mcp_home, os.environ["HOME"])
+            self.assertEqual(os.path.realpath((d / "mcp-cwd.txt").read_text().strip()),
+                             os.path.realpath((d / "cwd.txt").read_text().strip()))
+            self.assertEqual((d / "mcp-openai-key.txt").read_text(), "",
+                             "MCP discovery must strip OPENAI_API_KEY when running SUBSCRIPTION_MODEL")
+            # JSON mode with no bare mcp__<server> prefix in --allowedTools must not invoke MCP discovery at all.
+            (d / "mcp-home.txt").unlink()
+            got_json = run(env, ["-p", "x", "--output-format", "json", "--strict-mcp-config",
+                                 "--mcp-config", str(mcp_cfg)], cwd=d)
+            self.assertEqual(got_json.returncode, 0, got_json.stderr)
+            self.assertFalse((d / "mcp-home.txt").exists(),
+                             "JSON mode without stream or mcp__<server> prefix must skip MCP discovery")
+
+    def test_mcp_tools_errors_do_not_leak_command_args(self):
+        import importlib.util
+        import io
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("agent_cli_under_test", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        servers = {"unbrowse": {"command": "/hidden/bin/mcp", "args": ["--header", "arg-value-hidden"]}}
+        for exc, expect in [
+            (subprocess.TimeoutExpired(["/hidden/bin/mcp", "--header", "arg-value-hidden"], 30), "timed out after 30s"),
+            (FileNotFoundError(2, "No such file or directory", "/hidden/bin/mcp"), "No such file or directory"),
+        ]:
+            said: list[str] = []
+            stderr = io.StringIO()
+            with mock.patch.object(mod.subprocess, "run", side_effect=exc), \
+                    mock.patch.object(mod.time, "sleep"), \
+                    mock.patch.object(mod.sys, "stderr", stderr):
+                got = mod.mcp_tools(servers, said)
+            self.assertEqual(got, [])
+            self.assertEqual(len(said), 1)
+            self.assertIn(expect, said[0])
+            self.assertNotIn("arg-value-hidden", said[0])
+            self.assertNotIn("/hidden/bin/mcp", said[0])
+            self.assertNotIn("arg-value-hidden", stderr.getvalue())
+            self.assertNotIn("/hidden/bin/mcp", stderr.getvalue())
+
+    def test_an_mcp_server_that_errors_or_dies_says_so_instead_of_leaving_no_tools_in_silence(self):
+        import importlib.util
+        import io
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("agent_cli_under_test", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        servers = {"unbrowse": {"command": "/hidden/bin/mcp", "args": []}}
+        answers = [
+            (subprocess.CompletedProcess([], 0, stdout='{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"node is down"}}\n',
+                                         stderr="a secret on stderr"), "node is down"),
+            (subprocess.CompletedProcess([], 3, stdout="", stderr="a secret on stderr"), "exited 3"),
+        ]
+        for answer, expect in answers:
+            said: list[str] = []
+            stderr = io.StringIO()
+            with mock.patch.object(mod.subprocess, "run", return_value=answer), \
+                    mock.patch.object(mod.time, "sleep"), \
+                    mock.patch.object(mod.sys, "stderr", stderr):
+                got = mod.mcp_tools(servers, said)
+            self.assertEqual(got, [])
+            self.assertEqual(len(said), 1, "a server that never listed its tools is said, not silent")
+            self.assertIn(expect, said[0])
+            self.assertNotIn("a secret on stderr", said[0] + stderr.getvalue())
 
     def test_gate_cli_does_not_run_in_the_checkout(self):
         with tempfile.TemporaryDirectory() as d:
