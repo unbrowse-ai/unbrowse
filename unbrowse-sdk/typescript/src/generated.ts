@@ -656,6 +656,7 @@ export type Route =
       listed_as: { site: string; what: string };
       unverified: string;
       over_max?: string;
+      site_policy?: string;
       reputation: Reputation;
       link?: string;
     };

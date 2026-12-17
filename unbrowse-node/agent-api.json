@@ -4083,6 +4083,9 @@
             "over_max": {
               "type": "string"
             },
+            "site_policy": {
+              "type": "string"
+            },
             "reputation": {
               "$ref": "#/types/Reputation"
             },
