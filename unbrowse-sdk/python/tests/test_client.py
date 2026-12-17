@@ -87,7 +87,9 @@ def answer(method, path, query, headers, body):
         # A batch: one ask, and each page its own; still working while a page is pending, the whole batch once collected.
         def page(url, ask, done):
             if done:
-                return {"url": url, "how": "learned", "ms": 9, "ok": True, "route_id": "slow", "data": {"items": [{"name": "desk lamp"}]}, "ask": ask, "outcome": "answered", "outcome_from": "result.outcome"}
+                return {"url": url, "how": "learned", "ms": 9, "ok": True, "route_id": "slow", "data": {"items": [{"name": "desk lamp"}]}, "ask": ask, "outcome": "answered_cut", "outcome_from": "result.outcome",
+                        "truncated": {"kept_bytes": 65000, "total_bytes": 400000, "cuts": [{"at": "/items", "kept": 1, "total": 9, "unit": "items"}], "whole": "/node/answers/1.json", "note": "cut at 64 KB"},
+                        "fields": [{"path": "items[].price", "kind": "number", "example": "3"}]}
             return {"url": url, "how": "working", "ms": 200, "ok": False, "ask": ask, "outcome": "still_working", "outcome_from": "ask.wait", "next": {"tool": "unbrowse_do", "args": {"ask": ask}}}
 
         def batch(done):
@@ -351,6 +353,12 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(r.ask, "ask_batch")
         self.assertEqual([(p.how, p.ask) for p in r.pages], [("learned", "ask_p1"), ("working", "ask_p2")])
         self.assertEqual(r.pending, ["https://shop.example/items/2"])
+        cut, working_page = r.pages
+        self.assertEqual((cut.outcome, cut.outcome_from), ("answered_cut", "result.outcome"))
+        self.assertEqual((cut.truncated.kept_bytes, cut.truncated.total_bytes, cut.truncated.whole), (65000, 400000, "/node/answers/1.json"))
+        self.assertEqual([(f.path, f.kind, f.example) for f in cut.fields], [("items[].price", "number", "3")])
+        self.assertEqual((working_page.outcome, working_page.next), ("still_working", {"tool": "unbrowse_do", "args": {"ask": "ask_p2"}}))
+        self.assertIsNone(working_page.truncated)
         whole = node.do_pages("", [], ask=r.ask)
         self.assertEqual(last()["body"], {"ask": "ask_batch", "session": node.session})
         self.assertFalse(whole.still_working)

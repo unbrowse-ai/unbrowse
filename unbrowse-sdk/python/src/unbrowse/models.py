@@ -397,14 +397,30 @@ class PageAnswer:
     route_failed: Optional[RouteFailure] = None
     ask: Optional[str] = None
     """The page's own ask; None from an older node."""
+    truncated: Optional[Truncated] = None
+    """Set when this page's answer was too big for the batch reply and was cut down, as a call's is; None when
+    ``data`` is the whole answer. Its ``note`` says how to get the rest."""
+    fields: List[AnswerField] = field(default_factory=list)
+    """The other fields this page's route can hand back, by path: pass the ones wanted as ``fields`` on the next
+    call, or ask ``do`` for the page alone."""
+    outcome: Optional[str] = None
+    """What this page came to, as one ``do`` of it says (``answered``, ``answered_cut``, ``still_working``, ...)."""
+    outcome_from: Optional[str] = None
+    next: Optional[Dict[str, Any]] = None
+    """The call the node says to make next for this page (``{"tool": ..., "args": ...}``), when there is one."""
 
     @classmethod
     def of(cls, d: Dict[str, Any]) -> "PageAnswer":
         f = d.get("route_failed")
         failed = RouteFailure(route_id=str(f.get("route_id", f.get("entry_id", ""))), error=f.get("error") if isinstance(f.get("error"), str) else None) if f else None
+        fields = [AnswerField(path=str(x.get("path", "")), kind=str(x.get("kind", "")), example=x.get("example") if isinstance(x.get("example"), str) else None)
+                  for x in d.get("fields") or [] if isinstance(x, dict)]
         return cls(url=d.get("url") or "", how=d.get("how") or "", ms=int(d.get("ms") or 0), ok=d.get("ok") is True, route_id=d.get("route_id"),
                    data=d.get("data"), error=d.get("error") if isinstance(d.get("error"), str) else None, why=d.get("why"), route_failed=failed,
-                   ask=d.get("ask") if isinstance(d.get("ask"), str) else None)
+                   ask=d.get("ask") if isinstance(d.get("ask"), str) else None, truncated=Truncated.of(d.get("truncated")), fields=fields,
+                   outcome=d.get("outcome") if isinstance(d.get("outcome"), str) else None,
+                   outcome_from=d.get("outcome_from") if isinstance(d.get("outcome_from"), str) else None,
+                   next=d.get("next") if isinstance(d.get("next"), dict) else None)
 
 
 @dataclass
