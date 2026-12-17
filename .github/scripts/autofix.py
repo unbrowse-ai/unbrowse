@@ -24,7 +24,7 @@ PERSON_ONLY = [
     (re.compile(r"^(AGENTS|CLAUDE)\.md$"), "the agent guide"),
     (re.compile(r"^docs/(REQUIREMENTS|COVERAGE-EXCLUSIONS)\.md$"), "the requirements ledger or the coverage exclusions"),
     (re.compile(r"(^|/)(fixtures|testdata)/"), "a fixture"),
-    (re.compile(r"(^|/)(wire\.zig|generated\.ts|_generated\.py|agent-api\.json)$"), "a generated file"),
+    (re.compile(r"(^|/)(wire\.zig|generated\.ts|_generated\.py|agent-api\.json|_tools\.py)$|(^|/)adapters/tools\.ts$"), "a generated file"),
     (re.compile(r"(^|/)Cargo\.lock$|(^|/)package-lock\.json$"), "a lockfile"),
     (re.compile(r"^\.deploy/"), "a deploy setting"),
 ]
