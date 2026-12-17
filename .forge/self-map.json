@@ -1,0 +1,24 @@
+{
+  "schemaVersion": "slopmachine.self-map/v1",
+  "repoName": "feat-slopmachine-onboarding",
+  "digest": "2b0f4f3afe5ff9b0c83f916544f07817c77392d0e99002494037b0822fa02831",
+  "packages": [],
+  "cliCommands": [],
+  "formalSpecs": [],
+  "antiFrustrationIds": [
+    "F1_NO_SILENT_FALLBACK",
+    "F2_NO_SEAM_BYPASS",
+    "F3_NO_FEATURE_DRIFT",
+    "F4_SHA_STAMPED_INSTALL",
+    "F5_LIVE_ARTIFACT_PROOF",
+    "F6_INPUT_REF_CONTRACT",
+    "F7_MODEL_ROLE_HOTSWAP",
+    "F8_NO_THINKING_LEAK",
+    "F9_PREFLIGHT_AUTOPILOT",
+    "F10_SUPABASE_ORM_REQUIRED",
+    "F11_ROOT_ENGINE_TDD"
+  ],
+  "reverseImportGraph": {},
+  "cycles": [],
+  "testFiles": []
+}
