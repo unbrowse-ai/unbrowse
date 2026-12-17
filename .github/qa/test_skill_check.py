@@ -29,6 +29,15 @@ class SkillCheckTest(unittest.TestCase):
     def test_a_tool_the_node_no_longer_lists_fails(self):
         self.assertEqual(self.run_on(GOOD, tools=("unbrowse_walk",)), 1)
 
+    def test_a_frontmatter_with_no_closing_line_fails(self):
+        self.assertEqual(self.run_on(GOOD.replace("\n---\n\nSee", "\n\nSee")), 1)
+
+    def test_only_a_delimiter_line_closes_the_frontmatter(self):
+        for line in ("---draft", "----", "---: value"):
+            with self.subTest(line=line):
+                self.assertEqual(self.run_on(GOOD.replace("\n---\n", f"\n{line}\n")), 1)
+        self.assertEqual(self.run_on(GOOD.replace("\n---\n", "\n---  \n")), 0)
+
     def test_a_missing_file_fails(self):
         self.assertEqual(self.run_on(GOOD.replace("references/map.md", "references/gone.md")), 1)
 
