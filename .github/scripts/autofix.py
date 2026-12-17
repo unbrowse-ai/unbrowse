@@ -24,7 +24,7 @@ PERSON_ONLY = [
     (re.compile(r"^(AGENTS|CLAUDE)\.md$"), "the agent guide"),
     (re.compile(r"^docs/(REQUIREMENTS|COVERAGE-EXCLUSIONS)\.md$"), "the requirements ledger or the coverage exclusions"),
     (re.compile(r"(^|/)(fixtures|testdata)/"), "a fixture"),
-    (re.compile(r"(^|/)(wire\.zig|generated\.ts|_generated\.py|agent-api\.json)$"), "a generated file"),
+    (re.compile(r"(^|/)(wire\.zig|generated\.ts|_generated\.py|agent-api\.json|_tools\.py)$|(^|/)adapters/tools\.ts$"), "a generated file"),
     (re.compile(r"(^|/)Cargo\.lock$|(^|/)package-lock\.json$"), "a lockfile"),
     (re.compile(r"^\.deploy/"), "a deploy setting"),
 ]
@@ -175,8 +175,26 @@ def changed(base, where="."):
     """The files the agent changed against `base` in the work tree `where`: each one's text at `base` (empty for a new
     file) and its diff with no context, leaving out the agent's own notes."""
     git = lambda *a: subprocess.run(["git", "-C", where, *a], capture_output=True, text=True)
-    names = git("diff", "--name-only", base).stdout.split()
-    untracked = git("ls-files", "--others", "--exclude-standard").stdout.split()
+    # `-z`: a name is one path however it is spelled; `-M` reports renames with both old and new paths
+    # so a workflow moved out of `.github/` is still guarded like one edited in place.
+    tokens = git("diff", "--name-status", "-M", "-z", base).stdout.split("\0")
+    names = []
+    i = 0
+    while i < len(tokens):
+        st = tokens[i]
+        if not st:
+            i += 1
+            continue
+        if st[:1] in ("R", "C") and i + 2 < len(tokens):
+            names.extend([tokens[i + 1], tokens[i + 2]])
+            i += 3
+        elif i + 1 < len(tokens):
+            names.append(tokens[i + 1])
+            i += 2
+        else:
+            break
+    names = list(dict.fromkeys(n for n in names if n))
+    untracked = [n for n in git("ls-files", "--others", "--exclude-standard", "-z").stdout.split("\0") if n]
     out = {}
     for f in [n for n in names + untracked if not n.startswith(".autofix/")]:
         if f in untracked:
@@ -210,9 +228,10 @@ def removed_lines(diff):
 
 
 def in_test(path, base, number):
-    """Whether line `number` (from 1) of `path`, as it was, is test code: a test file, a Rust file's `#[cfg(test)]`
-    module or `#[test]` function, or a Zig `test` block."""
-    if re.search(r"(^|/)(tests/|test_[^/]*\.py$|[^/]*_test\.[a-z]+$|tests\.zig$)", path):
+    """Whether line `number` (from 1) of `path`, as it was, is test code: a test file (a `test/` or `tests/` folder,
+    `test_*.py`, `*_test.*` or `*.test.*`), a Rust file's `#[cfg(test)]` module or `#[test]` function, or a Zig
+    `test` block."""
+    if re.search(r"(^|/)(tests?/|test_[^/]*\.py$|[^/]*[._]test\.[a-z]+$|tests\.zig$)", path):
         return True
     lines = base.splitlines()[: max(number - 1, 0)]
     if path.endswith(".rs"):

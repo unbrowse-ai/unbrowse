@@ -6,6 +6,10 @@ const GITHUB_ISSUER = "https://token.actions.githubusercontent.com";
 const JWKS_URL = `${GITHUB_ISSUER}/.well-known/jwks`;
 
 let jwksCache = { keys: null, fetchedAt: 0 };
+// A kid the cache doesn't hold earns one refresh a minute at most: the claims that reach
+// getJwk are read before the signature is checked, so anyone can name a fresh kid on
+// every request, and each must not become a fetch of GitHub's JWKS.
+const JWKS_REFRESH_MIN_MS = 60_000;
 
 function b64urlToBytes(s) {
   const pad = s.length % 4 === 0 ? "" : "=".repeat(4 - (s.length % 4));
@@ -25,7 +29,7 @@ async function getJwk(kid) {
     jwksCache = { keys: data.keys || [], fetchedAt: now };
   }
   let key = jwksCache.keys.find((k) => k.kid === kid);
-  if (!key) {
+  if (!key && now - jwksCache.fetchedAt >= JWKS_REFRESH_MIN_MS) {
     const res = await fetch(JWKS_URL);
     if (!res.ok) throw new Error(`jwks refresh failed: ${res.status}`);
     const data = await res.json();
@@ -49,6 +53,8 @@ async function verifyOidc(request, env) {
   } catch {
     return null;
   }
+  if (!header || typeof header !== "object" || Array.isArray(header)) return null;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
   if (header.alg !== "RS256" || !header.kid) return null;
   if (payload.iss !== GITHUB_ISSUER) return null;
 
@@ -75,7 +81,12 @@ async function verifyOidc(request, env) {
     false,
     ["verify"],
   );
-  const sig = b64urlToBytes(parts[2]);
+  let sig;
+  try {
+    sig = b64urlToBytes(parts[2]);
+  } catch {
+    return null;
+  }
   const msg = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
   const ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", cryptoKey, sig, msg);
   return ok ? payload : null;
@@ -83,6 +94,16 @@ async function verifyOidc(request, env) {
 
 function validKey(key) {
   return key && !key.includes("..") && !key.startsWith("/") && /^[A-Za-z0-9._/@:-]+$/.test(key);
+}
+
+/** The object key a `/v1/objects/<key>` path names, or null when its percent-encoding is malformed:
+ *  `decodeURIComponent` throws on a lone `%` or a truncated UTF-8 escape, and a bad key is a 400, not a 500. */
+function objectKey(pathname) {
+  try {
+    return decodeURIComponent(pathname.slice("/v1/objects/".length));
+  } catch {
+    return null;
+  }
 }
 
 function canWrite(claims, key) {
@@ -126,7 +147,8 @@ export default {
     // OIDC-authenticated pushes to staging / release/*). Keeps `release.yml`'s promotion-gate step free
     // of `id-token: write`. All writes, listings, and `runs/*` reads remain strictly OIDC-gated below.
     if (request.method === "GET" && url.pathname.startsWith("/v1/objects/")) {
-      const key = decodeURIComponent(url.pathname.slice("/v1/objects/".length));
+      const key = objectKey(url.pathname);
+      if (key === null) return json({ error: "invalid key" }, 400);
       if (validKey(key) && key.startsWith("summary/")) {
         const obj = await bucket.get(key);
         if (!obj) return json({ error: "not found" }, 404);
@@ -154,7 +176,7 @@ export default {
 
     // Single-shot GET / PUT: /v1/objects/<key>
     if (url.pathname.startsWith("/v1/objects/")) {
-      const key = decodeURIComponent(url.pathname.slice("/v1/objects/".length));
+      const key = objectKey(url.pathname);
       if (!validKey(key)) return json({ error: "invalid key" }, 400);
 
       if (request.method === "PUT") {
@@ -188,7 +210,7 @@ export default {
       const key = url.searchParams.get("key") || "";
       const uploadId = url.searchParams.get("uploadId") || "";
       const partNumber = Number(url.searchParams.get("partNumber") || "0");
-      if (!validKey(key) || !canWrite(claims, key) || !uploadId || partNumber < 1) {
+      if (!validKey(key) || !canWrite(claims, key) || !uploadId || !Number.isInteger(partNumber) || partNumber < 1) {
         return json({ error: "bad request" }, 400);
       }
       const mp = bucket.resumeMultipartUpload(key, uploadId);
@@ -201,9 +223,32 @@ export default {
       if (!validKey(key) || !canWrite(claims, key) || !uploadId) {
         return json({ error: "bad request" }, 400);
       }
-      const body = await request.json();
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ error: "bad request" }, 400);
+      }
+      // R2 completes from the parts as listed, in order: a list that is not
+      // numbered etags, ascending, is refused here rather than thrown there.
+      const parts = body && typeof body === "object" ? body.parts : null;
+      const numbered =
+        Array.isArray(parts) &&
+        parts.length > 0 &&
+        parts.length <= 10_000 && // R2 maximum upload parts per object.
+        parts.every(
+          (p, i) =>
+            p &&
+            typeof p === "object" &&
+            Number.isSafeInteger(p.partNumber) &&
+            p.partNumber > 0 &&
+            (i === 0 || p.partNumber > parts[i - 1].partNumber) &&
+            typeof p.etag === "string" &&
+            p.etag.trim().length > 0,
+        );
+      if (!numbered) return json({ error: "bad request" }, 400);
       const mp = bucket.resumeMultipartUpload(key, uploadId);
-      await mp.complete(body.parts || []);
+      await mp.complete(parts.map((p) => ({ partNumber: p.partNumber, etag: p.etag })));
       return json({ ok: true, key });
     }
 

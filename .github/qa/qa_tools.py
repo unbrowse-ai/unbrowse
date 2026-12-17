@@ -278,6 +278,17 @@ def terminal(args):
     why = refused(program, words)
     if not why and stdin is not None and not (program == "unbrowse-node" and words[:1] == ["vault"] and words[1:2] == ["add"]):
         why = "stdin is only for vault add --stored (the password)"
+    # The wait is the agent's to name, so it is bounded like the window's: a command that hangs is stopped at
+    # 330 seconds (the node's own call wait) instead of holding the QA session to the job's end, and a timeout
+    # that is no positive whole number of seconds is refused, not a crash in int().
+    timeout = args.get("timeout")
+    if timeout is None:
+        timeout = 330
+    elif isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+        why = why or "timeout is a positive whole number of seconds here, at most 330"
+        timeout = 330
+    else:
+        timeout = min(timeout, 330)
     if why:
         return True, f"refused: {why}"
     cmd, why = command_of(program, words)
@@ -286,7 +297,7 @@ def terminal(args):
     started = time.monotonic()
     try:
         done = subprocess.run(cmd, input=(stdin if stdin is None or stdin.endswith("\n") else stdin + "\n"), capture_output=True,
-                              text=True, env=child_env(), cwd=str(WORK), timeout=int(args.get("timeout") or 330))  # fmt: skip
+                              text=True, env=child_env(), cwd=str(WORK), timeout=timeout)  # fmt: skip
         out, err, code = done.stdout, done.stderr, done.returncode
     except subprocess.TimeoutExpired as e:
         out, err, code = (e.stdout or ""), (e.stderr or "") + "\n(no answer in time: stopped)", "timeout"
@@ -506,7 +517,7 @@ def shot(label, what, wait):
 
 TOOLS = [
     {"name": "terminal", "description": "Run one of Unbrowse's own commands in a terminal, as its owner or an agent types it: program unb, unbrowse-node or unbrowse (the npm package), and the words after it. No shell: one command, its words as given. Answers with what it printed, its exit code and a picture of the terminal. stdin only for `unbrowse-node vault add <site> <account> --stored`, the password.",
-     "inputSchema": {"type": "object", "properties": {"program": {"type": "string", "enum": ["unb", "unbrowse-node", "unbrowse"]}, "args": {"type": "array", "items": {"type": "string"}}, "stdin": {"type": "string"}, "timeout": {"type": "integer"}}, "required": ["program", "args"]}},
+     "inputSchema": {"type": "object", "properties": {"program": {"type": "string", "enum": ["unb", "unbrowse-node", "unbrowse"]}, "args": {"type": "array", "items": {"type": "string"}}, "stdin": {"type": "string"}, "timeout": {"type": "integer", "maximum": 330}}, "required": ["program", "args"]}},
     {"name": "window", "description": "The node's window, as its owner sees it. action open: start it on this node (it stays open, watching the node, so an agent's ask reaches it) and picture it. click: click the text given in `text` (a screen's name in the sidebar, a button's label: the exact words drawn) and picture what follows. key: press a key (escape, enter, tab, up, down, left, right, home, end, page_up, page_down, backspace) and picture it. type: type `text` into what has the keys. shot: picture it now, or with after_s a few seconds later while you call another tool, or with when_owner_asks to picture a pending owner request (the path comes back at once). close: quit it. Every picture is drawn by the window itself.",
      "inputSchema": {"type": "object", "properties": {"action": {"type": "string", "enum": ["open", "click", "key", "type", "shot", "close"]}, "text": {"type": "string"}, "keys": {"type": "string"}, "after_s": {"type": "number"}, "when_owner_asks": {"type": "boolean"}, "name": {"type": "string"}, "wait_s": {"type": "number"}}, "required": ["action"]}},
 ]  # fmt: skip

@@ -94,8 +94,9 @@ def main(argv=None):
         args = p.parse_args(argv)
         with open(args.tests, encoding="utf-8") as fh:
             tests = [line.strip() for line in fh if line.strip()]
-        run_parallel(args.binary, tests, args.log, jobs=args.jobs)
-        return 0
+        # coverage.yml reads this exit code (`|| { status=1; ...; }`): a failed test fails the job,
+        # it is not only a warning line in a green run.
+        return 1 if run_parallel(args.binary, tests, args.log, jobs=args.jobs) else 0
     roots = argv or ["app/src"]
     for t in selected(sys.stdin.read(), anvil_fns(roots)):
         print(t)

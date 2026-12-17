@@ -40,6 +40,39 @@ class PinnedActionsTest(unittest.TestCase):
             )
             self.assertEqual(module.check(path), [])
 
+    def test_a_quoted_uses_value_is_read_as_the_same_reference(self):
+        # YAML quoting does not change the value GitHub reads, so a quoted pin is the same pin and a
+        # quoted mutable tag is still mutable.
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "workflow.yml"
+            path.write_text(
+                "steps:\n"
+                '  - uses: "actions/checkout@0123456789abcdef0123456789abcdef01234567" # v4.0.0\n'
+                "  - uses: './.github/actions/local'\n"
+                '  - uses: "actions/checkout@v4"\n'
+            )
+            errors = module.check(path)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("actions/checkout@v4", errors[0])
+
+    def test_a_quoted_uses_value_resolves_upstream_by_its_unquoted_name(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "workflow.yml"
+            path.write_text(
+                "steps:\n"
+                '  - uses: "actions/checkout@0123456789abcdef0123456789abcdef01234567" # v4.0.0\n'
+                "  - uses: './.github/actions/local'\n"
+            )
+            with patch.object(module, "ROOT", Path(temp)), patch.object(
+                module, "upstream_has_commit", return_value=(True, "")
+            ) as upstream:
+                self.assertEqual(module.check_upstream(path), [])
+            upstream.assert_called_once_with(
+                "actions/checkout", "0123456789abcdef0123456789abcdef01234567", ""
+            )
+
     def test_mutable_tag_and_short_sha_are_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "workflow.yml"

@@ -62,6 +62,14 @@ class CoverageTest(unittest.TestCase):
         self.assertTrue(any("check 14 names no journey" in p for p in problems), problems)
         self.assertTrue(any("second-value-is-a-call has no QA step" in p for p in problems), problems)
 
+    def test_a_check_number_listed_twice_fails(self):
+        repo = Repo()
+        text = (repo.qa / "checklist.md").read_text()
+        text = text.replace("\n## Pictures", "\n14. **the same number again.**\n    Journeys: second-value-is-a-call.\n\n## Pictures", 1)
+        (repo.qa / "checklist.md").write_text(text)
+        problems = repo.problems()
+        self.assertTrue(any("check 14 is listed twice" in p for p in problems), problems)
+
     def test_a_step_naming_an_unknown_journey_fails(self):
         repo = Repo()
         plan = json.loads((repo.qa / "mcp-journey.json").read_text())
@@ -122,6 +130,22 @@ class CoverageTest(unittest.TestCase):
         bank.write_text(re.sub(r"(?m)^  schedule:\n    - cron: .*\n", "", bank.read_text()))
         self.assertTrue(any("bank.yml doesn't run on a push to staging, nor every night" in p for p in repo.problems()))
 
+    def test_a_workflow_counts_only_for_the_trigger_it_has(self):
+        # A branch whose name merely contains "staging" is not staging, and a weekly or monthly cron is not
+        # every night: either one would leave its journey walked on neither a push nor a night while the
+        # coverage check calls it walked.
+        with tempfile.TemporaryDirectory() as tmp:
+            def triggers(trigger):
+                path = Path(tmp) / "w.yml"
+                path.write_text(f"on:\n{trigger}\njobs:\n  check:\n    runs-on: x\n")
+                return jc.workflow_jobs(path)[1:]
+
+            self.assertEqual(triggers("  push:\n    branches: [staging-hotfix, main]"), (False, False))
+            self.assertEqual(triggers("  push:\n    branches: [main, 'staging']"), (True, False))
+            self.assertEqual(triggers("  schedule:\n    - cron: '17 19 * * 1'"), (False, False))
+            self.assertEqual(triggers("  schedule:\n    - cron: '17 19 1 * *'"), (False, False))
+            self.assertEqual(triggers("  schedule:\n    - cron: '17 19 * * *'"), (False, True))
+
     def test_the_check_exits_red_with_its_marker(self):
         repo = Repo()
         doc = repo.journeys()
@@ -155,11 +179,34 @@ class ReportTest(unittest.TestCase):
         self.assertIn("| b | cli | **fail** |", md)
         self.assertIn("[04-do-learns.png]", md)
 
+    def test_a_check_listed_twice_fails_instead_of_the_later_pass_replacing_the_fail(self):
+        rows = [{"id": "a", "surface": "mcp", "walked_by": ["check 1"], "waived": None}]
+        got = jc.step_results({"checks": [{"n": 1, "result": "fail", "note": "exit 1"}, {"n": 1, "result": "pass"}]}, None, [], {})
+        md, tally = jc.journey_report(rows, got)
+        self.assertEqual(tally["fail"], 1)
+        self.assertEqual(tally["pass"], 0)
+        self.assertIn("listed twice", md)
+
     def test_a_step_with_no_result_is_not_run_never_pass(self):
         rows = [{"id": "a", "surface": "mcp", "walked_by": ["check 9"], "waived": None}]
         md, tally = jc.journey_report(rows, jc.step_results(None, None, [], {}))
         self.assertEqual(tally["not run"], 1)
         self.assertIn("no result in this run", md)
+
+
+    def test_a_journey_with_a_step_not_run_or_blocked_is_not_a_pass(self):
+        rows = [
+            {"id": "a", "surface": "mcp", "walked_by": ["check 1", "check 2"], "waived": None},
+            {"id": "b", "surface": "cli", "walked_by": ["check 3", "check 4"], "waived": None},
+        ]
+        got = jc.step_results(
+            {"checks": [{"n": 1, "result": "pass"}, {"n": 3, "result": "pass"}, {"n": 4, "result": "blocked"}]},
+            None, [], {},
+        )
+        md, tally = jc.journey_report(rows, got)
+        self.assertEqual(tally["pass"], 0, md)
+        self.assertEqual(tally["not run"], 1, md)
+        self.assertEqual(tally["blocked"], 1, md)
 
 
 if __name__ == "__main__":

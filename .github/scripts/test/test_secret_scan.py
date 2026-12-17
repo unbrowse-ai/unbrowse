@@ -5,12 +5,18 @@ nothing stopped a key, a home folder or the Cloudflare account's workers.dev nam
 committed and synced. The account name sat in .deploy/manifest.json and a workflow; a home folder in a contract script.
 These tests plant each kind in a throwaway repository and require the scan to fail on it, and require the real tree to
 pass. The planted values are put together at run time, so this file holds none of them."""
+import hashlib
 import importlib.util
+import io
+import os
 import pathlib
+import platform
 import re
 import subprocess
+import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 spec = importlib.util.spec_from_file_location("secret_scan", ROOT / ".github/scripts/secret_scan.py")
@@ -32,6 +38,40 @@ def repo(top, files):
         (top / name).write_text(text)
     subprocess.run(["git", "add", "-A"], cwd=top, check=True)
     return top
+
+
+class CachedGitleaks(unittest.TestCase):
+    def test_a_cached_gitleaks_that_is_not_the_pinned_version_is_fetched_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = pathlib.Path(tmp) / "unbrowse-gitleaks" / secret_scan.VERSION
+            cache.mkdir(parents=True)
+            binary = cache / "gitleaks"
+            binary.write_text("#!/bin/sh\necho 0.0.0\n")
+            binary.chmod(0o755)
+            fresh = ("#!/bin/sh\necho " + secret_scan.VERSION + "\n").encode()
+            archive = io.BytesIO()
+            with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+                info = tarfile.TarInfo("gitleaks")
+                info.size = len(fresh)
+                info.mode = 0o755
+                tar.addfile(info, io.BytesIO(fresh))
+            payload = archive.getvalue()
+            fetched = []
+
+            def fetch(url, timeout=None):
+                fetched.append(url)
+                return io.BytesIO(payload)
+
+            key = (platform.system(), platform.machine())
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}), \
+                    mock.patch.dict(secret_scan.SHA256, {key: ("linux_x64", hashlib.sha256(payload).hexdigest())}), \
+                    mock.patch.object(secret_scan.shutil, "which", return_value=None), \
+                    mock.patch.object(secret_scan.urllib.request, "urlopen", fetch):
+                os.environ.pop("GITLEAKS", None)
+                got = secret_scan.gitleaks()
+            self.assertTrue(fetched, "pinned download was not fetched again")
+            self.assertEqual(got, str(binary))
+            self.assertEqual(binary.read_bytes(), fresh)
 
 
 class SecretScan(unittest.TestCase):

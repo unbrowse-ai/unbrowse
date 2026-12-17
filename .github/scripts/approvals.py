@@ -54,7 +54,14 @@ def glob(pattern, path):
     out, i = ["^"], 0
     while i < len(pattern):
         c = pattern[i]
-        if pattern[i:i + 2] == "**":
+        if pattern[i:i + 4] == "/**/":
+            out.append("/(?:.*/)?")
+            i += 4
+        elif pattern[i:i + 3] == "**/":
+            # `**/` crosses any number of folders, including none: `**/*.rs` names a root file too.
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern[i:i + 2] == "**":
             out.append(".*")
             i += 2
         elif c == "*":
@@ -286,32 +293,34 @@ def _same(a, b):
     return str(a).lower() == str(b).lower()
 
 
+def _is(bare, who, facts):
+    """Whether `who` is one of the people a single list item names, with no `!` on it."""
+    if bare == "everyone":
+        return True
+    if bare == "humans":
+        return who["kind"] == "human"
+    if bare == "bots":
+        return who["kind"] == "bot"
+    if bare == "pr/authors":
+        return who["login"].lower() in {a.lower() for a in facts.get("pr/authors") or []}
+    if bare == "pr/opened_by":
+        return who["login"].lower() == str(facts.get("pr/opened_by") or "").lower()
+    if bare.startswith("bot:"):
+        return who["kind"] == "bot" and who["login"].lower() == bare[4:].lower()
+    if bare == "nobody":
+        return False
+    return who["login"].lower() == bare.lower()
+
+
 def admits(them, who, facts):
-    """Whether `who` ({login, kind}) fills a seat in this people list."""
+    """Whether `who` ({login, kind}) fills a seat in this people list. An exclusion (`!bots`,
+    `!pr/opened_by`, ...) removes exactly the people its positive form admits."""
     items = [str(i) for i in (them if isinstance(them, list) else [them])]
     if "nobody" in items:
         return False
-    allowed = False
-    for bare in (i for i in items if not i.startswith("!")):
-        if bare == "everyone":
-            allowed = True
-        elif bare == "humans":
-            allowed |= who["kind"] == "human"
-        elif bare == "bots":
-            allowed |= who["kind"] == "bot"
-        elif bare == "pr/authors":
-            allowed |= who["login"].lower() in {a.lower() for a in facts.get("pr/authors") or []}
-        elif bare == "pr/opened_by":
-            allowed |= who["login"].lower() == str(facts.get("pr/opened_by") or "").lower()
-        elif bare.startswith("bot:"):
-            allowed |= who["kind"] == "bot" and who["login"].lower() == bare[4:].lower()
-        else:
-            allowed |= who["login"].lower() == bare.lower()
-    for bare in (i[1:] for i in items if i.startswith("!")):
-        if bare == "pr/authors" and who["login"].lower() in {a.lower() for a in facts.get("pr/authors") or []}:
-            allowed = False
-        elif who["login"].lower() == bare.lower():
-            allowed = False
+    allowed = any(_is(i, who, facts) for i in items if not i.startswith("!"))
+    if any(_is(i[1:], who, facts) for i in items if i.startswith("!")):
+        allowed = False
     return allowed
 
 
@@ -486,11 +495,17 @@ def nested_policy(files):
 
 def gather(gh, repo, number):
     pr = gh.api(f"repos/{repo}/pulls/{number}")
-    files = [f for f in gh.pages(f"repos/{repo}/pulls/{number}/files") if f.get("status") != "removed"]
+    files = gh.pages(f"repos/{repo}/pulls/{number}/files")
+    # A deleted file, and the old name of a renamed one, are changes too: deleting a workflow, or moving it out of
+    # .github, asks that rule's seats like editing it does.
+    paths = [name for f in files for name in (f.get("previous_filename"), f.get("filename")) if name]
     reviews = gh.pages(f"repos/{repo}/pulls/{number}/reviews")
     latest = {}
     for review in sorted(reviews, key=lambda r: r.get("submitted_at") or ""):
-        latest[(review.get("user") or {}).get("login", "")] = review
+        # A comment (or a pending review) decides nothing: GitHub leaves the approval or the request for
+        # changes before it standing, so only a decisive review replaces the one before it.
+        if review.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            latest[(review.get("user") or {}).get("login", "")] = review
     approvers = [{"login": login, "kind": "human", "author": False} for login, review in latest.items()
                  if review.get("state") == "APPROVED" and _human(review.get("user"))
                  and review.get("author_association") in WRITE]
@@ -498,11 +513,15 @@ def gather(gh, repo, number):
     opener = (pr.get("user") or {}).get("login", "")
     last = (commits[-1].get("commit") or {}) if commits else {}
     head_author = ((last.get("author") or {}).get("login") or (last.get("committer") or {}).get("login") or "") or opener
-    authors = {str(head_author).lower()}
+    # Every commit's author, not only the head's: a seat that excludes pr/authors must not be filled by
+    # someone who wrote an earlier commit on the same pull request.
+    authors = {str((c.get("author") or c.get("committer") or {}).get("login")).lower()
+               for c in commits if (c.get("author") or c.get("committer") or {}).get("login")}
+    authors = authors or {str(head_author).lower()}
     author = {"login": opener, "kind": "human", "author": True} if _human(pr.get("user")) and \
         str(head_author).lower() == str(opener).lower() else None
     return {
-        "files": [f.get("filename") for f in files],
+        "files": paths,
         "facts": {
             "pr/files_changed": len(files),
             "pr/diff_lines": sum(int(f.get("additions") or 0) + int(f.get("deletions") or 0) for f in files),
@@ -513,7 +532,7 @@ def gather(gh, repo, number):
         },
         "approvers": approvers,
         "author": author,
-        "compiled": any(CODE.search(f.get("filename", "")) for f in files),
+        "compiled": any(CODE.search(name) for name in paths),
     }
 
 

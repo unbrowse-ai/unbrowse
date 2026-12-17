@@ -8,8 +8,12 @@ def line(path):
     try:
         with open(path, encoding="utf-8") as f:
             d = json.load(f)
-        covered, total = int(d["covered_lines"]), int(d["total_lines"])
+        covered, total = d["covered_lines"], d["total_lines"]
     except (OSError, ValueError, KeyError, TypeError):
+        return "Zig window (reported apart): UNMEASURED."
+    # kcov writes whole counts; anything else (a bool, a fraction, a string, more covered than exist) is a
+    # report this line cannot read, so it says UNMEASURED rather than a percentage outside 0-100.
+    if type(covered) is not int or type(total) is not int or not 0 <= covered <= total:
         return "Zig window (reported apart): UNMEASURED."
     if total <= 0:
         return "Zig window (reported apart): UNMEASURED (kcov read no lines)."
