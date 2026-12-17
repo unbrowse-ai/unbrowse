@@ -115,8 +115,15 @@ pub fn declares(site: &str, url: &url::Url) -> bool {
             Some(i) => (&h[..i], &h[i..]),
             None => (h.as_str(), ""),
         };
-        hh.eq_ignore_ascii_case(host) && url.path().starts_with(prefix)
+        hh.eq_ignore_ascii_case(host) && under_prefix(url.path(), prefix)
     })
+}
+
+/// Whether `path` is under the declared `prefix`: the prefix itself, or below it at a `/` boundary, so a declared
+/// `/v2` covers `/v2/items` and never the neighbouring `/v2evil` or `/v20/items` another tenant may hold.
+fn under_prefix(path: &str, prefix: &str) -> bool {
+    let prefix = prefix.trim_end_matches('/');
+    path == prefix || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
 }
 
 #[cfg(test)]
@@ -148,6 +155,13 @@ mod tests {
         assert!(declares("declaring.example", &u("https://cdn.third.example/v2/a")));
         assert!(!declares("declaring.example", &u("https://cdn.third.example/v1/a")), "under the path it lists");
         assert!(!declares("unread.example", &u("https://api.other.example/")));
+        // A declared prefix ends at a path boundary: `/v2` is `/v2` and what is under it, never a neighbour
+        // whose name merely begins with it.
+        set_for_tests("bounded.example", Policy { hosts: vec!["api.bounded.example/v2".into()], read_at: 1, ..Default::default() });
+        assert!(declares("bounded.example", &u("https://api.bounded.example/v2")));
+        assert!(declares("bounded.example", &u("https://api.bounded.example/v2/items")));
+        assert!(!declares("bounded.example", &u("https://api.bounded.example/v2evil")), "a neighbouring path is not under the prefix");
+        assert!(!declares("bounded.example", &u("https://api.bounded.example/v20/items")), "nor is a longer version's path");
     }
 
     #[test]
