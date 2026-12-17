@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.parse
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXCLUDE = ".github/public-tree-exclude"
@@ -34,7 +35,8 @@ def forbidden(root=ROOT):
 
 
 # A Markdown link's target: [text](target) or [text]: target. Text may run over lines; the target may not.
-LINK = re.compile(r"\]\(\s*<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\s*\)|^\s*\[[^\]]+\]:\s*(\S+)", re.MULTILINE)
+LINK = re.compile(r"\]\(\s*<?([^)\s>]+)>?(?:\s+(?:\"[^\"]*\"|'[^']*'|\([^)]*\)))?\s*\)"
+                  r"|^\s*\[[^\]]+\]:\s*<?(\S+?)>?(?:\s|$)", re.MULTILINE)
 
 
 def listed(root, name):
@@ -104,13 +106,14 @@ def links_out(root, files):
     skip = excluded(root)
     found = []
     for name in files:
-        if not name.endswith((".md", ".mdx")):
+        if not name.lower().endswith((".md", ".mdx")):
             continue
         text = text_of(root / name)
         if text is None:
             continue
         for m in LINK.finditer(text):
-            target = (m.group(1) or m.group(2)).split("#", 1)[0]
+            # As GitHub renders it: ?plain=1 and #row name the same file, and %2E is a dot.
+            target = urllib.parse.unquote((m.group(1) or m.group(2)).split("#", 1)[0].split("?", 1)[0])
             if not target or re.match(r"^[a-z][a-z0-9+.-]*:", target, re.IGNORECASE):
                 continue
             to = os.path.normpath(os.path.join(os.path.dirname(name), target)).replace(os.sep, "/")
