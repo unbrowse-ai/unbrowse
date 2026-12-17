@@ -205,6 +205,26 @@ test("a node that doesn't answer within the time given is said to have timed out
   await assert.rejects(slow.whoami(), (e) => e instanceof NodeTimeoutError && e.code === "timeout" && /didn't answer within 80 ms/.test(e.message));
 });
 
+test("a node that stalls mid-answer is said to have timed out, not left as a raw abort", async () => {
+  // Headers and part of the answer arrive, then nothing: the fetch has resolved, and only reading the body is
+  // still waiting when the client's own timeout ends it.
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.write('{"agent":');
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const stall = (url, init) => fetch(`http://127.0.0.1:${server.address().port}/v1/whoami`, init);
+    const slow = new UnbrowseNode({ token: TOKEN, baseUrl: fake.base, timeoutMs: 80, fetch: afterProof(stall) });
+    await assert.rejects(slow.whoami(), (e) => e instanceof NodeTimeoutError && e.code === "timeout" && /didn't answer within 80 ms/.test(e.message));
+  } finally {
+    await new Promise((r) => {
+      server.close(r);
+      server.closeAllConnections?.();
+    });
+  }
+});
+
 test("what a node can do is asked again after a failed ask, so one bad moment doesn't keep a call off the node for good", async () => {
   answers(500, JSON.stringify({ error: "starting up" }));
   const n = node();
