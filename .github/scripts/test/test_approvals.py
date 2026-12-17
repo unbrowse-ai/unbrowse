@@ -40,6 +40,9 @@ class Patterns(unittest.TestCase):
     def test_a_double_star_crosses_folders_and_a_single_one_does_not(self):
         self.assertTrue(approvals.glob("**", "a/b/c.rs"))
         self.assertTrue(approvals.glob("**/*.rs", "a/b/c.rs"))
+        self.assertTrue(approvals.glob("**/*.rs", "c.rs"), "a double star crosses no folder at all, so a root file matches")
+        self.assertTrue(approvals.glob("src/**/*.rs", "src/lib.rs"))
+        self.assertFalse(approvals.glob("**/*.rs", "c.md"))
         self.assertTrue(approvals.glob("*.md", "README.md"))
         self.assertFalse(approvals.glob("*.md", "docs/README.md"))
         self.assertTrue(approvals.glob("docs/**", "docs/x/y.md"))
