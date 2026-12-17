@@ -325,7 +325,9 @@ export function reduceUrl(u, counts = {}) {
   return `${m[1].toLowerCase()}://${host}${path}`;
 }
 
-const URL_START = /(?:https?|wss?):\/\//i;
+// A URL is read from its shape, not from a list of web schemes: a connection string (`redis://…@host`,
+// `mysql://user:pass@host`) carries a login the same way, and only reducing it keeps that login out.
+const URL_START = /[A-Za-z][A-Za-z0-9+.-]*:\/\//;
 const HOST_LIKE = /^(\*|[A-Za-z0-9-]+)(\.[A-Za-z0-9-]+)+$/;
 
 /** One word, judged. Returns its text and what it ends on (see `scrubPieces`). */
