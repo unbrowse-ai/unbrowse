@@ -116,7 +116,7 @@ function answer(req, body) {
     case "POST /v1/routes/list-rows/call": {
       const truncated = { kept_bytes: 65400, total_bytes: 2900000, cuts: [{ at: "/items", kept: 70, total: 3000, unit: "items" }], whole: "/home/me/.unbrowse/answers/1-list-rows.json", note: "The answer is 2832 KB, over the 64 KB a reply carries" };
       const fields = { returned: ["items[].id"], more: [{ path: "items[].title", kind: "long text", example: "x…" }], more_total: 1, whole: false, add: "call again with fields" };
-      return [200, { ok: true, ms: 90, data: { items: [] }, error: null, paid_usdc: null, possible_commit: false, retry: "as_is", truncated, fields }];
+      return [200, { ok: true, ms: 90, data: { items: [] }, error: null, paid_usdc: null, possible_commit: false, retry: "as_is", truncated, fields, more: { page: "2" }, records: 3000, notes: ["the answer came through the browser"] }];
     }
     case "POST /v1/routes/post-listing/call":
       return [200, { ok: false, ms: 900, data: null, error: "the site answered 502", paid_unb: null, possible_commit: true, retry: "check_first" }];
@@ -430,6 +430,13 @@ test("a call says which fields it handed back and lists the rest, and asks for m
   const r = await node().call("list-rows", {}, { fields: ["items[].title"] });
   assert.deepEqual(last().body, { inputs: {}, fields: ["items[].title"] });
   assert.deepEqual(r.fields, { returned: ["items[].id"], more: [{ path: "items[].title", kind: "long text", example: "x…" }], moreTotal: 1, whole: false });
+});
+
+test("a call says how to page on, how many records it holds, and what it fell back on", async () => {
+  const r = await node().call("list-rows");
+  assert.deepEqual(r.more, { page: "2" });
+  assert.equal(r.records, 3000);
+  assert.deepEqual(r.notes, ["the answer came through the browser"]);
 });
 
 test("a call that does not pass resolves with what to do next", async () => {

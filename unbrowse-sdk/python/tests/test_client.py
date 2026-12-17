@@ -144,7 +144,7 @@ def answer(method, path, query, headers, body):
         return 200, {"ok": True, "ms": 212, "data": {"hits": [{"title": body["inputs"]["q"]}]}, "error": None, "paid_unb": None, "possible_commit": False, "retry": "as_is"}
     if route == "POST /v1/routes/list-rows/call":
         truncated = {"kept_bytes": 65400, "total_bytes": 2900000, "cuts": [{"at": "/items", "kept": 70, "total": 3000, "unit": "items"}], "whole": "/home/me/.unbrowse/answers/1-list-rows.json", "note": "The answer is 2832 KB, over the 64 KB a reply carries"}
-        return 200, {"ok": True, "ms": 90, "data": {"items": []}, "error": None, "paid_usdc": None, "possible_commit": False, "retry": "as_is", "truncated": truncated}
+        return 200, {"ok": True, "ms": 90, "data": {"items": []}, "error": None, "paid_usdc": None, "possible_commit": False, "retry": "as_is", "truncated": truncated, "more": {"page": "2"}, "records": 3000, "notes": ["the answer came through the browser"]}
     if route == "POST /v1/routes/post-listing/call":
         return 200, {"ok": False, "ms": 900, "data": None, "error": "the site answered 502", "paid_unb": None, "possible_commit": True, "retry": "check_first"}
     if route == "POST /v1/routes/paused/call":
@@ -505,6 +505,12 @@ class ClientTest(unittest.TestCase):
         self.assertEqual((r.truncated.kept_bytes, r.truncated.total_bytes), (65400, 2900000))
         self.assertEqual(r.truncated.cuts[0], Cut(at="/items", kept=70, total=3000, unit="items"))
         self.assertEqual(r.truncated.whole, "/home/me/.unbrowse/answers/1-list-rows.json")
+
+    def test_a_call_says_how_to_page_on_how_many_records_it_holds_and_what_it_fell_back_on(self):
+        r = self.node().call("list-rows")
+        self.assertEqual(r.more, {"page": "2"})
+        self.assertEqual(r.records, 3000)
+        self.assertEqual(r.notes, ["the answer came through the browser"])
 
     def test_a_call_that_does_not_pass_returns_what_to_do_next(self):
         r = self.node().call("post-listing")
