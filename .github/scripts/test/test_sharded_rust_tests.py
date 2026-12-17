@@ -157,6 +157,45 @@ class ShardedRustTestsTest(unittest.TestCase):
             )
             self.assertEqual((rc, final), (0, []))
 
+    def test_stderr_output_during_a_passing_test_does_not_corrupt_its_result_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            fake = root / "fake-test-bin"
+            fake.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "tests = [a for a in sys.argv[1:] if not a.startswith('-')]\n"
+                "failed = False\n"
+                "for name in tests:\n"
+                "    if name == 'e2e::inspect':\n"
+                "        sys.stdout.write(f'test {name} ... ')\n"
+                "        sys.stdout.flush()\n"
+                "        sys.stderr.write('[inspect] Failed to open browser: No such file or directory\\n')\n"
+                "        sys.stderr.flush()\n"
+                "        sys.stdout.write('ok\\n')\n"
+                "        sys.stdout.flush()\n"
+                "    elif name == 'e2e::spoof':\n"
+                "        sys.stderr.write(f'test {name} ... ok\\n')\n"
+                "        sys.stderr.flush()\n"
+                "        sys.stdout.write(f'test {name} ... FAILED\\n')\n"
+                "        sys.stdout.flush()\n"
+                "        failed = True\n"
+                "sys.exit(1 if failed else 0)\n",
+                encoding="utf-8",
+            )
+            fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+            log = root / "out.log"
+            rc, initial, final = MOD.run_sharded(
+                str(fake), ["e2e::inspect"], jobs=1, retry_once=True, log_path=log
+            )
+            self.assertEqual((rc, initial, final), (0, [], []))
+            self.assertIn("[inspect] Failed to open browser", log.read_text(encoding="utf-8"))
+
+            rc2, initial2, final2 = MOD.run_sharded(
+                str(fake), ["e2e::spoof"], jobs=1, retry_once=False, log_path=root / "spoof.log"
+            )
+            self.assertEqual((rc2, initial2, final2), (1, ["e2e::spoof"], ["e2e::spoof"]))
+
 
 if __name__ == "__main__":
     unittest.main()
