@@ -38,8 +38,8 @@ SIGNERS = {"release.yml", "updates.yml"}
 REF_CHECK = re.compile(r"\bgithub\s*\.\s*ref(_name)?\b|\bneeds\s*\.\s*version\s*\.\s*outputs\s*\.\s*(version|channel|sha)\b")
 # A signing job runs the signing scripts, which use Node's built-in crypto and the system's tar, and nothing else from
 # the repository: a packing script runs package managers.
-# The interpreter is a word of its own: `unbrowse-node <path>` names a file, not `node` running one.
-SCRIPTS = re.compile(r"(?<![\w./-])(sh|bash|zsh|python3?|node)\s+(?:-I\s+)?(\S+)")
+# The interpreter is a word of its own or the last component of a path (`env /usr/bin/python3`): `unbrowse-node <path>` names a file, not `node` running one.
+SCRIPTS = re.compile(r"(?<![\w.-])(?:[\w.-]+/)*(sh|bash|zsh|python3?|node|ruby|perl|php|deno|bun|pwsh|powershell)\s+(?:(?:-I|run)\s+)?(\S+)")
 # A program run by its path (`./x`, `scripts/x.sh`) is a script too: a path where a command starts (a line's start, after
 # `;`, `&`, `|`, `(`, `then`, `do` or `exec`), not one handed to a command as an argument.
 RUN_BY_PATH = re.compile(r"(?:^|[;&|(]|\b(?:then|do|exec)\b)[ \t]*(\.{0,2}/?[\w.-]+/[\w./-]+)", re.MULTILINE)
