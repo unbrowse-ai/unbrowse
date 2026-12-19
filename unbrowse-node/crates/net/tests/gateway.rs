@@ -159,15 +159,19 @@ async fn a_dropped_link_closes_its_connection() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_link_whose_gateway_goes_says_so_and_dials_again_when_it_is_back() {
+async fn the_same_peer_answers_mcp_before_and_after_gateway_reconnect() {
     let key = Keypair::generate_ed25519();
     let gateway_key = Keypair::generate_ed25519();
     let gateway = Gateway::start(gateway_key.clone(), 0).await;
     let (port, peer, addr) = (gateway.port, gateway.peer, gateway.address());
     let me = key.public().to_peer_id();
     let door = Arc::new(Door::default());
-    let link = Link::start(key, peer, addr, door, "unbrowse-node-link".into()).unwrap();
+    let link = Link::start(key, peer, addr, door.clone(), "unbrowse-node-link".into()).unwrap();
     state_is(&link, |s| *s == LinkState::Connected, "Connected").await;
+    gateway.holds(me).await;
+    let before = gateway.ask(me, get("/mcp", r#"{"id":1,"method":"initialize"}"#)).await.unwrap();
+    assert_eq!(before.status, 200);
+    assert_eq!(before.body, br#"POST /mcp: {"id":1,"method":"initialize"}"#);
 
     drop(gateway);
     let down = state_is(&link, |s| matches!(s, LinkState::Down(_)), "Down after the gateway left").await;
@@ -178,6 +182,12 @@ async fn a_link_whose_gateway_goes_says_so_and_dials_again_when_it_is_back() {
     let again = Gateway::start(gateway_key, port).await;
     state_is(&link, |s| *s == LinkState::Connected, "Connected again").await;
     again.holds(me).await;
+    let after = again.ask(me, get("/mcp", r#"{"id":2,"method":"tools/list"}"#)).await.unwrap();
+    assert_eq!(after.status, 200);
+    assert_eq!(after.body, br#"POST /mcp: {"id":2,"method":"tools/list"}"#);
+    let heard = door.heard.lock().unwrap();
+    assert_eq!(heard.len(), 2);
+    assert!(heard.iter().all(|(caller, _)| *caller == peer));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

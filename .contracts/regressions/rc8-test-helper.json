@@ -1,0 +1,16 @@
+{
+  "claim": "The node builds without a dead fallback helper and its no-vault handoff tests still run",
+  "test": [
+    "sh",
+    ".contracts/regressions/rc8-test-helper.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/api/browse.rs"
+  ],
+  "role": "execution",
+  "qualified": {
+    "at": "2026-12-12T19:42:53.938348+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}

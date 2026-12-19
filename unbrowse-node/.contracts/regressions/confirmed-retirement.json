@@ -1,0 +1,19 @@
+{
+  "claim": "Confirmed archive disables exactly one stored password and preserves its code through restoration or replacement",
+  "test": [
+    "sh",
+    ".contracts/regressions/retired.sh"
+  ],
+  "inputs": [
+    "app/src/vault.rs",
+    "app/src/main.rs",
+    ".contracts/regressions/retired.py"
+  ],
+  "role": "execution",
+  "against": "33a3e0e9",
+  "qualified": {
+    "at": "2026-12-12T08:37:03.855340+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

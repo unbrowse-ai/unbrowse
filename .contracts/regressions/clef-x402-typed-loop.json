@@ -1,0 +1,23 @@
+{
+  "claim": "Public Clef and Clef Flash are free. Optional CAPTCHA payments retain single-use nonce protection and unb act retains its bounded typed loop.",
+  "test": [
+    "bash",
+    ".contracts/regressions/check_clef_x402.sh"
+  ],
+  "inputs": [
+    "unbrowse-rpc/src/clef.js",
+    "unbrowse-rpc/src/x402.js",
+    "unbrowse-rpc/src/worker.js",
+    "unbrowse-rpc/spec/clef_x402.qnt",
+    "unbrowse-node/app/src/bin/unb.rs",
+    "unbrowse-node/app/src/bin/unb/act.rs",
+    "unbrowse-rpc/test/clef.test.mjs",
+    "unbrowse-rpc/test/x402.test.mjs",
+    "spec/app/clef.md"
+  ],
+  "qualified": {
+    "at": "2026-12-08T05:54:48.514950+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

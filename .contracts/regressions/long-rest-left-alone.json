@@ -1,0 +1,20 @@
+{
+  "claim": "A site that answers 429 asking to be left longer than a call waits is asked once, not held for waits that can't clear it, and is sent nothing while its rest lasts",
+  "test": [
+    ".contracts/regressions/learn_test.sh",
+    "replay::rekey_tests::a_site_that_asks_for_a_long_rest_is_left_alone_until_it_ends"
+  ],
+  "inputs": [
+    "unbrowse-node/crates/learn/src/replay.rs"
+  ],
+  "role": "source",
+  "against": "e808c9ee",
+  "verifier_inputs": [
+    ".contracts/regressions/learn_test.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-09T12:05:03.794808+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

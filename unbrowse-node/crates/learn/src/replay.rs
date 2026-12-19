@@ -524,6 +524,13 @@ fn values_for_step(graph: &Graph, step: &Step, inputs: &HashMap<String, String>)
         step.held.iter().any(|h| h.input == name)
             || step.fields.iter().any(|f| matches!(&f.class, Class::Input { name: n, .. } if n == name))
     };
+    let is_prereq = graph.steps.last().is_some_and(|last| last.exchange != step.exchange);
+    let taken_elsewhere = |name: &str| {
+        graph.steps.iter().filter(|s| s.exchange != step.exchange).any(|s| {
+            s.held.iter().any(|h| h.input == name)
+                || s.fields.iter().any(|f| matches!(&f.class, Class::Input { name: n, .. } if n == name))
+        })
+    };
     let walked_elsewhere = |name: &str, val: &str| {
         graph.steps.iter().filter(|s| s.exchange != step.exchange).any(|s| {
             s.held.iter().any(|h| h.input == name && h.sits == val)
@@ -532,7 +539,12 @@ fn values_for_step(graph: &Graph, step: &Step, inputs: &HashMap<String, String>)
     };
     inputs
         .iter()
-        .filter(|(k, v)| step_takes(k) || (!sends_a_value_the_page_made_from(graph, step, k) && !walked_elsewhere(k, v)))
+        .filter(|(k, v)| {
+            step_takes(k)
+                || (!(is_prereq && taken_elsewhere(k))
+                    && !sends_a_value_the_page_made_from(graph, step, k)
+                    && !walked_elsewhere(k, v))
+        })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
 }
@@ -1390,6 +1402,13 @@ fn run_steps(
             (None, None) => {
                 let mut retried_body = false;
                 fetch.allows(&req)?;
+                // A site resting from this node's asks (`rests_for`) is sent nothing: what it said is the answer until
+                // its rest is over.
+                if let Some(left) = rests_for(req.url.as_str()) {
+                    let secs = left.as_millis().div_ceil(1000);
+                    eprintln!("   [replay] step {} {}: the site asked to be left alone {secs} s more: nothing sent", n, req.url.path());
+                    return Err(ReplayError::Failed { step: n, url: req.url.to_string(), status: 429, body: format!("the site asked to be left alone {secs} s more") });
+                }
                 // From here the request may reach the site, whatever the transport answers or fails with.
                 ledger.sending(n);
                 // A step whose answer was a redirect, and whose redirect a later step reads (the address it hands over,
@@ -2166,6 +2185,14 @@ fn asked_again_when_busy(fetch: &mut impl Fetch, req: &Request, first: Exchange,
     if !busy(&first) || crate::ledger::writes(step) {
         return Ok(first);
     }
+    // A site that asks to be left longer than a call waits is not asked again in this call, nor by any call until its
+    // rest is over (`rests_for`): waiting the most a call waits, twice, never clears it.
+    if let Some(asked) = wait_called_for(&first).filter(|w| *w > LONGEST_WAIT) {
+        rest(&req.url, asked);
+        eprintln!("   [replay] step {} {} answered {} (out of asks) and asked to be left {} s: not asked again until then", step.url, req.url.path(), first.status, asked.as_secs());
+        fetch.fell_back(format!("the site was out of asks ({}) and asked to be left {} s, longer than a call waits: it is not asked again until then", first.status, asked.as_secs()));
+        return Ok(first);
+    }
     let mut ex = first;
     for own in OUR_WAITS {
         let wait = wait_called_for(&ex).unwrap_or(own).min(LONGEST_WAIT);
@@ -2178,6 +2205,35 @@ fn asked_again_when_busy(fetch: &mut impl Fetch, req: &Request, first: Exchange,
         }
     }
     Ok(ex)
+}
+
+/// The sites that asked to be left alone longer than a call waits, by origin (scheme, host, port), and until when.
+static RESTING: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> = std::sync::LazyLock::new(Default::default);
+
+/// The longest rest a site's own number holds the node to: past it the site is asked again, and says again.
+const LONGEST_REST: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn origin_key(u: &url::Url) -> String {
+    format!("{}://{}:{}", u.scheme(), u.host_str().unwrap_or_default(), u.port_or_known_default().unwrap_or_default())
+}
+
+/// How long the site at `url` (its scheme, host and port) has left of a rest it asked for. None when it asked for none.
+pub fn rests_for(url: &str) -> Option<std::time::Duration> {
+    let u = url::Url::parse(url).ok()?;
+    let mut resting = RESTING.lock().ok()?;
+    let key = origin_key(&u);
+    let left = resting.get(&key)?.checked_duration_since(std::time::Instant::now());
+    if left.is_none() {
+        resting.remove(&key);
+    }
+    left
+}
+
+/// Notes that the site at `u` asked to be left alone for `asked` (held to [`LONGEST_REST`]).
+fn rest(u: &url::Url, asked: std::time::Duration) {
+    if let Ok(mut resting) = RESTING.lock() {
+        resting.insert(origin_key(u), std::time::Instant::now() + asked.min(LONGEST_REST));
+    }
 }
 
 /// The interval the answer names, in `Retry-After`, as a whole number of seconds. A date is not read — the node's own
@@ -2984,6 +3040,84 @@ mod tests {
             "a caller-changed value absent from step 2 must still go to the browser"
         );
         assert!(blocked.seen.borrow().iter().all(|u| !u.contains("/api/SearchTimeline")), "{:?}", blocked.seen.borrow());
+    }
+
+    /// An intermediate prerequisite step that takes none of the caller's search inputs (e.g. a bootstrap or
+    /// announcement query that only supplies a header/cookie to the target) must not be blocked with `NeedsBrowser`
+    /// for lacking a caller input that belongs to the page and target steps.
+    #[test]
+    fn prerequisite_step_without_caller_inputs_is_not_blocked_by_target_inputs() {
+        use std::cell::RefCell;
+        struct Site {
+            seen: RefCell<Vec<String>>,
+        }
+        impl Fetch for Site {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.seen.borrow_mut().push(req.url.to_string());
+                let body = if req.url.path().contains("/api/v3/Announcements") {
+                    r#"{"token":"tok-99"}"#
+                } else if req.url.path().contains("/api/v3/Search") {
+                    r#"{"listings":[{"name":"Tokyo Loft","price":"$120"}]}"#
+                } else {
+                    r#"<html><body>stays</body></html>"#
+                };
+                Ok(Exchange {
+                    method: req.method.clone(),
+                    url: req.url.clone(),
+                    request_headers: vec![],
+                    request_body: None,
+                    status: 200,
+                    response_headers: vec![],
+                    response_body: Some(body.into()),
+                    response_mime: "application/json".into(),
+                    resource_type: Some("XHR".into()),
+                    main_frame: None,
+                })
+            }
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+            fn sign_request(&mut self, _req: &Request, _inputs: &HashMap<String, String>) -> Option<crate::sandbox::Signed> {
+                None
+            }
+        }
+        let three_step: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [
+                {
+                    "exchange": 0, "method": "GET", "status": 200, "url": "https://site.example/s?city={city}&kind={kind}",
+                    "needs_browser": false,
+                    "fields": [
+                        { "loc": { "in": "query", "key": "city" }, "class": "input", "name": "city", "secret": false, "default": "Osaka" },
+                        { "loc": { "in": "query", "key": "kind" }, "class": "input", "name": "kind", "secret": false, "default": "homes" }
+                    ]
+                },
+                {
+                    "exchange": 1, "method": "GET", "status": 200, "url": "https://site.example/api/v3/Announcements?locale=en",
+                    "needs_browser": true, "page_signed": true,
+                    "page_producers": [{ "loc": { "in": "header", "key": "x-trace-id" }, "producer": { "script": "https://site.example/app.js", "at": 7 }, "recalled": "tr-1" }],
+                    "fields": [
+                        { "loc": { "in": "query", "key": "locale" }, "class": "constant", "value": "en" }
+                    ]
+                },
+                {
+                    "exchange": 2, "method": "GET", "status": 200, "url": "https://site.example/api/v3/Search?city={city}&kind={kind}&tok={tok}",
+                    "needs_browser": false,
+                    "fields": [
+                        { "loc": { "in": "query", "key": "city" }, "class": "input", "name": "city", "secret": false, "default": "Osaka" },
+                        { "loc": { "in": "query", "key": "kind" }, "class": "input", "name": "kind", "secret": false, "default": "homes" },
+                        { "loc": { "in": "query", "key": "tok" }, "class": "derived", "origin": { "exchange": 1, "url": "https://site.example/api/v3/Announcements?locale=en", "at": { "from": "json", "pointer": "/token" } } }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        let changed = HashMap::from([("city".to_string(), "Tokyo".to_string()), ("kind".to_string(), "homes".to_string())]);
+        let mut site = Site { seen: RefCell::new(vec![]) };
+        let ran = replay(&three_step, &changed, &mut site)
+            .expect("prerequisite step that takes no caller inputs must not fail NeedsBrowser for target inputs");
+        assert_eq!(ran.target.status, 200);
+        assert!(site.seen.borrow().iter().any(|u| u.contains("/api/v3/Search?city=Tokyo&kind=homes&tok=tok-99")), "{:?}", site.seen.borrow());
     }
 
     /// A refusal from a wall the route knows is said as a door, with the class and what earns a credential: not the
@@ -5278,6 +5412,41 @@ mod rekey_tests {
         let refused = replay(&graph, &HashMap::new(), &mut answers).expect_err("a write is not retried");
         assert!(matches!(refused, ReplayError::Failed { status: 429, .. }), "{refused:?}");
         assert_eq!(answers.asked, 1, "the commit was sent once");
+    }
+
+    /// A site that asks to be left for longer than a call waits (`Retry-After: 60`, past [`LONGEST_WAIT`]) is told no
+    /// at once: the call is not held for waits that can't clear it, and the next call to the site while it rests sends
+    /// nothing and is told the same. dynacoretech's search spent 10 s a call waiting 5 s twice on a 60 s rest.
+    #[test]
+    fn a_site_that_asks_for_a_long_rest_is_left_alone_until_it_ends() {
+        struct Resting(usize);
+        impl Fetch for Resting {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.0 += 1;
+                Ok(Exchange { method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 429,
+                    response_headers: vec![("retry-after".to_string(), "60".to_string())], response_body: Some("rate limited".into()),
+                    response_mime: "text/plain".into(), resource_type: None, main_frame: None })
+            }
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+        }
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "steps": [{"exchange": 0, "method": "GET", "status": 200, "url": "https://resting.example/search?q={q}", "needs_browser": false,
+                "fields": [{"loc": {"in": "query", "key": "q"}, "class": "input", "name": "q", "secret": false, "default": "mars"}]}],
+            "provisional": false
+        }))
+        .unwrap();
+        let mut site = Resting(0);
+        let began = std::time::Instant::now();
+        let refused = replay(&graph, &HashMap::new(), &mut site).expect_err("the site is resting");
+        assert!(matches!(refused, ReplayError::Failed { status: 429, .. }), "{refused:?}");
+        assert_eq!(site.0, 1, "asked once: no wait clears a 60 s rest");
+        assert!(began.elapsed() < std::time::Duration::from_millis(900), "not held: {:?}", began.elapsed());
+        let again = replay(&graph, &HashMap::from([("q".to_string(), "venus".to_string())]), &mut site).expect_err("still resting");
+        assert!(matches!(again, ReplayError::Failed { status: 429, .. }), "{again:?}");
+        assert_eq!(site.0, 1, "nothing sent to a site that is resting");
+        assert!(rests_for("https://resting.example/search").is_some_and(|left| left.as_secs() > 50), "the rest is remembered");
     }
 
     /// A site that answers "too many requests" a few times and then the answer, and counts the asks, each answered

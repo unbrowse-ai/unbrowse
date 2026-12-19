@@ -255,7 +255,14 @@ def keyed_title(record, depth=3, through_lists=True):
                     first = next((v for v in value if isinstance(v, str) and v.strip()), "")
                     value = PLAIN_MARKUP.sub("", first) if first else value
                 if (key in TITLE_KEYS or stem in TITLE_KEYS) and isinstance(value, str) and value.strip():
-                    found.setdefault(stem if key not in TITLE_KEYS else key, value)
+                    k = stem if key not in TITLE_KEYS else key
+                    held = found.get(k)
+                    # Leaves repeating one key (a codec the engine opened: dexscreener's search answers protobuf
+                    # served as JSON, every field a `text`, the first the token's address): the name is the first
+                    # candidate that reads as words, not the first field. An address is where something is, not
+                    # what it's called.
+                    if held is None or (held[1] == key and not says_words(held[0]) and says_words(value)):
+                        found[k] = (value, key)
                 elif isinstance(value, dict):
                     following.append(value)
                 elif isinstance(value, list) and through_lists:
@@ -263,7 +270,7 @@ def keyed_title(record, depth=3, through_lists=True):
                     # is named a level down like any other; its wrapper's tag is not its name.
                     following.extend(v for v in value if isinstance(v, dict))
         if found:
-            return next(found[key] for key in TITLE_KEYS if key in found)
+            return next(found[key][0] for key in TITLE_KEYS if key in found)
         level = following
     return ""
 
@@ -745,9 +752,58 @@ def same_page(route_path, walked_url, value):
 
 
 def price_marks(data):
-    """How many prices an answer shows, wherever they sit: in its text, or a field named for one."""
+    """How many prices an answer shows, wherever they sit: in its text, a field named for one, or a bare decimal
+    figure in a schema-less codec's answer."""
     # json writes a line break as \\n, and that n would stick to the word after it: "\\nSGD 215" has no word boundary.
-    return len(MONEY.findall(json.dumps(data, ensure_ascii=False)[:2_000_000].replace("\\n", " "))) if data else 0
+    said = len(MONEY.findall(json.dumps(data, ensure_ascii=False)[:2_000_000].replace("\\n", " "))) if data else 0
+    return said + schemaless_figures(data)
+
+
+# A schema-less codec's field places (a protobuf body served as JSON, opened by the engine): every key is a number or
+# a place's name, so no key names a field. The node's own reader calls this schema-less and holds a goal for prices
+# by its amounts (learn/src/goal.rs); the bank holds a check for prices the same way, by its figures.
+FIELD_PLACES = {"n", "msg", "text", "num", "number", "bytes", "bool", "double", "float", "int",
+                "b64", "x64", "u32", "u64", "i32", "i64", "f32", "f64", "sint", "fixed"}
+
+
+def schemaless_figures(data):
+    """Figures with a fraction in an answer whose every key is a field place: dexscreener's search answers protobuf
+    served as JSON, so a price is a bare decimal string ("0.000007044") with no currency mark and no key to name it
+    by. An id is an integer, a hex or base58, never a decimal, so of the field places a figure with a fraction is
+    the answer's money. A named answer (any key that is not a field place) is read by its marks, not here."""
+    def walk(v):
+        """The figures with a fraction in v, or None when a named key (not a field place) is met."""
+        if isinstance(v, dict):
+            total = 0
+            for k, x in v.items():
+                if k not in FIELD_PLACES and not k.isdigit():
+                    return None
+                got = walk(x)
+                if got is None:
+                    return None
+                total += got
+            return total
+        if isinstance(v, list):
+            total = 0
+            for x in v:
+                got = walk(x)
+                if got is None:
+                    return None
+                total += got
+            return total
+        if isinstance(v, str) and "." in v:
+            try:
+                float(v.replace(",", ""))
+            except ValueError:
+                return 0
+            return 1
+        if isinstance(v, float):
+            return 1 if v != int(v) else 0
+        return 0
+
+    if not isinstance(data, (dict, list)):
+        return 0
+    return walk(data) or 0
 
 
 def speed_finding(warm_ms, browser_ms, right=True):
@@ -1613,6 +1669,11 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
                 check["outcome"], check["why"] = door
             elif words in ("challenge", "refused", "rate_limited"):
                 check["outcome"], check["why"] = "blocked", words
+            elif step == "no_results" and 200 <= check["status"] < 300 and read["kind"] == "empty":
+                # A data API's own no-results answer is an empty 2xx: the site took the nonsense value and has
+                # nothing for it. The node reads that as an error; the run's real answers say the route works, so
+                # the emptiness is the site's answer, not the route gone wrong.
+                check["outcome"], check["why"] = "false_failure", "the_site_answered_the_nonsense_with_an_empty_2xx"
             else:
                 check["outcome"], check["why"] = "fail", words
         else:

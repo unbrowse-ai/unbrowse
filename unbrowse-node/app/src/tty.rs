@@ -24,6 +24,20 @@ pub fn read_secret(prompt: &str) -> Result<Zeroizing<String>, String> {
     }
 }
 
+/// [`read_secret`], given up once `closed` is set (the question was answered another way): `None` then, with the
+/// terminal as it was. Where a read can't be given up part way (Windows' console), it is `read_secret`.
+pub fn read_secret_until(prompt: &str, closed: &std::sync::atomic::AtomicBool) -> Result<Option<Zeroizing<String>>, String> {
+    #[cfg(any(test, not(unix)))]
+    {
+        let _ = closed;
+        read_secret(prompt).map(Some)
+    }
+    #[cfg(all(unix, not(test)))]
+    {
+        imp::read_secret_until(prompt, closed).map_err(|e| no_terminal(&e.to_string()))
+    }
+}
+
 /// Shows `prompt` on the terminal, then reads one line from it, echoed as it is typed: a yes or a no.
 pub fn read_line(prompt: &str) -> Result<String, String> {
     #[cfg(test)]
@@ -157,6 +171,68 @@ mod imp {
         let end = line.trim_end_matches(['\n', '\r']).len();
         line.truncate(end);
         Ok(line)
+    }
+
+    /// `read_secret`, watching `closed` between keys: the terminal is polled, never left blocked in a read, so a
+    /// question answered another way puts the terminal's echo back and asks nothing more.
+    pub fn read_secret_until(prompt: &str, closed: &std::sync::atomic::AtomicBool) -> std::io::Result<Option<Zeroizing<String>>> {
+        use std::io::Read;
+        let mut t = asking()?;
+        let fd = t.as_raw_fd();
+        // SAFETY: as in `read_secret`.
+        let mut was: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut was) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut quiet = was;
+        quiet.c_lflag &= !libc::ECHO;
+        quiet.c_lflag |= libc::ICANON;
+        t.write_all(prompt.as_bytes())?;
+        t.flush()?;
+        // SAFETY: as above; the old settings are put back whatever the read does.
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &quiet) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut bytes = Zeroizing::new(Vec::new());
+        let read = loop {
+            if closed.load(std::sync::atomic::Ordering::SeqCst) {
+                break Ok(false);
+            }
+            let mut ready = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            // SAFETY: one pollfd, for the open terminal.
+            let n = unsafe { libc::poll(&mut ready, 1, 200) };
+            if n < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break Err(e);
+            }
+            if n == 0 {
+                continue;
+            }
+            let mut chunk = Zeroizing::new([0u8; 256]);
+            match t.read(&mut chunk[..]) {
+                Ok(0) => break Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the terminal closed")),
+                Ok(k) => {
+                    bytes.extend_from_slice(&chunk[..k]);
+                    if bytes.contains(&b'\n') {
+                        break Ok(true);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => break Err(e),
+            }
+        };
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &was) };
+        let _ = t.write_all(b"\n");
+        if !read? {
+            let _ = t.write_all(b"(answered another way)\n");
+            return Ok(None);
+        }
+        let end = bytes.iter().position(|b| *b == b'\n').unwrap_or(bytes.len());
+        let text = std::str::from_utf8(&bytes[..end]).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "not text"))?;
+        Ok(Some(Zeroizing::new(text.trim_end_matches('\r').to_string())))
     }
 }
 

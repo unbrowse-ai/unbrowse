@@ -1,0 +1,22 @@
+{
+  "claim": "Automatic release views omit contradictory zero versions while preserving raw reads",
+  "test": [
+    "cargo",
+    "test",
+    "--manifest-path",
+    "unbrowse-node/Cargo.toml",
+    "-p",
+    "unbrowse-learn",
+    "--lib",
+    "release_projection_respects"
+  ],
+  "inputs": [
+    "unbrowse-node/crates/learn/src/fields.rs",
+    "unbrowse-node/crates/learn/src/goal.rs"
+  ],
+  "qualified": {
+    "at": "2026-12-12T07:38:37.315198+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}

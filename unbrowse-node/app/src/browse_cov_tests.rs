@@ -1618,6 +1618,28 @@ mod refusals {
         assert!(one.contains("[\"press\",\"Enter\"]") && one.contains("[\"snapshot\"]"), "{one}");
     }
 
+    #[test]
+    fn normalize_single_run_together_command() {
+        assert_eq!(
+            normalize_run_together(&args(&["open https://a.example/x"])).unwrap(),
+            args(&["open", "https://a.example/x"])
+        );
+        assert_eq!(
+            normalize_run_together(&args(&["fill e24 lithium-ion battery"])).unwrap(),
+            args(&["fill", "e24", "lithium-ion battery"])
+        );
+        assert_eq!(
+            normalize_run_together(&args(&["snapshot -i"])).unwrap(),
+            args(&["snapshot", "-i"])
+        );
+        assert_eq!(
+            normalize_run_together(&args(&["open", "https://a.example/"])).unwrap(),
+            args(&["open", "https://a.example/"])
+        );
+        let err = normalize_run_together(&args(&["open https://a.example/", "click e1"])).unwrap_err();
+        assert!(err.starts_with("one command a call:"), "{err}");
+    }
+
     /// What a script sent is looked for in the browsing log for the browser program's own time, and no longer once
     /// it is there: this tab's request counts, another tab's does not.
     #[test]

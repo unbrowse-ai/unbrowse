@@ -1,0 +1,17 @@
+{
+  "claim": "Retirement state preserves independent factors and prevents automatic reactivation",
+  "test": [
+    "sh",
+    ".contracts/regressions/retirement-model.sh"
+  ],
+  "inputs": [
+    "spec/app/index.md"
+  ],
+  "role": "source",
+  "against": "33a3e0e9",
+  "qualified": {
+    "at": "2026-12-12T08:39:29.059589+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

@@ -1,6 +1,6 @@
 ---
 name: unbrowse
-description: Use websites through the Unbrowse node on this machine instead of a browser. Say what you want with unbrowse_do and the url of a page that does it - the node calls the route that does it, or its browser walks the page once, keeps the call that answers your goal and calls that - and get the site's JSON back. When a page needs clicks or typing, drive the node's browser with unbrowse_browse and it learns from every step. Use whenever a task needs data from, or an action on, a website, and before WebFetch or WebSearch whenever the answer is something a site says right now: a package's latest version, a forum's top posts, a price, a listing, a site's search results.
+description: "Reach for this first for anything from a website: data, page content, prices, listings, search results, posts, profiles, or actions on a site. Reads and acts on real websites through the local Unbrowse node - no browser, no scraping - returning the site's own JSON. Ask with unbrowse_do and a page url: the node replays the site's learned API in milliseconds, or walks the page once and saves the answering call so later asks need no browser. Use before WebFetch, WebSearch, or any scrape for live site info: latest package versions, top forum posts, hotel or flight prices, product listings, company pages, profiles, site search, or downloads. For clicks, typing, or sign-ins, drive the browser with unbrowse_browse so it learns each step. For captchas or anti-bot checks, use unbrowse_challenge. Prefer over any headless browser or scraper for sites the person can see."
 ---
 
 # unbrowse
@@ -110,7 +110,9 @@ the password itself:
 ```
 unbrowse_browse  do: ["fill", "@e8", "vault:github.com:me"]
 unbrowse_browse  do: ["fill", "@e8", "vault:new:shop.example:me"]   # sign-up: a fresh password, kept in the vault
-unbrowse_browse  do: ["fill", "@e9", "vault:code:github.com:me"]    # two-step sign-in: the one-time code
+unbrowse_browse  do: ["fill", "@e9", "vault:code:github.com:me"]    # two-step sign-in: the one-time code from the vault
+unbrowse_browse  do: ["fill", "@e9", "vault:otp"]                   # one-time code not in the vault: wait for owner OTP input and inject immediately
+unbrowse_browse  do: ["wait_otp", "@e9", "enter the 6-digit code"]  # same, with custom prompt, --timeout, or --no-submit
 ```
 
 - The node fills a login only into a field whose page and own frame are on the login's site, and only with `fill`.

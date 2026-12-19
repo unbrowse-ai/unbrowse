@@ -1,0 +1,20 @@
+{
+  "claim": "an own route call asks the solver against a wall even under browser: never (without browser fallback)",
+  "test": [
+    "sh",
+    ".contracts/regressions/solver_on_a_wall.sh",
+    "call"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/run.rs"
+  ],
+  "role": "behavioral",
+  "verifier_inputs": [
+    ".contracts/regressions/solver_on_a_wall.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-08T03:51:32.667242+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}

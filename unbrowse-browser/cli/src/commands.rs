@@ -1055,6 +1055,13 @@ fn parse_command_inner(
                         obj.insert("full".to_string(), json!(true));
                         obj.insert("delta".to_string(), json!(true));
                     }
+                    "--fast" => {
+                        obj.insert("fast".to_string(), json!(true));
+                    }
+                    "--ax" => {
+                        obj.insert("ax".to_string(), json!(true));
+                        obj.insert("fast".to_string(), json!(false));
+                    }
                     _ => reject_batch_global_flag(batch_item, rest[i])?,
                 }
                 i += 1;
@@ -3992,6 +3999,7 @@ mod tests {
             debug: false,
             headers: None,
             executable_path: None,
+            electron: None,
             extensions: Vec::new(),
             init_scripts: Vec::new(),
             enable: Vec::new(),
@@ -5559,6 +5567,15 @@ mod tests {
         let cmd = parse_command(&args("snapshot -i -u"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "snapshot");
         assert_eq!(cmd["urls"], true);
+    }
+
+    #[test]
+    fn test_snapshot_fast_and_ax_flags() {
+        let fast_cmd = parse_command(&args("snapshot -i --fast"), &default_flags()).unwrap();
+        assert_eq!(fast_cmd["fast"], true);
+        let ax_cmd = parse_command(&args("snapshot -i --ax"), &default_flags()).unwrap();
+        assert_eq!(ax_cmd["ax"], true);
+        assert_eq!(ax_cmd["fast"], false);
     }
 
     // === Wait ===

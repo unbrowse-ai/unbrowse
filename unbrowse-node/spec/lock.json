@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "specs": {
+    "spec/app/index.md": {
+      "@document": [
+        "1bddf66e176b"
+      ],
+      "## Story: Archive an outdated password without losing the account": [
+        "399b0b0ca3f2"
+      ],
+      "Story: Archive an outdated password without losing the account / A saved password has independent second factors": [
+        "e3b0c44298fc",
+        "bbee67b9ae91"
+      ]
+    },
+    "spec/index.md": {
+      "@document": [
+        "fda12addab97"
+      ]
+    }
+  },
+  "contracts": {},
+  "unproved": {}
+}

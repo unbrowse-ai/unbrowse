@@ -499,6 +499,10 @@ pub async fn start(node: St<'_>) -> Result<Value, String> {
 
 /// Same as [`start`], with an optional `mode` (`signup` or `login`) carried in the URL fragment.
 pub async fn start_with(node: St<'_>, mode: Option<AuthMode>) -> Result<Value, String> {
+    start_page(node, mode, true).await
+}
+
+pub(super) async fn start_page(node: St<'_>, mode: Option<AuthMode>, launch: bool) -> Result<Value, String> {
     let me = crate::identity(node)?.address;
     let mut raw = [0u8; 16];
     getrandom::fill(&mut raw).map_err(|e| e.to_string())?;
@@ -514,7 +518,7 @@ pub async fn start_with(node: St<'_>, mode: Option<AuthMode>) -> Result<Value, S
     let own = crate::remote::own_for_sign_in(&site).map(|p| format!("&own={p}")).unwrap_or_default();
     let url = format!("{}{own}", page_with_mode(&site, &me, &nonce, fund, &[], false, mode));
     waiting().began(&nonce);
-    let opened = open(&url).is_ok();
+    let opened = launch && open(&url).is_ok();
     let n = node.clone();
     tokio::spawn(async move {
         let outcome = match collect(&site, &me, &nonce).await {

@@ -1,0 +1,20 @@
+{
+  "claim": "The same call learned again on another value's page is kept as the one route the node already keeps for it, with its history, never a second route",
+  "test": [
+    ".contracts/regressions/node_test.sh",
+    "store::route_record_tests::a_call_learned_again_for_another_value_is_kept_as_the_one_route_it_already_is"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/store.rs"
+  ],
+  "role": "source",
+  "against": "e808c9ee",
+  "verifier_inputs": [
+    ".contracts/regressions/node_test.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-09T11:43:55.800797+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

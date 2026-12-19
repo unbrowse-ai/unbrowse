@@ -58,6 +58,39 @@ pub(super) async fn owner_command(State(door): State<Door>, Path(cmd): Path<Stri
 }
 
 #[derive(Deserialize)]
+pub(super) struct OwnerSyncBody {
+    pub peer: String,
+    #[serde(default)]
+    pub addrs: Vec<String>,
+}
+
+/// `POST /v1/owner/sync` with `{ "peer": "<peer_id>", "addrs": ["<multiaddr>", ...] }`:
+/// pulls routes for free from a sibling node linked to the same confirmed owner wallet.
+pub(super) async fn owner_sync_pull(State(door): State<Door>, headers: HeaderMap, Json(body): Json<OwnerSyncBody>) -> Reply {
+    if !is_owner(&door, &headers) {
+        return refuse(StatusCode::UNAUTHORIZED, "the owner's token only");
+    }
+    let peer: unbrowse_net::PeerId = match body.peer.parse() {
+        Ok(p) => p,
+        Err(e) => return refuse(StatusCode::BAD_REQUEST, &format!("invalid peer id: {e}")),
+    };
+    let mut addrs = Vec::with_capacity(body.addrs.len());
+    for a in &body.addrs {
+        match a.parse::<unbrowse_net::Multiaddr>() {
+            Ok(ma) => addrs.push(ma),
+            Err(e) => return refuse(StatusCode::BAD_REQUEST, &format!("invalid multiaddr {a:?}: {e}")),
+        }
+    }
+    let Some(net) = door.node.net.get() else {
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, "peer network is not running");
+    };
+    match crate::owner_sync::pull_from_peer(&door.node, net, peer, addrs).await {
+        Ok(report) => (StatusCode::OK, Json(json!(report))),
+        Err(e) => refuse(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+#[derive(Deserialize)]
 pub(super) struct FrameQuery {
     #[serde(default)]
     pub(super) walk: String,

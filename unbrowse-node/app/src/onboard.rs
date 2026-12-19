@@ -25,11 +25,11 @@ use serde_json::json;
 use crate::{link, login, owner_dialog, store, terms, tty};
 
 pub const USAGE: &str = "usage: unbrowse-node onboard [--keep-off] [--accept-terms]
-                               [--sign-up | --login | --website | --key-file <path> | --wallet <address> | --skip-sign-in | --no-sign-in]
+                               [--sign-up | --login | --website | --key-file <path> | --wallet <address>]
                                [--connect all|<app>[,<app>…]] [--web]
-                                set up this node with optional sign up or login: interactively on a terminal, or
-                                non-interactively when the command line gives the required answers
-       unbrowse-node onboard status   where each setup step stands (exit 0 when the node runs and terms are accepted)";
+                                set up this node and sign in with your email (opens the sign-up/login webpage):
+                                interactively on a terminal, or non-interactively with flags
+       unbrowse-node onboard status   where each setup step stands (exit 0 when the node runs, terms are accepted, and you are signed in)";
 
 /// How many times a prompt is asked again after an answer it can't use, before it gives up.
 const TRIES: usize = 3;
@@ -46,7 +46,6 @@ struct Asked {
     /// The agent apps to connect, by id, or `all` for every one found here.
     connect: Option<Vec<String>>,
     web: bool,
-    no_sign_in: bool,
 }
 
 /// A way to sign up or log in named on the command line.
@@ -80,10 +79,8 @@ fn parse(args: &[&str]) -> Result<Asked, String> {
                 rest = after;
                 continue;
             }
-            ("--no-sign-in" | "--skip-sign-in", after) => {
-                asked.no_sign_in = true;
-                rest = after;
-                continue;
+            ("--no-sign-in" | "--skip-sign-in", _) => {
+                return Err("email sign-in is required on first onboarding and cannot be skipped".into());
             }
             ("--connect", [apps, after @ ..]) => {
                 let apps: Vec<String> = apps.split(',').map(|a| a.trim().replace('-', "_")).filter(|a| !a.is_empty()).collect();
@@ -105,12 +102,6 @@ fn parse(args: &[&str]) -> Result<Asked, String> {
             return Err(format!("name one way to sign up or log in, not two\n{USAGE}"));
         }
         rest = after;
-    }
-    if asked.no_sign_in && asked.way.is_some() {
-        return Err(format!(
-            "--no-sign-in / --skip-sign-in names no way to sign in, so leave out {}\n{USAGE}",
-            "--sign-up, --login, --website, --key-file and --wallet"
-        ));
     }
     Ok(asked)
 }
@@ -147,11 +138,11 @@ pub fn cli(args: &[String]) -> i32 {
 }
 
 fn onboard(asked: Asked) -> Result<(), String> {
-    say("Setting up this Unbrowse node, with no window: 1 the node, 2 an owner passphrase, 3 the terms, 4 account (optional: sign up or log in), 5 your agent apps, 6 the address for ChatGPT and Claude on the web.\n\n")?;
+    say("Setting up this Unbrowse node, with no window: 1 the node, 2 an owner passphrase, 3 the terms, 4 account (required: sign up or log in with email), 5 your agent apps, 6 the address for ChatGPT and Claude on the web.\n\n")?;
     node_step()?;
-    passphrase_step(needs_passphrase_up_front(asked.way.as_ref(), asked.no_sign_in))?;
+    passphrase_step(true)?;
     terms_step(asked.keep_off, asked.accept_terms)?;
-    let auth_outcome = sign_in_step(asked.way, asked.no_sign_in)?;
+    let _auth_outcome = sign_in_step(asked.way)?;
     apps_step(asked.connect.as_deref())?;
     web_step(asked.web)?;
     println!();
@@ -160,19 +151,13 @@ fn onboard(asked: Asked) -> Result<(), String> {
         println!("{l}");
     }
     if !ready {
-        return Err("the node isn't ready yet (node running and terms acknowledged are required)".into());
+        return Err("the node isn't ready yet (node running, terms acknowledged, and email sign-in are required)".into());
     }
-    if auth_outcome == SignInOutcome::SignedIn {
-        let linked = crate::owner_call("link_status", json!({})).ok().and_then(|st| st["owner"].as_str().map(str::to_string));
-        if linked.is_none() {
-            return Err("the node doesn't say it is signed in".into());
-        }
+    let linked = crate::owner_call("link_status", json!({})).ok().and_then(|st| st["owner"].as_str().map(str::to_string));
+    if linked.is_none() {
+        return Err("the node doesn't say it is signed in".into());
     }
-    if auth_outcome == SignInOutcome::Skipped {
-        println!("\ndone: this node is set up without an account. Sign up or log in anytime with `unbrowse sign-up` or `unbrowse login`. `unbrowse-node onboard status` checks it any time.");
-    } else {
-        println!("\ndone: this node is set up. `unbrowse-node onboard status` checks it any time.");
-    }
+    println!("\ndone: this node is set up. `unbrowse-node onboard status` checks it any time.");
     Ok(())
 }
 
@@ -262,18 +247,6 @@ fn start_node() -> Result<(u32, PathBuf), String> {
 
 // ---- 2. the owner passphrase ----
 
-/// Whether this onboarding run already committed on the command line to linking an account, so a headless machine needs
-/// an owner passphrase right away rather than only if the owner chooses sign up / login in step 4.
-fn needs_passphrase_up_front(chosen: Option<&Chosen>, explicit_skip: bool) -> bool {
-    !explicit_skip && chosen.is_some()
-}
-
-/// Whether the optional account step should be skipped without prompting (explicit skip, or non-interactive with no
-/// sign-up/login flag specified).
-fn should_skip_account(chosen: Option<&Chosen>, explicit_skip: bool, has_terminal: bool) -> bool {
-    explicit_skip || (chosen.is_none() && !has_terminal)
-}
-
 fn passphrase_step(required_now: bool) -> Result<(), String> {
     if owner_dialog::passphrase_file().exists() {
         println!("2/6 owner passphrase: set already");
@@ -299,7 +272,7 @@ fn passphrase_step(required_now: bool) -> Result<(), String> {
             ))?;
             yes_no("Set an owner passphrase now? [y/N] ", false)?
         }
-        None => yes_no("Set an owner passphrase too, to say yes from a terminal when no screen is there (over SSH)? [y/N] ", false)?,
+        None => yes_no("Set an owner passphrase too, to say yes from any terminal (over SSH too), not only in the dialog? [y/N] ", false)?,
     };
     if !set {
         println!("2/6 owner passphrase: not set (`unbrowse-node passphrase` sets one later)");
@@ -425,33 +398,19 @@ fn web_step(on: bool) -> Result<(), String> {
     Ok(())
 }
 
-// ---- 4. account (optional: sign up or log in) ----
+// ---- 4. account (required: sign up or log in with email) ----
 
 #[derive(Debug, PartialEq, Eq)]
 enum SignInOutcome {
     AlreadySignedIn,
     SignedIn,
-    Skipped,
 }
 
-enum Choice {
-    Way(login::Way),
-    Skip,
-}
-
-fn sign_in_step(chosen: Option<Chosen>, explicit_skip: bool) -> Result<SignInOutcome, String> {
-    if explicit_skip {
-        println!("4/6 account (optional): skipped for now (the node works without an account; run `unbrowse sign-up` or `unbrowse login` anytime)");
-        return Ok(SignInOutcome::Skipped);
-    }
+fn sign_in_step(chosen: Option<Chosen>) -> Result<SignInOutcome, String> {
     let st = crate::owner_call("link_status", json!({}))?;
     if let Some(owner) = st["owner"].as_str() {
         println!("4/6 account: signed in already as {owner}");
         return Ok(SignInOutcome::AlreadySignedIn);
-    }
-    if should_skip_account(chosen.as_ref(), explicit_skip, terminal()) {
-        println!("4/6 account (optional): skipped for now (no terminal; the node works without an account — run `unbrowse sign-up` or `unbrowse login` anytime)");
-        return Ok(SignInOutcome::Skipped);
     }
     let way = match chosen {
         Some(Chosen::SignUp) => login::Way::SignUp,
@@ -459,13 +418,9 @@ fn sign_in_step(chosen: Option<Chosen>, explicit_skip: bool) -> Result<SignInOut
         Some(Chosen::Website) => login::Way::Website,
         Some(Chosen::KeyFile(path)) => login::Way::Key(login::key_from_file(&expand(&path))?),
         Some(Chosen::Wallet(owner)) => login::Way::Message { owner: address(&owner)? },
-        None => match choose()? {
-            Choice::Skip => {
-                println!("4/6 account (optional): skipped for now (the node works without an account; run `unbrowse sign-up` or `unbrowse login` anytime)");
-                return Ok(SignInOutcome::Skipped);
-            }
-            Choice::Way(way) => way,
-        },
+        // Non-interactive onboarding without an explicit flag opens the sign-up webpage for email sign-in.
+        None if !terminal() => login::Way::SignUp,
+        None => choose()?,
     };
     ensure_passphrase_for_sign_in()?;
     let done = match signed_in(way)? {
@@ -487,28 +442,27 @@ fn sign_in_step(chosen: Option<Chosen>, explicit_skip: bool) -> Result<SignInOut
     }
 }
 
-/// Optional account step: sign up for a new account, log in to an existing one, link a wallet, or skip for now.
-fn choose() -> Result<Choice, String> {
+/// Required account step: sign up or log in with email in the browser webpage, or link a wallet.
+fn choose() -> Result<login::Way, String> {
     tty::say(
-        "\nAccount (optional — your node already works on its own wallet without an account):\n  1  Sign up (create a new Unbrowse account with email or Google)\n  2  Log in (existing Unbrowse account with email or Google)\n  3  Log in with a wallet key kept in a file only you can read (chmod 600): signs here, and never leaves this machine\n  4  Log in with a wallet that signs elsewhere (a wallet app or a hardware wallet): you sign a message and paste the signature back\n  5  Skip for now (continue without an account)\n",
+        "\nAccount (required — enter your email on the webpage that opens in your browser):\n  1  Sign up with email or Google (opens webpage) [default]\n  2  Log in with email or Google (opens webpage)\n  3  Log in with a wallet key kept in a file only you can read (chmod 600)\n  4  Log in with a wallet that signs elsewhere (a wallet app or hardware wallet)\n",
     )?;
-    let n = asked_until("Choose 1-5, or press Enter to skip: ", |t| match t.trim().to_ascii_lowercase().as_str() {
-        "" | "5" | "skip" | "s" => Ok("5".to_string()),
-        n @ ("1" | "2" | "3" | "4") => Ok(n.to_string()),
-        _ => Err("that isn't 1, 2, 3, 4, 5 or skip".into()),
+    let n = asked_until("Choose 1-4 (Enter for 1): ", |t| match t.trim() {
+        "" | "1" => Ok("1".to_string()),
+        n @ ("2" | "3" | "4") => Ok(n.to_string()),
+        _ => Err("that isn't 1, 2, 3 or 4".into()),
     })?;
     match n.as_str() {
-        "1" => Ok(Choice::Way(login::Way::SignUp)),
-        "2" => Ok(Choice::Way(login::Way::Login)),
+        "1" => Ok(login::Way::SignUp),
+        "2" => Ok(login::Way::Login),
         "3" => {
             let path = asked_until("The key file's path: ", |t| match t.trim() {
                 "" => Err("no path typed".into()),
                 p => login::key_from_file(&expand(Path::new(p))).map(|_| p.to_string()),
             })?;
-            Ok(Choice::Way(login::Way::Key(login::key_from_file(&expand(Path::new(&path)))?)))
+            Ok(login::Way::Key(login::key_from_file(&expand(Path::new(&path)))?))
         }
-        "4" => Ok(Choice::Way(login::Way::Message { owner: asked_until("The wallet's address (0x…): ", address)? })),
-        _ => Ok(Choice::Skip),
+        _ => Ok(login::Way::Message { owner: asked_until("The wallet's address (0x…): ", address)? }),
     }
 }
 
@@ -540,7 +494,7 @@ fn signed_in(way: login::Way) -> Result<login::Done, String> {
             }
             Ok(Heard::Step(login::Step::Waiting)) => println!("waiting for you to {action_label} on that page…"),
             Ok(Heard::Step(login::Step::Asking { owner })) => {
-                println!("linking {owner}: the node asks for your yes, in its dialog, or here when it has no screen");
+                println!("linking {owner}: the node asks for your yes here, and in its dialog where it shows one");
             }
             Ok(Heard::Ended(ended)) => return ended,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -557,9 +511,9 @@ fn signed_in(way: login::Way) -> Result<login::Done, String> {
 
 // ---- status ----
 
-/// Whether required onboarding steps are done: node running and current terms accepted (account linking is optional).
-fn ready_from_status(node_running: bool, terms_ok: bool) -> bool {
-    node_running && terms_ok
+/// Whether required onboarding steps are done: node running, current terms accepted, and email sign-in completed.
+fn ready_from_status(node_running: bool, terms_ok: bool, signed_in: bool) -> bool {
+    node_running && terms_ok && signed_in
 }
 
 /// Where each step stands, line by line, and whether required setup (node running + terms accepted) is complete.
@@ -584,7 +538,7 @@ fn status() -> (Vec<String>, bool) {
     let owner = node.ok().and_then(|_| crate::owner_call("link_status", json!({})).ok()).and_then(|st| st["owner"].as_str().map(str::to_string));
     lines.push(match &owner {
         Some(o) => format!("signed in: yes, as {o}"),
-        None => "signed in: no (optional — node works without an account; `unbrowse sign-up` or `unbrowse login` links one anytime)".into(),
+        None => "signed in: no (required — run `unbrowse onboard` or `unbrowse sign-up` to sign in with email)".into(),
     });
     // The node's own setup list (`setup_status`), the one the window draws and an agent reads with unbrowse_setup.
     if let Ok(setup) = crate::owner_call("setup_status", json!({})) {
@@ -594,7 +548,7 @@ fn status() -> (Vec<String>, bool) {
             lines.push(format!("  {} ({mark}): {}", s["id"].as_str().unwrap_or("?"), s["said"].as_str().unwrap_or_default()));
         }
     }
-    (lines, ready_from_status(node_running, terms_ok))
+    (lines, ready_from_status(node_running, terms_ok, owner.is_some()))
 }
 
 // ---- reading what is typed ----
@@ -663,65 +617,39 @@ mod tests {
         }
     }
 
-    /// Every yes an agent's shell can't ask for on a terminal can be given on the command line, so onboard runs with no
-    /// terminal: the terms, the apps to connect (by id, `all`, or with dashes as typed), the web address, and leaving
-    /// the sign-in for later, which names no way to sign in.
     #[test]
     fn every_yes_onboard_asks_can_be_given_on_the_command_line() {
         assert_eq!(
-            parse(&["--accept-terms", "--keep-off", "--connect", "all", "--web", "--no-sign-in"]),
-            Ok(Asked { keep_off: true, accept_terms: true, connect: Some(vec!["all".into()]), web: true, no_sign_in: true, ..Asked::default() })
+            parse(&["--accept-terms", "--keep-off", "--connect", "all", "--web", "--sign-up"]),
+            Ok(Asked { keep_off: true, accept_terms: true, connect: Some(vec!["all".into()]), web: true, way: Some(Chosen::SignUp) })
         );
-        assert_eq!(parse(&["--skip-sign-in"]), Ok(Asked { no_sign_in: true, ..Asked::default() }));
+        assert!(parse(&["--skip-sign-in"]).unwrap_err().contains("required"));
+        assert!(parse(&["--no-sign-in"]).unwrap_err().contains("required"));
         assert_eq!(parse(&["--sign-up"]), Ok(Asked { way: Some(Chosen::SignUp), ..Asked::default() }));
         assert_eq!(parse(&["--login"]), Ok(Asked { way: Some(Chosen::Login), ..Asked::default() }));
         assert_eq!(parse(&["--connect", "cursor,claude-desktop"]).map(|a| a.connect), Ok(Some(vec!["cursor".into(), "claude_desktop".into()])));
-        assert!(parse(&["--no-sign-in", "--website"]).unwrap_err().contains("--no-sign-in"));
-        assert!(parse(&["--skip-sign-in", "--sign-up"]).unwrap_err().contains("--skip-sign-in"));
         assert!(parse(&["--sign-up", "--login"]).unwrap_err().contains("one way"));
     }
 
     #[test]
-    fn onboard_interactive_offers_signup_login_and_skip() {
-        tty::test::type_in(&["1"]);
-        assert!(matches!(choose().unwrap(), Choice::Way(login::Way::SignUp)));
+    fn onboard_interactive_requires_email_signup_or_login_with_no_skip() {
+        tty::test::type_in(&[""]);
+        assert!(matches!(choose().unwrap(), login::Way::SignUp), "pressing Enter opens sign-up webpage");
         let prompt = tty::test::said().join("");
-        assert!(prompt.contains("Sign up") && prompt.contains("Log in") && prompt.contains("Skip for now"), "{prompt}");
+        assert!(prompt.contains("Sign up") && prompt.contains("Log in") && !prompt.contains("Skip for now"), "{prompt}");
 
         tty::test::type_in(&["2"]);
-        assert!(matches!(choose().unwrap(), Choice::Way(login::Way::Login)));
+        assert!(matches!(choose().unwrap(), login::Way::Login));
 
-        for skip in ["", "5", "skip", "s"] {
-            tty::test::type_in(&[skip]);
-            assert!(matches!(choose().unwrap(), Choice::Skip), "input {skip:?} should skip");
-        }
+        tty::test::type_in(&["skip", "1"]);
+        assert!(matches!(choose().unwrap(), login::Way::SignUp));
+        assert!(tty::test::said().iter().any(|l| l.contains("that isn't 1, 2, 3 or 4")));
 
-        tty::test::type_in(&["9", "skip"]);
-        assert!(matches!(choose().unwrap(), Choice::Skip));
-        assert!(tty::test::said().iter().any(|l| l.contains("that isn't 1, 2, 3, 4, 5 or skip")));
-    }
-
-    #[test]
-    fn onboard_non_interactive_and_headless_skip_account_cleanly() {
-        // Explicit skip or non-interactive with no sign-up/login flag skips account without requiring a passphrase up front.
-        assert!(should_skip_account(None, false, false));
-        assert!(should_skip_account(None, true, true));
-        assert!(!should_skip_account(None, false, true));
-        assert!(!should_skip_account(Some(&Chosen::SignUp), false, false));
-        assert!(!should_skip_account(Some(&Chosen::Login), false, false));
-
-        assert!(!needs_passphrase_up_front(None, false));
-        assert!(!needs_passphrase_up_front(None, true));
-        assert!(needs_passphrase_up_front(Some(&Chosen::SignUp), false));
-        assert!(needs_passphrase_up_front(Some(&Chosen::Login), false));
-
-        // Ready once node runs and terms are accepted, even when optional sign-up/login was skipped.
-        assert!(ready_from_status(true, true));
-        assert!(!ready_from_status(false, true));
-        assert!(!ready_from_status(true, false));
-
-        // Explicit skip succeeds cleanly without calling the running node.
-        assert_eq!(sign_in_step(None, true).unwrap(), SignInOutcome::Skipped);
+        // Ready only once node runs, terms are accepted, AND email sign-in is complete.
+        assert!(ready_from_status(true, true, true));
+        assert!(!ready_from_status(true, true, false));
+        assert!(!ready_from_status(false, true, true));
+        assert!(!ready_from_status(true, false, true));
     }
 
     #[test]

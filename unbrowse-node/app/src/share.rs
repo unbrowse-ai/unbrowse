@@ -768,19 +768,26 @@ pub async fn provide_all(node: &Node) {
     // site opted out for Unbrowse isn't announced again (`autolist::opted_out`, `listed_today`).
     crate::autolist::opted_out(node).await;
     let on_disk: std::collections::HashSet<String> = recipe::kept_bodies().into_iter().map(|(c, _, _)| c).collect();
-    let live: std::collections::HashSet<String> = store::load_routes().iter().filter(|r| listed_today(r)).map(|r| r.id.clone()).collect();
+    let book_current = listing::load_book(&node.chain).current();
+    let live: std::collections::HashSet<String> = book_current
+        .iter()
+        .map(|p| p.listing.route_id.as_str())
+        .collect::<std::collections::HashSet<&str>>()
+        .into_iter()
+        .filter_map(|id| store::load_route(id).filter(listed_today).map(|r| r.id))
+        .collect();
     let mut said = std::collections::HashSet::new();
-    for p in listing::load_book(&node.chain).current().into_iter().filter(|p| live.contains(&p.listing.route_id)) {
+    for p in book_current.into_iter().filter(|p| live.contains(&p.listing.route_id)) {
         if on_disk.contains(&p.listing.content_id) && said.insert(p.listing.content_id.clone()) {
             provide(node, &p.listing.content_id, true).await;
         }
     }
-    for r in store::load_routes() {
+    for r in store::load_routes_shared() {
         // Nor is a kept body announced whose site opted out for Unbrowse (R4.32).
         if crate::optout::known_refusal(&r).is_some() {
             continue;
         }
-        if let Some(f) = r.fetched {
+        if let Some(f) = &r.fetched {
             if on_disk.contains(&f.content_id) && said.insert(f.content_id.clone()) {
                 provide(node, &f.content_id, false).await;
             }

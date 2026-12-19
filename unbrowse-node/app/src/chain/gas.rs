@@ -24,11 +24,15 @@ pub(crate) async fn as_signer(signer: PrivateKeySigner) -> Result<impl Provider 
 pub(super) async fn paying(signer: PrivateKeySigner, gas: u64) -> Result<impl Provider + WalletProvider<Wallet = crate::rpc::NodeWallet> + Clone, String> {
     let me = signer.address();
     let p = ProviderBuilder::new().wallet(signer).connect_http(url());
-    let bal = p.get_balance(me).await.map_err(|e| e.to_string())?;
     match live() {
+        // `as_signer` passes `gas = 0`, where `need == 0` can never exceed `bal`: skip the pointless RPC round-trips.
+        Some(_) if gas == 0 => {}
         Some(l) => {
             // The node's fee estimates go up to twice the gas price, so the balance must cover that.
-            let price = crate::chain::gas_price(&p).await?;
+            let (bal, price) = tokio::try_join!(
+                async { p.get_balance(me).await.map_err(|e| e.to_string()) },
+                crate::chain::gas_price(&p),
+            )?;
             let need = U256::from(price) * U256::from(gas) * U256::from(2u64);
             if bal < need {
                 return Err(needs_gas(l.net, me, bal, need));
@@ -37,13 +41,15 @@ pub(super) async fn paying(signer: PrivateKeySigner, gas: u64) -> Result<impl Pr
         // `UNBROWSE_DEVNET_NO_GAS=1` keeps the devnet from topping this node's key up: a wallet with no gas, as a test
         // of listing and earning without it (spec §76 item 2). Its writes then fail as they would on a live network.
         None if std::env::var("UNBROWSE_DEVNET_NO_GAS").is_ok_and(|v| v.trim() == "1") => {}
-        None if bal < U256::from(10u64).pow(U256::from(17u64)) => {
-            let _: serde_json::Value = p
-                .raw_request("anvil_setBalance".into(), (me, U256::from(10u64).pow(U256::from(19u64))))
-                .await
-                .map_err(|e| e.to_string())?;
+        None => {
+            let bal = p.get_balance(me).await.map_err(|e| e.to_string())?;
+            if bal < U256::from(10u64).pow(U256::from(17u64)) {
+                let _: serde_json::Value = p
+                    .raw_request("anvil_setBalance".into(), (me, U256::from(10u64).pow(U256::from(19u64))))
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
         }
-        None => {}
     }
     Ok(p)
 }
@@ -52,6 +58,21 @@ pub(super) async fn paying(signer: PrivateKeySigner, gas: u64) -> Result<impl Pr
 /// (`rpc::unstick`). The replacement's hash when there was one.
 pub async fn unstick(keys: &(dyn KeyStore + Sync)) -> Result<Option<String>, String> {
     crate::rpc::unstick(&as_signer(owner_signer(keys)?).await?).await
+}
+
+/// Checks whether `me` can cover `need` on a live network, using an already-followed finalized head `at` when one is
+/// available so `send_write_notifying` doesn't repeat `estimate_gas`, `priced`, or `Head::follow`.
+pub(crate) async fn short_of_need<P: Provider>(p: &P, me: Address, need: U256, at: Option<u64>) -> Result<Option<String>, String> {
+    let Some(l) = live() else { return Ok(None) };
+    let have = match at {
+        Some(block) => crate::rpc::agreed_balance_at(p, me, block).await?,
+        None => {
+            let h = p.get_balance(me).await.map_err(|e| e.to_string())?;
+            crate::rpc::second_agrees_on_balance(p, me).await?;
+            h
+        }
+    };
+    Ok((have < need).then(|| needs_gas(l.net, me, have, need)))
 }
 
 /// Whether `me` can pay for the write `call` on a live network: its own estimate (or the gas it was set to send with,
@@ -365,8 +386,12 @@ pub(crate) async fn agreed_logs(_p: &impl Provider, filter: alloy::rpc::types::F
     let Some(second) = crate::rpc::second_url()? else { return logs_at(&first, &filter, from, to).await };
     let mut out = Vec::new();
     for (start, end) in log_windows(from, to) {
-        let ours = window_logs(&first, &filter, start, end).await?;
-        let theirs = window_logs(&second, &filter, start, end).await.map_err(|e| if e.starts_with(LOGS_OVER_CAP) { e } else { format!("the second RPC didn't answer: {e}") })?;
+        let (ours, theirs) = tokio::join!(
+            window_logs(&first, &filter, start, end),
+            window_logs(&second, &filter, start, end),
+        );
+        let ours = ours?;
+        let theirs = theirs.map_err(|e| if e.starts_with(LOGS_OVER_CAP) { e } else { format!("the second RPC didn't answer: {e}") })?;
         if !same_logs(&ours, &theirs) {
             return Err(format!("{LOGS_DISAGREE} over blocks {start} to {end} ({} against {})", ours.len(), theirs.len()));
         }

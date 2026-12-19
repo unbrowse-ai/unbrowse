@@ -1,0 +1,21 @@
+{
+  "claim": "unbrowse-rpc relays single, batch, and gas-drip calls to per-network RPC URL secrets (RPC_URL_ARC_MAINNET, RPC_URL_ARC_TESTNET) such as QuickNode when set, falls back to ALCHEMY_KEY when unset, and fails closed with 503 when neither is configured",
+  "test": [
+    "node",
+    "--test",
+    "unbrowse-rpc/test/upstream.test.mjs"
+  ],
+  "inputs": [
+    "unbrowse-rpc/src/gate.js",
+    "unbrowse-rpc/src/worker.js"
+  ],
+  "verifier_inputs": [
+    "unbrowse-rpc/test/upstream.test.mjs"
+  ],
+  "qualified": {
+    "at": "2026-12-12T00:58:00Z",
+    "by": "pre-work",
+    "original_by": "red-before-fix",
+    "exit": 1
+  }
+}

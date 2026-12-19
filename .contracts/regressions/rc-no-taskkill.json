@@ -1,0 +1,20 @@
+{
+  "claim": "Windows setup checks only installed files and never terminates processes",
+  "test": [
+    "python3",
+    "-I",
+    ".github/scripts/test/test_windows_installer.py",
+    "WindowsInstallerTests.test_unbrowse_nsi_wires_user_path_safely"
+  ],
+  "inputs": [
+    ".github/installers/windows/unbrowse.nsi",
+    ".github/scripts/test/test_windows_installer.py"
+  ],
+  "role": "source",
+  "against": "b1060f35",
+  "qualified": {
+    "at": "2026-12-12T06:57:00.842044+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

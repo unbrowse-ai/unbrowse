@@ -1,0 +1,19 @@
+{
+  "claim": "A fast page read returns the displayed prices over a bare echoed question and keeps structured results",
+  "test": [
+    "sh",
+    ".contracts/regressions/page-answer.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/crates/learn/src/page.rs",
+    "unbrowse-node/crates/learn/src/trace.rs",
+    ".contracts/regressions/page-answer.sh"
+  ],
+  "role": "behavioral",
+  "against": "c3d58463",
+  "qualified": {
+    "at": "2026-12-12T04:12:51.382356+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

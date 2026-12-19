@@ -17,6 +17,7 @@
 //! solution's `userAgent` is not applied: the browser that shows the page keeps its own, which is what the page's
 //! challenge was issued to, and a solver's answer that expected another is refused by the site, honestly.
 
+use base64::Engine as _;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -25,6 +26,9 @@ use std::time::{Duration, Instant};
 pub(crate) struct Solver {
     url: String,
     key: String,
+    /// Pay for each task over x402 (`UNBROWSE_X402_KEY`): no account or key is tied to this node, and the solver
+    /// answers 402 until the node pays. Configured as `<url>|x402`, or as a URL with no key at all.
+    pay: bool,
 }
 
 #[cfg(test)]
@@ -48,22 +52,40 @@ pub(crate) fn with_test_solver<R>(pair: &str, f: impl FnOnce() -> R) -> R {
 }
 
 /// The solver the node uses: the owner's own (`owners`), else, for a node whose owner signed in on unbrowse.ai,
-/// Unbrowse's gateway (`gateway::solver_url`). `None` when neither: the solver source is then unavailable, and the
-/// clearance flow moves on without it.
+/// Unbrowse's gateway (`gateway::solver_url`), else the gateway paid per task ([`paid_at_the_gateway`]). `None` when
+/// none of them: the solver source is then unavailable, and the clearance flow moves on without it.
 pub(crate) fn configured() -> Option<Solver> {
     #[cfg(test)]
     if let Some(pair) = TEST_SOLVER.with(|cell| cell.borrow().clone()) {
         return from_pair(&pair);
     }
-    chosen(owners(), crate::gateway::solver_url())
+    chosen(owners(), crate::gateway::solver_url(), paid_at_the_gateway())
 }
 
 /// What a node sends the gateway as its key: the gateway drops it and puts Unbrowse's own in, for members only.
 const GATEWAY_KEY: &str = "unbrowse-member";
 
-/// The owner's solver wins over the gateway's.
-fn chosen(owners: Option<Solver>, gateway: Option<String>) -> Option<Solver> {
-    owners.or_else(|| gateway.and_then(|url| from_url_key(&url, GATEWAY_KEY)))
+/// The owner's solver wins over the gateway's, and a member's over paying per task.
+fn chosen(owners: Option<Solver>, gateway: Option<String>, paid: Option<Solver>) -> Option<Solver> {
+    owners.or_else(|| gateway.and_then(|url| from_url_key(&url, GATEWAY_KEY))).or(paid)
+}
+
+/// The gateway's solver for a node with no account on it: `<base>/arc-mainnet/x402`, paid per task (`pay`). The
+/// gateway takes an x402 payment for a captcha task when the pass names no member (`unbrowse-rpc/src/worker.js`
+/// `solve`), so a node that never signed in still solves, and nothing has to be configured for it
+/// (`UNBROWSE_GATEWAY=off` turns it off with the rest of the gateway).
+fn paid_at_the_gateway() -> Option<Solver> {
+    paid_at(crate::gateway::base(), crate::gateway::refused().is_some())
+}
+
+/// [`paid_at_the_gateway`] with its two inputs passed in, so a test can stand a gateway up without touching this
+/// process's env or the gateway's refusal.
+fn paid_at(base: Option<String>, refused: bool) -> Option<Solver> {
+    if refused {
+        return None;
+    }
+    let base = base?;
+    from_url_key(&format!("{}/arc-mainnet/x402", base.trim_end_matches('/')), "x402")
 }
 
 /// The solver the owner configured, or `None`. From env `UNBROWSE_CAPTCHA_SOLVER` as `"<url>|<key>"`, else
@@ -76,7 +98,7 @@ fn owners() -> Option<Solver> {
     }
     let path = config_dir()?.join("unbrowse/solver.json");
     let v: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    from_url_key(v.get("url").and_then(Value::as_str)?, v.get("key").and_then(Value::as_str)?)
+    from_url_key(v.get("url").and_then(Value::as_str)?, v.get("key").and_then(Value::as_str).unwrap_or_default())
 }
 
 fn config_dir() -> Option<PathBuf> {
@@ -92,19 +114,25 @@ fn config_dir() -> Option<PathBuf> {
 }
 
 fn from_pair(v: &str) -> Option<Solver> {
-    let (url, key) = v.split_once('|')?;
+    // A pair (`<url>|<key>`), or a URL on its own: no key is no account, and the node pays per task (`pay`).
+    let (url, key) = v.split_once('|').unwrap_or((v, ""));
     from_url_key(url, key)
 }
 
 /// A solver at `url` with `key`, for a test that stands one up.
 #[cfg(test)]
 pub(crate) fn at(url: &str, key: &str) -> Solver {
-    Solver { url: url.to_string(), key: key.to_string() }
+    Solver { url: url.to_string(), key: key.to_string(), pay: false }
 }
 
 fn from_url_key(url: &str, key: &str) -> Option<Solver> {
     let (url, key) = (url.trim().trim_end_matches('/'), key.trim());
-    (!url.is_empty() && !key.is_empty()).then(|| Solver { url: url.to_string(), key: key.to_string() })
+    if url.is_empty() {
+        return None;
+    }
+    // `<url>|x402`, or a URL with no key: a solver this node pays per task, since no account is tied to it.
+    let pay = key.is_empty() || key.eq_ignore_ascii_case("x402");
+    Some(Solver { url: url.to_string(), key: if pay { "x402".into() } else { key.to_string() }, pay })
 }
 
 /// The createTask body for a reCAPTCHA Enterprise challenge on `page_url` with `sitekey` (proxyless: the solver uses
@@ -239,6 +267,125 @@ pub(crate) fn frames_in_html(html: &str, at: &url::Url) -> Vec<url::Url> {
         .collect()
 }
 
+/// The walls a token task cannot answer: Cloudflare's interstitial JS challenge, which draws no widget and keeps no
+/// field to hand a token to, and DataDome's slider, which is a frame from its own captcha host. Both answer with a
+/// cookie bound to the proxy and UA it was solved from, so a task must name the node's own egress.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Wall {
+    Cloudflare,
+    Datadome { captcha_url: String },
+}
+
+impl Wall {
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Wall::Cloudflare => "Cloudflare's interstitial",
+            Wall::Datadome { .. } => "DataDome's slider",
+        }
+    }
+}
+
+/// The wall a page shows, read from its own markup: Cloudflare's challenge keeps its parameters in `_cf_chl_opt`
+/// and its orchestration under `/cdn-cgi/challenge-platform/`; DataDome's slider is a frame from
+/// `captcha-delivery.com`. `None` for a page that shows neither (and has no widget either, as the caller says).
+pub(crate) fn wall_in_html(html: &str) -> Option<Wall> {
+    let lower = html.to_ascii_lowercase();
+    if lower.contains("_cf_chl_opt")
+        || lower.contains("cf_chl_opt")
+        || lower.contains("/cdn-cgi/challenge-platform/")
+        || lower.contains("__cf_chl_rt_tk")
+        || lower.contains("<title>just a moment...</title>")
+    {
+        return Some(Wall::Cloudflare);
+    }
+    let slider = regex::Regex::new(r#"https?://[A-Za-z0-9.-]*captcha-delivery\.com/captcha/\?[^"'\s<>\\]+"#).ok()?;
+    let captcha_url = slider.find(html)?.as_str().replace("&amp;", "&");
+    Some(Wall::Datadome { captcha_url })
+}
+
+/// The task that meets `wall`, in the solver's own words. Cloudflare's challenge takes the page's own html as a
+/// help; DataDome's names the slider's frame. Both name the proxy the node's browser exits through and its UA.
+pub(crate) fn wall_task(wall: &Wall, page_url: &str, html: &str, proxy: &str, ua: &str) -> Value {
+    match wall {
+        Wall::Cloudflare => {
+            let mut task = json!({
+                "type": "AntiCloudflareTask",
+                "websiteURL": page_url,
+                "proxy": proxy,
+                "userAgent": ua,
+            });
+            if !html.is_empty() {
+                task["html"] = json!(html.chars().take(200_000).collect::<String>());
+            }
+            task
+        }
+        Wall::Datadome { captcha_url } => json!({
+            "type": "DatadomeSliderTask",
+            "websiteURL": page_url,
+            "captchaUrl": captcha_url,
+            "proxy": proxy,
+            "userAgent": ua,
+        }),
+    }
+}
+
+/// A pinned proxy in the solver's words: `<scheme>:<host>:<port>[:<user>:<pass>]`, from the URL the node pinned
+/// (`http://user:pass@host:port`, `socks5h://…`) or one already in that shape. `None` for a line with no host.
+pub(crate) fn proxy_line(pinned: &str) -> Option<String> {
+    let pinned = pinned.trim();
+    if pinned.is_empty() {
+        return None;
+    }
+    if !pinned.contains("://") {
+        return pinned.contains(':').then(|| pinned.to_string());
+    }
+    let parsed = url::Url::parse(pinned).ok()?;
+    let host = parsed.host_str()?.to_string();
+    let port = parsed.port_or_known_default()?;
+    let scheme = match parsed.scheme() {
+        "socks5" | "socks5h" | "socks" => "socks5",
+        _ => "http",
+    };
+    let user = parsed.username();
+    let pass = parsed.password().unwrap_or_default();
+    Some(if user.is_empty() {
+        format!("{scheme}:{host}:{port}")
+    } else {
+        format!("{scheme}:{host}:{port}:{}:{}", user, pass)
+    })
+}
+
+/// The cookies a wall's solution carries: the answer's `cookies` (name/value pairs), or a bare pass under the
+/// cookie's own name, or the `cookie` header it hands back (`cf_clearance=…; other=…`).
+pub(crate) fn cookies_of(solution: &Value) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut add = |name: &str, value: &str| {
+        if !name.is_empty() && !value.is_empty() && !out.iter().any(|(n, _)| n == name) {
+            out.push((name.to_string(), value.to_string()));
+        }
+    };
+    if let Some(list) = solution.get("cookies").and_then(Value::as_array) {
+        for c in list {
+            if let (Some(name), Some(value)) = (c.get("name").and_then(Value::as_str), c.get("value").and_then(Value::as_str)) {
+                add(name, value);
+            }
+        }
+    }
+    for name in ["cf_clearance", "datadome"] {
+        if let Some(value) = solution.get(name).and_then(Value::as_str) {
+            add(name, value);
+        }
+    }
+    if let Some(header) = solution.get("cookie").and_then(Value::as_str) {
+        for pair in header.split(';') {
+            if let Some((name, value)) = pair.trim().split_once('=') {
+                add(name.trim(), value.trim());
+            }
+        }
+    }
+    out
+}
+
 impl Check {
     /// The proxyless token task for this check, in the protocol's words.
     pub(crate) fn task(&self) -> Value {
@@ -289,35 +436,31 @@ pub(crate) fn handed(said: &Value) -> Result<String, String> {
     })
 }
 
-/// What one getTaskResult answer says: the token is ready, the task is still working, or it failed.
-enum Poll {
-    Ready(String),
-    Working,
-    Failed(String),
-}
-
-/// Read a getTaskResult answer. An `errorId` other than 0 is a failure; `status: ready` carries the token under one
-/// of the names the compatible services use; anything else is still working.
-fn token_from_result(v: &Value) -> Poll {
+/// Read a getTaskResult answer as far as its `solution`: `Ok(Some)` once it is ready, `Ok(None)` while it works, and
+/// Read a getTaskResult answer as far as its `solution`: `Ok(Some)` once it is ready, `Ok(None)` while it works, and
+/// the solver's own word when it failed. What the solution *is* — a token or a wall's cookie — is read after this, so
+/// one loop answers both.
+fn solution_of(v: &Value) -> Result<Option<Value>, String> {
     if v.get("errorId").and_then(Value::as_i64).unwrap_or(0) != 0 {
-        return Poll::Failed(v.get("errorCode").and_then(Value::as_str).unwrap_or("solver error").to_string());
+        return Err(v.get("errorCode").and_then(Value::as_str).unwrap_or("solver error").to_string());
     }
     match v.get("status").and_then(Value::as_str) {
-        Some("ready") => {
-            let tok = v.get("solution").and_then(|s| {
-                s.get("gRecaptchaResponse")
-                    .or_else(|| s.get("token"))
-                    .or_else(|| s.get("text"))
-                    .and_then(Value::as_str)
-            });
-            match tok {
-                Some(t) if !t.is_empty() => Poll::Ready(t.to_string()),
-                _ => Poll::Failed("solver answered ready with no token".into()),
-            }
-        }
-        Some("processing") | Some("idle") | None => Poll::Working,
-        Some(other) => Poll::Failed(format!("solver status {other}")),
+        Some("ready") => Ok(Some(v.get("solution").cloned().unwrap_or(Value::Null))),
+        Some("processing") | Some("idle") | None => Ok(None),
+        Some(other) => Err(format!("solver status {other}")),
     }
+}
+
+/// The token a token task's solution carries, under one of the names the compatible services use.
+fn token_of(solution: &Value) -> Result<String, String> {
+    solution
+        .get("gRecaptchaResponse")
+        .or_else(|| solution.get("token"))
+        .or_else(|| solution.get("text"))
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "solver answered ready with no token".to_string())
 }
 
 impl Solver {
@@ -334,39 +477,42 @@ impl Solver {
         self.solved(json!({ "clientKey": self.key, "task": check.task() }))
     }
 
+    /// The cookies a wall's task answers with — Cloudflare's interstitial (`cf_clearance`) or DataDome's slider. A
+    /// wall's answer is a pass, not a token: it is set on the node's browser for the site and the walk runs again.
+    pub(crate) fn wall_pass(&self, task: Value) -> Result<Vec<(String, String)>, String> {
+        let solution = self.solve_solution(json!({ "clientKey": self.key, "task": task }))?;
+        let cookies = cookies_of(&solution);
+        if cookies.is_empty() {
+            return Err("the solver answered the wall with no cookie".into());
+        }
+        Ok(cookies)
+    }
+
     /// The task's token. A failed request repeats its URL, and the gateway's carries the node's pass: every error
     /// leaves here scrubbed of it.
     fn solved(&self, body: Value) -> Result<String, String> {
-        self.solve_task(body).map_err(|e| crate::gateway::scrub(&e))
+        let solution = self.solve_solution(body)?;
+        token_of(&solution).map_err(|e| crate::gateway::scrub(&e))
     }
 
-    fn solve_task(&self, body: Value) -> Result<String, String> {
-        let http = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| e.to_string())?;
-        let created: Value = http
-            .post(format!("{}/createTask", self.url))
-            .json(&body)
-            .send()
-            .and_then(reqwest::blocking::Response::json)
-            .map_err(|e| format!("createTask: {e}"))?;
+    /// The whole `solution` the task comes to, whatever kind of pass it is: its token, or a wall's cookies.
+    fn solve_solution(&self, body: Value) -> Result<Value, String> {
+        self.solve_solution_raw(body).map_err(|e| crate::gateway::scrub(&e))
+    }
+
+    fn solve_solution_raw(&self, body: Value) -> Result<Value, String> {
+        let created: Value = self.paid("createTask", &body)?;
         if created.get("errorId").and_then(Value::as_i64).unwrap_or(0) != 0 {
             return Err(format!("createTask: {}", created.get("errorCode").and_then(Value::as_str).unwrap_or("error")));
         }
         let task_id = created.get("taskId").cloned().ok_or("createTask: no taskId in the answer")?;
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
-            let res: Value = http
-                .post(format!("{}/getTaskResult", self.url))
-                .json(&json!({ "clientKey": self.key, "taskId": task_id }))
-                .send()
-                .and_then(reqwest::blocking::Response::json)
-                .map_err(|e| format!("getTaskResult: {e}"))?;
-            match token_from_result(&res) {
-                Poll::Ready(t) => return Ok(t),
-                Poll::Failed(e) => return Err(e),
-                Poll::Working => {
+            let res: Value = self.paid("getTaskResult", &json!({ "clientKey": self.key, "taskId": task_id }))?;
+            match solution_of(&res) {
+                Ok(Some(solution)) => return Ok(solution),
+                Err(e) => return Err(e),
+                Ok(None) => {
                     if Instant::now() > deadline {
                         return Err("solver did not answer in time".into());
                     }
@@ -374,6 +520,57 @@ impl Solver {
                 }
             }
         }
+    }
+
+    /// One request to the solver, with an optional `PAYMENT-SIGNATURE`: the status, the `PAYMENT-REQUIRED`
+    /// challenge when the solver asks to be paid, and the body.
+    fn post(&self, path: &str, body: &Value, payment: Option<&str>) -> Result<(u16, Option<String>, Value), String> {
+        let http = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let mut asked = http.post(format!("{}/{}", self.url, path)).json(body);
+        if let Some(payment) = payment {
+            asked = asked.header("PAYMENT-SIGNATURE", payment);
+        }
+        let reply = asked.send().map_err(|e| format!("{path}: {e}"))?;
+        let status = reply.status().as_u16();
+        let challenge = reply
+            .headers()
+            .get("PAYMENT-REQUIRED")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let value: Value = reply.json().unwrap_or(Value::Null);
+        Ok((status, challenge, value))
+    }
+
+    /// A request the solver may ask to be paid for: a 402 is paid once with the node's own key (`UNBROWSE_X402_KEY`,
+    /// a 32-byte hex private key) and sent again. No account is needed; the payment is the account.
+    fn paid(&self, path: &str, body: &Value) -> Result<Value, String> {
+        let (mut status, mut challenge, mut value) = self.post(path, body, None)?;
+        if status == 402 && self.pay {
+            let key = std::env::var("UNBROWSE_X402_KEY")
+                .map_err(|_| "the solver asks to be paid, and this node holds no UNBROWSE_X402_KEY".to_string())?;
+            let named = challenge
+                .as_deref()
+                .and_then(|h| base64::engine::general_purpose::STANDARD.decode(h.trim()).ok())
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .unwrap_or_else(|| value.clone());
+            // The gateway pays on Arc mainnet (`unbrowse-rpc/src/x402.js`); a solver that names another network is
+            // taken as it names it (`pick_requirement` falls back to the first it offers).
+            let requirement = crate::x402::pick_requirement(&named, "eip155:5042").ok_or("the solver's 402 names no accepted payment")?;
+            let mut nonce = [0u8; 32];
+            getrandom::fill(&mut nonce).map_err(|e| format!("no nonce for the payment: {e}"))?;
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let payment = crate::x402::sign_x402_requirement(requirement, &key, now, nonce)?;
+            let paid = self.post(path, body, Some(&payment))?;
+            (status, challenge, value) = paid;
+            let _ = &mut challenge;
+        }
+        if status != 200 {
+            return Err(format!("{path}: the solver answered HTTP {status}"));
+        }
+        Ok(value)
     }
 }
 
@@ -400,13 +597,117 @@ mod tests {
     /// The config pointer: read from the env pair or a blank/absent config. No vendor name here — only where it is
     /// and the key.
     #[test]
-    fn a_solver_is_configured_from_a_url_and_key_or_not_at_all() {
-        assert!(from_pair("https://solver.example/api | abc123 ").is_some(), "url|key pair");
-        assert!(from_pair("https://solver.example/api").is_none(), "no key, no solver");
-        assert!(from_pair("| abc").is_none() && from_pair("https://x |").is_none(), "a blank half is no solver");
+    fn a_solver_is_configured_from_a_url_and_key_or_paid_per_task() {
+        let keyed = from_pair("https://solver.example/api | abc123 ").unwrap();
+        assert!(!keyed.pay, "a keyed solver is the owner's: it is not paid per task");
+        assert_eq!(keyed.key.as_str(), "abc123");
+        // No key, or `|x402`: no account is tied to this node, so it pays for each task over x402 (`paid`).
+        for pair in ["https://solver.example/api", "https://solver.example/api|x402", "https://x |"] {
+            let paying = from_pair(pair).unwrap_or_else(|| panic!("{pair} is a paying solver"));
+            assert!(paying.pay, "{pair} pays");
+        }
+        assert!(from_pair("| abc").is_none(), "no url, no solver");
         // the url is kept without a trailing slash so createTask/getTaskResult join cleanly
         let s = from_url_key("https://solver.example/api/", "k").unwrap();
         assert_eq!(s.url, "https://solver.example/api");
+    }
+
+    /// A solver with no account tied to it answers 402 until the node pays. The node signs the requirement with its
+    /// own key (`UNBROWSE_X402_KEY`) and sends the task again with `PAYMENT-SIGNATURE`; the token that comes back is
+    /// the one the page is handed. A stub solver over a real socket, so the header and the retry are what is measured.
+    #[test]
+    fn a_paying_solver_pays_its_402_and_solves() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        let serve = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().expect("a connection");
+                let mut reader = BufReader::new(sock.try_clone().expect("a clone"));
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("a request line");
+                let mut paid = false;
+                let mut payment = String::new();
+                let mut length = 0usize;
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).expect("a header");
+                    if h == "\r\n" || h.is_empty() {
+                        break;
+                    }
+                    let lower = h.to_ascii_lowercase();
+                    if lower.starts_with("payment-signature:") {
+                        paid = true;
+                        payment = h.split_once(':').map(|(_, v)| v).unwrap_or("").trim().to_string();
+                    }
+                    if lower.starts_with("content-length:") {
+                        length = lower.split(':').nth(1).unwrap_or("0").trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; length];
+                use std::io::Read;
+                reader.read_exact(&mut body).ok();
+                let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                log.lock().unwrap().push(format!("{path} paid={paid} payment={payment}"));
+                if path.ends_with("/createTask") && !paid {
+                    // Both networks the gateway takes, Base first: the node pays on Arc, the network it asks on.
+                    let challenge = serde_json::json!({ "accepts": [
+                        {
+                            "scheme": "exact", "network": "eip155:8453",
+                            "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                            "amount": "1000",
+                            "payTo": "0x00000000000000000000000000000000000000aa",
+                            "maxTimeoutSeconds": 60,
+                            "extra": { "name": "USD Coin", "version": "2" }
+                        },
+                        {
+                            "scheme": "exact", "network": "eip155:5042",
+                            "asset": "0x3600000000000000000000000000000000000000",
+                            "amount": "1000",
+                            "payTo": "0x00000000000000000000000000000000000000aa",
+                            "maxTimeoutSeconds": 60,
+                            "extra": { "name": "USDC", "version": "2" }
+                        }
+                    ] });
+                    let head = format!(
+                        "HTTP/1.1 402 Payment Required\r\ncontent-length: 0\r\nPAYMENT-REQUIRED: {}\r\nconnection: close\r\n\r\n",
+                        base64::engine::general_purpose::STANDARD.encode(challenge.to_string())
+                    );
+                    sock.write_all(head.as_bytes()).ok();
+                } else if path.ends_with("/createTask") {
+                    let body = br#"{"errorId":0,"taskId":"t-1"}"#;
+                    let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                    sock.write_all(head.as_bytes()).ok();
+                    sock.write_all(body).ok();
+                } else {
+                    let body = br#"{"errorId":0,"status":"ready","solution":{"gRecaptchaResponse":"token-from-a-paid-solve"}}"#;
+                    let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                    sock.write_all(head.as_bytes()).ok();
+                    sock.write_all(body).ok();
+                }
+            }
+        });
+        std::env::set_var("UNBROWSE_X402_KEY", "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80");
+        let solver = from_url_key(&url, "x402").expect("a paying solver");
+        let token = solver.token("site-key", "https://shop.example/search?q=1", None);
+        std::env::remove_var("UNBROWSE_X402_KEY");
+        serve.join().ok();
+        assert_eq!(token.ok().as_deref(), Some("token-from-a-paid-solve"), "the paid solve's token");
+        let said = seen.lock().unwrap().clone();
+        assert!(said.iter().any(|s| s.contains("createTask paid=false")), "the first createTask was unpaid: {said:?}");
+        assert!(said.iter().any(|s| s.contains("createTask paid=true")), "the second carried PAYMENT-SIGNATURE: {said:?}");
+        // The payment names the network the node asked on (Arc mainnet), not whichever the 402 listed first, and pays
+        // the address the 402 named.
+        let sent = said
+            .iter()
+            .find(|s| s.contains("payment=") && !s.ends_with("payment="))
+            .and_then(|s| s.split("payment=").nth(1))
+            .expect("the paid request carried a payment");
+        let decoded: Value = serde_json::from_slice(&base64::engine::general_purpose::STANDARD.decode(sent).expect("a base64 payment")).expect("json");
+        assert_eq!(decoded.pointer("/accepted/network").and_then(Value::as_str), Some("eip155:5042"), "{decoded}");
+        assert_eq!(decoded.pointer("/payload/authorization/to").and_then(Value::as_str), Some("0x00000000000000000000000000000000000000aa"));
     }
 
     /// The owner's own solver wins; a node with none uses the gateway's address, under a stand-in key the gateway
@@ -414,11 +715,32 @@ mod tests {
     #[test]
     fn a_member_node_with_no_solver_of_its_own_uses_the_gateways() {
         let gw = Some("https://rpc.example/arc-testnet/0xabc.1.0xdef".to_string());
-        let own = chosen(from_url_key("https://solver.example/api", "owners-key"), gw.clone()).unwrap();
+        let own = chosen(from_url_key("https://solver.example/api", "owners-key"), gw.clone(), None).unwrap();
         assert_eq!((own.url.as_str(), own.key.as_str()), ("https://solver.example/api", "owners-key"));
-        let member = chosen(None, gw).unwrap();
+        let member = chosen(None, gw, None).unwrap();
         assert_eq!((member.url.as_str(), member.key.as_str()), ("https://rpc.example/arc-testnet/0xabc.1.0xdef", GATEWAY_KEY));
-        assert!(chosen(None, None).is_none());
+        assert!(chosen(None, None, None).is_none());
+    }
+
+    /// A node with no account on it still solves: it pays Unbrowse's gateway per task (`<base>/arc-mainnet/x402`), and
+    /// that costs nothing to configure. A member's solver wins over it, and an owner's over both.
+    #[test]
+    fn a_node_with_no_account_pays_the_gateway_per_task() {
+        let base = Some("https://rpc.example/".to_string());
+        let paid = paid_at(base.clone(), false).unwrap();
+        assert_eq!((paid.url.as_str(), paid.key.as_str(), paid.pay), ("https://rpc.example/arc-mainnet/x402", "x402", true));
+        let again = || paid_at(Some("https://rpc.example/".to_string()), false).unwrap();
+        let member = chosen(None, Some("https://rpc.example/arc-mainnet/0xabc.1.0xdef".to_string()), Some(again())).unwrap();
+        assert_eq!((member.url.as_str(), member.key.as_str(), member.pay), ("https://rpc.example/arc-mainnet/0xabc.1.0xdef", GATEWAY_KEY, false));
+        let own = chosen(from_url_key("https://solver.example/api", "owners-key"), None, Some(again())).unwrap();
+        assert_eq!((own.url.as_str(), own.pay), ("https://solver.example/api", false));
+        // With no account of its own and no member pass, the node still has a solver: the gateway, paid per task.
+        let alone = chosen(None, None, Some(again())).expect("pays per task when nothing else");
+        assert_eq!((alone.url.as_str(), alone.key.as_str(), alone.pay), ("https://rpc.example/arc-mainnet/x402", "x402", true));
+        // Nothing to pay with, or a gateway that turned this node away: no solver, and the wall is an honest failure.
+        assert!(paid_at(None, false).is_none(), "no gateway: nothing to pay");
+        assert!(paid_at(base, true).is_none(), "a refused node does not pay");
+        assert!(chosen(None, None, None).is_none());
     }
 
     /// A check is a public key beside a response field of a widget the solver answers; its kind comes from that field
@@ -485,16 +807,81 @@ mod tests {
     /// a failure, not a silent pass.
     #[test]
     fn a_task_result_is_read_as_ready_working_or_failed() {
+        // What a token task comes to, as `solve_solution` reads it: the solution, then the token out of it.
+        fn read(v: &Value) -> Result<Option<String>, String> {
+            match solution_of(v)? {
+                None => Ok(None),
+                Some(solution) => token_of(&solution).map(Some),
+            }
+        }
         let ready = json!({ "errorId": 0, "status": "ready", "solution": { "gRecaptchaResponse": "0cAFtok" } });
-        assert!(matches!(token_from_result(&ready), Poll::Ready(t) if t == "0cAFtok"));
-        assert!(matches!(token_from_result(&json!({ "errorId": 0, "status": "processing" })), Poll::Working));
-        assert!(matches!(token_from_result(&json!({ "errorId": 0 })), Poll::Working), "no status yet is still working");
-        assert!(matches!(token_from_result(&json!({ "errorId": 1, "errorCode": "ERROR_KEY_DOES_NOT_EXIST" })), Poll::Failed(e) if e.contains("KEY")));
-        assert!(matches!(token_from_result(&json!({ "errorId": 0, "status": "ready", "solution": {} })), Poll::Failed(_)), "ready with no token is a failure");
+        assert_eq!(read(&ready).ok().flatten().as_deref(), Some("0cAFtok"));
+        assert_eq!(read(&json!({ "errorId": 0, "status": "processing" })).ok().flatten(), None);
+        assert_eq!(read(&json!({ "errorId": 0 })).ok().flatten(), None, "no status yet is still working");
+        assert!(read(&json!({ "errorId": 1, "errorCode": "ERROR_KEY_DOES_NOT_EXIST" })).unwrap_err().contains("KEY"));
+        assert!(read(&json!({ "errorId": 0, "status": "ready", "solution": {} })).is_err(), "ready with no token is a failure");
         // the alternate token field names the compatible services use
-        assert!(matches!(token_from_result(&json!({ "errorId": 0, "status": "ready", "solution": { "token": "T" } })), Poll::Ready(t) if t == "T"));
+        assert_eq!(read(&json!({ "errorId": 0, "status": "ready", "solution": { "token": "T" } })).ok().flatten().as_deref(), Some("T"));
         // an unknown status is a failure, not a silent pass
-        assert!(matches!(token_from_result(&json!({ "errorId": 0, "status": "queued" })), Poll::Failed(e) if e.contains("queued")));
+        assert!(read(&json!({ "errorId": 0, "status": "queued" })).unwrap_err().contains("queued"));
+    }
+
+    /// A page that draws no widget but asks for a person is one of the two walls the token tasks don't answer; a page
+    /// that asks for nothing is neither.
+    #[test]
+    fn a_wall_is_read_from_the_pages_own_markup() {
+        let cf = r#"<html><head><title>Just a moment...</title></head><body>
+            <script>window._cf_chl_opt={cvId:'3',cType:'managed'};</script>
+            <script src="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1?ray=8f2"></script></body></html>"#;
+        assert_eq!(wall_in_html(cf), Some(Wall::Cloudflare));
+        let dd = r#"<body><iframe src="https://geo.captcha-delivery.com/captcha/?initialCid=AHrlqAAAAAMA&amp;hash=ABC&amp;cid=c1&amp;t=fe"></iframe></body>"#;
+        match wall_in_html(dd) {
+            Some(Wall::Datadome { captcha_url }) => {
+                assert!(captcha_url.starts_with("https://geo.captcha-delivery.com/captcha/?initialCid=AHrlqAAAAAMA"), "{captcha_url}");
+                assert!(captcha_url.contains("&hash=ABC"), "the frame's own query, unescaped: {captcha_url}");
+            }
+            other => panic!("a slider frame is DataDome's: {other:?}"),
+        }
+        assert_eq!(wall_in_html("<html><body><h1>A shop</h1></body></html>"), None);
+    }
+
+    /// Each wall's task names the page, the node's own proxy and its UA; DataDome's names the slider's frame too.
+    #[test]
+    fn a_walls_task_names_the_page_the_proxy_and_the_browser() {
+        let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
+        let cf = wall_task(&Wall::Cloudflare, "https://shop.example/punish", "<html>Just a moment...</html>", "http:us.rapidproxy.io:5001:u:p", ua);
+        assert_eq!(cf["type"], "AntiCloudflareTask");
+        assert_eq!(cf["websiteURL"], "https://shop.example/punish");
+        assert_eq!(cf["proxy"], "http:us.rapidproxy.io:5001:u:p");
+        assert_eq!(cf["userAgent"], ua);
+        assert!(cf["html"].as_str().is_some_and(|h| h.contains("Just a moment")), "the challenge's own page rides along");
+        let dd = wall_task(&Wall::Datadome { captcha_url: "https://geo.captcha-delivery.com/captcha/?t=fe".into() }, "https://shop.example/", "", "http:p:1:u:p", ua);
+        assert_eq!(dd["type"], "DatadomeSliderTask");
+        assert_eq!(dd["captchaUrl"], "https://geo.captcha-delivery.com/captcha/?t=fe");
+        assert_eq!(dd["userAgent"], ua);
+    }
+
+    /// A pinned proxy is written in the solver's words from a URL, or passed through when it is already in them.
+    #[test]
+    fn a_pinned_proxy_is_written_in_the_solvers_words() {
+        assert_eq!(proxy_line("us.rapidproxy.io:5001:lewis:secret").as_deref(), Some("us.rapidproxy.io:5001:lewis:secret"));
+        assert_eq!(proxy_line("http://lewis:secret@us.rapidproxy.io:5001").as_deref(), Some("http:us.rapidproxy.io:5001:lewis:secret"));
+        assert_eq!(proxy_line("socks5h://127.0.0.1:7890").as_deref(), Some("socks5:127.0.0.1:7890"));
+        assert_eq!(proxy_line("https://p.example.com:8443").as_deref(), Some("http:p.example.com:8443"));
+        assert_eq!(proxy_line(""), None);
+        assert_eq!(proxy_line("not a proxy"), None);
+    }
+
+    /// A wall answers with cookies, under any of the names the services use.
+    #[test]
+    fn a_walls_answer_is_read_as_cookies() {
+        let listed = cookies_of(&json!({ "cookies": [{ "name": "cf_clearance", "value": "abc" }, { "name": "other", "value": "1" }] }));
+        assert_eq!(listed, vec![("cf_clearance".to_string(), "abc".to_string()), ("other".to_string(), "1".to_string())]);
+        assert_eq!(cookies_of(&json!({ "cf_clearance": "bare" })), vec![("cf_clearance".to_string(), "bare".to_string())]);
+        assert_eq!(cookies_of(&json!({ "datadome": "dd" })), vec![("datadome".to_string(), "dd".to_string())]);
+        let header = cookies_of(&json!({ "cookie": "cf_clearance=h; datadome=d" }));
+        assert_eq!(header, vec![("cf_clearance".to_string(), "h".to_string()), ("datadome".to_string(), "d".to_string())]);
+        assert!(cookies_of(&json!({ "gRecaptchaResponse": "a token, not a pass" })).is_empty(), "a token is not a cookie");
     }
 
     /// A tiny HTTP stand-in for a solver: it answers `createTask` and `getTaskResult` with whatever the responder
@@ -557,7 +944,7 @@ mod tests {
         let empty = std::env::temp_dir().join(format!("ub-no-solver-{}", std::process::id()));
         std::env::set_var("XDG_CONFIG_HOME", &empty);
         assert!(owners().is_none());
-        assert!(chosen(owners(), None).is_none(), "and no gateway: no solver");
+        assert!(chosen(owners(), None, None).is_none(), "and no gateway: no solver");
 
         // config_dir prefers XDG, and falls back to HOME when XDG is unset
         assert_eq!(config_dir(), Some(empty.clone()));

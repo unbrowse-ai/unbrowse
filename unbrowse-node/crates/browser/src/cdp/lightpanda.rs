@@ -538,7 +538,17 @@ mod tests {
         .unwrap();
         assert_eq!(process.ws_url, format!("ws://127.0.0.1:{port}/"));
         assert!(!process.has_exited());
-        let args = std::fs::read_to_string(&args_file).unwrap();
+        // The fake /json/version server may answer before the shell script finishes writing `args_file`.
+        let mut args = String::new();
+        for _ in 0..1500 {
+            if let Ok(s) = std::fs::read_to_string(&args_file) {
+                if s.ends_with('\n') && s.lines().count() >= 2 {
+                    args = s;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         assert_eq!(
             args,
             format!("serve --host 127.0.0.1 --port {port} --http_proxy http://127.0.0.1:8080\ntrue\n")

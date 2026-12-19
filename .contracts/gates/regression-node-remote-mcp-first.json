@@ -1,0 +1,22 @@
+{
+  "name": "regression-node-remote-mcp-first",
+  "stage": 5,
+  "layer": "regression",
+  "fault_class": "security-boundary",
+  "regression": true,
+  "claim": "Give agents first-choice web guidance only within a peer's actual capabilities",
+  "test": [
+    "bash",
+    ".contracts/regressions/check_node_remote_mcp_first.sh"
+  ],
+  "verifier_inputs": [
+    ".contracts/regressions/check_node_remote_mcp_first.sh",
+    ".contracts/gates/regression-node-remote-mcp-first.json"
+  ],
+  "requires": [],
+  "required_flagship_skills": [
+    "lekt9/contract-graph",
+    "harness-regression-forge"
+  ],
+  "skill_binding": true
+}

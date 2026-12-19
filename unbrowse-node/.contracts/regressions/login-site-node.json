@@ -1,0 +1,19 @@
+{
+  "claim": "Scoped MCP and CLI requests exclude unrelated entries on a live scratch node",
+  "test": [
+    "sh",
+    ".contracts/regressions/login_scope.sh"
+  ],
+  "inputs": [
+    "app/src/api.rs",
+    "app/src/bin/unb.rs",
+    ".contracts/regressions/login_scope.py"
+  ],
+  "role": "agentic",
+  "against": "9a4a3659",
+  "qualified": {
+    "at": "2026-12-12T07:40:39.678213+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

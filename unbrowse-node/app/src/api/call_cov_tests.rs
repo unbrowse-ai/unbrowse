@@ -581,3 +581,68 @@ fn work_that_starts_after_the_reply_is_said_and_ends_the_ask_once() {
     assert_eq!(ended, 1, "an ask ends once");
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn replay_never_answers_with_defaults_when_all_supplied_names_are_unknown() {
+    let (home, rt, node, agent) = world("cov-replay-unbound");
+    let (port, heard) = site(|_| ("200 OK", r#"{"items":["lamps"]}"#.into()));
+    let mut step = get_step(port, "/items?category=lamps");
+    step["fields"] = json!([{"loc":{"in":"query","key":"category"}, "class":"input","name":"kind","secret":false,"default":"lamps"}]);
+    let route = kept_route("cov-replay-unbound", port, json!([step]), json!([{"name":"kind","secret":false,"default":"lamps"}]));
+    let call = |key: &str| {
+        let inputs = HashMap::from([(key.to_string(), "chairs".to_string())]);
+        rt.block_on(super::do_call_when_settled(&node, &agent, route.id.clone(), inputs, vec![]))
+    };
+    let (status, why) = call("wrong_name").expect_err("the default is not the requested value");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(why.contains("kind") && !why.contains("chairs"), "{why}");
+    assert!(heard.lock().unwrap().is_empty());
+    call("category").expect("the wire name is a valid alias");
+    assert!(heard.lock().unwrap().iter().any(|s| s.contains("category=chairs")));
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn route_validation_rejects_arguments_to_a_fixed_read_before_sending_it() {
+    let (home, rt, node, agent) = world("fixed-read");
+    let (port, heard) = site(|_| ("200 OK", r#"{"title":"Rotation"}"#.into()));
+    let route = kept_route("fixed-read", port, json!([get_step(port, "/guide/rotate")]), json!([]));
+    let call = |inputs| rt.block_on(super::do_call_when_settled(&node, &agent, route.id.clone(), inputs, vec![]));
+    let (status, why) = call(HashMap::from([("guide".into(), "reverse".into())])).expect_err("a fixed route cannot answer another page");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!why.contains("reverse"));
+    assert!(heard.lock().unwrap().is_empty());
+    assert_eq!(call(HashMap::new()).unwrap()["ok"], true);
+    assert_eq!(heard.lock().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn route_validation_identical_content_is_not_confirmed_by_a_word_in_the_menu() {
+    let (home, rt, node, agent) = world("fixed-answer");
+    let first = json!({"title":"Rotation", "text":"Rotate the object", "menu":["rotate","reverse","slice"]});
+    let same = first.to_string();
+    let (port, heard) = site(move |request| {
+        let body = if request.contains("q=slice") { r#"{"title":"Slice","text":"Slice the object"}"#.into() } else { same.clone() };
+        ("200 OK", body)
+    });
+    let mut step = get_step(port, "/guide?q=rotate");
+    step["fields"] = json!([{"loc":{"in":"query","key":"q"}, "class":"input","name":"q","secret":false,"default":"rotate"}]);
+    let route = kept_route("fixed-answer", port, json!([step]), json!([{"name":"q","secret":false,"default":"rotate"}]));
+    crate::learn::sighted::called(&route, &HashMap::new(), Some(&first), true, 0, 0);
+    let changed = HashMap::from([("q".into(), "reverse".into())]);
+    assert!(crate::learn::confirm::by_its_call(&route, &changed, &first).is_err());
+    let call = |value: &str| {
+        let inputs = HashMap::from([("q".into(), value.to_string())]);
+        rt.block_on(super::do_call_when_settled(&node, &agent, route.id.clone(), inputs, vec![])).unwrap()
+    };
+    let same = call("reverse");
+    assert_eq!(same["ok"], false, "{same}");
+    assert!(same["data"].is_null(), "{same}");
+    assert_eq!(same["outcome_from"], "call.unchanged_answer");
+    assert_eq!(call("slice")["ok"], true);
+    assert_eq!(call("rotate")["ok"], true);
+    assert_eq!(call("ROTATE")["ok"], true);
+    assert_eq!(heard.lock().unwrap().len(), 4, "only the caller's requests");
+    let _ = std::fs::remove_dir_all(home);
+}

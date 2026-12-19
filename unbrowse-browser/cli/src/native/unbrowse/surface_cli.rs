@@ -775,7 +775,11 @@ fn profiles_lists_the_chrome_profiles_that_local_state_names() {
     assert_eq!(stdout_json(&missing)["error"], "No Chrome user data directory found");
     assert!(text(&daemon.run(&["profiles"], "")).contains("No Chrome user data directory found"));
 
-    let chrome = daemon.home().join(".config/google-chrome");
+    let chrome = if cfg!(target_os = "macos") {
+        daemon.home().join("Library/Application Support/Google/Chrome")
+    } else {
+        daemon.home().join(".config/google-chrome")
+    };
     std::fs::create_dir_all(&chrome).unwrap();
     std::fs::write(chrome.join("Local State"), r#"{"profile": {"info_cache": {}}}"#).unwrap();
     assert_eq!(stdout_json(&daemon.run(&["--json", "profiles"], "")), json!({"success": true, "data": []}));

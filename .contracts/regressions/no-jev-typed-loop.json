@@ -1,0 +1,17 @@
+{
+  "claim": "A goal-directed open is the open alone: the node has no jev typed loop, starts no jev program, signs no Clef pass for one, and its reply has no clef block (Lewis, 10 Dec 2026: remove it, it reached 3 of 6 fixed goals)",
+  "test": [
+    "sh",
+    ".contracts/regressions/no-jev-typed-loop.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/api/browse.rs",
+    "unbrowse-node/app/src/gateway.rs",
+    "unbrowse-node/app/src/main.rs"
+  ],
+  "qualified": {
+    "at": "2026-12-10T01:29:50.847904+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

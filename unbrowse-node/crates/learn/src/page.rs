@@ -34,15 +34,23 @@ pub fn is_markup(content_type: &str, body: &str) -> bool {
 /// time before its first reply (seven reads of one 350 KB page). The last few pages read are kept, by their bytes and
 /// address, so a second read of one is a copy.
 pub fn read(body: &str, base: &url::Url) -> Value {
+    #[cfg(test)]
+    FULL_READS.with(|n| n.set(n.get() + 1));
+    cached_page(body, base).as_ref().clone()
+}
+
+// Share immutable reads. A caller needing only links should never copy the embedded state,
+// and cloning an owned result must not hold the cache lock.
+fn cached_page(body: &str, base: &url::Url) -> std::sync::Arc<Value> {
     use std::hash::{Hash, Hasher};
-    static READ: std::sync::Mutex<Vec<(u64, Value)>> = std::sync::Mutex::new(Vec::new());
+    static READ: std::sync::Mutex<Vec<(u64, std::sync::Arc<Value>)>> = std::sync::Mutex::new(Vec::new());
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (body.len(), body, base.as_str()).hash(&mut h);
     let key = h.finish();
     if let Some((_, v)) = READ.lock().ok().and_then(|kept| kept.iter().find(|(k, _)| *k == key).cloned()) {
         return v;
     }
-    let v = read_once(body, base);
+    let v = std::sync::Arc::new(read_once(body, base));
     if let Ok(mut kept) = READ.lock() {
         if kept.len() >= PAGES_KEPT {
             kept.remove(0);
@@ -57,6 +65,8 @@ const PAGES_KEPT: usize = 8;
 
 #[cfg(test)]
 thread_local! {
+    static ANCHORS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FULL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The pages this thread has parsed, for a test to count.
     static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -86,7 +96,7 @@ fn read_once(body: &str, base: &url::Url) -> Value {
     // The page's chrome is not its answer: a search's results sit below a header's menu and a footer's links, and a
     // menu of a hundred labels would spend the text budget before the results are reached (Food Network's search
     // answered with its own navigation). Scripts and styles were already out; nav, header, footer and aside go too.
-    let skipped = with_bylines(&doc, chrome(&doc, CHROME));
+    let skipped = with_bylines(&doc, frame_nodes(doc.tree.nodes()));
     let text_under = |root: scraper::ElementRef<'_>| {
         let mut text = String::new();
         for node in root.descendants() {
@@ -122,15 +132,24 @@ fn read_once(body: &str, base: &url::Url) -> Value {
     let mut seen = std::collections::HashSet::new();
     // The content region's own links before the page's: a search's results are its main region's anchors, and a menu's
     // hundred links would fill the budget first.
-    let mut anchors: Vec<_> = doc.select(&sel("a[href]")).collect();
-    if let Some(id) = main {
-        anchors.sort_by_key(|a| if a.ancestors().any(|n| n.id() == id) { 0 } else { 1 });
-    }
-    for a in anchors {
-        // A chrome link (a menu's, a footer's) is not a result.
-        if skipped.contains(&a.id()) {
-            continue;
+    let selector = sel("a[href]");
+    let anchors = doc.select(&selector);
+    #[cfg(test)]
+    let anchors = anchors.inspect(|_| ANCHORS.with(|n| n.set(n.get() + 1)));
+    // Stable partition on demand. Stop scanning as soon as enough distinct links have
+    // been accepted. Only keep the outside links that may still be needed as a fallback.
+    let mut anchors = anchors.filter(|a| !skipped.contains(&a.id())).fuse();
+    let mut outside = std::collections::VecDeque::new();
+    let ordered = std::iter::from_fn(|| {
+        for a in anchors.by_ref() {
+            if main.is_none_or(|id| a.ancestors().any(|n| n.id() == id)) {
+                return Some(a);
+            }
+            outside.push_back(a);
         }
+        outside.pop_front()
+    });
+    for a in ordered {
         // What the link says, never what styles or scripts it: a card drawn as a component carries its stylesheet
         // inside the anchor, and that is no part of its name.
         let label = squash(&a.descendants().filter(|n| !skipped.contains(&n.id())).filter_map(|n| n.value().as_text().map(|t| t.to_string())).collect::<Vec<_>>().join(" "));
@@ -145,12 +164,30 @@ fn read_once(body: &str, base: &url::Url) -> Value {
     }
     let text = text.trim_end();
     let state = state.filter(|v| holds_the_page(v, text)).or_else(|| custom_element_records(&doc, &skipped, text));
-    json!({ "title": title, "state": state, "text": text, "links": links })
+    // Move the parsed values into the result instead of serializing them a second time.
+    Value::Object([
+        ("title".into(), Value::String(title)),
+        ("state".into(), state.unwrap_or(Value::Null)),
+        ("text".into(), Value::String(text.into())),
+        ("links".into(), Value::Array(links)),
+    ].into_iter().collect())
 }
 
 /// What frames a page rather than says it: its scripts and styles, and the navigation, header, footer and asides
 /// every page of the site repeats.
-const CHROME: &str = "script, style, noscript, template, svg, nav, header, footer, aside, [role=navigation], [role=banner], [role=contentinfo]";
+fn frame_nodes<'a>(nodes: impl Iterator<Item = ego_tree::NodeRef<'a, scraper::Node>>) -> std::collections::HashSet<ego_tree::NodeId> {
+    let mut skipped = std::collections::HashSet::new();
+    for node in nodes {
+        let Some(el) = node.value().as_element() else { continue };
+        let is_frame = matches!(el.name(), "script" | "style" | "noscript" | "template" | "svg" | "nav" | "header" | "footer" | "aside")
+            || matches!(el.attr("role"), Some("navigation" | "banner" | "contentinfo"));
+        // A nested menu or footer under an already visited frame adds no new nodes.
+        if is_frame && node.parent().is_some() && !skipped.contains(&node.id()) {
+            skipped.extend(node.descendants().map(|n| n.id()));
+        }
+    }
+    skipped
+}
 
 /// The page's controls: what a reader works rather than reads (a form's fields, their labels, its buttons).
 const CONTROLS: &str = "label, option, select, button, textarea, input";
@@ -191,27 +228,20 @@ pub fn singular(word: &str) -> String {
 /// article set its author and date there, and the page read as holding no date (4 Dec 2026 fresh-install benchmark,
 /// T24).
 fn with_bylines(doc: &Html, mut skipped: std::collections::HashSet<ego_tree::NodeId>) -> std::collections::HashSet<ego_tree::NodeId> {
+    if skipped.is_empty() { return skipped; }
     let asides = Selector::parse("article aside").expect("static selector");
     let byline = Selector::parse("address").expect("static selector");
-    let inner = Selector::parse(CHROME).expect("static selector");
     for aside in doc.select(&asides) {
         let framed = aside.parent().is_some_and(|p| skipped.contains(&p.id()));
         if framed || aside.select(&byline).next().is_none() {
             continue;
         }
-        let nested: std::collections::HashSet<ego_tree::NodeId> =
-            aside.select(&inner).filter(|e| e.id() != aside.id()).flat_map(|e| e.descendants().map(|n| n.id())).collect();
+        let nested = frame_nodes(aside.descendants().skip(1));
         for n in aside.descendants().filter(|n| !nested.contains(&n.id())) {
             skipped.remove(&n.id());
         }
     }
     skipped
-}
-
-/// Every node under an element `selector` names.
-fn chrome(doc: &Html, selector: &str) -> std::collections::HashSet<ego_tree::NodeId> {
-    let sel = Selector::parse(selector).expect("static selector");
-    doc.select(&sel).flat_map(|e| e.descendants().map(|n| n.id())).collect()
 }
 
 /// The page's main region: `main`, its ARIA role, or the ids pages use for it, the first that sits outside the page's
@@ -242,8 +272,9 @@ pub fn says_only_the_ask(body: &str, asked: &[&str]) -> bool {
         return false;
     }
     let doc = Html::parse_document(body);
-    let skipped = chrome(&doc, CHROME);
-    let controls = chrome(&doc, CONTROLS);
+    let skipped = frame_nodes(doc.tree.nodes());
+    let controls: std::collections::HashSet<_> = doc.select(&Selector::parse(CONTROLS).expect("static selector"))
+        .flat_map(|e| e.descendants().map(|n| n.id())).collect();
     let hidden = |id: ego_tree::NodeId| skipped.contains(&id) || controls.contains(&id);
     let Some(region) = main_region(&doc, &skipped).or_else(|| doc.select(&Selector::parse("body").expect("static selector")).next()) else { return false };
     let is = |n: &ego_tree::NodeRef<'_, scraper::Node>, names: &[&str]| n.value().as_element().is_some_and(|e| names.contains(&e.name()));
@@ -297,6 +328,10 @@ fn holds_share_of_page(state: &Value, text: &str, min_num: usize, min_den: usize
     if text.split_whitespace().count() < JUDGED_WORDS {
         return true;
     }
+    holds_share_of_lines(state, text, min_num, min_den)
+}
+
+fn holds_share_of_lines(state: &Value, text: &str, min_num: usize, min_den: usize) -> bool {
     let mut values = Vec::new();
     strings(state, &mut values, 0);
     let values: Vec<String> = values.into_iter().map(|v| v.to_lowercase()).collect();
@@ -363,13 +398,15 @@ pub fn answer_asked(body: &str, base: &url::Url, asked: &[&str]) -> (Value, bool
 /// The same, for a route that recorded its answer's shape (`like`): the state blob shaped like it, which stands as
 /// the answer even when it holds little of the page (a search with no results is still that search's state).
 pub fn answer_like(body: &str, base: &url::Url, like: Option<&Value>, asked: &[&str]) -> (Value, bool) {
-    let page = read(body, base);
+    let page = cached_page(body, base);
+    let as_page = || (page.as_ref().clone(), true);
     let shaped = like.filter(|l| l.as_object().is_some_and(|o| !o.is_empty()));
     let embedded = crate::trace::embedded_json_value_like(body, shaped);
     let like_it = |state: &Value| shaped.is_some_and(|l| crate::trace::shares_top_keys(state, l));
     let said = format!("{}\n{}", page["title"].as_str().unwrap_or_default(), page["text"].as_str().unwrap_or_default());
     let named: Vec<&str> = asked.iter().copied().filter(|v| v.trim().chars().count() >= 3 && !crate::slots::is_flag(v)).collect();
     let drawn_from = |state: &Value| {
+        if named.is_empty() { return false; }
         let state = state.to_string();
         named.iter().any(|v| crate::trace::carries_text(&state, v) && !says_most_of(&said, v))
     };
@@ -378,26 +415,36 @@ pub fn answer_like(body: &str, base: &url::Url, like: Option<&Value>, asked: &[&
     // answers. An app shell says nothing of the ask, and a state that lists records may name them in its own words, so
     // both keep their state.
     let deaf_to_the_ask = |state: &Value| {
+        if named.is_empty() || lists_a_record(state) || !named.iter().any(|v| says_most_of(&said, v)) {
+            return false;
+        }
         let mut values = Vec::new();
         strings(state, &mut values, 0);
+        // An echoed sentence in request metadata is not evidence of a price result.
+        // Keep independent matches and any state that gives prices of its own.
+        if named.iter().any(|v| v.split_whitespace().nth(1).is_some())
+            && said.lines().any(crate::goal::money)
+            && !values.iter().any(|s| crate::goal::money(s))
+        {
+            values.retain(|s| !named.iter().any(|v| v.split_whitespace().nth(1).is_some() && s.eq_ignore_ascii_case(v)));
+        }
         let held = values.join("\n");
-        named.iter().any(|v| says_most_of(&said, v)) && !named.iter().any(|v| says_most_of(&held, v)) && !lists_a_record(state)
+        !named.iter().any(|v| says_most_of(&held, v))
     };
     match embedded {
         Some(state) if like_it(&state) => (state, false),
         // A reader sees the page's prices. A state that holds the page's words and none of the prices its text shows is
         // the frame the page drew them in, and the text answers.
-        Some(state) if prices_only_in_text(&state, page["text"].as_str().unwrap_or_default()) => (page, true),
-        Some(state) if deaf_to_the_ask(&state) => (page, true),
+        Some(state) if prices_only_in_text(&state, page["text"].as_str().unwrap_or_default()) => as_page(),
+        Some(state) if deaf_to_the_ask(&state) => as_page(),
         Some(state) if holds_the_page(&state, page["text"].as_str().unwrap_or_default()) || drawn_from(&state) => (state, false),
-        _ => (page, true),
+        _ => as_page(),
     }
 }
 
 /// The links the received markup actually rendered. Preserve distinct query strings and the first text for a URL.
 pub(crate) fn rendered_links(body: &str, base: &url::Url) -> Vec<Value> {
-    let mut page = read(body, base);
-    std::mem::take(page["links"].as_array_mut().expect("a page read has links"))
+    cached_page(body, base)["links"].as_array().expect("a page read has links").clone()
 }
 
 /// The links from a document whose structured answer does not already carry a link view.
@@ -426,7 +473,8 @@ pub fn says_most_of(text: &str, value: &str) -> bool {
     if words.len() <= 1 {
         return crate::trace::carries_text(text, value);
     }
-    let said = words.iter().filter(|w| crate::trace::carries_whole(text, w)).count();
+    let readings = crate::trace::Readings::of(text);
+    let said = words.iter().filter(|w| readings.carries_whole(w)).count();
     said * 2 >= words.len()
 }
 
@@ -688,8 +736,8 @@ fn string_literal(src: &str) -> Option<(String, usize)> {
 fn attribute_states(doc: &Html) -> Vec<(usize, Value)> {
     doc.root_element()
         .descendants()
-        .filter_map(|n| n.value().as_element().map(|e| e.attrs().map(|(_, v)| v).collect::<Vec<_>>()))
-        .flatten()
+        .filter_map(|n| n.value().as_element())
+        .flat_map(|e| e.attrs().map(|(_, v)| v))
         .filter(|v| v.len() > SMALLEST_STATE && v.trim_start().starts_with(['{', '[']))
         .filter_map(|v| serde_json::from_str::<Value>(v).ok().map(|parsed| (v.len(), parsed)))
         .collect()
@@ -712,14 +760,11 @@ fn custom_element_records(doc: &Html, skipped: &std::collections::HashSet<ego_tr
     };
     let mut by_tag: HashMap<String, Vec<Vec<(String, String)>>> = HashMap::new();
     for node in doc.root_element().descendants() {
-        if skipped.contains(&node.id()) {
-            continue;
-        }
         let Some(el) = node.value().as_element() else { continue };
-        let tag = el.name().to_ascii_lowercase();
-        if !tag.contains('-') {
+        if !el.name().contains('-') || skipped.contains(&node.id()) {
             continue;
         }
+        let tag = el.name().to_ascii_lowercase();
         let attrs: Vec<(String, String)> = el
             .attrs()
             .filter_map(|(k, v)| {
@@ -831,6 +876,56 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn frame_nodes_match_the_original_selector_including_nested_frames() {
+        let doc = Html::parse_document(r#"<html><body><header><nav>Menu</nav></header>
+            <div role="banner">Top</div><div role="navigation">Links</div><div role="contentinfo">Info</div>
+            <article><aside><address>Writer</address><nav>Share</nav></aside><p>Text</p></article>
+            <svg><title>Icon</title></svg><footer>Footer</footer><template>Template</template>
+            <noscript>Fallback</noscript><script>run()</script><style>p{}</style></body></html>"#);
+        let selector = Selector::parse("script, style, noscript, template, svg, nav, header, footer, aside, [role=navigation], [role=banner], [role=contentinfo]").unwrap();
+        let expected = doc.select(&selector).flat_map(|el| el.descendants().map(|n| n.id())).collect();
+        assert_eq!(frame_nodes(doc.tree.nodes()), expected);
+    }
+
+    #[test]
+    fn links_stop_at_the_budget_and_keep_main_first() {
+        let base = url::Url::parse("https://example.org/library/").unwrap();
+        let mut body = String::from("<html><body><a href='0'>Outside duplicate</a><a href='early'>Early</a><main>");
+        body.push_str("<a href='skip'> </a><a href='0'>First <em>book</em></a><a href='0'>Duplicate</a>");
+        for n in 1..=LINK_LIMIT * 2 {
+            body.push_str(&format!("<a href='{n}'>Book {n}</a>"));
+        }
+        body.push_str("</main></body></html>");
+        let start = ANCHORS.with(|n| n.get());
+        let links = rendered_links(&body, &base);
+        assert_eq!(links.len(), LINK_LIMIT);
+        assert_eq!(links[0], json!({"url":"https://example.org/library/0", "text":"First book"}));
+        assert_eq!(links[LINK_LIMIT - 1]["text"], format!("Book {}", LINK_LIMIT - 1));
+        assert_eq!(ANCHORS.with(|n| n.get()) - start, LINK_LIMIT + 4, "stop visiting anchors once the main region fills the budget");
+
+        let short = "<html><a href='a'>Before</a><main><a href='b'>Middle</a></main><a href='c'>After</a></html>";
+        let links = rendered_links(short, &base);
+        assert_eq!(links.iter().map(|l| l["text"].as_str().unwrap()).collect::<Vec<_>>(), ["Middle", "Before", "After"]);
+    }
+
+    #[test]
+    fn links_do_not_copy_the_whole_page() {
+        let base = url::Url::parse("https://example.org/library/").unwrap();
+        let body = r#"<html><script type="application/json">{"items":[1,2,3]}</script><main><a href="a">A</a></main></html>"#;
+        let mut owned = read(body, &base);
+        assert_eq!(owned["state"]["items"][2], 3);
+        owned["links"][0]["text"] = json!("changed");
+        let before = FULL_READS.with(|n| n.get());
+        let mut links = links_beside_state(body, &base, &json!({}));
+        assert_eq!(links[0]["text"], "A");
+        links.clear();
+        assert_eq!(rendered_links(body, &base)[0]["text"], "A");
+        assert_eq!(FULL_READS.with(|n| n.get()), before, "links should not materialize the page's text and embedded state");
+    }
+
+
 
     /// An article's own aside that holds its byline (`<address>`) is the article's, read with it; the share bar inside
     /// it and the site's sidebar outside the article stay out (4 Dec 2026 fresh-install benchmark, T24: the Guardian's
@@ -954,6 +1049,18 @@ mod tests {
         assert!(says_most_of("SIN to HND, one way", "flights from SIN to TYO one way"));
         assert!(!says_most_of("Welcome to our site", "flights from SIN to TYO one way"));
         assert_eq!(says_most_of("bangkok hotels", "bangkok"), crate::trace::carries_text("bangkok hotels", "bangkok"));
+    }
+
+    #[test]
+    fn a_price_or_independent_match_in_the_state_survives_an_echo() {
+        let base = url::Url::parse("https://example.org/catalog").unwrap();
+        let page = |extra: &str| format!(r#"<html><main>Blue linen shirt $19</main>
+            <script type="application/json">{{"query":"blue linen shirt","details":"{extra}","pad":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}</script></html>"#);
+        let ask = ["blue linen shirt"];
+        assert!(answer_asked(&page("settings"), &base, &ask).1);
+        assert!(!answer_asked(&page("$19"), &base, &ask).1);
+        assert!(!answer_asked(&page("linen shirt"), &base, &ask).1);
+        assert!(!answer_like(&page("settings"), &base, Some(&json!({"query":"", "details":"", "pad":""})), &ask).1);
     }
 
     /// A shop's search page that found one thing, or nothing, says little: too little to judge a state against. It

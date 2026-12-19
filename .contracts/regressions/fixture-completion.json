@@ -1,0 +1,19 @@
+{
+  "claim": "Test clients keep the connection open and read complete fixture output",
+  "test": [
+    "python3",
+    "-I",
+    ".contracts/regressions/fixture-completion.py"
+  ],
+  "inputs": [
+    "unbrowse-browser/cli/src/native/unbrowse/dashboard_cli.rs",
+    "unbrowse-sdk/typescript/test/cli-app.test.mjs",
+    "unbrowse-node/crates/browser/src/cdp/lightpanda.rs",
+    ".contracts/regressions/fixture-completion.py"
+  ],
+  "qualified": {
+    "at": "2026-12-13T00:04:21.768108+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

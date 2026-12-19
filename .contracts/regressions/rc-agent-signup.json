@@ -1,0 +1,24 @@
+{
+  "claim": "Agent signup waits for verified owner",
+  "test": [
+    "cargo",
+    "test",
+    "--manifest-path",
+    "unbrowse-node/Cargo.toml",
+    "-p",
+    "unbrowse-node-app",
+    "--bin",
+    "unbrowse-node",
+    "agent_signup"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/*.rs"
+  ],
+  "role": "source",
+  "against": "b1060f35",
+  "qualified": {
+    "at": "2026-12-12T06:57:03.647777+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}
