@@ -398,6 +398,18 @@ class OwnerTest(unittest.TestCase):
             self.assertEqual(owner_token(home), "abc123")
             self.assertEqual(node_port(home), 7790)
             self.assertEqual(node_address(home), os.environ.get("UNBROWSE_NODE") or "http://127.0.0.1:7790")
+            # A settings port past the last port there is is not the node's port, and a named
+            # port that is not plain digits names nothing: both fall back, neither crashes.
+            Path(home, "settings.json").write_text(json.dumps({"api_port": 70000}))
+            named = os.environ.get("UNBROWSE_PORT")
+            os.environ["UNBROWSE_PORT"] = "\u00b2"
+            try:
+                self.assertEqual(node_port(home), 7788)
+            finally:
+                if named is None:
+                    del os.environ["UNBROWSE_PORT"]
+                else:
+                    os.environ["UNBROWSE_PORT"] = named
 
 
 if __name__ == "__main__":
