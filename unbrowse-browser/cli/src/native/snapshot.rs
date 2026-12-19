@@ -2028,6 +2028,24 @@ mod tests {
         assert!(navigated.contains(r#"- button "Continue" [ref=e5]"#), "{navigated}");
         assert!(ref_map.get("e1").is_none() && ref_map.get("e2").is_none());
     }
+
+    /// Regression for PR #803 attack bank: fast DOM snapshot must expose password inputs as `textbox`
+    /// controls so agents can fill them via vault refs, while never reading `e.value` from password inputs.
+    #[test]
+    fn fast_dom_snapshot_js_includes_password_fields_without_reading_their_value() {
+        assert!(
+            !FAST_DOM_SNAPSHOT_JS.contains("!['password', 'file', 'hidden'].includes(e.type)"),
+            "password inputs must not be dropped from fast DOM snapshots"
+        );
+        assert!(
+            FAST_DOM_SNAPSHOT_JS.contains("'password'"),
+            "password inputs must map to textbox role and redact value"
+        );
+        assert!(
+            FAST_DOM_SNAPSHOT_JS.contains("e.type === 'password' ? ''"),
+            "password input value must never be exposed in fast DOM snapshots"
+        );
+    }
 }
 
 #[derive(Clone, serde::Deserialize)]
@@ -2064,7 +2082,7 @@ const FAST_DOM_SNAPSHOT_JS: &str = r#"(() => {
     next: 1,
     doc: 'fast:' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2),
   });
-  const safe = (e) => !['password', 'file', 'hidden'].includes(e.type);
+  const safe = (e) => !['file', 'hidden'].includes(e.type);
   const visible = (e) =>
     !e.closest('[aria-hidden="true"],[inert]') &&
     (typeof e.checkVisibility === 'function'
@@ -2109,7 +2127,7 @@ const FAST_DOM_SNAPSHOT_JS: &str = r#"(() => {
       if (['button', 'submit', 'reset', 'image'].includes(e.type)) return 'button';
       if (e.type === 'search') return 'searchbox';
       if (e.type === 'number') return 'spinbutton';
-      if (!e.type || ['text', 'email', 'url', 'tel'].includes(e.type)) return 'textbox';
+      if (!e.type || ['text', 'email', 'url', 'tel', 'password'].includes(e.type)) return 'textbox';
     }
     return null;
   };
@@ -2140,7 +2158,7 @@ const FAST_DOM_SNAPSHOT_JS: &str = r#"(() => {
     const label = accName(e) || rname;
     const href = e.tagName === 'A' ? (e.getAttribute('href') || '').slice(0, 80) : '';
     const ctx = ctxOf(e);
-    const value = 'value' in e ? String(e.value || '').slice(0, 60) : '';
+    const value = e.type === 'password' ? '' : ('value' in e ? String(e.value || '').slice(0, 60) : '');
     const key = rname + '|' + label + '|' + href + '|' + Math.round(r.y / 10);
     if (seenKey.has(key)) continue;
     seenKey.add(key);

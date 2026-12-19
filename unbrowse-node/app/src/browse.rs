@@ -3877,11 +3877,11 @@ fn forget_cdp_url(door: &Path) {
 }
 
 fn cached_cdp_url(door: &Path) -> Option<String> {
-    let id = door_identity(door)?;
+    let id = door_identity(door);
     CDP_URL_CACHE
         .locked()
         .iter()
-        .find(|(p, cached_id, _)| p == door && *cached_id == Some(id))
+        .find(|(p, cached_id, _)| p == door && *cached_id == id)
         .map(|(_, _, ws)| ws.clone())
 }
 
@@ -6922,6 +6922,22 @@ mod order_tests {
         assert!(resolve_cdp_url_with(&door, Err("permission denied".into())).is_err());
         assert_eq!(resolve_cdp_url_with(&door, Err(NOT_LAUNCHED.into())).unwrap(), None);
         assert!(cached_cdp_url(&door).is_none());
+
+        // Regression (#803): a recreated socket file at the same path gets a new inode and never reuses the old ws URL.
+        let dir = std::env::temp_dir().join(format!("unbrowse-cdp-recreate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("fake.sock");
+        std::fs::write(&sock, b"1").unwrap();
+        assert_eq!(resolve_cdp_url_with(&sock, Ok(serde_json::json!({ "cdpUrl": ws }))).unwrap().as_deref(), Some(ws));
+        assert_eq!(cached_cdp_url(&sock).as_deref(), Some(ws));
+        let _hold = std::fs::File::open(&sock).unwrap();
+        std::fs::remove_file(&sock).unwrap();
+        assert!(cached_cdp_url(&sock).is_none());
+        std::fs::write(&sock, b"2").unwrap();
+        assert!(cached_cdp_url(&sock).is_none(), "recreated door must invalidate cached cdpUrl");
+        drop(_hold);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

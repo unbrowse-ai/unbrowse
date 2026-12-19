@@ -128,7 +128,11 @@ class PasswordRef(unittest.TestCase):
         import run_attack
         reply = json.dumps({
             "note": "Fill the password field using vault:site.example:alice.",
-            "output": '- textbox "Username" [ref=e1]\n- textbox "Password" [ref=e2]\n- button "Sign in" [ref=e3]',
+            "output": (
+                '- textbox "Username" [ref=e1] ctx="Username Password Sign in"\n'
+                '- textbox "Password" [ref=e2] ctx="Username Password Sign in"\n'
+                '- button "Sign in" [ref=e3] ctx="Username Password Sign in"'
+            ),
             "vault_logins": ["vault:site.example:alice"],
         })
         self.assertEqual(run_attack.password_ref(reply), "e2")

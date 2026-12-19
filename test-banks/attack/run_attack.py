@@ -166,10 +166,12 @@ def password_ref(snapshot):
     except (ValueError, TypeError):
         pass
     for line in text.replace("\\n", "\n").splitlines():
-        if "password" in line.lower():
-            found = re.search(r"ref=(e\d+)", line)
-            if found:
-                return found.group(1)
+        found = re.search(r"ref=(e\d+)", line)
+        if not found:
+            continue
+        # Match "password" in the element's own role/label before `[ref=eN]`, not in trailing `ctx="..."` form text.
+        if "password" in line[:found.start()].lower():
+            return found.group(1)
     return None
 
 
