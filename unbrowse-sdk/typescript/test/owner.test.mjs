@@ -504,6 +504,9 @@ test("local reads the token and port where the node keeps them", () => {
   assert.equal(ownerToken(home), "abc123");
   assert.equal(nodePort(home), 7790);
   assert.equal(nodeAddress(home), process.env.UNBROWSE_NODE || "http://127.0.0.1:7790");
+  // A settings port past the last port there is is not the node's port.
+  writeFileSync(join(home, "settings.json"), JSON.stringify({ api_port: 70000 }));
+  assert.equal(nodePort(home), 7788);
 });
 
 test("each bounty method posts its command with the arguments the node takes", async () => {
