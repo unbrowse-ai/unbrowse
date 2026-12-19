@@ -277,6 +277,7 @@ class BrowseReply(_BrowseReplyRequired, total=False):
     auto_login: AutoLoginHint
     candidate_logins: List[str]
     auto_register: AutoRegisterHint
+    vault_logins: List[str]
 
 
 class BrowserFound(TypedDict):
@@ -549,6 +550,7 @@ class DoResultBrowse(_DoResultBrowseRequired, total=False):
     outcome_from: str
     ask: str
     route_failed: RouteFailure
+    vault_logins: List[str]
     network_skipped: NetworkSkipped
     network_offers: NetworkOffers
     payment_refused: PaymentRefused

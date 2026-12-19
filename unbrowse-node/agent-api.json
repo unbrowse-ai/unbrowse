@@ -646,6 +646,12 @@
         },
         "auto_register": {
           "$ref": "#/types/AutoRegisterHint"
+        },
+        "vault_logins": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": [
@@ -1474,6 +1480,12 @@
             },
             "route_failed": {
               "$ref": "#/types/RouteFailure"
+            },
+            "vault_logins": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             },
             "network_skipped": {
               "$ref": "#/types/NetworkSkipped"

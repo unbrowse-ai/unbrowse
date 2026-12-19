@@ -3833,8 +3833,28 @@ pub(crate) fn session_cookies_for(sites: &[&str]) -> Result<Vec<String>, String>
 
 /// Last known DevTools WebSocket address for each browser daemon socket, used strictly as a fallback when a busy
 /// daemon socket fails `cdp_url` with transient `WouldBlock` (`os error 35`) so live `Storage.getCookies` masking
-/// stays both available and fail-closed.
-static CDP_URL_CACHE: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+/// stays both available and fail-closed. Keyed by `(door_path, door_identity)` so a recreated socket (restarted
+/// daemon or fresh test door at the same path) never reuses an earlier daemon's WebSocket endpoint.
+static CDP_URL_CACHE: Mutex<Vec<(PathBuf, Option<(u64, u64)>, String)>> = Mutex::new(Vec::new());
+
+fn door_identity(door: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(door).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        Some((meta.len(), modified))
+    }
+}
 
 fn is_transient_busy(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
@@ -3846,17 +3866,23 @@ fn is_transient_busy(err: &str) -> bool {
 }
 
 fn remember_cdp_url(door: &Path, ws: &str) {
+    let id = door_identity(door);
     let mut cache = CDP_URL_CACHE.locked();
-    cache.retain(|(p, _)| p != door);
-    cache.push((door.to_path_buf(), ws.to_string()));
+    cache.retain(|(p, _, _)| p != door);
+    cache.push((door.to_path_buf(), id, ws.to_string()));
 }
 
 fn forget_cdp_url(door: &Path) {
-    CDP_URL_CACHE.locked().retain(|(p, _)| p != door);
+    CDP_URL_CACHE.locked().retain(|(p, _, _)| p != door);
 }
 
 fn cached_cdp_url(door: &Path) -> Option<String> {
-    CDP_URL_CACHE.locked().iter().find(|(p, _)| p == door).map(|(_, ws)| ws.clone())
+    let id = door_identity(door)?;
+    CDP_URL_CACHE
+        .locked()
+        .iter()
+        .find(|(p, cached_id, _)| p == door && *cached_id == Some(id))
+        .map(|(_, _, ws)| ws.clone())
 }
 
 fn resolve_cdp_url_with(

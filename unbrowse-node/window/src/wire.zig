@@ -145,6 +145,7 @@ pub const BrowseReply = struct {
     auto_login: ?AutoLoginHint = null,
     candidate_logins: []const []const u8 = &.{},
     auto_register: ?AutoRegisterHint = null,
+    vault_logins: []const []const u8 = &.{},
 };
 
 pub const BrowserFound = struct {

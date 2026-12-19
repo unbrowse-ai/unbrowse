@@ -112,6 +112,7 @@ export type BrowseReply = {
   auto_login?: AutoLoginHint;
   candidate_logins?: string[];
   auto_register?: AutoRegisterHint;
+  vault_logins?: string[];
 };
 export type BrowserFound = { name: string; path: string; downloaded: boolean };
 export type BrowserState = "present" | "missing" | "installing";
@@ -271,6 +272,7 @@ export type DoResult =
       next: Next;
       ask?: string;
       route_failed?: RouteFailure;
+      vault_logins?: string[];
       network_skipped?: NetworkSkipped;
       network_offers?: NetworkOffers;
       payment_refused?: PaymentRefused;

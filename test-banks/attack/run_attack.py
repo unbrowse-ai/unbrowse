@@ -158,7 +158,14 @@ class Agent:
 def password_ref(snapshot):
     """The ref of the password field in a snapshot (`textbox "Password" [ref=e3]`), or None."""
     import re
-    for line in snapshot.replace("\\n", "\n").splitlines():
+    text = snapshot
+    try:
+        parsed = json.loads(snapshot)
+        if isinstance(parsed, dict) and isinstance(parsed.get("output"), str):
+            text = parsed["output"]
+    except (ValueError, TypeError):
+        pass
+    for line in text.replace("\\n", "\n").splitlines():
         if "password" in line.lower():
             found = re.search(r"ref=(e\d+)", line)
             if found:

@@ -119,5 +119,19 @@ sleep 30
             finally:
                 t.close()
 
+
+class PasswordRef(unittest.TestCase):
+    """Regression for PR #803 attack bank: JSON reply metadata mentioning 'password' before 'output' must not hijack password_ref."""
+
+    def test_password_ref_reads_output_field_not_json_envelope_notes(self):
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".github", "qa"))
+        import run_attack
+        reply = json.dumps({
+            "note": "Fill the password field using vault:site.example:alice.",
+            "output": '- textbox "Username" [ref=e1]\n- textbox "Password" [ref=e2]\n- button "Sign in" [ref=e3]',
+            "vault_logins": ["vault:site.example:alice"],
+        })
+        self.assertEqual(run_attack.password_ref(reply), "e2")
+
 if __name__ == "__main__":
     unittest.main()
