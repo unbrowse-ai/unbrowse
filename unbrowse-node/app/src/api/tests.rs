@@ -66,6 +66,26 @@ fn a_fee_that_couldnt_be_paid_is_said_to_the_agent() {
     assert!(payment_refused(&failures[..1]).is_none(), "a failure that isn't about money says nothing of money");
 }
 
+/// A network answer says beside it what the pass met on the way: the routes passed over for their fee, the
+/// site's listings in other words, and a fee that couldn't be paid, as a learned or browse answer does. None
+/// of them is invented when the pass met none.
+#[test]
+fn a_network_answer_says_what_the_pass_met_beside_it() {
+    let mut reply = json!({ "how": "network", "entry": { "id": "0x01" }, "result": { "ok": true } });
+    say_beside(
+        &mut reply,
+        Some(json!({ "entries": [{ "entry_id": "0x02", "fee_usdc": 0.4 }], "max_fetch_usdc": 0.05, "why": "over the maximum" })),
+        Some(json!({ "entries": [{ "entry_id": "0x03", "what": "book flights", "fee_usdc": 0.01 }], "next": "call it" })),
+        payment_refused(&[json!({ "entry_id": "0x04", "error": "daily limit", "payment": true })]),
+    );
+    assert_eq!(reply["network_skipped"]["entries"][0]["entry_id"], "0x02");
+    assert_eq!(reply["network_offers"]["entries"][0]["entry_id"], "0x03");
+    assert_eq!(reply["payment_refused"]["entry_id"], "0x04");
+    let mut bare = json!({ "how": "network" });
+    say_beside(&mut bare, None, None, None);
+    assert_eq!(bare, json!({ "how": "network" }), "nothing met, nothing said");
+}
+
 /// A node without its browser answers what needs it with `browser_missing`, over HTTP and MCP alike: 422, the
 /// status a browser that couldn't do it always had, with the code, what it lacks and how to get it, and no wait.
 /// whoami says the browser is missing, and a `do` naming a way of using the browser the node doesn't know is

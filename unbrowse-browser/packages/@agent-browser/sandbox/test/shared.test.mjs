@@ -7,6 +7,7 @@ import {
   DEFAULT_AGENT_BROWSER_INSTALL_SPEC,
   buildAgentBrowserArgv,
   buildShellCommand,
+  createAgentBrowserCommandResult,
   defaultSessionName,
   quoteShellArg,
   resolveAgentBrowserInstallSpec,
@@ -67,4 +68,29 @@ test("keeps generated default session names short", () => {
 
   assert.equal(session.length <= 48, true);
   assert.match(session, /^eve-eve-sbx-ses-vercel-.+-[a-f0-9]{8}$/);
+});
+
+test("reads the json result after a warning line on stdout", () => {
+  const pretty = createAgentBrowserCommandResult({
+    command: "agent-browser open https://example.com --json",
+    stdout: 'warning: a new agent-browser is available\n{\n  "success": true,\n  "data": { "title": "Example" }\n}\n',
+  });
+  assert.deepEqual(pretty.json, { success: true, data: { title: "Example" } });
+
+  const plain = createAgentBrowserCommandResult({
+    command: "agent-browser open https://example.com --json",
+    stdout: "not json at all\n",
+  });
+  assert.equal(plain.json, null);
+});
+
+test("accepts a BOM and warning lines before JSON without accepting trailing output", () => {
+  const parsed = (stdout) => createAgentBrowserCommandResult({ command: "test", stdout }).json;
+  const value = [{ title: "a [bracket] and a }" }];
+  const pretty = JSON.stringify(value, null, 2);
+  assert.deepEqual(parsed(`\uFEFF${pretty}`), value);
+  assert.deepEqual(parsed(`[warn] notice\r\n  ${pretty}\r\n`), value);
+  assert.equal(parsed(`warning\n${pretty}\nmore output`), null);
+  assert.equal(parsed("warning\n[not json]"), null);
+  assert.equal(parsed("false"), false);
 });

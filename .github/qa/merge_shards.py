@@ -37,6 +37,8 @@ def plan(workflow_text):
 
 def plan_problems(shards, numbers):
     problems, given = [], {}
+    for n in sorted({n for n in numbers if numbers.count(n) > 1}):
+        problems.append(f"check {n} is listed twice in checklist.md")
     for shard, checks in sorted(shards.items()):
         for n in checks:
             if n in given:
@@ -82,12 +84,22 @@ def merge(shard_dirs, numbers, shards, out):
                 elif owner.get(n) != shard:
                     problems.append(f"shard {shard} answered check {n}, which it wasn't given")
                 elif n in results:
-                    problems.append(f"shard {shard} answered check {n} twice")
+                    note = f"shard {shard} answered check {n} twice"
+                    problems.append(note)
+                    # Only one row reaches the journey report. Neither of the two answers can stand for it.
+                    results[n] = {"n": n, "result": "fail", "note": note}
                 else:
+                    if check.get("result") not in ("pass", "fail", "blocked", "not run"):
+                        # Downstream journey reports read checks even when the overall verdict failed.
+                        note = f"shard {shard} gave check {n} no valid result (expected pass, fail, blocked or not run)"
+                        problems.append(note)
+                        check = {"n": n, "result": "fail", "note": note}
                     results[n] = check
         if folder:
             report = folder / "qa-report.md"
-            text = report.read_text() if report.is_file() and not report.is_symlink() else "No report from this shard."
+            # The report is the agent's file, read as data: bytes that are not UTF-8 are shown damaged,
+            # never a crash that loses the merged verdict (the verdict JSON above is read the same way).
+            text = report.read_text(errors="replace") if report.is_file() and not report.is_symlink() else "No report from this shard."
             reports.append(f"### Shard {shard}: checks {', '.join(map(str, shards[shard]))}\n\n{text.strip()}\n")
             cost = folder / "qa-cost.json"
             if cost.is_file() and not cost.is_symlink():
@@ -96,9 +108,18 @@ def merge(shard_dirs, numbers, shards, out):
                 extra = folder / name
                 if extra.is_file() and not extra.is_symlink():
                     shutil.copyfile(extra, out / name)
-            for shot in sorted((folder / "shots").glob("*.png")) + sorted((folder / "shots" / "steps").glob("*.png")):
-                if shot.is_file() and not shot.is_symlink():
-                    shutil.copyfile(shot, out / shot.relative_to(folder))
+            # The shots folders themselves are the agent's files too: a link
+            # in place of one is not followed, as a linked verdict is not.
+            # The files under a linked folder are not links themselves, so
+            # checking each shot alone would copy them out of wherever the
+            # folder points.
+            shots = folder / "shots"
+            if shots.is_dir() and not shots.is_symlink():
+                for sub in (shots, shots / "steps"):
+                    if sub.is_dir() and not sub.is_symlink():
+                        for shot in sorted(sub.glob("*.png")):
+                            if shot.is_file() and not shot.is_symlink():
+                                shutil.copyfile(shot, out / shot.relative_to(folder))
     checks = []
     for n in numbers:
         if n in results:

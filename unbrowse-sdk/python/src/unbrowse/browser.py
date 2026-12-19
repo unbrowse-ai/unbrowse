@@ -44,8 +44,8 @@ class Browser:
         """Any command the node's browser takes, word by word: ``run("get", "attr", "@e2", "href")``."""
         return self._run(list(args))
 
-    def _run(self, args: List[str], timeout: Optional[float] = None) -> BrowseReply:
-        reply = self._node.browse(args, site=self.site, goal=self.goal, timeout=timeout, session=self.session)
+    def _run(self, args: List[str], timeout: Optional[float] = None, wait_ms: Optional[int] = None) -> BrowseReply:
+        reply = self._node.browse(args, site=self.site, goal=self.goal, timeout=timeout, session=self.session, wait_ms=wait_ms)
         if reply.site:
             self.site = reply.site
         for r in reply.learned:
@@ -199,6 +199,11 @@ class Browser:
             args += ["--fn", fn]
         if timeout_ms is not None:
             args += ["--timeout", str(timeout_ms)]
+        asked_ms = timeout_ms if timeout_ms is not None else target if isinstance(target, int) and not isinstance(target, bool) else None
+        if asked_ms is not None and asked_ms > 0:
+            # The node answers once the wait ends: the request waits a little longer than the wait, as ask_owner's
+            # does, so a wait past the client's own timeout isn't cut off before the page can answer it.
+            return self._run(args, timeout=asked_ms / 1000 + 30)
         return self.run(*args)
 
     def back(self) -> BrowseReply:
@@ -240,8 +245,10 @@ class Browser:
         args = ["ask_owner", why]
         if timeout_s is not None:
             args += ["--timeout", str(timeout_s)]
-        # The node answers once the owner does: the request waits a little longer than the ask.
-        return self._run(args, timeout=min(timeout_s or 300, 1800) + 30)
+        # The node answers within wait_ms (45 s unsaid, 300 s at most) or still_working, which browse() collects:
+        # ask it to wait as long as one call may, and wait a little longer than the ask ourselves.
+        wait_s = min(timeout_s or 300, 1800)
+        return self._run(args, timeout=wait_s + 30, wait_ms=min(wait_s, 300) * 1000)
 
     def wait_otp(
         self,

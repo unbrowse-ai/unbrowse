@@ -47,6 +47,18 @@ class PublishedArtifactsTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "changed"):
                 module.verify(packages, __import__("json").dumps(module.artifact_hashes(build)), allow_extra=True)
 
+    def test_an_empty_or_non_map_recorded_package_hash_map_proves_nothing(self):
+        # verify-files already refuses an empty recorded map (a job that never ran); the package
+        # verify must too, or verify-subset passes vacuously on "{}" and a platform package
+        # swapped before SDK packaging is never compared with the platform build's bytes.
+        with tempfile.TemporaryDirectory() as temp:
+            packages = Path(temp)
+            (packages / "unbrowse-linux-x64-13.20.0.tgz").write_bytes(b"platform package")
+            for recorded in ("{}", "[]", "123"):
+                with self.subTest(recorded=recorded):
+                    with self.assertRaisesRegex(ValueError, "empty"):
+                        module.verify(packages, recorded, allow_extra=True)
+
     def test_untrusted_build_tools_cannot_change_signed_targets(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -114,6 +126,25 @@ class PublishedArtifactsTest(unittest.TestCase):
             (published / "link").symlink_to(published / "manifest.json")
             with self.assertRaisesRegex(ValueError, "not a regular file"):
                 module.verify_files(published, recorded)
+
+
+    def test_a_package_that_is_a_link_or_a_folder_is_not_a_recorded_package(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            outside = root / "outside.bin"
+            outside.write_bytes(b"outside")
+            packages = root / "packages"
+            packages.mkdir()
+            (packages / "unbrowse_py-13.20.0-py3-none-any.whl").write_bytes(b"wheel")
+            (packages / "unbrowse-13.20.0.tgz").symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, "not a regular file"):
+                module.artifact_hashes(packages)
+            (packages / "unbrowse-13.20.0.tgz").unlink()
+            (packages / "unbrowse-13.20.0.tgz").write_bytes(b"npm package")
+            (packages / "unbrowse_py-13.20.0-py3-none-any.whl").unlink()
+            (packages / "unbrowse_py-13.20.0-py3-none-any.whl").mkdir()
+            with self.assertRaisesRegex(ValueError, "not a regular file"):
+                module.artifact_hashes(packages)
 
 
 if __name__ == "__main__":

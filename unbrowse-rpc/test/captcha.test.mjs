@@ -39,7 +39,7 @@ test("the solver is sent the node's task or task id and Unbrowse's key, and noth
 test("a task id is a positive whole number, as a number or its digits", () => {
   assert.equal(taskIdOf({ taskId: 72345678 }), "72345678");
   assert.equal(taskIdOf({ taskId: "72345678" }), "72345678");
-  for (const bad of [{}, { taskId: 0 }, { taskId: -1 }, { taskId: 1.5 }, { taskId: "1 OR 1" }, { taskId: null }]) assert.equal(taskIdOf(bad), null, JSON.stringify(bad));
+  for (const bad of [{}, { taskId: 0 }, { taskId: -1 }, { taskId: 1.5 }, { taskId: "1 OR 1" }, { taskId: null }, { taskId: "0" }, { taskId: "000" }, { taskId: "9007199254740993" }, { taskId: "99999999999999999999" }]) assert.equal(taskIdOf(bad), null, JSON.stringify(bad));
 });
 
 test("an account's nodes, and every member together, start at most so many tasks a day", () => {
@@ -87,4 +87,10 @@ test("a CapSolver task id is the gateway's cs- prefix on CapSolver's uuid, and r
   assert.deepEqual(forSolver("getTaskResult", { taskId: csId(uuid) }, "CSKEY"), { clientKey: "CSKEY", taskId: uuid }, "CapSolver gets the bare uuid");
   assert.deepEqual(forSolver("getTaskResult", { taskId: "81234" }, "KEY"), { clientKey: "KEY", taskId: 81234 }, "2captcha its number, as before");
   assert.deepEqual(forSolver("createTask", { task: cf }, "CSKEY"), { clientKey: "CSKEY", task: cf });
+});
+
+test("a task id with leading zeros normalizes to its stored numeric string (#392)", () => {
+  assert.equal(taskIdOf({ taskId: "072345678" }), "72345678");
+  assert.equal(taskIdOf({ taskId: "0" }), null);
+  assert.equal(taskIdOf({ taskId: "9007199254740993" }), null);
 });

@@ -1607,10 +1607,8 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         run: |node, a| {
             Box::pin(async move {
                 let days = arg::<Option<f64>>(a, "days")?.unwrap_or((chain::BOUNTY_OPEN / 86_400) as f64);
-                if !(days > 0.0) || !days.is_finite() {
-                    return Err(OwnerError::Failed("days: a bounty stays open for some days above zero".into()));
-                }
-                out(bounty::post(node, arg(a, "site")?, arg(a, "amount")?, arg(a, "limit")?, (days * 86_400.0) as u64).await?)
+                let open_for = chain::open_seconds(days).map_err(OwnerError::Failed)?;
+                out(bounty::post(node, arg(a, "site")?, arg(a, "amount")?, arg(a, "limit")?, open_for).await?)
             })
         },
     },

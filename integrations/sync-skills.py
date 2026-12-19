@@ -17,6 +17,7 @@ Run it after changing skills/unbrowse, and commit what it writes. Python 3.9+, n
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -90,10 +91,18 @@ TARGETS = [
 
 
 def sections(body: str) -> list:
-    """The body cut at each "## " heading: the text before the first, then one piece per section, heading first."""
-    out, cur = [], []
+    """The body cut at each "## " heading: the text before the first, then one piece per section, heading first.
+    A heading inside a fenced code block is example text, not a section, and never cuts."""
+    out, cur, fence = [], [], None
     for line in body.splitlines(keepends=True):
-        if line.startswith("## ") and cur:
+        stripped = line.lstrip()
+        marker = re.match(r"(`{3,}|~{3,})", stripped)
+        if fence is not None:
+            if marker and marker.group(1)[0] == fence[0] and len(marker.group(1)) >= fence[1] and not stripped[len(marker.group(1)):].strip():
+                fence = None
+        elif marker:
+            fence = (marker.group(1)[0], len(marker.group(1)))
+        elif line.startswith("## ") and cur:
             out.append("".join(cur))
             cur = []
         cur.append(line)

@@ -5,7 +5,7 @@
  * subprocesses because the launcher imports it on every wrapped invocation.
  */
 
-import { existsSync } from 'fs';
+import { existsSync, statSync } from 'fs';
 import { createRequire } from 'module';
 import { dirname, join } from 'path';
 import { platform, arch } from 'os';
@@ -80,13 +80,25 @@ export function nativeTarget(os = platform(), cpuArch = arch(), libc = os === 'l
   }
 }
 
+// A file with nothing in it is not a binary: it is what a download that
+// failed before its first byte used to leave in bin/, and taking it for the
+// binary shadows the platform package on every later run.
+function isBinaryFile(path) {
+  try {
+    const stat = statSync(path);
+    return stat.isFile() && stat.size > 0;
+  } catch {
+    return false;
+  }
+}
+
 // Returns the binary inside the installed platform package, or null.
 export function platformPackageBinary(packageRoot, target) {
   try {
     const require = createRequire(join(packageRoot, 'package.json'));
     const manifest = require.resolve(`${target.packageName}/package.json`);
     const binary = join(dirname(manifest), 'bin', target.file);
-    return existsSync(binary) ? binary : null;
+    return isBinaryFile(binary) ? binary : null;
   } catch {
     return null;
   }
@@ -96,7 +108,7 @@ export function platformPackageBinary(packageRoot, target) {
 export function findNativeBinary(packageRoot, target) {
   for (const name of target.candidates) {
     const binary = join(packageRoot, 'bin', name);
-    if (existsSync(binary)) return binary;
+    if (isBinaryFile(binary)) return binary;
   }
   return platformPackageBinary(packageRoot, target);
 }

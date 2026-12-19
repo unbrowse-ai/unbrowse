@@ -16,7 +16,7 @@
 // is logged.
 
 import { DurableObject } from "cloudflare:workers";
-import { NETWORKS, MAX_BATCH, privyUser, readPass, refusal, staticAnswer, cachedMember, withinRate, upstreamUrl } from "./gate.js";
+import { NETWORKS, MAX_BATCH, MAX_RPC_BODY_BYTES, readRpcBody, privyUser, readPass, refusal, staticAnswer, cachedMember, withinRate, upstreamUrl } from "./gate.js";
 import { CLEF_SCOPE, readClefInput, answerClef, clefRefusal } from "./clef.js";
 import { x402Config, readPaymentHeader, paymentRequiredResponse, verifyPaymentHeader, callFacilitator, encodePaymentResponse } from "./x402.js";
 import { DRIP_WEI, LOW_WEI, DAILY_WEI, day, dripCost, feeCap, send, withheld } from "./drip.js";
@@ -205,11 +205,13 @@ async function join(request, env) {
   const token = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
   let body;
   try {
-    body = await request.json();
+    const text = await readCapped(request, MAX_RPC_BODY_BYTES);
+    if (text === null) return rpcError(null, -32600, `a JSON-RPC body is at most ${MAX_RPC_BODY_BYTES} bytes`, 413);
+    body = JSON.parse(text);
   } catch {
     return json({ error: "a JSON body with the node's address" }, 400, headers);
   }
-  const node = String(body.node || "").toLowerCase();
+  const node = (typeof body?.node === "string" ? body.node : "").toLowerCase();
   if (!/^0x[0-9a-f]{40}$/.test(node)) return json({ error: "a node address" }, 400, headers);
   const who = await privyUser(token, await jwks(env), env.PRIVY_APP_ID, Math.floor(Date.now() / 1000));
   if (!who.user) return json({ error: who.why }, 401, headers);
@@ -217,6 +219,32 @@ async function join(request, env) {
   if (!done.ok) return json({ error: done.why }, 403, headers);
   memberCache.set(node, { at: Date.now(), yes: true });
   return json({ member: node }, 200, headers);
+}
+
+/** The request's body as text, or null when it is longer than `limit` bytes. */
+async function readCapped(request, limit) {
+  if (Number(request.headers.get("content-length") || 0) > limit) return null;
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(size);
+  let at = 0;
+  for (const c of chunks) {
+    all.set(c, at);
+    at += c.byteLength;
+  }
+  return new TextDecoder().decode(all);
 }
 
 async function relay(request, env, ctx, network, pass) {
@@ -235,12 +263,13 @@ async function relay(request, env, ctx, network, pass) {
   }
   // One unit before the body is read, so a request that never parses still costs one; the batch's other calls after.
   if (env.PER_NODE && !(await withinRate(env.PER_NODE, p.node, [null]))) return rpcError(null, -32005, "rate limit exceeded", 429);
-  let body;
-  try {
-    body = await request.json();
-  } catch {
-    return rpcError(null, -32700, "parse error", 400);
+  const read = await readRpcBody(request);
+  if (!("body" in read)) {
+    return read.status === 413
+      ? rpcError(null, -32600, `a request is at most ${MAX_RPC_BODY_BYTES} bytes`, 413)
+      : rpcError(null, -32700, "parse error", 400);
   }
+  const body = read.body;
   const calls = Array.isArray(body) ? body : [body];
   if (calls.length === 0 || calls.length > MAX_BATCH) return rpcError(null, -32600, `1 to ${MAX_BATCH} calls a request`, 400);
   if (env.PER_NODE && !(await withinRate(env.PER_NODE, p.node, calls.slice(1)))) return rpcError(null, -32005, "rate limit exceeded", 429);

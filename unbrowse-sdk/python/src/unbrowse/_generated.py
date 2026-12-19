@@ -582,6 +582,9 @@ class _DoResultNetworkRequired(TypedDict):
 
 class DoResultNetwork(_DoResultNetworkRequired, total=False):
     route_failed: RouteFailure
+    network_skipped: NetworkSkipped
+    network_offers: NetworkOffers
+    payment_refused: PaymentRefused
     explored: bool
     outcome: Outcome
     outcome_from: str
@@ -1458,6 +1461,7 @@ class _Route2Required(TypedDict):
 
 class Route2(_Route2Required, total=False):
     over_max: str
+    site_policy: str
     link: str
 
 

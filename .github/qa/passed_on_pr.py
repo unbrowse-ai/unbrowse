@@ -43,15 +43,42 @@ MCP_CHECK = ".github/workflows/pr-check.yml"
 STAGING = "refs/heads/staging"
 
 
+def listed_all(get, path, key):
+    """Every entry of a paged list answer, or None when an answer is not that shape. The first page is the
+    path as asked; a successful run past the first hundred artifacts (or MCP check runs) is still the hit
+    this looks for, not a reason to run every check again."""
+    items = {}
+    expected = None
+    page = 1
+    while True:
+        listed = get(path if page == 1 else f"{path}&page={page}")
+        if not isinstance(listed, dict) or not isinstance(listed.get(key), list):
+            return None
+        total = listed.get("total_count")
+        if not isinstance(total, int) or isinstance(total, bool) or total < 0 or (expected is not None and total != expected):
+            return None
+        expected = total
+        # A changing list or a repeated page cannot establish that we saw every entry.
+        for item in listed[key]:
+            ident = item.get("id") if isinstance(item, dict) else None
+            if not isinstance(ident, int) or isinstance(ident, bool) or ident <= 0 or ident in items:
+                return None
+            items[ident] = item
+        if len(items) == expected:
+            return list(items.values())
+        if not listed[key] or len(items) > expected:
+            return None
+        page += 1
+
+
 def find(repo, event, ref, tree, get):
     """(run or None, why): the successful pull request run that tested `tree`. `get(path)` answers the API as JSON."""
     if event != "push" or ref != STAGING:
         return None, f"a {event} on {ref} always runs every check"
     if not re.fullmatch(r"[0-9a-f]{40}", tree or ""):
         return None, f"no tree to look for ({tree!r})"
-    listed = get(f"/repos/{repo}/actions/artifacts?name=gate-bank-slice-{tree}&per_page=100")
-    artifacts = (listed or {}).get("artifacts")
-    if not isinstance(artifacts, list):
+    artifacts = listed_all(get, f"/repos/{repo}/actions/artifacts?name=gate-bank-slice-{tree}&per_page=100", "artifacts")
+    if artifacts is None:
         return None, "the artifacts list could not be read"
     seen = []
     for artifact in artifacts:
@@ -93,9 +120,8 @@ def mcp_check(repo, run, get):
     sha = run.get("head_sha") or ""
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         return None, "no commit to look up its MCP check by"
-    listed = get(f"/repos/{repo}/actions/runs?head_sha={sha}&event=pull_request&per_page=100")
-    runs = (listed or {}).get("workflow_runs")
-    if not isinstance(runs, list):
+    runs = listed_all(get, f"/repos/{repo}/actions/runs?head_sha={sha}&event=pull_request&per_page=100", "workflow_runs")
+    if runs is None:
         return None, "the MCP check's runs could not be read"
     for other in runs:
         if (other.get("path") == MCP_CHECK and other.get("event") == "pull_request" and other.get("head_sha") == sha

@@ -38,7 +38,7 @@ TOKEN = "agent-token"
 SEEN = []
 LAST_SITE = {}
 
-HN = {"id": "hn-search", "site": "hn.algolia.com", "what": "search HN stories", "method": "GET", "path": "/api/v1/search", "write": False, "listed": False, "yours": True, "inputs": [{"name": "q", "default": "rust", "secret": False}]}
+HN = {"id": "hn-search", "site": "hn.algolia.com", "what": "search HN stories", "method": "GET", "path": "/api/v1/search", "write": False, "listed": False, "yours": True, "inputs": [{"name": "q", "default": "rust", "secret": False}], "also_sends": [{"method": "POST", "host": "events.example", "path": "/visit"}]}
 SEND = {"route_id": "send-message", "what": "send a message", "inputs": ["text"], "write": True}
 
 # What a node without its browser answers a goal that needs one (app/src/browsers.rs, `Missing::body`), at the status a
@@ -87,7 +87,9 @@ def answer(method, path, query, headers, body):
         # A batch: one ask, and each page its own; still working while a page is pending, the whole batch once collected.
         def page(url, ask, done):
             if done:
-                return {"url": url, "how": "learned", "ms": 9, "ok": True, "route_id": "slow", "data": {"items": [{"name": "desk lamp"}]}, "ask": ask, "outcome": "answered", "outcome_from": "result.outcome"}
+                return {"url": url, "how": "learned", "ms": 9, "ok": True, "route_id": "slow", "data": {"items": [{"name": "desk lamp"}]}, "ask": ask, "outcome": "answered_cut", "outcome_from": "result.outcome",
+                        "truncated": {"kept_bytes": 65000, "total_bytes": 400000, "cuts": [{"at": "/items", "kept": 1, "total": 9, "unit": "items"}], "whole": "/node/answers/1.json", "note": "cut at 64 KB"},
+                        "fields": [{"path": "items[].price", "kind": "number", "example": "3"}]}
             return {"url": url, "how": "working", "ms": 200, "ok": False, "ask": ask, "outcome": "still_working", "outcome_from": "ask.wait", "next": {"tool": "unbrowse_do", "args": {"ask": ask}}}
 
         def batch(done):
@@ -106,6 +108,9 @@ def answer(method, path, query, headers, body):
         if body.get("ask") == "ask_1":
             # Collected: still working while a collect said a short wait, else the answer.
             return 200, working if body.get("wait_ms") == 10 else learned
+        # A node whose work hurried its caller answers a collect at once, still working, for as long as the work goes on.
+        if body.get("ask") == "ask_endless" or goal == "list the items endlessly":
+            return 200, dict(working, ask="ask_endless")
         if goal == "list the items slowly":
             return 200, working
         if not goal:
@@ -118,9 +123,12 @@ def answer(method, path, query, headers, body):
             return 200, {"how": "learned", "picked_by": "judge", "route": dict(HN, id="hn-comments", what=goal), "result": call, "route_failed": failed}
         if goal == "search flights":
             entry = {"id": "0x" + "b" * 64, "contributor": "0xfed", "fee": 0.02, "listed_as": {"site": "example-air.com", "what": "Search flights"}}
-            return 200, {"how": "network", "entry": entry, "result": dict(call, paid_unb=0.02, network={"entry_id": entry["id"], "cached": False})}
+            skipped = {"entries": [{"entry_id": "0x" + "c" * 64, "fee_usdc": 0.4}], "max_fetch_usdc": 0.05, "why": "over the owner's maximum"}
+            offers = {"entries": [{"entry_id": "0x" + "d" * 64, "what": "book flights", "fee_usdc": 0.01}], "next": "call it with unbrowse_call and its entry_id"}
+            refused = {"entry_id": "0x" + "e" * 64, "error": "daily limit", "why": "the owner can raise this agent's daily limit"}
+            return 200, {"how": "network", "entry": entry, "result": dict(call, paid_unb=0.02, browser=True, network={"entry_id": entry["id"], "content_id": "0xabc", "contributor": "0xfed", "served_by": "0x5eed", "cached": False, "listed_as": "example-air.com: Search flights", "ran_on": "this node, under its own session"}), "network_skipped": skipped, "network_offers": offers, "payment_refused": refused}
         if goal == "search hotels":
-            skipped = {"entries": [{"entry_id": "0x" + "c" * 64, "fee_usdc": 0.4}], "max_fetch_usdc": 0.05, "why": "the cheapest costs 0.4 USDC to fetch, over the owner's maximum of 0.05 USDC a fetch"}
+            skipped = {"entries": [{"entry_id": "0x" + "c" * 64, "fee_usdc": 0.4}], "max_fetch_usdc": 0.05, "budget_usdc": 0.01, "why": "the cheapest costs 0.4 USDC to fetch, over the owner's maximum of 0.05 USDC a fetch"}
             return 200, {"how": "browse", "site": "hotels.example", "page": "- searchbox [ref=e1]", "why": "no call on the page answers the goal", "network_skipped": skipped}
         if goal == "find python libraries":
             offers = {"entries": [{"entry_id": "0x" + "d" * 64, "what": "search PyPI packages", "fee_usdc": 0.01}], "next": "If one does what you asked, call it with unbrowse_call and its entry_id"}
@@ -136,16 +144,25 @@ def answer(method, path, query, headers, body):
             return 404, {"error": "no route does that yet: give url, a page that does it, and the node learns it"}
         return 200, {"how": "browse", "site": "chat.example.com", "page": '- textbox "Message" [ref=e3]', "why": "no call on the page answers the goal", "next": "drive it with unbrowse_browse"}
     if route == "POST /v1/routes/hn-search/call":
-        return 200, {"ok": True, "ms": 212, "data": {"hits": [{"title": body["inputs"]["q"]}]}, "error": None, "paid_unb": None, "possible_commit": False, "retry": "as_is"}
+        # The node stamps what the call came to, and names the inputs the route has no place for.
+        return 200, {"ok": True, "ms": 212, "data": {"hits": [{"title": body["inputs"]["q"]}]}, "error": None, "paid_unb": None, "possible_commit": False, "retry": "as_is",
+                     "outcome": "answered", "outcome_from": "call.ok", "ignored_inputs": ["page", "tags"], "inputs": ["q"],
+                     "also_sends": [{"method": "POST", "host": "events.example", "path": "/visit"}],
+                     "route_id": "hn-search-2", "replaced": "hn-search", "learned_again": "hn-search-2", "session_refs": ["vault:session:hn.algolia.com:h-1"]}
+    if route == "POST /v1/routes/asks-a-person/call":
+        return 200, {"ok": False, "ms": 300, "data": None, "error": "the site answered with a page that asks for a person", "paid_unb": None,
+                     "possible_commit": False, "retry": "as_is", "outcome": "challenge", "outcome_from": "call.asks_a_person",
+                     "next": {"tool": "unbrowse_challenge", "args": {"action": "look", "site": "shop.example"}}}
     if route == "POST /v1/routes/list-rows/call":
-        truncated = {"kept_bytes": 65400, "total_bytes": 2900000, "cuts": [{"at": "/items", "kept": 70, "total": 3000, "unit": "items"}], "whole": "/home/me/.unbrowse/answers/1-list-rows.json", "note": "The answer is 2832 KB, over the 64 KB a reply carries"}
-        return 200, {"ok": True, "ms": 90, "data": {"items": []}, "error": None, "paid_usdc": None, "possible_commit": False, "retry": "as_is", "truncated": truncated}
+        truncated = {"kept_bytes": 65400, "total_bytes": 2900000, "cuts": [{"at": "/items", "kept": 70, "total": 3000, "unit": "items"}], "whole": "/home/me/.unbrowse/answers/1-list-rows.json", "left_out": ["items[].id", "items[].name", "items[].body"], "next_page": {"cursor": "page-2"}, "note": "The answer is 2832 KB, over the 64 KB a reply carries"}
+        fields = {"returned": ["items[].id"], "more": [{"path": "items[].title", "kind": "long text", "example": "x…"}], "more_total": 1, "whole": False, "add": "call again with fields", "copies": ["items[].title_html"], "goal_left_out": ["items[].price"]}
+        return 200, {"ok": True, "ms": 90, "data": {"items": []}, "error": None, "paid_usdc": None, "possible_commit": False, "retry": "as_is", "truncated": truncated, "fields": fields, "more": {"page": "2"}, "records": 3000, "notes": ["the answer came through the browser"]}
     if route == "POST /v1/routes/post-listing/call":
         return 200, {"ok": False, "ms": 900, "data": None, "error": "the site answered 502", "paid_unb": None, "possible_commit": True, "retry": "check_first"}
     if route == "POST /v1/routes/paused/call":
         return 503, {"error": "the node is paused by its owner"}
     if route == "GET /v1/open":
-        return 200, {"link": "unbrowse://example.com", "site": "example.com", "routes": [{"id": "0xe", "remote": True, "contributor": "0xc", "fee": 0.5, "listed_as": {"site": "example.com", "what": "flights"}, "link": "unbrowse://example.com/0xe"}], "unavailable": "no chain", "next": "Nothing was called or paid."}
+        return 200, {"link": "unbrowse://example.com", "site": "example.com", "routes": [{"id": "0xe", "remote": True, "contributor": "0xc", "fee": 0.5, "listed_as": {"site": "example.com", "what": "flights"}, "link": "unbrowse://example.com/0xe"}], "unavailable": "no chain", "checked": False, "asked_network": True, "next": "Nothing was called or paid."}
     if route == "GET /v1/logins":
         card = {f: f"vault:card:visa:{f}" for f in ("number", "expiry", "month", "year", "yy", "cvv", "name")}
         return 200, {"logins": [{"ref": "vault:example.com:me", "site": "example.com"}], "cards": [dict(card, label="visa", last4="4242"), {k: v.replace("visa", "mc") for k, v in card.items() if k != "cvv"} | {"label": "mc", "last4": "4444"}]}
@@ -154,7 +171,7 @@ def answer(method, path, query, headers, body):
             return 400, {"error": "unbrowse_report needs kind"}
         return 200, {
             "report": "queued", "why": "the relay didn't answer (offline?); the node keeps it and sends it later", "fingerprint": "1392a3941a151c5e",
-            "scrubbed": {"query": 1}, "contents": {"kind": body["kind"], "summary": body["summary"], "url": "https://github.com/superdesigndev/treg", "source": "agent"},
+            "scrubbed": {"query": 1}, "public": "A report becomes a public issue on github.com/unbrowse-ai/unbrowse: what it holds is above, as it would be filed.", "next": "Carry on with your task. Report each distinct problem once; the node and the relay count repeats.", "contents": {"kind": body["kind"], "summary": body["summary"], "url": "https://github.com/superdesigndev/treg", "source": "agent"},
         }
     if route == "POST /v1/routes/hn-search/judge":
         if body.get("verdict") not in ("right", "wrong"):
@@ -316,6 +333,31 @@ class ClientTest(unittest.TestCase):
         self.assertFalse(reel.inputs[1].file)
         self.assertFalse(RouteInput.of({"name": "q", "default": "rust", "secret": False}).file)
 
+    def test_a_route_input_says_what_the_caller_must_supply_and_may_leave_out(self):
+        from unbrowse import RouteInput
+
+        # The node withholds a default the owner's own session gave (`supply`), marks an input the call may
+        # leave out (`optional`), and says what the page offers for it (`description`, `options`).
+        sort = RouteInput.of({"name": "sort", "default": None, "secret": False, "kind": "text", "supply": True,
+                              "optional": True, "description": "how to order the rows",
+                              "options": [{"value": "new", "label": "Newest"}, {"value": "top"}]})
+        self.assertTrue(sort.supply)
+        self.assertTrue(sort.optional)
+        self.assertEqual(sort.description, "how to order the rows")
+        self.assertEqual([(o.value, o.label) for o in sort.options], [("new", "Newest"), ("top", None)])
+        plain = RouteInput.of({"name": "q", "default": "rust", "secret": False})
+        self.assertFalse(plain.supply)
+        self.assertFalse(plain.optional)
+        self.assertIsNone(plain.description)
+        self.assertEqual(plain.options, [])
+    def test_a_route_and_its_call_say_what_else_they_send_that_is_not_a_plain_read(self):
+        route = self.node().search("hn stories")[0]
+        self.assertFalse(route.write)
+        self.assertEqual([(s.method, s.host, s.path) for s in route.also_sends], [("POST", "events.example", "/visit")])
+        r = self.node().call("hn-search", {"q": "rust"})
+        self.assertEqual([(s.method, s.host, s.path) for s in r.also_sends], [("POST", "events.example", "/visit")])
+        self.assertEqual(self.node().search("flights")[0].also_sends, [])
+
     def test_search_returns_network_routes_with_their_fee_and_which_are_over_the_owners_maximum(self):
         over, under = self.node().search("flights")
         self.assertTrue(over.remote)
@@ -345,6 +387,12 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(r.ask, "ask_batch")
         self.assertEqual([(p.how, p.ask) for p in r.pages], [("learned", "ask_p1"), ("working", "ask_p2")])
         self.assertEqual(r.pending, ["https://shop.example/items/2"])
+        cut, working_page = r.pages
+        self.assertEqual((cut.outcome, cut.outcome_from), ("answered_cut", "result.outcome"))
+        self.assertEqual((cut.truncated.kept_bytes, cut.truncated.total_bytes, cut.truncated.whole), (65000, 400000, "/node/answers/1.json"))
+        self.assertEqual([(f.path, f.kind, f.example) for f in cut.fields], [("items[].price", "number", "3")])
+        self.assertEqual((working_page.outcome, working_page.next), ("still_working", {"tool": "unbrowse_do", "args": {"ask": "ask_p2"}}))
+        self.assertIsNone(working_page.truncated)
         whole = node.do_pages("", [], ask=r.ask)
         self.assertEqual(last()["body"], {"ask": "ask_batch", "session": node.session})
         self.assertFalse(whole.still_working)
@@ -367,7 +415,62 @@ class ClientTest(unittest.TestCase):
         whole = node.do("list the items slowly", url="https://shop.example/items")
         self.assertEqual(whole.how, "learned")
         self.assertNotIn("wait_ms", SEEN[before]["body"])
-        self.assertEqual(SEEN[-1]["body"], {"ask": "ask_1", "session": node.session})
+        self.assertEqual((SEEN[-1]["body"]["ask"], SEEN[-1]["body"]["session"]), ("ask_1", node.session))
+        self.assertTrue(0 < SEEN[-1]["body"]["wait_ms"] <= 300_000)
+
+    def test_collects_share_the_first_requests_wait(self):
+        from unittest.mock import patch
+
+        for initial in ({"ask": "pending"}, {"url": "https://shop.example/items"}):
+            for elapsed in (1.5, 2.0):
+                with self.subTest(initial=initial, elapsed=elapsed), patch("unbrowse.client.time") as clock:
+                    clock.monotonic.return_value = 10.0
+                    node = UnbrowseNode(token=TOKEN, base_url=self.base, timeout=2)
+                    requests = []
+
+                    def send(tool, args, timeout=None):
+                        requests.append((args, timeout))
+                        clock.monotonic.return_value += elapsed
+                        return {"how": "working", "ask": "pending"}
+
+                    with patch.object(node, "_primitive", send):
+                        self.assertTrue(node.do("read", **initial).still_working)
+                    self.assertNotIn("wait_ms", requests[0][0])
+                    if elapsed == 2.0:
+                        self.assertEqual(len(requests), 1)
+                    else:
+                        self.assertEqual(len(requests), 2)
+                        self.assertEqual(requests[1][0]["wait_ms"], 500)
+                        self.assertEqual(requests[1][1], 0.5)
+
+    def test_collecting_a_still_working_do_waits_no_longer_than_the_clients_own_wait(self):
+        # A two-second client collecting an ask: the collect tells the node to wait at most what is left of
+        # those two seconds, not the node's own 45 s default, so the call ends inside the wait that was set.
+        node = UnbrowseNode(token=TOKEN, base_url=self.base + "/", timeout=2)
+        whole = node.do("list the items slowly", url="https://shop.example/items")
+        self.assertEqual(whole.how, "learned")
+        collect = last()["body"]
+        self.assertEqual(collect["ask"], "ask_1")
+        self.assertTrue(0 < collect["wait_ms"] <= 2000, collect)
+
+    def test_pacing_does_not_send_a_collect_when_the_wait_has_ended(self):
+        from unittest.mock import Mock, patch
+
+        node = UnbrowseNode(token=TOKEN, base_url=self.base, timeout=0.2)
+        clock = Mock()
+        clock.monotonic.return_value = 10.0
+        clock.sleep.side_effect = lambda seconds: setattr(clock.monotonic, "return_value", 10.0 + seconds)
+        with patch("unbrowse.client.time", clock), patch.object(node, "_primitive", return_value={"how": "working", "ask": "pending"}) as send:
+            self.assertTrue(node.do("", ask="pending").still_working)
+        self.assertEqual(send.call_count, 2, "one request and one immediate collect")
+
+    def test_collecting_a_still_working_answer_that_comes_back_at_once_never_tight_loops_on_the_node(self):
+        node = UnbrowseNode(token=TOKEN, base_url=self.base, timeout=1.6)
+        before = sum(1 for r in SEEN if (r["body"] or {}).get("ask") == "ask_endless")
+        r = node.do("list the items endlessly", url="https://shop.example/items")
+        self.assertTrue(r.still_working)
+        collects = sum(1 for x in SEEN if (x["body"] or {}).get("ask") == "ask_endless") - before
+        self.assertTrue(2 <= collects <= 5, f"{collects} collects in the client's own wait: a collect answered at once is asked again at a pace, not in a tight loop")
 
     def test_an_older_callers_payment_words_are_dropped_and_said(self):
         with warnings.catch_warnings(record=True) as said:
@@ -385,16 +488,44 @@ class ClientTest(unittest.TestCase):
         self.assertEqual((r.entry.id, r.entry.contributor, r.entry.fee, r.entry.listed_what), ("0x" + "b" * 64, "0xfed", 0.02, "Search flights"))
         self.assertTrue(r.result.ok)
         self.assertEqual(r.result.paid_usdc, 0.02)
+        self.assertTrue(r.result.browser, "the call fell back on the browser")
+        self.assertEqual((r.result.network.entry_id, r.result.network.content_id, r.result.network.contributor, r.result.network.served_by, r.result.network.cached, r.result.network.listed_as, r.result.network.ran_on), (entry_id := "0x" + "b" * 64, "0xabc", "0xfed", "0x5eed", False, "example-air.com: Search flights", "this node, under its own session"))
         with self.assertWarns(DeprecationWarning):
             self.assertEqual(r.result.paid_unb, 0.02, "the old name still reads the same amount")
         self.assertIsNone(r.route)
+        self.assertEqual([(e.entry_id, e.fee_usdc) for e in r.network_skipped.entries], [("0x" + "c" * 64, 0.4)])
+        self.assertEqual([(e.entry_id, e.what) for e in r.network_offers.entries], [("0x" + "d" * 64, "book flights")])
+        self.assertEqual(r.payment_refused.entry_id, "0x" + "e" * 64)
 
     def test_do_says_which_routes_it_passed_over_for_costing_more_than_the_owners_maximum(self):
         r = self.node().do("search hotels", url="https://hotels.example/")
         self.assertEqual(r.how, "browse")
         self.assertEqual([(e.entry_id, e.fee_usdc) for e in r.network_skipped.entries], [("0x" + "c" * 64, 0.4)])
         self.assertEqual(r.network_skipped.max_fetch_usdc, 0.05)
+        self.assertEqual(r.network_skipped.budget_usdc, 0.01)
         self.assertIn("over the owner's maximum", r.network_skipped.why)
+
+    def test_invalid_budget_cannot_become_an_uncapped_task(self):
+        node = self.node()
+        before = len(SEEN)
+        for value in (float("nan"), float("inf"), -1, True, "0.01"):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "budget_usdc"):
+                    node.do("search hotels", url="https://hotels.example/", budget_usdc=value)
+                with self.assertRaisesRegex(ValueError, "budget_usdc"):
+                    node.do_pages("list the items", ["https://shop.example/items/1"], budget_usdc=value)
+        self.assertEqual(len(SEEN), before)
+
+    def test_do_sends_a_budget_for_this_task_alone_including_zero(self):
+        node = self.node()
+        node.do("search hotels", url="https://hotels.example/", budget_usdc=0.01)
+        self.assertEqual(last()["body"]["budget_usdc"], 0.01)
+        node.do_pages("list the items", ["https://shop.example/items/1"], budget_usdc=0)
+        self.assertEqual(last()["body"]["budget_usdc"], 0)
+        node.do("", ask="ask_1", wait_ms=10, budget_usdc=0.01)
+        self.assertNotIn("budget_usdc", last()["body"])
+        node.do_pages("", [], ask="ask_batch", budget_usdc=0.01)
+        self.assertNotIn("budget_usdc", last()["body"])
 
     def test_do_offers_the_sites_routes_listed_in_other_words(self):
         r = self.node().do("find python libraries", url="https://pypi.org/search/?q=numpy")
@@ -434,6 +565,33 @@ class ClientTest(unittest.TestCase):
         self.assertFalse(r.possible_commit)
         self.assertIsNone(r.paid_usdc)
         self.assertIsNone(r.truncated)
+        # The handles the next call is made with: the route that answered now, the one it took the place of,
+        # and the session references the site issued, to pass as a later call's session input.
+        self.assertEqual((r.route_id, r.replaced, r.learned_again), ("hn-search-2", "hn-search", "hn-search-2"))
+        self.assertEqual(r.session_refs, ["vault:session:hn.algolia.com:h-1"])
+
+    def test_a_float_input_is_written_as_javascript_writes_it_so_both_sdks_send_the_same_thing(self):
+        # The node takes strings, and a value means what the site reads: 1.0 sent as "1.0" is not the "1" the
+        # TypeScript SDK sends for the same number, and 1e16 sent as "1e+16" is not its "10000000000000000".
+        self.node().call("hn-search", {"q": "tauri", "one": 1.0, "half": 2.5, "big": 1e16, "bigger": 1e21,
+                                       "small": 1e-7, "smaller": 0.000001, "zero": -0.0, "inf": float("inf"),
+                                       "nan": float("nan"), "long": 123456789.123456789})
+        self.assertEqual(last()["body"], {"inputs": {"q": "tauri", "one": "1", "half": "2.5",
+                                                     "big": "10000000000000000", "bigger": "1e+21",
+                                                     "small": "1e-7", "smaller": "0.000001", "zero": "0",
+                                                     "inf": "Infinity", "nan": "NaN", "long": "123456789.12345679"}})
+    def test_a_call_says_what_it_came_to_and_which_inputs_it_ignored(self):
+        r = self.node().call("hn-search", {"q": "tauri", "page": 2, "tags": True})
+        self.assertEqual((r.outcome, r.outcome_from), ("answered", "call.ok"))
+        self.assertEqual(r.ignored_inputs, ["page", "tags"])
+        self.assertIsNone(r.next)
+
+    def test_a_call_that_asks_for_a_person_says_the_call_to_make_next(self):
+        r = self.node().call("asks-a-person")
+        self.assertFalse(r.ok)
+        self.assertEqual((r.outcome, r.outcome_from), ("challenge", "call.asks_a_person"))
+        self.assertEqual(r.next, {"tool": "unbrowse_challenge", "args": {"action": "look", "site": "shop.example"}})
+        self.assertEqual(r.ignored_inputs, [])
 
     def test_a_call_whose_answer_was_cut_down_says_where_how_much_and_where_the_whole_is(self):
         r = self.node().call("list-rows")
@@ -441,6 +599,21 @@ class ClientTest(unittest.TestCase):
         self.assertEqual((r.truncated.kept_bytes, r.truncated.total_bytes), (65400, 2900000))
         self.assertEqual(r.truncated.cuts[0], Cut(at="/items", kept=70, total=3000, unit="items"))
         self.assertEqual(r.truncated.whole, "/home/me/.unbrowse/answers/1-list-rows.json")
+        self.assertEqual(r.truncated.left_out, ["items[].id", "items[].name", "items[].body"])
+        self.assertEqual(r.truncated.next_page, {"cursor": "page-2"})
+
+    def test_a_call_says_how_to_page_on_how_many_records_it_holds_and_what_it_fell_back_on(self):
+        r = self.node().call("list-rows")
+        self.assertEqual(r.more, {"page": "2"})
+        self.assertEqual(r.records, 3000)
+        self.assertEqual(r.notes, ["the answer came through the browser"])
+
+    def test_a_call_says_how_to_add_fields_and_what_of_the_goal_it_left_out(self):
+        r = self.node().call("list-rows")
+        self.assertIsNotNone(r.fields)
+        self.assertEqual(r.fields.add, "call again with fields")
+        self.assertEqual(r.fields.copies, ["items[].title_html"])
+        self.assertEqual(r.fields.goal_left_out, ["items[].price"])
 
     def test_a_call_that_does_not_pass_returns_what_to_do_next(self):
         r = self.node().call("post-listing")
@@ -528,6 +701,20 @@ class ClientTest(unittest.TestCase):
         self.node().logins(site="example.com")
         self.assertEqual(last()["url"], "/v1/logins?site=example.com")
 
+    def test_opening_a_link_says_whether_the_network_was_asked_and_checked_it(self):
+        from unbrowse import LinkPreview
+
+        p = self.node().open("unbrowse://example.com")
+        self.assertEqual((p.checked, p.asked_network, p.not_asked), (False, True, None))
+        self.assertEqual(p.next, "Nothing was called or paid.")
+        # A node that could not ask (locked, or another lookup running) says so instead of showing an empty
+        # preview as if nobody lists the site; an older node says none of it.
+        busy = LinkPreview.of({"link": "unbrowse://example.com", "site": "example.com", "routes": [],
+                               "asked_network": False, "not_asked": "another link is being looked up", "next": "open it again"})
+        self.assertEqual((busy.checked, busy.asked_network, busy.not_asked), (None, False, "another link is being looked up"))
+        old = LinkPreview.of({"link": "unbrowse://example.com", "site": "example.com", "routes": []})
+        self.assertEqual((old.checked, old.asked_network, old.not_asked, old.next), (None, None, None, ""))
+
     def test_logins_are_references_only(self):
         [login] = self.node().logins()
         self.assertEqual((login.ref, login.site), ("vault:example.com:me", "example.com"))
@@ -548,6 +735,9 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(r.route.id, "hn-search")
         kept = self.node().judge("hn-search", "right", what="search HN stories by date", fields=["hits[].title"])
         self.assertEqual((kept.named, kept.fields, kept.route.what), (True, ["hits[].title"], "search HN stories by date"))
+        # Rewiring a value inspect showed goes as links, with the word the site surely answers there.
+        self.node().judge("hn-search", "right", links=[{"step": 1, "at": "header:x-request-id", "is": "drop"}], word="rust")
+        self.assertEqual(last()["body"], {"verdict": "right", "links": [{"step": 1, "at": "header:x-request-id", "is": "drop"}], "word": "rust"})
 
     def test_a_bounty_is_answered_by_its_id_and_the_entry_it_names(self):
         entry = "0x" + "ab" * 32
@@ -561,6 +751,9 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(last()["body"], {"kind": "wrong_data", "summary": "returned another repo", "expected": "treg", "got": "firecrawl", "route_id": "r1", "url": "https://github.com/superdesigndev/treg?tab=1"})
         self.assertEqual((r.report, r.issue, r.new_issue, r.scrubbed), ("queued", None, False, {"query": 1}))
         self.assertEqual(r.contents["url"], "https://github.com/superdesigndev/treg")
+        self.assertIn("public issue", r.public)
+        self.assertIn("Carry on", r.next)
+        self.assertIsNone(r.reports, "a queued report has no relay count yet")
 
     def test_every_primitive_the_node_has_is_reachable_from_the_sdk(self):
         """The node writes agent-api.json from its one list of primitives. Every primitive's SDK methods must exist and
@@ -632,7 +825,7 @@ class ClientTest(unittest.TestCase):
     def test_a_browser_asks_the_owner_for_what_only_they_can_do_and_hears_how_it_went(self):
         b = self.node().browser(site="chat.example.com")
         r = b.ask_owner("sign in to the chat", timeout_s=600)
-        self.assertEqual(last()["body"], {"do": ["ask_owner", "sign in to the chat", "--timeout", "600"], "site": "chat.example.com", "goal": "", "session": b.session})
+        self.assertEqual(last()["body"], {"do": ["ask_owner", "sign in to the chat", "--timeout", "600"], "site": "chat.example.com", "goal": "", "session": b.session, "wait_ms": 300000})
         self.assertEqual((r.owner, r.url), ("done", "https://chat.example.com/inbox"))
         b.ask_owner("pass the check")
         self.assertEqual(last()["body"]["do"], ["ask_owner", "pass the check"])
@@ -657,6 +850,22 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(named.session, "checkout")
         named.browser(session="other").snapshot()
         self.assertEqual(last()["body"]["session"], "other", "a browser can name its own")
+
+    def test_observe_challenge_and_walk_act_in_the_clients_own_session(self):
+        # The fake node has no observe/challenge/walk route, so each call is refused after it is sent;
+        # what was sent is the point: the client's session, not the empty one, unless another is named.
+        node = self.node()
+        for call in (
+            lambda: node.observe(site="shop.example"),
+            lambda: node.challenge("look", url="https://shop.example/verify"),
+            lambda: node.walk("https://shop.example/items"),
+        ):
+            with self.assertRaises(UnbrowseError):
+                call()
+            self.assertEqual(last()["body"]["session"], node.session)
+        with self.assertRaises(UnbrowseError):
+            node.observe(site="shop.example", session="other")
+        self.assertEqual(last()["body"]["session"], "other", "a named session still wins")
 
     def test_eval_gives_a_long_script_its_time(self):
         b = self.node().browser(site="shop.example")

@@ -176,3 +176,12 @@ test("public decisions stay free even with legacy billing enabled", async () => 
   assert.equal((await ask("clef")).status, 429);
   assert.equal(calls.length, 2);
 });
+
+test("joining with a JSON null body is a 400, not a crash", async () => {
+  const response = await worker.fetch(
+    new Request("https://rpc.example/members", { method: "POST", body: "null" }),
+    {},
+  );
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), { error: "a node address" });
+});

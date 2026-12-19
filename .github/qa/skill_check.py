@@ -27,7 +27,11 @@ TOOL = re.compile(r"\bunbrowse_[a-z]+(?:_[a-z]+)*\b")
 def frontmatter(text):
     if not text.startswith("---\n"):
         return {}
-    head = text[4 : text.find("\n---", 4)]
+    body = text[4:]
+    end = re.search(r"(?m)^---[ \t]*$", body)
+    if end is None:
+        return {}
+    head = body[:end.start()]
     out = {}
     for line in head.splitlines():
         if ":" in line and not line.startswith(" "):
@@ -68,9 +72,15 @@ def check(skill_dir, tools):
     if not 50 <= len(description) <= 1024:
         problems.append(f"description is {len(description)} characters: 50 to 1024 lets an agent choose by it")
     for target in sorted(set(LINK.findall(text)) | set(NAMED_FILE.findall(text))):
-        if re.match(r"^[a-z]+:", target) or target.startswith("/"):
+        if re.match(r"^[a-z]+:", target):
             continue
-        if not (skill_dir / target).exists():
+        # A skill ships as its folder alone (the plugins install a copy of it), so a file it names outside
+        # that folder isn't there for the agent who installs it, however well it resolves in this repository.
+        named = (skill_dir / target).resolve()
+        folder = skill_dir.resolve()
+        if named != folder and folder not in named.parents:
+            problems.append(f"names {target}, which is outside the skill folder")
+        elif not named.exists():
             problems.append(f"names {target}, which isn't there")
     named = sorted(set(TOOL.findall(text)))
     if tools is not None:
@@ -86,11 +96,14 @@ def main(argv=None):
     parser.add_argument("--tools", type=Path, help="tools.json from mcp_check.py; without it tool names aren't checked")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
-    tools = {t["name"] for t in json.loads(args.tools.read_text())} if args.tools and args.tools.exists() else None
+    # A tools file named but not there is not the same as none named: the caller asked for the tool names to be
+    # checked against a running node, and a missing file (the MCP check never wrote it) must fail, not pass unchecked.
+    tools_missing = args.tools is not None and not args.tools.exists()
+    tools = {t["name"] for t in json.loads(args.tools.read_text())} if args.tools and not tools_missing else None
     results = [check(d, tools) for d in sorted(p.parent for p in args.skills.glob("*/SKILL.md"))]
-    result = {"pass": bool(results) and all(r["pass"] for r in results), "tools_checked": tools is not None, "skills": results}
+    result = {"pass": not tools_missing and bool(results) and all(r["pass"] for r in results), "tools_checked": tools is not None, "skills": results}
     lines = [f"**Skill check: {'pass' if result['pass'] else 'fail'}.** {sum(r['pass'] for r in results)} of {len(results)} skills sound"
-             + ("" if tools is not None else " (tool names not checked: no tools.json)") + ".", "", "| Skill | Result | Node tools it names |", "| --- | --- | --- |"]  # fmt: skip
+             + (f" (tool names not checked: {args.tools} isn't there)" if tools_missing else "" if tools is not None else " (tool names not checked: no tools.json)") + ".", "", "| Skill | Result | Node tools it names |", "| --- | --- | --- |"]  # fmt: skip
     for r in results:
         lines.append(f"| {r['skill']} | {'pass' if r['pass'] else '**fail**: ' + '; '.join(r['problems'])} | {', '.join(r['tools_named']) or 'none'} |")
     args.out.mkdir(parents=True, exist_ok=True)
