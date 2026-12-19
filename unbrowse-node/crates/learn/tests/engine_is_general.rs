@@ -191,7 +191,7 @@ fn code_only(text: &str) -> String {
 /// `local`) are not.
 fn names_a_site(literal: &str) -> bool {
     /// The node's own services, which a default endpoint names: infrastructure, not a target site whose shape is known.
-    const OWN_SERVICES: &[&str] = &["gateway.codegraff.com"];
+    const OWN_SERVICES: &[&str] = &["gateway.codegraff.com", "rpc.unbrowse.ai"];
     const SUFFIXES: &[&str] = &[
         "com", "net", "org", "io", "sg", "de", "uk", "jp", "cn", "fr", "au", "ca", "in", "ru", "br", "nl", "es", "it",
         "se", "no", "fi", "dk", "pl", "ch", "at", "be", "ie", "nz", "za", "mx", "kr", "tw", "hk", "my", "th", "vn",

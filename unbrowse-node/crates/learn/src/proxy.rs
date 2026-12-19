@@ -90,6 +90,18 @@ pub fn pin_all(pins: BTreeMap<String, String>) {
         .collect();
 }
 
+/// Pins one site's upstream for the running node, as the owner's settings do, without touching the rest: the gateway
+/// hands a node with no exit of its own one, and every walk to that site then leaves through it (`gateway::exit_url`).
+pub fn pin(host: &str, upstream: &str) {
+    let host = host.trim().to_ascii_lowercase();
+    let upstream = upstream.trim();
+    if host.is_empty() || upstream.is_empty() {
+        return;
+    }
+    let mut held = PINS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    held.insert(host, upstream.to_string());
+}
+
 /// The upstream `host` leaves through, if one is pinned: its own site's, else `*`.
 pub fn pinned(host: &str) -> Option<String> {
     let held = PINS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -237,7 +249,23 @@ fn start_stoppable(carries: Carries, label: Option<std::sync::Arc<str>>, mut sto
                 },
                 None => listener.accept().await,
             };
-            let Ok((client, _)) = accepted else { continue };
+            let client = match accepted {
+                Ok((client, _)) => client,
+                Err(_) => {
+                    // Back off on accept errors (e.g. EMFILE/ENFILE) instead of zero-sleep spinning a CPU core at 100%.
+                    match stop.as_mut() {
+                        Some(rx) => tokio::select! {
+                            biased;
+                            _ = stop_signalled(rx) => break,
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => continue,
+                        },
+                        None => {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            continue;
+                        }
+                    }
+                }
+            };
             tokio::spawn(serve(client, carries, label.clone(), stop.clone()));
         }
         drop(listener);

@@ -1,0 +1,20 @@
+{
+  "claim": "Remote MCP recommends unbrowse_do first for authorized website calls and unbrowse_search for read-only public discovery without execution approval, preserving user choices and peer limits",
+  "test": [
+    "bash",
+    ".contracts/regressions/check_node_remote_mcp_first.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/api/mcp.rs",
+    "unbrowse-node/app/src/api/mcp_app.rs",
+    "unbrowse-node/app/src/remote.rs"
+  ],
+  "verifier_inputs": [
+    ".contracts/regressions/check_node_remote_mcp_first.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-14T20:05:18.471094+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

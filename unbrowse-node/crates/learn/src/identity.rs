@@ -45,6 +45,22 @@ pub fn same_site(a: &str, b: &str) -> bool {
     !a.is_empty() && a == b
 }
 
+/// Whether two hosts are one name under two public suffixes: a site's own
+/// country domains (`shop.com` and `shop.com.sg`). Two different sites, with one
+/// owner's name; a host with no registrable domain has no such name.
+pub fn same_name_elsewhere(a: &str, b: &str) -> bool {
+    let name = |h: &str| -> Option<String> {
+        let host = host_of(h)?;
+        let site = registrable(&host)?;
+        let suffix = psl::suffix_str(&site)?.to_ascii_lowercase();
+        site.strip_suffix(&format!(".{suffix}")).map(str::to_string)
+    };
+    match (name(a), name(b)) {
+        (Some(x), Some(y)) => x == y && !same_site(a, b),
+        _ => false,
+    }
+}
+
 /// Whether `host` is on the site `site` names.
 pub fn on_site(host: &str, site: &str) -> bool {
     same_site(host, site)

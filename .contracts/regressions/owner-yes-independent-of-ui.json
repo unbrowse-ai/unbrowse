@@ -1,0 +1,23 @@
+{
+  "claim": "The owner's yes never waits on a dialog alone: a node question with a passphrase set takes unbrowse-node confirm from any terminal while a dialog no one is at stays up, the dialog's own answer still settles it, and a shell command with no terminal or screen parks its question for confirm and takes only a root-key-sealed yes for its own words (R-owner-yes-ui-independent)",
+  "test": [
+    "sh",
+    ".contracts/regressions/owner-yes-independent-of-ui.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/owner_dialog.rs",
+    "unbrowse-node/app/src/main.rs",
+    "unbrowse-node/app/src/tty.rs",
+    "spec/app/owner_yes.qnt"
+  ],
+  "verifier_inputs": [
+    ".contracts/regressions/owner-yes-independent-of-ui.sh"
+  ],
+  "qualified": {
+    "source": "Lewis 2026-12-09: make unbrowse not be restricted by dialogues throughout especially in headless mode - it must be independent of the ui",
+    "at": "2026-12-09T15:35:31.281332+00:00",
+    "by": "control",
+    "control": "sed -i.bak 's/        Some(Ok(Some(r))) => r,/        Some(Ok(Some(_r))) => return dialog_alone(show(question, Arc::default()).await, NO_PASSPHRASE),/' unbrowse-node/app/src/owner_dialog.rs",
+    "exit": 101
+  }
+}

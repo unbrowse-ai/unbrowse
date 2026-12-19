@@ -275,7 +275,20 @@ pub async fn advance(chain_id: u64) -> Result<Followed, String> {
     if kept.chain_id != chain_id {
         kept = Anchored { chain_id, ..Default::default() };
     }
-    let head = match crate::proof::fetch(&url, "eth_getBlockByNumber", serde_json::json!(["finalized", false]), crate::proof::MAX_HEADER_BYTES).await? {
+    let has_second = crate::rpc::second_url()?.is_some();
+    let (primary_res, second_res) = if has_second {
+        let (p, s) = tokio::join!(
+            crate::proof::fetch(&url, "eth_getBlockByNumber", serde_json::json!(["finalized", false]), crate::proof::MAX_HEADER_BYTES),
+            crate::rpc::second_finalized_block(),
+        );
+        (p, Some(s))
+    } else {
+        (
+            crate::proof::fetch(&url, "eth_getBlockByNumber", serde_json::json!(["finalized", false]), crate::proof::MAX_HEADER_BYTES).await,
+            None,
+        )
+    };
+    let head = match primary_res? {
         crate::proof::Answer::Value(v) => serde_json::from_value::<alloy::rpc::types::Block>(v).map_err(|e| format!("the finalized header doesn't read: {e}"))?,
         _ => return Ok(Followed { anchored: kept, current: false, witness: None, second_head: None }),
     };
@@ -286,24 +299,34 @@ pub async fn advance(chain_id: u64) -> Result<Followed, String> {
         return Err(why);
     }
     let mut second_head = None;
-    let witness = match crate::rpc::second_url()? {
+    let witness = match second_res {
         // The second stands behind the head only as its own: its finalized head within `HEAD_SKEW` of the first's,
-        // and the first's block there by the same hash (R9-CHAIN-1). A first that names an old finalized block, which
-        // an honest second still has, is no head a witness stands behind now.
-        Some(_) => match crate::rpc::second_finalized().await.inspect(|theirs| second_head = Some(*theirs)) {
-            Ok(theirs) if fresh_for_second(number, theirs) => match crate::rpc::second_agrees_on_block(number, hash).await {
-                Ok(()) => Some(Witness::Second),
-                // A second RPC behind, or not answering, is no witness: the node doesn't follow the chain on the first's
-                // word alone while a second is named. One that disagrees has stopped every write.
-                Err(e) if e.contains("hasn't reached") || e.contains("didn't answer") => None,
-                Err(e) => return Err(e),
-            },
-            Ok(theirs) => {
+        // and the first's block there by the same hash (R9-CHAIN-1). When both sit at the same finalized block, the
+        // hash was already returned by `second_finalized_block` so no extra RPC call is needed.
+        Some(Ok((theirs, theirs_hash))) => {
+            second_head = Some(theirs);
+            if theirs == number {
+                if theirs_hash == hash {
+                    Some(Witness::Second)
+                } else {
+                    let why = format!("the second RPC has block {number} at Some({theirs_hash:#x}), the first at {hash:#x}");
+                    crate::rpc::halt(&why);
+                    return Err(why);
+                }
+            } else if fresh_for_second(number, theirs) {
+                match crate::rpc::second_agrees_on_block(number, hash).await {
+                    Ok(()) => Some(Witness::Second),
+                    // A second RPC behind, or not answering, is no witness: the node doesn't follow the chain on the first's
+                    // word alone while a second is named. One that disagrees has stopped every write.
+                    Err(e) if e.contains("hasn't reached") || e.contains("didn't answer") => None,
+                    Err(e) => return Err(e),
+                }
+            } else {
                 crate::store::tell_once(&crate::chain::dir().join("heads-apart"), &format!("The node's RPC says the chain is final to block {number} and the second RPC to block {theirs}: more than {HEAD_SKEW} blocks apart, so neither is taken as the chain's head and the node waits (writes, and every reading that needs a witness). One of the two is stale or lying."));
                 None
             }
-            Err(_) => None,
-        },
+        }
+        Some(Err(_)) => None,
         None if crate::rpc::chain_is_here() => Some(Witness::Here),
         None => Some(Witness::One),
     };

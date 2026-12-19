@@ -47,8 +47,8 @@ test("a valid batch is kept, one row per event, with its fields and the hour", a
   const r = await handle(post({ events: [event(), event({ event: "node_start", tool: undefined, duration_ms: undefined })] }), { TELEMETRY_DB: db }, now);
   assert.equal(r.status, 204);
   assert.equal(db.rows.length, 2);
-  assert.deepEqual(db.rows[0], [hourOf(now), "tool_call", "1.4.2", "macos", ID, "unbrowse_do", "ok", 120, null, null]);
-  assert.deepEqual(db.rows[1], [hourOf(now), "node_start", "1.4.2", "macos", ID, null, "ok", null, null, null]);
+  assert.deepEqual(db.rows[0], [hourOf(now), "tool_call", "1.4.2", "macos", ID, "unbrowse_do", "ok", 120, null, null, null, null, null]);
+  assert.deepEqual(db.rows[1], [hourOf(now), "node_start", "1.4.2", "macos", ID, null, "ok", null, null, null, null, null, null]);
   assert.equal(hourOf(now), Date.UTC(2026, 9, 29, 13) / 1000);
 });
 
@@ -134,7 +134,7 @@ test("the caller's address and headers are never kept", async () => {
   const kept = JSON.stringify(db.rows);
   assert.ok(!kept.includes("203.0.113.9"));
   assert.ok(!kept.includes("host-a"));
-  assert.equal(db.rows[0].length, 10, "the hour and the nine fields, nothing more");
+  assert.equal(db.rows[0].length, 13, "the hour and the twelve fields, nothing more");
   // The worker reads no header but the body's type and length, and a report's key and signature; the stats door alone reads the admin's token.
   const src = readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
   const door = src.slice(src.indexOf("async function stats("), src.indexOf("export default {"));
@@ -196,8 +196,73 @@ test("a source tag rides on node_start only, in its one shape, and is kept as fr
   const now = Date.UTC(2026, 10, 17, 6);
   const r = await handle(post({ events: [JSON.parse(JSON.stringify(start("hn-e")))] }), { TELEMETRY_DB: db }, now);
   assert.equal(r.status, 204);
-  assert.deepEqual(db.rows[0], [hourOf(now), "node_start", "1.4.2", "macos", ID, null, "ok", null, null, "hn-e"]);
+  assert.deepEqual(db.rows[0], [hourOf(now), "node_start", "1.4.2", "macos", ID, null, "ok", null, null, "hn-e", null, null, null]);
   const bad = await handle(post({ events: [event({ from: "hn-e" })] }), { TELEMETRY_DB: db });
   assert.equal(bad.status, 400, "a tag on a tool call refuses the batch");
+  assert.equal(db.rows.length, 1);
+});
+
+test("how many routes a node holds rides on node_start only, as a count, and is kept as routes", async () => {
+  const start = (routes) => event({ event: "node_start", tool: undefined, duration_ms: undefined, from: "hn-e", routes });
+  for (const ok of [0, 1, 37, schema.ROUTES_MAX]) assert.equal(schema.check(JSON.parse(JSON.stringify(start(ok)))), null, String(ok));
+  for (const bad of [-1, 1.5, schema.ROUTES_MAX + 1, "37", null]) {
+    assert.equal(schema.check(JSON.parse(JSON.stringify(start(bad)))), `routes is a whole number up to ${schema.ROUTES_MAX}`, String(bad));
+  }
+  for (const ev of ["tool_call", "route_failed", "fetch_failed", "telemetry_choice"]) {
+    assert.equal(schema.check(event({ event: ev, routes: 3 })), "routes goes on node_start only", ev);
+  }
+  const db = fakeDb();
+  const now = Date.UTC(2026, 11, 9, 6);
+  const r = await handle(post({ events: [JSON.parse(JSON.stringify(start(37)))] }), { TELEMETRY_DB: db }, now);
+  assert.equal(r.status, 204);
+  assert.deepEqual(db.rows[0], [hourOf(now), "node_start", "1.4.2", "macos", ID, null, "ok", null, null, "hn-e", null, 37, null]);
+  const bad = await handle(post({ events: [event({ routes: 37 })] }), { TELEMETRY_DB: db });
+  assert.equal(bad.status, 400, "a count on a tool call refuses the batch");
+  assert.equal(db.rows.length, 1);
+});
+
+test("the owner's choice rides on telemetry_choice only, on or off, and is kept as choice", async () => {
+  const told = (choice) => ({ event: "telemetry_choice", version: "1.4.2", os: "macos", install_id: ID, outcome: "ok", choice });
+  for (const ok of schema.CHOICES) assert.equal(schema.check(JSON.parse(JSON.stringify(told(ok)))), null, ok);
+  for (const bad of ["ON", "yes", "", "off!"]) {
+    assert.equal(schema.check(JSON.parse(JSON.stringify(told(bad)))), "choice is not an allowed value", String(bad));
+  }
+  assert.equal(schema.check(JSON.parse(JSON.stringify(told(1)))), "choice is a string");
+  for (const ev of ["node_start", "tool_call", "route_failed", "fetch_failed"]) {
+    assert.equal(schema.check(event({ event: ev, choice: "off" })), "choice goes on telemetry_choice only", ev);
+  }
+  const db = fakeDb();
+  const now = Date.UTC(2026, 11, 9, 6);
+  const r = await handle(post({ events: [JSON.parse(JSON.stringify(told("off")))] }), { TELEMETRY_DB: db }, now);
+  assert.equal(r.status, 204);
+  assert.deepEqual(db.rows[0], [hourOf(now), "telemetry_choice", "1.4.2", "macos", ID, null, "ok", null, null, null, null, null, "off"]);
+  const bad = await handle(post({ events: [event({ choice: "off" })] }), { TELEMETRY_DB: db });
+  assert.equal(bad.status, 400, "a choice on a tool call refuses the batch");
+  assert.equal(db.rows.length, 1);
+});
+
+test("a use case rides on tool_call only, in its one shape, and is kept as intent", async () => {
+  const call = (intent) => event({ intent });
+  for (const ok of ["find flights to tokyo", "search hn stories by date", "a", "a".repeat(140)]) {
+    assert.equal(schema.check(JSON.parse(JSON.stringify(call(ok)))), null, ok);
+  }
+  for (const bad of ["https://x.com", "example.com flights", "10.0.0.1 is down", "lewis@unbrowse.ai", "a:b", "", "a".repeat(141), "line\nbreak"]) {
+    assert.equal(
+      schema.check(JSON.parse(JSON.stringify(call(bad)))),
+      "intent is 1 to 140 plain characters and not an address",
+      JSON.stringify(bad),
+    );
+  }
+  assert.equal(schema.check(JSON.parse(JSON.stringify(call(7)))), "intent is a string");
+  for (const ev of ["node_start", "route_failed", "fetch_failed"]) {
+    assert.equal(schema.check(event({ event: ev, intent: "find flights" })), "intent goes on tool_call only", ev);
+  }
+  const db = fakeDb();
+  const now = Date.UTC(2026, 10, 17, 6);
+  const r = await handle(post({ events: [JSON.parse(JSON.stringify(call("find flights to tokyo")))] }), { TELEMETRY_DB: db }, now);
+  assert.equal(r.status, 204);
+  assert.deepEqual(db.rows[0], [hourOf(now), "tool_call", "1.4.2", "macos", ID, "unbrowse_do", "ok", 120, null, null, "find flights to tokyo", null, null]);
+  const bad = await handle(post({ events: [event({ event: "node_start", tool: undefined, intent: "find flights" })] }), { TELEMETRY_DB: db });
+  assert.equal(bad.status, 400, "a use case on a start refuses the batch");
   assert.equal(db.rows.length, 1);
 });

@@ -159,11 +159,14 @@ pub fn types() -> Map<String, Value> {
             ),
         ),
         ("LearnedRoute", all(json!({ "route_id": s(), "what": s(), "inputs": list(s()), "write": yes() }))),
+        ("AutoLoginHint", obj(json!({ "ref": s(), "account": s(), "has_code": yes(), "code_ref": s(), "note": s() }), &["ref", "account", "has_code", "note"])),
+        ("AutoRegisterHint", obj(json!({ "ref": s(), "email": s(), "note": s() }), &["ref", "email", "note"])),
         (
             "BrowseReply",
             obj(
                 json!({ "site": s(), "output": s(), "learned": list(r("LearnedRoute")), "route_for_goal": r("LearnedRoute"), "note": s(),
-                    "owner": one_of(&["done", "declined", "no_answer"]), "url": s(), "waited_s": int(), "needs_owner": yes(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "ask": s() }),
+                    "owner": one_of(&["done", "declined", "no_answer"]), "url": s(), "waited_s": int(), "needs_owner": yes(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "ask": s(),
+                    "auto_login": r("AutoLoginHint"), "candidate_logins": list(s()), "auto_register": r("AutoRegisterHint") }),
                 &["site", "output"],
             ),
         ),
@@ -181,11 +184,11 @@ pub fn types() -> Map<String, Value> {
         // The node's setup as one list (`setup::status`): `setup_status` for the owner, `unbrowse_setup` for an agent, which
         // also says what it did and what to hand the person (`person`), never a command.
         ("SetupStep", obj(json!({ "id": s(), "done": yes(), "optional": yes(), "said": s(), "next": or_null(r("Next")) }), &["id", "done", "optional", "said", "next"])),
-        ("SetupStatus", obj(json!({ "steps": list(r("SetupStep")), "left": list(s()) }), &["steps", "left"])),
+        ("SetupStatus", obj(json!({ "steps": list(r("SetupStep")), "left": list(s()), "account": one_of(&["signed_out", "pending", "linked", "failed", "unavailable"]), "hosted_rpc": yes() }), &["steps", "left"])),
         (
             "Setup",
             obj(
-                json!({ "steps": list(r("SetupStep")), "left": list(s()), "did": s(), "ok": yes(), "said": s(), "person": or_null(r("ForPerson")) }),
+                json!({ "steps": list(r("SetupStep")), "left": list(s()), "account": one_of(&["signed_out", "pending", "linked", "failed", "unavailable"]), "hosted_rpc": yes(), "did": s(), "ok": yes(), "said": s(), "person": or_null(r("ForPerson")) }),
                 &["steps", "left", "did", "ok", "said", "person"],
             ),
         ),
@@ -239,6 +242,9 @@ pub fn types() -> Map<String, Value> {
             })),
         ),
         ("Login", obj(json!({ "ref": s(), "site": s(), "code": s(), "from": s() }), &["ref", "site"])),
+        ("ProfileField", all(json!({ "ref": s(), "profile": s(), "field": s(), "label": s(), "hint": s() }))),
+        ("SsoBinding", all(json!({ "site": s(), "provider": s(), "email": s(), "profile": s(), "updated": int() }))),
+        ("GoogleProfile", all(json!({ "profile": s(), "email": s(), "browser": s(), "subdir": s(), "cookies": int(), "updated": int() }))),
         (
             "Card",
             // `cvv` only for a card kept with its security code, which the vault keeps only when the owner chose to (#185).
@@ -396,6 +402,7 @@ pub fn types() -> Map<String, Value> {
             all(json!({ "site": s(), "account": s(), "kind": one_of(&["derived", "stored"]), "counter": int(), "created": int(), "code": yes(), "derivation": int() })),
         ),
         ("VaultCard", all(json!({ "label": s(), "last4": s(), "created": int(), "code": yes() }))),
+        ("VaultProfile", all(json!({ "profile": s(), "field": s(), "label": s(), "hint": s(), "updated": int() }))),
         ("VaultImport", all(json!({ "added": int(), "codes": int(), "known": int(), "restored": int(), "skipped": list(all(json!({ "why": s(), "count": int() }))) }))),
         ("BrowserFound", all(json!({ "name": s(), "path": s(), "downloaded": yes() }))),
         (
@@ -497,7 +504,10 @@ pub fn types() -> Map<String, Value> {
                     "pay": obj(json!({ "card": s(), "merchant": s(), "route": s(), "inputs": list(s()), "amount": num(), "over": s() }), &["card", "merchant"]),
                     // A login the owner is asked to add to the vault (`vault:ask:`): its site and account, never a
                     // password.
-                    "login": all(json!({ "site": s(), "account": s() })) }),
+                    "login": all(json!({ "site": s(), "account": s() })),
+                    // A one-time code the owner is asked to inject (`wait_otp` or `fill <ref> vault:otp`): optional
+                    // target snapshot ref, field label, and whether Enter submits after injection.
+                    "otp": obj(json!({ "target": s(), "field": s(), "submit": yes() }), &["submit"]) }),
                 &["id", "site", "why", "agent", "asked_at", "expires_at"],
             ),
         ),
@@ -551,6 +561,7 @@ pub fn settings(taking: bool) -> Value {
         "gas_reserve_usdc": num, "max_gas_price_gwei": num, "gas_budget_usdc_per_day": num, "check_rpc": { "type": ["string", "null"] }, "claim_gas_share": num, "bounty_auto": yes, "keep_card_codes": yes, "accept_bearer": yes
     });
     props.as_object_mut().unwrap().insert("listing_budget_usdc_per_day".into(), json!({ "type": ["number", "null"] }));
+    props.as_object_mut().unwrap().insert("telemetry".into(), yes);
     if taking {
         return open(props, &["map_while_browsing", "hold_routes", "signed_in_calls", "paused", "api_port", "storage_gb", "excluded"]);
     }

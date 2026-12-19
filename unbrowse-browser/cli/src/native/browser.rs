@@ -8,6 +8,10 @@ use tokio::sync::{broadcast, Mutex};
 use super::cdp::chrome::{auto_connect_cdp, launch_chrome, ChromeProcess, LaunchOptions};
 use super::cdp::client::CdpClient;
 use super::cdp::discovery::discover_cdp_url_with_headers;
+use super::cdp::electron::{
+    launch_electron, probe_running_electron_cdp, resolve_electron_app, ElectronLaunchOptions,
+    ElectronProcess,
+};
 use super::cdp::lightpanda::{launch_lightpanda, LightpandaLaunchOptions, LightpandaProcess};
 use super::cdp::obscura::{
     launch_obscura, stealth_from_env as obscura_stealth_from_env, ObscuraLaunchOptions,
@@ -462,6 +466,7 @@ fn remaining_budget(deadline: Instant) -> Duration {
 
 pub enum BrowserProcess {
     Chrome(ChromeProcess),
+    Electron(ElectronProcess),
     Lightpanda(LightpandaProcess),
     Obscura(ObscuraProcess),
 }
@@ -470,6 +475,7 @@ impl BrowserProcess {
     pub fn kill(&mut self) {
         match self {
             BrowserProcess::Chrome(p) => p.kill(),
+            BrowserProcess::Electron(p) => p.kill(),
             BrowserProcess::Lightpanda(p) => p.kill(),
             BrowserProcess::Obscura(p) => p.kill(),
         }
@@ -478,6 +484,7 @@ impl BrowserProcess {
     pub fn wait_or_kill(&mut self, timeout: std::time::Duration) {
         match self {
             BrowserProcess::Chrome(p) => p.wait_or_kill(timeout),
+            BrowserProcess::Electron(p) => p.wait_or_kill(timeout),
             BrowserProcess::Lightpanda(p) => p.kill(),
             BrowserProcess::Obscura(p) => p.kill(),
         }
@@ -487,6 +494,7 @@ impl BrowserProcess {
     pub fn has_exited(&mut self) -> bool {
         match self {
             BrowserProcess::Chrome(p) => p.has_exited(),
+            BrowserProcess::Electron(p) => p.has_exited(),
             BrowserProcess::Lightpanda(_) => false,
             BrowserProcess::Obscura(p) => p.has_exited(),
         }
@@ -668,6 +676,9 @@ impl BrowserManager {
                     );
                 }
             }
+            "electron" => {
+                // Electron apps render native BrowserWindows and persist their own profiles.
+            }
             "lightpanda" => {
                 validate_lightpanda_options(&options)?;
             }
@@ -676,7 +687,7 @@ impl BrowserManager {
             }
             _ => {
                 return Err(format!(
-                    "Unknown engine '{}'. Supported engines: chrome, lightpanda, obscura",
+                    "Unknown engine '{}'. Supported engines: chrome, electron, lightpanda, obscura",
                     engine
                 ));
             }
@@ -686,9 +697,57 @@ impl BrowserManager {
         let user_agent = options.user_agent.clone();
         let color_scheme = options.color_scheme.clone();
         let download_path = options.download_path.clone();
-        let headless = options.effectively_headless();
+        let headless = if engine == "electron" {
+            false
+        } else {
+            options.effectively_headless()
+        };
 
-        let (ws_url, process) = match engine {
+        let (ws_url, process_opt): (String, Option<BrowserProcess>) = match engine {
+            "electron" => {
+                let app_query = std::env::var("AGENT_BROWSER_ELECTRON")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| options.executable_path.clone());
+                let resolved = app_query
+                    .as_deref()
+                    .and_then(|q| resolve_electron_app(q).ok());
+                if let Some(ref info) = resolved {
+                    if let Some(existing_ws) = probe_running_electron_cdp(info).await {
+                        (existing_ws, None)
+                    } else {
+                        let e_opts = ElectronLaunchOptions {
+                            app: app_query,
+                            executable_path: options.executable_path.clone(),
+                            profile: options.profile.clone(),
+                            args: options.args.clone(),
+                            proxy: options.proxy.clone(),
+                            proxy_bypass: options.proxy_bypass.clone(),
+                            ignore_https_errors: options.ignore_https_errors,
+                        };
+                        let proc = tokio::task::spawn_blocking(move || launch_electron(&e_opts))
+                            .await
+                            .map_err(|e| format!("Electron launch task failed: {}", e))??;
+                        let url = proc.ws_url.clone();
+                        (url, Some(BrowserProcess::Electron(proc)))
+                    }
+                } else {
+                    let e_opts = ElectronLaunchOptions {
+                        app: app_query,
+                        executable_path: options.executable_path.clone(),
+                        profile: options.profile.clone(),
+                        args: options.args.clone(),
+                        proxy: options.proxy.clone(),
+                        proxy_bypass: options.proxy_bypass.clone(),
+                        ignore_https_errors: options.ignore_https_errors,
+                    };
+                    let proc = tokio::task::spawn_blocking(move || launch_electron(&e_opts))
+                        .await
+                        .map_err(|e| format!("Electron launch task failed: {}", e))??;
+                    let url = proc.ws_url.clone();
+                    (url, Some(BrowserProcess::Electron(proc)))
+                }
+            }
             "lightpanda" => {
                 let lp_options = LightpandaLaunchOptions {
                     executable_path: options.executable_path.clone(),
@@ -697,7 +756,7 @@ impl BrowserManager {
                 };
                 let lp = launch_lightpanda(&lp_options).await?;
                 let url = lp.ws_url.clone();
-                (url, BrowserProcess::Lightpanda(lp))
+                (url, Some(BrowserProcess::Lightpanda(lp)))
             }
             "obscura" => {
                 let obscura_options = ObscuraLaunchOptions {
@@ -708,26 +767,26 @@ impl BrowserManager {
                 };
                 let ob = launch_obscura(&obscura_options).await?;
                 let url = ob.ws_url.clone();
-                (url, BrowserProcess::Obscura(ob))
+                (url, Some(BrowserProcess::Obscura(ob)))
             }
             _ => {
                 let chrome = tokio::task::spawn_blocking(move || launch_chrome(&options))
                     .await
                     .map_err(|e| format!("Chrome launch task failed: {}", e))??;
                 let url = chrome.ws_url.clone();
-                (url, BrowserProcess::Chrome(chrome))
+                (url, Some(BrowserProcess::Chrome(chrome)))
             }
         };
 
         let mut manager = if engine == "lightpanda" {
-            initialize_lightpanda_manager(ws_url, process).await?
+            initialize_lightpanda_manager(ws_url, process_opt.expect("lightpanda process")).await?
         } else if engine == "obscura" {
-            initialize_obscura_manager(ws_url, process).await?
+            initialize_obscura_manager(ws_url, process_opt.expect("obscura process")).await?
         } else {
             let client = Arc::new(CdpClient::connect(&ws_url).await?);
             let mut manager = Self {
                 client,
-                browser_process: Some(process),
+                browser_process: process_opt,
                 ws_url,
                 pages: Vec::new(),
                 active_page_index: 0,
@@ -745,7 +804,12 @@ impl BrowserManager {
                 product_checked: false,
                 caller_user_agent: std::sync::RwLock::new(user_agent.clone()),
             };
-            if let Err(error) = manager.discover_and_attach_targets().await {
+            let attach_res = if engine == "electron" {
+                manager.discover_and_attach_electron_targets().await
+            } else {
+                manager.discover_and_attach_targets().await
+            };
+            if let Err(error) = attach_res {
                 let _ = manager
                     .close_with_timeout(Some(FAILED_INITIALIZATION_CLOSE_TIMEOUT))
                     .await;
@@ -885,6 +949,105 @@ impl BrowserManager {
     pub async fn connect_auto() -> Result<Self, String> {
         let ws_url = auto_connect_cdp().await?;
         Self::connect_cdp(&ws_url).await
+    }
+
+    /// Electron apps emit `DevTools listening on ws://...` before their main process
+    /// finishes `app.whenReady()` and creates its first `BrowserWindow` (and many apps
+    /// show a short-lived splash/updater window that closes as the main window opens).
+    /// Poll `Target.getTargets` and retry if a splash target detaches during attach/enable.
+    async fn discover_and_attach_electron_targets(&mut self) -> Result<(), String> {
+        let _ = self
+            .client
+            .send_command_typed::<_, Value>(
+                "Target.setDiscoverTargets",
+                &SetDiscoverTargetsParams { discover: true },
+                None,
+            )
+            .await;
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut last_err = "Electron app exposed CDP, but opened no page or webview window within 20s.".to_string();
+
+        while Instant::now() < deadline {
+            self.pages.clear();
+            let page_targets: Vec<TargetInfo> = match self
+                .client
+                .send_command_typed::<_, GetTargetsResult>("Target.getTargets", &json!({}), None)
+                .await
+            {
+                Ok(result) => result
+                    .target_infos
+                    .into_iter()
+                    .filter(should_track_target)
+                    .collect(),
+                Err(e) => {
+                    last_err = e;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+            };
+
+            if page_targets.is_empty() {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                continue;
+            }
+
+            for target in &page_targets {
+                if let Ok(attach_result) = self
+                    .client
+                    .send_command_typed::<_, AttachToTargetResult>(
+                        "Target.attachToTarget",
+                        &AttachToTargetParams {
+                            target_id: target.target_id.clone(),
+                            flatten: true,
+                        },
+                        None,
+                    )
+                    .await
+                {
+                    let tab_id = self.next_tab_id;
+                    self.next_tab_id += 1;
+                    self.pages.push(PageInfo {
+                        tab_id,
+                        label: None,
+                        target_id: target.target_id.clone(),
+                        session_id: attach_result.session_id.clone(),
+                        url: target.url.clone(),
+                        title: target.title.clone(),
+                        target_type: target.target_type.clone(),
+                    });
+                }
+            }
+
+            if self.pages.is_empty() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+
+            // Prefer a non-splash main window (https:// or http://) over a local splash page if both exist.
+            let preferred = self
+                .pages
+                .iter()
+                .position(|p| p.url.starts_with("https://") || p.url.starts_with("http://"));
+            let session_ids: Vec<String> =
+                self.pages.iter().map(|p| p.session_id.clone()).collect();
+            let active = preferred
+                .or(self.find_live_page_index(&session_ids).await)
+                .unwrap_or(0);
+            self.active_page_index = active;
+            let session_id = self.pages[active].session_id.clone();
+
+            match self.enable_domains(&session_id).await {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    // Splash/updater window closed mid-attach: wait briefly and re-discover main window.
+                    last_err = e;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            }
+        }
+
+        Err(last_err)
     }
 
     async fn discover_and_attach_targets(&mut self) -> Result<(), String> {

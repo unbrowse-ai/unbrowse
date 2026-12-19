@@ -524,6 +524,10 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(last()["url"], "/v1/open?q=unbrowse%3A%2F%2Fexample.com")
         self.assertEqual((p.site, p.unavailable, p.routes[0].link, p.routes[0].listed_what), ("example.com", "no chain", "unbrowse://example.com/0xe", "flights"))
 
+    def test_logins_site(self):
+        self.node().logins(site="example.com")
+        self.assertEqual(last()["url"], "/v1/logins?site=example.com")
+
     def test_logins_are_references_only(self):
         [login] = self.node().logins()
         self.assertEqual((login.ref, login.site), ("vault:example.com:me", "example.com"))

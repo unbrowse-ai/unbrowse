@@ -68,6 +68,7 @@ use crate::budget::{self, Asked, Budget, Gated, KadGate, Payers, PerPeer, Slot, 
 use crate::changes::{self, Change, Heard};
 use crate::tower::{self, Desk, HandError, NoTowers, TowerAnswer, TowerCodec, Towers, TOWER_TIMEOUT};
 use crate::mcp::{self, McpAnswer, McpAsk, McpCodec, McpDoor};
+use crate::owner::{self, OwnerAnswer, OwnerCodec, OwnerDoor};
 use crate::wire::{self, Speaks};
 use crate::{reach, site};
 
@@ -235,6 +236,8 @@ pub struct Config {
     /// What answers the MCP asks clients send this node over the network (`mcp`, graph `gateway.direct`): none, the
     /// default, refuses every one.
     pub mcp: McpDoor,
+    /// What answers the owner asks this node's sibling nodes send it (`owner`): none, the default, refuses every one.
+    pub owner: OwnerDoor,
 }
 
 impl Config {
@@ -272,6 +275,7 @@ impl Config {
             slots_per_peer: budget::SLOTS_PER_PEER,
             speaks: Speaks::default(),
             mcp: McpDoor::default(),
+            owner: OwnerDoor::default(),
         }
     }
 }
@@ -377,6 +381,7 @@ mod derived {
         pub(super) body: OwnPort<request_response::Behaviour<BodyCodec>>,
         pub(super) tower: OwnPort<request_response::Behaviour<TowerCodec>>,
         pub(super) mcp: OwnPort<request_response::Behaviour<McpCodec>>,
+        pub(super) owner: OwnPort<request_response::Behaviour<OwnerCodec>>,
         pub(super) leaving: OwnPort<request_response::json::Behaviour<Leaving, Left>>,
         pub(super) gossip: gossipsub::Behaviour,
         pub(super) ping: ping::Behaviour,
@@ -437,6 +442,7 @@ enum Cmd {
     FetchBody(PeerId, Vec<Multiaddr>, BodyAsk, oneshot::Sender<Result<BodyAnswer, request_response::OutboundFailure>>),
     HandOver(PeerId, Vec<Multiaddr>, Vec<u8>, tower::Handing),
     AskMcp(PeerId, Vec<Multiaddr>, McpAsk, mcp::Asking),
+    AskOwner(PeerId, Vec<Multiaddr>, Vec<u8>, owner::Asking),
     Dial(Option<PeerId>, Vec<Multiaddr>),
     Table(oneshot::Sender<Vec<(PeerId, Vec<Multiaddr>)>>),
     Listening(oneshot::Sender<Vec<Multiaddr>>),
@@ -501,6 +507,7 @@ enum Inner {
     Waited(bool, u64),
     Tower(ResponseChannel<TowerAnswer>, TowerAnswer),
     Mcp(ResponseChannel<McpAnswer>, McpAnswer),
+    Owner(ResponseChannel<OwnerAnswer>, OwnerAnswer),
     /// A notice whose source wasn't judged when it came, and the verdict since: its id, who forwarded it, its source.
     Vouched(MessageId, PeerId, PeerId, Change, Standing),
 }
@@ -646,6 +653,7 @@ impl Net {
                     request_response::Config::default().with_request_timeout(TOWER_TIMEOUT).with_max_concurrent_streams(MAX_ANSWERING),
                 )),
                 mcp: OwnPort::new(mcp::behaviour(speaks.protocols(wire::MCP))),
+                owner: OwnPort::new(owner::behaviour(speaks.protocols(wire::OWNER))),
                 leaving: OwnPort::new(request_response::json::Behaviour::with_codec(
                     request_response::json::codec::Codec::default().set_request_size_maximum(MAX_ASK_BYTES).set_response_size_maximum(MAX_ASK_BYTES),
                     speaks.protocols(wire::LEAVING),
@@ -681,7 +689,8 @@ impl Net {
         let state = State::new(&cfg, kad_proto, signer, gate, heard_tx);
         serve_as(&mut swarm, &state);
         let door = cfg.mcp.clone();
-        tokio::spawn(run(swarm, state, registry.clone(), listings, bodies, towers, door, rx, itx, irx));
+        let owner_door = cfg.owner.clone();
+        tokio::spawn(run(swarm, state, registry.clone(), listings, bodies, towers, door, owner_door, rx, itx, irx));
         let net = Net { tx, heard: Arc::new(std::sync::Mutex::new(Some(heard_rx))), peer_id, sources: cfg.listing_sources, connect_timeout: cfg.connect_timeout, goodbye_within: cfg.goodbye_within };
         tokio::spawn(join(net.clone(), registry, cfg.saved.clone()));
         tokio::spawn(watching(net.clone()));
@@ -888,6 +897,22 @@ impl Net {
     pub async fn ask_mcp(&self, peer: PeerId, addrs: Vec<Multiaddr>, ask: McpAsk) -> Result<McpAnswer, String> {
         match tokio::time::timeout(mcp::MCP_TIMEOUT + Duration::from_secs(5), self.ask(|r| Cmd::AskMcp(peer, addrs, ask, r))).await {
             Ok(Ok(Ok(answer))) => Ok(answer),
+            Ok(Ok(Err(e))) => Err(format!("the node didn't answer: {e}")),
+            Ok(Err(_)) => Err("the network stopped".into()),
+            Err(_) => Err("the node didn't answer in time".into()),
+        }
+    }
+
+    /// Asks node `peer`, one of this node's owner's other nodes, an owner ask (`owner`), dialling `addrs` and any address
+    /// the table knows, and waits at most `wait` for its answer: the answer's bytes, or why there is none. A node that is
+    /// down costs the asker `wait` at most.
+    pub async fn ask_owner(&self, peer: PeerId, addrs: Vec<Multiaddr>, ask: Vec<u8>, wait: Duration) -> Result<Vec<u8>, String> {
+        if peer == self.peer_id {
+            return Err("a node doesn't ask itself".into());
+        }
+        match tokio::time::timeout(wait.min(owner::OWNER_TIMEOUT + Duration::from_secs(5)), self.ask(|r| Cmd::AskOwner(peer, addrs, ask, r))).await {
+            Ok(Ok(Ok(OwnerAnswer::Ok(b)))) => Ok(b),
+            Ok(Ok(Ok(OwnerAnswer::Refused(why)))) => Err(format!("refused: {why}")),
             Ok(Ok(Err(e))) => Err(format!("the node didn't answer: {e}")),
             Ok(Err(_)) => Err("the network stopped".into()),
             Err(_) => Err("the node didn't answer in time".into()),
@@ -1648,6 +1673,7 @@ struct State {
     heard: mpsc::Sender<Heard>,
     tower: Desk,
     mcp: mcp::Desk,
+    owner: owner::Desk,
     provider_ttl: Duration,
     connect_timeout: Duration,
     check_after: Duration,
@@ -1725,6 +1751,7 @@ impl State {
             heard,
             tower: Desk::new(),
             mcp: mcp::Desk::new(),
+            owner: owner::Desk::new(),
             provider_ttl: cfg.provider_ttl,
             connect_timeout: cfg.connect_timeout,
             check_after: cfg.check_after,
@@ -1895,6 +1922,7 @@ async fn run<R: Registry, L: Listings, B: Bodies, T: Towers>(
     bodies: Arc<B>,
     towers: Arc<T>,
     door: McpDoor,
+    owner_door: OwnerDoor,
     mut rx: mpsc::Receiver<Cmd>,
     itx: mpsc::UnboundedSender<Inner>,
     mut irx: mpsc::UnboundedReceiver<Inner>,
@@ -2001,6 +2029,10 @@ async fn run<R: Registry, L: Listings, B: Bodies, T: Towers>(
                     st.mcp.answered();
                     let _ = swarm.behaviour_mut().mcp.send_response(channel, answer);
                 }
+                Inner::Owner(channel, answer) => {
+                    st.owner.answered();
+                    let _ = swarm.behaviour_mut().owner.send_response(channel, answer);
+                }
                 Inner::Vouched(id, from, source, change, s) => vouched(&mut swarm, &mut st, id, from, source, change, s),
             },
             event = swarm.select_next_some() => match event {
@@ -2011,6 +2043,10 @@ async fn run<R: Registry, L: Listings, B: Bodies, T: Towers>(
                 SwarmEvent::Behaviour(BehaviourEvent::Mcp(e)) => {
                     let itx = itx.clone();
                     mcp::event(&mut swarm.behaviour_mut().mcp, &mut st.mcp, &door, move |c, a| { let _ = itx.send(Inner::Mcp(c, a)); }, e);
+                }
+                SwarmEvent::Behaviour(BehaviourEvent::Owner(e)) => {
+                    let itx = itx.clone();
+                    owner::event(&mut swarm.behaviour_mut().owner, &mut st.owner, &owner_door, move |c, a| { let _ = itx.send(Inner::Owner(c, a)); }, e);
                 }
                 event => event_of(&mut swarm, &mut st, &registry, &listings, &bodies, &itx, event),
             },
@@ -2061,6 +2097,13 @@ fn command(swarm: &mut Swarm<Behaviour>, st: &mut State, cmd: Cmd) -> bool {
             }
             let id = swarm.behaviour_mut().mcp.send_request(&peer, ask);
             st.mcp.asking.insert(id, reply);
+        }
+        Cmd::AskOwner(peer, addrs, ask, reply) => {
+            for a in addrs {
+                swarm.add_peer_address(peer, a);
+            }
+            let id = swarm.behaviour_mut().owner.send_request(&peer, ask);
+            st.owner.asking.insert(id, reply);
         }
         Cmd::HandOver(peer, addrs, handed, reply) => {
             for a in addrs {

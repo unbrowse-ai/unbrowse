@@ -13,7 +13,7 @@ fn a_passphrase_file_that_does_not_read_is_why_a_shell_question_could_not_be_ask
     let _home = store::scratch_home("dialog-bad-passphrase");
     std::fs::write(passphrase_file(), "not a record").unwrap();
     let said = ask_blocking(&keys(), "Show the vault?").unwrap_err();
-    assert!(said.contains("the node couldn't show one (a test shows no dialog)"), "{said}");
+    assert!(said.contains("the node can't show a dialog (a test shows no dialog)"), "{said}");
     assert!(said.contains("isn't an owner passphrase"), "{said}");
     assert!(said.ends_with("nothing was done"), "{said}");
 }

@@ -1,0 +1,19 @@
+{
+  "claim": "The same peer answers MCP over its existing link before and after its gateway reconnects",
+  "test": [
+    "sh",
+    ".contracts/regressions/check_mcp_reconnect.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/crates/net/tests/gateway.rs",
+    "unbrowse-node/crates/net/src/**"
+  ],
+  "verifier_inputs": [
+    ".contracts/regressions/check_mcp_reconnect.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-14T20:25:46.799709+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

@@ -506,6 +506,7 @@ pub struct DaemonOptions<'a> {
     pub action_policy: Option<&'a str>,
     pub confirm_actions: Option<&'a str>,
     pub engine: Option<&'a str>,
+    pub electron: Option<&'a str>,
     pub auto_connect: bool,
     pub pin_tab: bool,
     pub idle_timeout: Option<&'a str>,
@@ -550,6 +551,7 @@ impl DaemonOptions<'static> {
             action_policy: None,
             confirm_actions: None,
             engine: None,
+            electron: None,
             auto_connect: false,
             pin_tab: false,
             idle_timeout: None,
@@ -656,6 +658,17 @@ fn apply_daemon_env(cmd: &mut Command, session: &str, opts: &DaemonOptions) {
     }
     if let Some(engine) = opts.engine {
         cmd.env("AGENT_BROWSER_ENGINE", engine);
+    }
+    if let Some(electron) = opts.electron {
+        cmd.env("AGENT_BROWSER_ELECTRON", electron);
+        if env::var_os("UNBROWSE_CAPTURE_DIR").is_none() {
+            let slug = crate::native::cdp::electron::resolve_electron_app(electron)
+                .map(|a| a.slug)
+                .unwrap_or_else(|_| crate::native::cdp::electron::slugify_app_name(electron));
+            let cap_dir = crate::native::cdp::electron::electron_capture_dir(&slug);
+            let _ = std::fs::create_dir_all(&cap_dir);
+            cmd.env("UNBROWSE_CAPTURE_DIR", cap_dir);
+        }
     }
     if opts.auto_connect {
         cmd.env("AGENT_BROWSER_AUTO_CONNECT", "1");
@@ -1749,6 +1762,7 @@ mod tests {
             action_policy: None,
             confirm_actions: None,
             engine: None,
+            electron: None,
             auto_connect: false,
             pin_tab: false,
             idle_timeout,

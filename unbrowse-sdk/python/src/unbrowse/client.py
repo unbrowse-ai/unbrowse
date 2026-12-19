@@ -288,7 +288,7 @@ class UnbrowseNode:
 
     def setup(self, do: Optional[str] = None, host: Optional[str] = None) -> Dict[str, Any]:
         """The node's setup, step by step: each step done or not, a line saying where it stands, and the ``setup`` call
-        that does it. ``do`` acts on one (``accept_terms``, ``sign_in``, ``connect_apps``, ``web``, ``connect_site``
+        that does it. ``do`` acts on one (``accept_terms``, ``sign_up``, ``sign_in``, ``connect_apps``, ``web``, ``connect_site``
         with ``host``), asking the owner on their screen first. ``person`` in the answer is what to hand them (a link, a
         place in the app), never a command to type."""
         args: Dict[str, Any] = {}
@@ -529,9 +529,9 @@ class UnbrowseNode:
         """
         return LinkPreview.of(self._primitive("unbrowse_open", {"link": link}))
 
-    def logins(self) -> List[Login]:
+    def logins(self, site: Optional[str] = None) -> List[Login]:
         """Logins saved on the node, as references (``vault:<site>:<account>``). Values never leave the node."""
-        r: wire.LoginsResult = self._primitive("unbrowse_logins", {})
+        r: wire.LoginsResult = self._primitive("unbrowse_logins", {} if site is None else {"site": site})
         return [Login(ref=x.get("ref", ""), site=x.get("site", ""), code=x.get("code"), from_=x.get("from")) for x in (r or {}).get("logins") or []]
 
     def cards(self) -> List[Card]:

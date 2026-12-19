@@ -56,12 +56,34 @@ fn run_cli(d: &Daemon, args: &[&str], env: &[(&str, &str)]) -> Output {
 }
 
 fn is_agent_browser(pid: u32) -> bool {
-    std::fs::read_link(format!("/proc/{pid}/exe"))
+    if let Ok(p) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+        return p
+            .file_name()
+            .map(|n| n.to_string_lossy().starts_with("agent-browser"))
+            .unwrap_or(false);
+    }
+    Command::new("ps")
+        .args(["-o", "comm=", "-p", &pid.to_string()])
+        .output()
         .ok()
-        .and_then(|p| {
-            p.file_name()
+        .map(|o| {
+            let s = String::from_utf8_lossy(&o.stdout);
+            std::path::Path::new(s.trim())
+                .file_name()
                 .map(|n| n.to_string_lossy().starts_with("agent-browser"))
+                .unwrap_or(false)
         })
+        .unwrap_or(false)
+}
+
+fn pid_alive(pid: u32) -> bool {
+    if std::path::Path::new("/proc").is_dir() {
+        return std::path::Path::new(&format!("/proc/{pid}")).exists();
+    }
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .map(|s| s.success())
         .unwrap_or(false)
 }
 
@@ -155,7 +177,10 @@ fn is_whole(raw: &[u8]) -> bool {
 /// One request and its whole answer. The server closes without reading a request it refused at once, which can
 /// reset the connection under an answer still in flight; such a cut-off answer is asked for again.
 fn exchange(addr: SocketAddr, parts: &[&[u8]]) -> Reply {
-    for _ in 0..10 {
+    for attempt in 0..20 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(25));
+        }
         let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(20)))
@@ -169,9 +194,11 @@ fn exchange(addr: SocketAddr, parts: &[&[u8]]) -> Reply {
             }
             let _ = stream.write_all(part);
         }
+        // Keep the client connected until the dashboard sends its reply.
         let mut raw = Vec::new();
         match stream.read_to_end(&mut raw) {
-            Ok(_) => return Reply::parse(raw),
+            Ok(_) if !raw.is_empty() => return Reply::parse(raw),
+            Ok(_) => continue,
             Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
                 if is_whole(&raw) {
                     return Reply::parse(raw);
@@ -1022,7 +1049,7 @@ fn cross_origin_and_unauthenticated_api_requests_are_refused_and_run_nothing() {
         session.requests.lock().unwrap().is_empty(),
         "a refused request reached the session"
     );
-    assert!(std::path::Path::new(&format!("/proc/{target_pid}")).exists());
+    assert!(pid_alive(target_pid));
     assert!(dash.socket_dir().join("victim.pid").exists());
 }
 

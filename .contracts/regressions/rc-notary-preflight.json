@@ -1,0 +1,20 @@
+{
+  "claim": "Local RC cuts validate the configured Apple profile via notarytool with bounded retry before building and verify the versioned downloads with curl",
+  "test": [
+    "python3",
+    "-I",
+    "scripts/local-ci/test_local_ci.py",
+    "TestLocalCi.test_release_preflight",
+    "TestLocalCi.test_release_refuses_partial_rollout"
+  ],
+  "inputs": [
+    "scripts/local-ci/release_checks.sh",
+    "scripts/local-ci/release.sh",
+    "scripts/local-ci/test_local_ci.py"
+  ],
+  "qualified": {
+    "at": "2026-12-12T12:15:02.262497+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

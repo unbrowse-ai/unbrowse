@@ -145,6 +145,12 @@ class BrowserState(unittest.TestCase):
         self.browser.ask_owner("a code")
         self.assertEqual(self.stub.last()["body"]["do"], ["ask_owner", "a code"])
 
+    def test_wait_otp_sends_target_reason_timeout_and_submit_flags(self):
+        self.browser.wait_otp("Stripe 2FA", target="@e5", timeout_s=180, submit=False)
+        self.assertEqual(self.stub.last()["body"]["do"], ["wait_otp", "@e5", "Stripe 2FA", "--timeout", "180", "--no-submit"])
+        self.browser.wait_otp()
+        self.assertEqual(self.stub.last()["body"]["do"], ["wait_otp"])
+
 
 if __name__ == "__main__":
     unittest.main()

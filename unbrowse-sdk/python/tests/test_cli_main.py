@@ -25,6 +25,7 @@ from unbrowse import cli  # noqa: E402
 
 VENDOR, OTHER = "AAAAAAAAAA", "BBBBBBBBBB"
 DARWIN = mock.patch.object(sys, "platform", "darwin")
+LINUX = mock.patch.object(sys, "platform", "linux")
 
 
 def plist(version):
@@ -102,8 +103,9 @@ class Cli(unittest.TestCase):
 
     # the team an app is signed by
 
+    @mock.patch.object(sys, "platform", "linux")
     def test_off_a_mac_no_app_has_a_team_and_codesign_is_not_asked(self):
-        with mock.patch("unbrowse.cli.subprocess.run") as run:
+        with LINUX, mock.patch("unbrowse.cli.subprocess.run") as run:
             self.assertIsNone(cli.team_of(self.app("any")))
         run.assert_not_called()
 
@@ -153,9 +155,11 @@ class Cli(unittest.TestCase):
         os.environ["UNBROWSE_APP"] = str(named)
         self.assertEqual(cli.app_bundle(), a)
 
+    @mock.patch.object(sys, "platform", "linux")
     def test_off_a_mac_no_app_runs_unless_one_is_named(self):
         self.package()
-        self.assertIsNone(cli.app_bundle())
+        with LINUX:
+            self.assertIsNone(cli.app_bundle())
 
     def test_a_named_app_that_is_not_the_packages_own_and_has_no_team_to_be_held_to_does_not_run(self):
         self.package(team=None, with_app=False)
@@ -226,9 +230,10 @@ class Cli(unittest.TestCase):
         pkg = self.package()
         with DARWIN:
             self.assertEqual(cli.bin_dir(), pkg / "Unbrowse.app" / "Contents" / "MacOS")
-        self.assertIsNone(cli.bin_dir(), "off a Mac the app is not used, and bin has nothing yet")
-        self.script(pkg / "bin" / "unbrowse-node", "exit 0\n")
-        self.assertEqual(cli.bin_dir(), pkg / "bin")
+        with LINUX:
+            self.assertIsNone(cli.bin_dir(), "off a Mac the app is not used, and bin has nothing yet")
+            self.script(pkg / "bin" / "unbrowse-node", "exit 0\n")
+            self.assertEqual(cli.bin_dir(), pkg / "bin")
 
     def test_with_no_programs_anywhere_where_says_they_are_on_the_path(self):
         self.package(with_app=False)

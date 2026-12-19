@@ -1,0 +1,20 @@
+{
+  "claim": "Host-only cookie seed_params normalizes url to origin without path, query, or fragment so Chrome Storage.setCookies accepts __Secure-OSID and OSID",
+  "test": [
+    ".contracts/regressions/browser_test.sh",
+    "session::tests::seed_params_strips_path_query_and_fragment_for_host_only_cookies"
+  ],
+  "inputs": [
+    "unbrowse-node/crates/browser/src/session.rs"
+  ],
+  "role": "source",
+  "against": "dbe130bd",
+  "verifier_inputs": [
+    ".contracts/regressions/browser_test.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-10T08:57:03.684099+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

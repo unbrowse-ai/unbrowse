@@ -370,9 +370,9 @@ fn run(home: &Path, args: &[&str]) -> Ran {
 }
 
 /// Every word a shell can give the node as a command.
-const COMMAND_WORDS: [&str; 34] = [
-    "agent new", "agent token", "agent cap", "money", "earnings", "nodes", "browser", "vault", "terms", "checkout", "network", "remote", "coin", "max-fetch", "chain", "bounty",
-    "domain", "passkey", "session", "wallet", "share", "sign-in", "sign-up", "login", "onboard", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "yolo", "--help",
+const COMMAND_WORDS: [&str; 38] = [
+    "agent new", "agent token", "agent cap", "money", "earnings", "nodes", "browser", "vault", "terms", "checkout", "hands", "network", "remote", "coin", "max-fetch", "chain", "bounty",
+    "domain", "passkey", "session", "wallet", "share", "sign-in", "sign-up", "login", "onboard", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "yolo", "auto-sync", "auto-login", "auto-register", "--help",
 ];
 
 /// C02 (the node's part): `unbrowse-node --help`, `-h` and `help` say how to run the node and name every command the node
@@ -401,7 +401,7 @@ fn help_names_every_command_the_node_runs_and_starts_no_node() {
     for word in ["--help", "-h", "help"] {
         let r = run(&home, &[word]);
         assert_eq!(r.code, Some(0), "{word}: {}", r.err);
-        assert!(r.out.starts_with("usage: unbrowse-node [--from <tag>] [--yolo]  run the node"), "{word}: {}", r.out);
+        assert!(r.out.starts_with("usage: unbrowse-node [--from <tag>] [--yolo] [--auto-sync] [--auto-login] [--auto-register <email>]  run the node"), "{word}: {}", r.out);
         for c in COMMAND_WORDS {
             assert!(r.out.contains(c), "`{word}` doesn't name the command {c:?}: {}", r.out);
         }

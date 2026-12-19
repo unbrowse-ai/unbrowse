@@ -206,6 +206,8 @@ impl Judge for FixedJudge {
 pub struct TypesafeJudge {
     /// Base URL: `https://api.typesafe.ai` hosted, or a local Jev endpoint.
     pub api_base: String,
+    /// Optional free public fallback base (e.g. `<gateway>/clef`) when a member-pass URL returns 401/403.
+    pub fallback_base: Option<String>,
     /// Model name: `jev-1.13`, or a local family member (Clef, Clef Flash).
     pub model: String,
     pub api_key: Option<String>,
@@ -216,18 +218,51 @@ pub struct TypesafeJudge {
 }
 
 impl TypesafeJudge {
+    /// Default Unbrowse RPC Clef base URL (free via Workers AI by default).
+    pub const DEFAULT_API_BASE: &'static str = "https://rpc.unbrowse.ai/clef";
+
     pub fn new(api_key: &str) -> Self {
         Self {
             api_base: std::env::var("TYPESAFE_API_BASE")
-                .unwrap_or_else(|_| "https://gateway.codegraff.com".into()),
+                .unwrap_or_else(|_| Self::DEFAULT_API_BASE.into()),
+            fallback_base: None,
             model: std::env::var("TYPESAFE_MODEL").unwrap_or_else(|_| "clef".into()),
             api_key: Some(api_key.to_string()),
-            client: crate::tls::blocking().build().expect("a client"),
+            // A gateway that doesn't connect at once, or answers past a learn's patience, is no answer: the rule decides.
+            client: crate::tls::blocking().connect_timeout(std::time::Duration::from_secs(3)).timeout(std::time::Duration::from_secs(30)).build().expect("a client"),
             probability_bar: 0.7,
             confidence_bar: 0.5,
         }
     }
+
+    /// Decision model served directly by Unbrowse RPC (`<base>/clef/<pass>` or `<base>/clef`), no external API key needed.
+    pub fn for_rpc(api_base: &str) -> Self {
+        Self {
+            api_base: api_base.trim_end_matches('/').to_string(),
+            fallback_base: None,
+            model: std::env::var("TYPESAFE_MODEL").unwrap_or_else(|_| "clef".into()),
+            api_key: None,
+            client: crate::tls::blocking().connect_timeout(std::time::Duration::from_secs(3)).timeout(std::time::Duration::from_secs(30)).build().expect("a client"),
+            probability_bar: 0.7,
+            confidence_bar: 0.5,
+        }
+    }
+
+    /// Decision model served by Unbrowse RPC with a free public fallback base if the member-pass path is refused (401/403).
+    pub fn for_rpc_with_fallback(api_base: &str, fallback_base: &str) -> Self {
+        let primary = api_base.trim_end_matches('/').to_string();
+        let fallback = fallback_base.trim_end_matches('/').to_string();
+        let mut judge = Self::for_rpc(&primary);
+        if !fallback.is_empty() && fallback != primary {
+            judge.fallback_base = Some(fallback);
+        }
+        judge
+    }
 }
+
+/// The gateways that refused the key they were asked with (401, 403), by address and key: not asked again while the
+/// node runs. The key is the same refused key on every question, so every answer would be the same refusal.
+static REFUSED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(String, Option<String>)>>> = std::sync::LazyLock::new(Default::default);
 
 #[derive(Serialize)]
 struct SystemOneRequest {
@@ -373,32 +408,58 @@ impl TypesafeJudge {
     /// One request to the endpoint, and its answers. An answer that can't be read (the endpoint refused, or answered
     /// in another shape: an answer without its `type`) is no answer, and the rule decides; the node's log says why, so
     /// an endpoint that answers in another shape is found from the log, not from the source.
+    /// When `fallback_base` is set (free public `<gateway>/clef`), a 401/403 refusal on the primary member-pass URL
+    /// marks only the primary URL refused and immediately retries on `fallback_base`.
     fn post(&self, req: &SystemOneRequest) -> Option<SystemOneResult> {
-        let mut builder = self.client.post(format!("{}/v1/systemone", self.api_base)).json(req);
+        match self.post_at(&self.api_base, req) {
+            Ok(res) => Some(res),
+            Err(true) => {
+                let fallback = self.fallback_base.as_deref()?;
+                self.post_at(fallback, req).ok()
+            }
+            Err(false) => None,
+        }
+    }
+
+    /// Sends one request to `base`. Returns `Err(true)` when `base` was refused (401/403, now or earlier),
+    /// `Err(false)` on any other failure.
+    fn post_at(&self, base: &str, req: &SystemOneRequest) -> Result<SystemOneResult, bool> {
+        let mut builder = self.client.post(format!("{base}/v1/systemone")).json(req);
         if let Some(key) = &self.api_key {
             builder = builder.bearer_auth(key);
         }
         let said = |why: String| eprintln!("judge: the decision model's answer was no answer, so the rule decides: {why}");
+        let asker = (base.to_string(), self.api_key.clone());
+        if REFUSED.lock().is_ok_and(|r| r.contains(&asker)) {
+            return Err(true);
+        }
         REQUESTS.with(|n| n.set(n.get() + 1));
         let res = match builder.send().and_then(|r| r.error_for_status()) {
             Ok(r) => r,
+            Err(e) if matches!(e.status().map(|s| s.as_u16()), Some(401 | 403)) => {
+                said(format!("{e}: the gateway refused the key, so it is not asked again while the node runs"));
+                if let Ok(mut r) = REFUSED.lock() {
+                    r.insert(asker);
+                }
+                return Err(true);
+            }
             Err(e) => {
                 said(e.to_string());
-                return None;
+                return Err(false);
             }
         };
         let text = match res.text() {
             Ok(t) => t,
             Err(e) => {
                 said(e.to_string());
-                return None;
+                return Err(false);
             }
         };
         match serde_json::from_str::<SystemOneResult>(&text) {
-            Ok(r) => Some(r),
+            Ok(r) => Ok(r),
             Err(e) => {
                 said(format!("{e} (each answer is {{type, choice, probabilities, confidence, noul}})"));
-                None
+                Err(false)
             }
         }
     }
@@ -678,6 +739,7 @@ connection: close
         };
         let judge = |at: std::net::SocketAddr| TypesafeJudge {
             api_base: format!("http://{at}"),
+            fallback_base: None,
             model: "test".into(),
             api_key: None,
             client: crate::tls::blocking().build().unwrap(),
@@ -689,6 +751,82 @@ connection: close
         let offered = serve(r#"{"answers":{"goal":{"type":"choice","choice":"1","probabilities":{"1":0.9},"confidence":0.8}}}"#);
         let a = judge(offered).ask(Judgment::GoalRequest { goal: "list products", candidates: &rows() }).unwrap();
         assert_eq!(a.picked, Some(1));
+    }
+
+    /// A gateway that refused the node's key (401) refuses it on the next question too: the node stops asking it for
+    /// the rest of its run, and the rule decides at once. A node whose key the gateway no longer takes asked it 8,140
+    /// times, each a round trip on a learn's path, every answer the same refusal.
+    #[test]
+    fn a_gateway_that_refused_the_key_is_not_asked_again() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = vec![0u8; 65536];
+                let _ = s.read(&mut buf);
+                let body = r#"{"error":"unauthorized"}"#;
+                let _ = write!(s, "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let judge = TypesafeJudge {
+            api_base: format!("http://{at}"),
+            fallback_base: None,
+            model: "test".into(),
+            api_key: Some("a key the gateway refuses".into()),
+            client: crate::tls::blocking().build().unwrap(),
+            probability_bar: 0.7,
+            confidence_bar: 0.5,
+        };
+        assert!(judge.ask(Judgment::GoalRequest { goal: "list products", candidates: &rows() }).is_none());
+        assert!(judge.ask(Judgment::GoalRequest { goal: "list products", candidates: &rows() }).is_none());
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "asked once, refused, never again");
+    }
+
+    /// Regression test (UpRock 2026-12-19): when a node holds a local pass for `<base>/clef/<pass>` without signing in
+    /// on unbrowse.ai and the gateway returns 403, the judge must immediately fall back to `<base>/clef` and skip the
+    /// refused pass URL on subsequent calls instead of disabling Clef for the rest of the run.
+    #[test]
+    fn member_pass_403_falls_back_to_public_free_clef() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let pass_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let public_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pass_c = pass_hits.clone();
+        let public_c = public_hits.clone();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let mut buf = vec![0u8; 65536];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("POST /clef/non-member-pass/v1/systemone ") {
+                    pass_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let body = r#"{"error":"the node is not a member"}"#;
+                    let _ = write!(s, "HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                } else if req.starts_with("POST /clef/v1/systemone ") {
+                    public_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let body = r#"{"answers":{"goal":{"type":"choice","choice":"1","probabilities":{"1":0.9},"confidence":0.8}}}"#;
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                } else {
+                    let body = r#"{"error":"not found"}"#;
+                    let _ = write!(s, "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                }
+            }
+        });
+        let judge = TypesafeJudge::for_rpc_with_fallback(
+            &format!("http://{at}/clef/non-member-pass"),
+            &format!("http://{at}/clef"),
+        );
+        let first = judge.ask(Judgment::GoalRequest { goal: "list products", candidates: &rows() });
+        assert_eq!(first.and_then(|a| a.picked), Some(1), "first call must succeed via free public fallback");
+        let second = judge.ask(Judgment::GoalRequest { goal: "list products", candidates: &rows() });
+        assert_eq!(second.and_then(|a| a.picked), Some(1), "second call must also succeed via free public fallback");
+        assert_eq!(pass_hits.load(std::sync::atomic::Ordering::SeqCst), 1, "refused pass path must not be retried");
+        assert_eq!(public_hits.load(std::sync::atomic::Ordering::SeqCst), 2, "both calls must be answered by public free Clef");
     }
 
     /// A loopback gateway that answers each request with `body`, counting the requests it was sent.
@@ -708,6 +846,7 @@ connection: close
         });
         let judge = TypesafeJudge {
             api_base: format!("http://{at}"),
+            fallback_base: None,
             model: "test".into(),
             api_key: None,
             client: crate::tls::blocking().build().unwrap(),
@@ -791,6 +930,7 @@ connection: close
         });
         let judge = TypesafeJudge {
             api_base: format!("http://{at}"),
+            fallback_base: None,
             model: "test".into(),
             api_key: Some("dummy-key".into()),
             client: crate::tls::blocking().build().unwrap(),

@@ -34,6 +34,7 @@ mod legacy;
 mod signed_client;
 mod redeem;
 mod solver;
+mod x402;
 mod applinks;
 mod arc;
 mod autobounty;
@@ -74,6 +75,7 @@ mod owner_authn;
 mod owner_dialog;
 mod tty;
 mod owner_nodes;
+mod owner_sync;
 mod optout;
 mod earnings;
 mod passkey;
@@ -597,7 +599,9 @@ fn forget_session(host: String) -> Result<(), String> {
 // ---- settings ----
 
 fn settings() -> store::Settings {
-    store::load_settings()
+    let mut s = store::load_settings();
+    s.telemetry = telemetry::saved_on();
+    s
 }
 
 fn save_settings(mut settings: store::Settings) -> Result<store::Settings, String> {
@@ -645,6 +649,9 @@ fn save_settings(mut settings: store::Settings) -> Result<store::Settings, Strin
         || settings.excluded.len() < kept.excluded.len()
         || chain::any_pending_delists();
     store::save_settings(&settings)?;
+    if settings.telemetry != telemetry::saved_on() {
+        let _ = telemetry::set_on(settings.telemetry);
+    }
     unbrowse_learn::egress::allow_private(settings.private_network);
     if wake_backfill {
         autolist::wake();
@@ -3819,9 +3826,10 @@ fn set_passphrase(keys: &dyn KeyStore) -> Result<String, String> {
     })
 }
 
-/// `unbrowse-node confirm [--wait <seconds>]`: answers, on this terminal, the questions a node with no screen waits on
-/// the owner's yes for: each is shown, and the owner passphrase typed here allows it; Enter alone refuses it. With
-/// nothing waiting, it waits for a question (two minutes, or `--wait`).
+/// `unbrowse-node confirm [--wait <seconds>]`: answers, on this terminal (an SSH session's too), the questions waiting on
+/// the owner's yes, whether or not a dialog shows them too: the node's, and those a shell's command parked (one an agent
+/// ran with no terminal). Each is shown, and the owner passphrase typed here allows it; Enter alone refuses it. With
+/// nothing waiting, it waits for a question (two minutes, or `--wait`). With no node running, it answers the parked ones.
 fn confirm_cli(args: &[String]) -> i32 {
     let wait = match args {
         [] => owner_dialog::WAIT_SECS,
@@ -3837,7 +3845,17 @@ fn confirm_cli(args: &[String]) -> i32 {
             return 2;
         }
     };
-    match confirm_on_terminal(wait, &|cmd, body| owner_call_within(cmd, body, std::time::Duration::from_secs(owner_dialog::WAIT_SECS + 30))) {
+    let node = |cmd: &str, body: serde_json::Value| match owner_ask(cmd, body, std::time::Duration::from_secs(owner_dialog::WAIT_SECS + 30)) {
+        Ok(v) => Ok(v),
+        // No node here: only the questions shells parked wait.
+        Err(Unanswered::NoNode(_)) if cmd == "confirmations" => Ok(serde_json::json!([])),
+        Err(e) => Err(String::from(e)),
+    };
+    let parked = Parked {
+        list: &owner_dialog::parked_confirmations,
+        answer: &|id, typed| root_store().and_then(|keys| owner_dialog::answer_parked(keys.as_ref(), id, typed)),
+    };
+    match confirm_all(wait, &node, &parked) {
         Ok(said) => {
             println!("{said}");
             0
@@ -3849,15 +3867,28 @@ fn confirm_cli(args: &[String]) -> i32 {
     }
 }
 
-/// The questions waiting on the node, answered on this terminal, through `call` (the node's owner door).
+/// The questions shells' commands parked for `confirm`: listed, and answered with what is typed (`None`: refused).
+struct Parked<'a> {
+    list: &'a dyn Fn() -> Vec<owner_dialog::Confirmation>,
+    answer: &'a dyn Fn(&str, Option<&str>) -> Result<String, String>,
+}
+
+/// The node's questions waiting on the owner's yes, answered on this terminal, through `call` (the node's owner door).
 fn confirm_on_terminal(wait_secs: u64, call: &dyn Fn(&str, serde_json::Value) -> Result<serde_json::Value, String>) -> Result<String, String> {
+    confirm_all(wait_secs, call, &Parked { list: &Vec::new, answer: &|_, _| Err("no question is parked here".into()) })
+}
+
+/// The questions waiting on the owner's yes, answered on this terminal: the node's, through `call` (the node's owner
+/// door), then those shells parked (`parked`).
+fn confirm_all(wait_secs: u64, call: &dyn Fn(&str, serde_json::Value) -> Result<serde_json::Value, String>, parked: &Parked) -> Result<String, String> {
     tty::say("")?;
     let started = std::time::Instant::now();
-    let waiting: Vec<owner_dialog::Confirmation> = loop {
+    let (waiting, shells): (Vec<owner_dialog::Confirmation>, Vec<owner_dialog::Confirmation>) = loop {
         let v = call("confirmations", serde_json::json!({}))?;
         let list: Vec<owner_dialog::Confirmation> = serde_json::from_value(v).map_err(|e| e.to_string())?;
-        if !list.is_empty() {
-            break list;
+        let shells = (parked.list)();
+        if !list.is_empty() || !shells.is_empty() {
+            break (list, shells);
         }
         if started.elapsed().as_secs() >= wait_secs {
             return Ok("nothing is waiting on the owner's yes".into());
@@ -3876,6 +3907,32 @@ fn confirm_on_terminal(wait_secs: u64, call: &dyn Fn(&str, serde_json::Value) ->
                     break;
                 }
                 Err(e) if e.contains("more tries") => tty::say(&format!("{e}\n"))?,
+                Err(e) => {
+                    said.push(e);
+                    break;
+                }
+            }
+        }
+    }
+    for q in shells {
+        tty::say(&format!("\n{}\n({} seconds left)\n", q.question, q.seconds_left))?;
+        let mut wrong = 0;
+        loop {
+            let typed = tty::read_secret("Type the owner passphrase to allow it, or press Enter to refuse: ")?;
+            match (parked.answer)(&q.id, Some(typed.as_str()).filter(|t| !t.is_empty())) {
+                Ok(v) => {
+                    said.push(v);
+                    break;
+                }
+                Err(e) if e.contains("isn't the owner passphrase") && wrong + 1 < owner_dialog::TRIES_PER_QUESTION => {
+                    wrong += 1;
+                    tty::say(&format!("{e}: {} more tries for this question\n", owner_dialog::TRIES_PER_QUESTION - wrong))?;
+                }
+                Err(e) if e.contains("isn't the owner passphrase") => {
+                    let _ = (parked.answer)(&q.id, None);
+                    said.push(format!("{e}, {} times: the question was refused", owner_dialog::TRIES_PER_QUESTION));
+                    break;
+                }
                 Err(e) => {
                     said.push(e);
                     break;
@@ -4802,6 +4859,10 @@ fn listening_here(port: u16) -> bool {
 ///   unbrowse-node vault list
 ///   unbrowse-node vault add <site> <account>            a derived password, made from the root key, never stored
 ///   unbrowse-node vault add <site> <account> --stored   the password read from stdin
+///   unbrowse-node vault restore-archived <site> <account>   reactivate an archived password
+///   unbrowse-node vault replace-retired <site> <account>   replacement read from stdin
+///   unbrowse-node vault revision <site> <account>   identifier for the current sealed record
+///   unbrowse-node vault retire-confirmed <site> <account> <revision>   keep the account and its code
 ///   unbrowse-node vault remove <site> <account>
 ///   unbrowse-node vault rotate <site> <account>         a new derived password; the old one is gone
 ///   unbrowse-node vault code <site> <account>           the one-time code key read from stdin (otpauth:// or secret)
@@ -4823,6 +4884,14 @@ fn vault_cli(args: &[String]) -> i32 {
             Ok(())
         }
         ("card", 3) if a(1) == "add" => card_add_cli(a(2)),
+        ("alias", 2) if a(1) == "list" => {
+            for (from, to) in vault::aliases() {
+                println!("{from}\t->\t{to}");
+            }
+            Ok(())
+        }
+        ("alias", 4) if a(1) == "set" => vault::set_alias(a(2), Some(a(3))).map(|_| println!("alias {} -> {}", a(2), a(3))),
+        ("alias", 3) if a(1) == "remove" => vault::set_alias(a(2), None).map(|_| println!("removed alias {}", a(2))),
         ("card", 2 | 3) if a(1) == "codes" => card_codes_cli(args.get(2).map(String::as_str)),
         ("card", 2 | 3) if a(1) == "approver" => card_approver_cli(args.get(2).map(String::as_str)),
         ("card", 2) if a(1) == "limits" => cli_vault_keep().map(|k| {
@@ -4842,6 +4911,17 @@ fn vault_cli(args: &[String]) -> i32 {
                 Err(e) => Err(format!("couldn't read the password from stdin: {e}")),
             }
         }
+        ("restore-archived", 3) => cli_vault_keep().and_then(|k| vault::restore_archived(&k, a(1), a(2)))
+            .map(|_| println!("Archived password restored.")),
+        ("replace-retired", 3) => {
+            let mut password = zeroize::Zeroizing::new(String::new());
+            std::io::stdin().read_line(&mut password).map_err(|_| "could not read replacement".to_string())
+                .and_then(|_| vault::replace_retired(&cli_vault_keep()?, a(1), a(2), password.trim_end_matches(['\n', '\r'])))
+                .map(|_| println!("Replacement saved."))
+        }
+        ("revision", 3) => cli_vault_keep().and_then(|k| vault::revision(&k, a(1), a(2))).map(|id| println!("{id}")),
+        ("retire-confirmed", 4) => cli_vault_keep().and_then(|k| vault::retire_confirmed(&k, a(1), a(2), a(3)))
+            .map(|_| println!("Outdated password archived. Account and code retained.")),
         ("remove", 3) => cli_vault_keep().and_then(|k| vault::remove(&k, a(1), a(2))).map(|_| println!("removed {} on {}", a(2), a(1))),
         ("rotate", 3) => vault::rotate(a(1), a(2)).map(|l| println!("rotated vault:{}:{}: the next password is new", l.site, l.account)),
         ("code", 3) => {
@@ -5073,6 +5153,21 @@ fn session_cli(args: &[String]) -> i32 {
             Ok(())
         }
         ("import", 2) => import::session(a(1)).map(|k| say_session(&k)),
+        ("sync", 2) => {
+            let target = (a(1) != "--all").then(|| a(1));
+            let results = import::sync_sessions(target);
+            let mut failed = 0usize;
+            for (host, res) in results {
+                match res {
+                    Ok(k) => say_session(&k),
+                    Err(e) => {
+                        failed += 1;
+                        eprintln!("{host}: {e}");
+                    }
+                }
+            }
+            if failed > 0 && target.is_some() { Err("session sync failed".into()) } else { Ok(()) }
+        }
         ("import", 4) if a(2) == "--from" => read_input(a(3)).and_then(|text| import::session_from(a(1), &text)).map(|k| {
             say_session(&k);
             if a(3) != "-" {
@@ -5081,7 +5176,7 @@ fn session_cli(args: &[String]) -> i32 {
         }),
         ("forget", 2) => forget_session(a(1).to_string()).map(|_| println!("dropped the node's session for {}", a(1))),
         _ => {
-            eprintln!("usage: unbrowse-node session list | import <host> [--from <cookie file | ->] | forget <host>");
+            eprintln!("usage: unbrowse-node session list | import <host> [--from <cookie file | ->] | sync <host|--all> | forget <host>");
             return 2;
         }
     };
@@ -5440,7 +5535,10 @@ async fn hold_gateway_pass(n: &Arc<Node>) {
         // with the new one.
         let mut renewed_at = std::time::Instant::now();
         loop {
-            tokio::time::sleep(crate::gateway::RETAKE).await;
+            tokio::select! {
+                _ = tokio::time::sleep(crate::gateway::RETAKE) => {},
+                _ = crate::link::SIGNED_IN.notified() => {},
+            }
             if renewed_at.elapsed() >= crate::gateway::RENEW {
                 renewed_at = std::time::Instant::now();
                 match node.key().and_then(|k| crate::gateway::hold(k, network)) {
@@ -5754,7 +5852,13 @@ fn funding_watch_baseline(
     }
 }
 
-/// Watches the node's own wallet token/gas balances every 1s ONLY while listings or route-coin launches are explicitly
+/// Poll cadence for `wait_external_funding`: 1s on a local devnet (fast tests, zero cost), 15s on a live network
+/// (cuts unfunded-node RPC traffic 15x while still waking well before the 60s background pass).
+fn funding_poll_interval(live: bool) -> std::time::Duration {
+    if live { std::time::Duration::from_secs(15) } else { std::time::Duration::from_secs(1) }
+}
+
+/// Watches the node's own wallet token/gas balances ONLY while listings or route-coin launches are explicitly
 /// waiting on funds (`blocked_on_gas`, `coins::waiting_for_funds`, `listing::pending_for_funds`), waking `claim_loop`
 /// promptly when an external transfer arrives — including a transfer that landed mid-pass (no RPC calls when idle).
 async fn wait_external_funding(n: &Node, before: Option<(alloy::primitives::U256, alloy::primitives::U256, alloy::primitives::U256)>) {
@@ -5762,7 +5866,7 @@ async fn wait_external_funding(n: &Node, before: Option<(alloy::primitives::U256
         std::future::pending::<()>().await;
         return;
     };
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    let mut tick = tokio::time::interval(funding_poll_interval(chain::live().is_some()));
     loop {
         tick.tick().await;
         let Ok(keys) = n.key() else { return };
@@ -5840,37 +5944,56 @@ pub async fn top_up(n: &Node) -> bool {
 use antithesis_instrumentation as _;
 
 /// The words `main` runs a command for, in the order it checks them.
-const NODE_COMMAND_WORDS: [&str; 34] = [
-    "agent new", "agent token", "agent cap", "money", "earnings", "nodes", "browser", "vault", "terms", "checkout", "network", "remote", "coin", "max-fetch", "chain", "bounty", "domain",
-    "passkey", "session", "wallet", "share", "sign-in", "sign-up", "login", "onboard", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "yolo", "--help",
+const NODE_COMMAND_WORDS: [&str; 38] = [
+    "agent new", "agent token", "agent cap", "money", "earnings", "nodes", "browser", "vault", "terms", "checkout", "hands", "network", "remote", "coin", "max-fetch", "chain", "bounty", "domain",
+    "passkey", "session", "wallet", "share", "sign-in", "sign-up", "login", "onboard", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "yolo", "auto-sync", "auto-login", "auto-register", "--help",
 ];
 
-/// Parsed daemon start flags (`unbrowse-node [--from <tag>] [--yolo]`).
+/// Parsed daemon start flags (`unbrowse-node [--from <tag>] [--yolo] [--auto-sync] [--auto-login] [--auto-register <email>]`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct StartOptions {
     from: Option<String>,
     yolo: bool,
+    auto_sync: bool,
+    auto_login: bool,
+    auto_register: Option<String>,
 }
 
-/// Whether the words after the program's name start the node, along with optional `--from <tag>` and `--yolo`.
-/// Anything else (a command, `--yolo` combined with a command, duplicate flags, or help) returns `None`.
+/// Whether the words after the program's name start the node, along with optional daemon flags.
+/// Anything else (a command, flags combined with a command, duplicate flags, or help) returns `None`.
 fn start_words(words: &[String]) -> Option<StartOptions> {
     let mut opts = StartOptions::default();
     let mut i = 0;
     while i < words.len() {
         let w = words[i].as_str();
         if w == "--yolo" {
-            if opts.yolo {
-                return None;
-            }
+            if opts.yolo { return None; }
             opts.yolo = true;
+            i += 1;
+        } else if w == "--auto-sync" {
+            if opts.auto_sync { return None; }
+            opts.auto_sync = true;
+            i += 1;
+        } else if w == "--auto-login" {
+            if opts.auto_login { return None; }
+            opts.auto_login = true;
+            i += 1;
+        } else if w == "--auto-register" {
+            if opts.auto_register.is_some() { return None; }
+            let email = words.get(i + 1).map(String::as_str)?;
+            if email.starts_with("--") || !email.contains('@') { return None; }
+            opts.auto_register = Some(email.to_string());
+            i += 2;
+        } else if let Some(email) = w.strip_prefix("--auto-register=") {
+            if opts.auto_register.is_some() || !email.contains('@') { return None; }
+            opts.auto_register = Some(email.to_string());
             i += 1;
         } else if w == "--from" {
             if opts.from.is_some() {
                 return None;
             }
             match words.get(i + 1).map(String::as_str) {
-                Some("--yolo") | None => {
+                Some("--yolo" | "--auto-sync" | "--auto-login" | "--auto-register") | None => {
                     opts.from = Some(String::new());
                     i += 1;
                 }
@@ -5889,6 +6012,287 @@ fn start_words(words: &[String]) -> Option<StartOptions> {
         }
     }
     Some(opts)
+}
+
+fn auto_toggle_cli(kind: &str, args: &[String]) -> i32 {
+    let run = || -> Result<(), String> {
+        let keys = root_store()?;
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        match (kind, argv.as_slice()) {
+            ("auto-sync", [] | ["status"]) => {
+                let s = owner_dialog::auto_sync_status(Some(keys.as_ref()));
+                println!("auto-sync: {}", if s.on { "on" } else { "off" });
+            }
+            ("auto-sync", ["on"]) => {
+                if let Some(q) = commands::asks_the_owner("auto_sync", &serde_json::json!({ "on": true })) {
+                    owner_dialog::ask_blocking(keys.as_ref(), &q)?;
+                }
+                owner_dialog::set_auto_sync_sealed(keys.as_ref(), true, "You")?;
+                println!("auto-sync: on (sealed)");
+            }
+            ("auto-sync", ["off"]) => {
+                owner_dialog::set_auto_sync_sealed(keys.as_ref(), false, "You")?;
+                println!("auto-sync: off");
+            }
+            ("auto-login", [] | ["status"]) => {
+                let s = owner_dialog::auto_login_status(Some(keys.as_ref()));
+                println!("auto-login: {}", if s.on { "on" } else { "off" });
+            }
+            ("auto-login", ["on"]) => {
+                if let Some(q) = commands::asks_the_owner("auto_login", &serde_json::json!({ "on": true })) {
+                    owner_dialog::ask_blocking(keys.as_ref(), &q)?;
+                }
+                owner_dialog::set_auto_login_sealed(keys.as_ref(), true, "You")?;
+                println!("auto-login: on (sealed)");
+            }
+            ("auto-login", ["off"]) => {
+                owner_dialog::set_auto_login_sealed(keys.as_ref(), false, "You")?;
+                println!("auto-login: off");
+            }
+            ("auto-register", [] | ["status"]) => {
+                let s = owner_dialog::auto_register_status(Some(keys.as_ref()));
+                match s.email {
+                    Some(e) => println!("auto-register: on ({e})"),
+                    None => println!("auto-register: off"),
+                }
+            }
+            ("auto-register", ["on", email]) => {
+                if let Some(q) = commands::asks_the_owner("auto_register", &serde_json::json!({ "email": email })) {
+                    owner_dialog::ask_blocking(keys.as_ref(), &q)?;
+                }
+                let s = owner_dialog::set_auto_register_sealed(keys.as_ref(), Some(email), "You")?;
+                println!("auto-register: on ({})", s.email.unwrap_or_default());
+            }
+            ("auto-register", ["off"]) => {
+                owner_dialog::set_auto_register_sealed(keys.as_ref(), None, "You")?;
+                println!("auto-register: off");
+            }
+            ("auto-register", _) => return Err("usage: unbrowse-node auto-register [status | on <email> | off]".into()),
+            (k, _) => return Err(format!("usage: unbrowse-node {k} [status | on | off]")),
+        }
+        Ok(())
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{e}");
+            if e.starts_with("usage:") { 2 } else { 1 }
+        }
+    }
+}
+
+const HANDS_USAGE: &str = "usage: unbrowse-node hands [list] [--json]\n       unbrowse-node hands done|release|decline <site> [--ask <id>] [--via <label>]\n       unbrowse-node hands answer <site> <ask-id> <code|-> [--no-submit] [--via <label>]\n       unbrowse-node hands otp <site> <code|-> [--ask <id>] [--no-submit]\n       unbrowse-node hands stop\n       unbrowse-node hands remote [status | on | off | ping <label>]";
+
+#[derive(Debug, PartialEq)]
+struct HandsCall {
+    cmd: &'static str,
+    body: serde_json::Value,
+    json_out: bool,
+    read_stdin_code: bool,
+    resolve_otp_ask: bool,
+}
+
+fn parse_hands_cli(args: &[&str]) -> Result<HandsCall, String> {
+    match args {
+        [] | ["list"] => Ok(HandsCall { cmd: "hands", body: serde_json::json!({}), json_out: false, read_stdin_code: false, resolve_otp_ask: false }),
+        ["--json"] | ["list", "--json"] => Ok(HandsCall { cmd: "hands", body: serde_json::json!({}), json_out: true, read_stdin_code: false, resolve_otp_ask: false }),
+        ["stop"] => Ok(HandsCall { cmd: "hands_stop", body: serde_json::json!({}), json_out: false, read_stdin_code: false, resolve_otp_ask: false }),
+        ["remote"] | ["remote", "status"] => Ok(HandsCall { cmd: "remote_answers", body: serde_json::json!({}), json_out: false, read_stdin_code: false, resolve_otp_ask: false }),
+        ["remote", "on"] => Ok(HandsCall { cmd: "remote_answers", body: serde_json::json!({ "on": true }), json_out: false, read_stdin_code: false, resolve_otp_ask: false }),
+        ["remote", "off"] => Ok(HandsCall { cmd: "remote_answers", body: serde_json::json!({ "on": false }), json_out: false, read_stdin_code: false, resolve_otp_ask: false }),
+        ["remote", "ping", via] if !via.trim().is_empty() => Ok(HandsCall { cmd: "remote_answers", body: serde_json::json!({ "via": via.trim() }), json_out: false, read_stdin_code: false, resolve_otp_ask: false }),
+        [action @ ("done" | "release" | "decline"), site, rest @ ..] if !site.trim().is_empty() => {
+            let mut body = serde_json::json!({ "site": site.trim(), "done": *action != "decline" });
+            let mut json_out = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--ask" => {
+                        let id = rest.get(i + 1).copied().filter(|s| !s.trim().is_empty()).ok_or_else(|| HANDS_USAGE.to_string())?;
+                        body["ask"] = serde_json::json!(id.trim());
+                        i += 2;
+                    }
+                    "--via" => {
+                        let via = rest.get(i + 1).copied().filter(|s| !s.trim().is_empty()).ok_or_else(|| HANDS_USAGE.to_string())?;
+                        body["via"] = serde_json::json!(via.trim());
+                        i += 2;
+                    }
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    _ => return Err(HANDS_USAGE.to_string()),
+                }
+            }
+            Ok(HandsCall { cmd: "hands_give_back", body, json_out, read_stdin_code: false, resolve_otp_ask: false })
+        }
+        ["answer", site, ask_id, code, rest @ ..] if !site.trim().is_empty() && !ask_id.trim().is_empty() => {
+            let mut submit = true;
+            let mut via: Option<&str> = None;
+            let mut json_out = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--no-submit" => {
+                        submit = false;
+                        i += 1;
+                    }
+                    "--via" => {
+                        let v = rest.get(i + 1).copied().filter(|s| !s.trim().is_empty()).ok_or_else(|| HANDS_USAGE.to_string())?;
+                        via = Some(v.trim());
+                        i += 2;
+                    }
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    _ => return Err(HANDS_USAGE.to_string()),
+                }
+            }
+            let read_stdin_code = *code == "-";
+            let mut body = serde_json::json!({
+                "site": site.trim(),
+                "ask": ask_id.trim(),
+                "text": if read_stdin_code { "" } else { code },
+                "submit": submit,
+            });
+            body["via"] = serde_json::json!(via.unwrap_or("CLI"));
+            Ok(HandsCall { cmd: "hands_answer", body, json_out, read_stdin_code, resolve_otp_ask: false })
+        }
+        ["otp", site, code, rest @ ..] if !site.trim().is_empty() => {
+            let mut ask_id: Option<&str> = None;
+            let mut submit: Option<bool> = None;
+            let mut json_out = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--ask" => {
+                        let id = rest.get(i + 1).copied().filter(|s| !s.trim().is_empty()).ok_or_else(|| HANDS_USAGE.to_string())?;
+                        ask_id = Some(id.trim());
+                        i += 2;
+                    }
+                    "--no-submit" => {
+                        submit = Some(false);
+                        i += 1;
+                    }
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    _ => return Err(HANDS_USAGE.to_string()),
+                }
+            }
+            let read_stdin_code = *code == "-";
+            let mut body = serde_json::json!({
+                "site": site.trim(),
+                "ask": ask_id.unwrap_or(""),
+                "text": if read_stdin_code { "" } else { code },
+            });
+            if let Some(s) = submit {
+                body["submit"] = serde_json::json!(s);
+            }
+            Ok(HandsCall { cmd: "hands_answer", body, json_out, read_stdin_code, resolve_otp_ask: ask_id.is_none() })
+        }
+        _ => Err(HANDS_USAGE.to_string()),
+    }
+}
+
+/// `unbrowse-node hands ...`: inspect open site browsers/asks, release stuck viewer holds (`done`/`release`/`decline`),
+/// answer 2FA/OTP asks over the CLI (`answer` / `otp`, reading code from stdin with `-`), and manage `remote_answers`.
+fn hands_cli(args: &[String]) -> i32 {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut call = match parse_hands_cli(&words) {
+        Ok(c) => c,
+        Err(u) => {
+            eprintln!("{u}");
+            return 2;
+        }
+    };
+    if call.resolve_otp_ask {
+        let site = call.body["site"].as_str().unwrap_or_default().to_string();
+        let listed = match owner_call("hands", serde_json::json!({})) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        };
+        let asks = listed["asks"].as_array().cloned().unwrap_or_default();
+        let found = asks
+            .iter()
+            .find(|a| a["site"].as_str() == Some(site.as_str()) && a["otp"].is_object())
+            .or_else(|| asks.iter().find(|a| a["site"].as_str() == Some(site.as_str()) && !a["pay"].is_object() && !a["login"].is_object()));
+        let Some(id) = found.and_then(|a| a["id"].as_str()) else {
+            eprintln!("no waiting OTP ask found on {site}");
+            return 1;
+        };
+        call.body["ask"] = serde_json::json!(id);
+    }
+    if call.read_stdin_code {
+        let mut line = String::new();
+        if let Err(e) = std::io::stdin().read_line(&mut line) {
+            eprintln!("reading code from stdin: {e}");
+            return 1;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.trim().is_empty() {
+            eprintln!("expected a one-time code on stdin");
+            return 2;
+        }
+        call.body["text"] = serde_json::json!(trimmed);
+    }
+    let reply = match owner_call(call.cmd, call.body) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    if call.json_out {
+        println!("{}", serde_json::to_string_pretty(&reply).unwrap_or_else(|_| reply.to_string()));
+        return 0;
+    }
+    match call.cmd {
+        "hands" => {
+            let browsers = reply["browsers"].as_array().cloned().unwrap_or_default();
+            let asks = reply["asks"].as_array().cloned().unwrap_or_default();
+            if browsers.is_empty() && asks.is_empty() {
+                println!("no open site browser and no ask waiting");
+            } else {
+                for b in &browsers {
+                    let site = b["site"].as_str().unwrap_or("?");
+                    let held = if b["held"] == true { "held by owner" } else { "agents" };
+                    let url = b["url"].as_str().unwrap_or_default();
+                    println!("browser  {site}  [{held}]  {url}");
+                }
+                for a in &asks {
+                    let id = a["id"].as_str().unwrap_or("?");
+                    let site = a["site"].as_str().unwrap_or("?");
+                    let who = a["agent"].as_str().unwrap_or("?");
+                    let why = a["why"].as_str().unwrap_or_default();
+                    let tag = if a["otp"].is_object() { " [otp]" } else { "" };
+                    println!("ask      {id}  {site}{tag}  ({who}): {why}");
+                }
+            }
+        }
+        "hands_give_back" => {
+            let site = reply["site"].as_str().unwrap_or("?");
+            let n = reply["answered"].as_u64().unwrap_or(0);
+            println!("{site}: page given back to agents ({n} ask(s) answered)");
+        }
+        "hands_answer" => {
+            let site = reply["site"].as_str().unwrap_or("?");
+            let n = reply["answered"].as_u64().unwrap_or(0);
+            println!("{site}: code sent and page given back ({n} ask(s) answered)");
+        }
+        "hands_stop" => println!("stopped browser preview stream"),
+        "remote_answers" => {
+            let on = reply["on"].as_bool().unwrap_or(false);
+            println!("remote answers: {}", if on { "on" } else { "off" });
+        }
+        _ => println!("{reply}"),
+    }
+    0
 }
 
 /// `unbrowse-node yolo [status | on | off]`: inspect or toggle persistent sealed auto-approve (`owner.yolo`).
@@ -6143,10 +6547,16 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("agent-user") {
         std::process::exit(agent_user_cli(&args[2..]));
     }
+    if args.get(1).map(String::as_str) == Some("hands") {
+        std::process::exit(hands_cli(&args[2..]));
+    }
     if args.get(1).map(String::as_str) == Some("yolo") {
         std::process::exit(yolo_cli(&args[2..]));
     }
-    // Started with no words, `--from <tag>`, and/or `--yolo`, it runs the node. Anything else is a command it doesn't
+    if let Some(kind @ ("auto-sync" | "auto-login" | "auto-register")) = args.get(1).map(String::as_str) {
+        std::process::exit(auto_toggle_cli(kind, &args[2..]));
+    }
+    // Started with no words or daemon start flags, it runs the node. Anything else is a command it doesn't
     // have, or a request for help: neither starts a node (a second one, behind the one already serving, fights it for the port).
     if let (None, Some(word)) = (&start, args.get(1)) {
         if matches!(word.as_str(), "--version" | "-V") {
@@ -6155,7 +6565,7 @@ fn main() {
         }
         let help = matches!(word.as_str(), "--help" | "-h" | "help");
         let out = format!(
-            "usage: unbrowse-node [--from <tag>] [--yolo]  run the node (the app starts it); --yolo opts in to auto-approving routine prompts\n       unbrowse-node <command> …              one of: {}\n",
+            "usage: unbrowse-node [--from <tag>] [--yolo] [--auto-sync] [--auto-login] [--auto-register <email>]  run the node (the app starts it)\n       unbrowse-node <command> …              one of: {}\n",
             NODE_COMMAND_WORDS.join(", ")
         );
         if help {
@@ -6165,9 +6575,16 @@ fn main() {
         eprint!("unbrowse-node: no command {word:?}\n{out}");
         std::process::exit(2);
     }
-    let yolo_from_flag = start.as_ref().is_some_and(|s| s.yolo);
-    if yolo_from_flag {
-        owner_dialog::set_yolo_flag(true);
+    if let Some(s) = &start {
+        if s.yolo { owner_dialog::set_yolo_flag(true); }
+        if s.auto_sync { owner_dialog::set_auto_sync_flag(true); }
+        if s.auto_login { owner_dialog::set_auto_login_flag(true); }
+        if let Some(email) = &s.auto_register {
+            if let Err(e) = owner_dialog::set_auto_register_flag(Some(email.clone())) {
+                eprintln!("unbrowse-node: --auto-register: {e}");
+                std::process::exit(2);
+            }
+        }
     }
     // One node to a home, held from before it reads its key: a second one started while the first is still coming up
     // (the window starting one each time nothing answers, while the first waits on the owner at the keystore's dialog)
@@ -6262,6 +6679,13 @@ fn main() {
         // The owner's per-site egress pins: the browser and the browserless calls leave through one address each.
         store::apply_proxies();
         update::run(node.clone());
+        // Routes a node kept once per value, before a learn found the call's route by its call, are made one.
+        std::thread::spawn(|| {
+            let folded = store::merge_same_calls();
+            if folded > 0 {
+                eprintln!("routes: {folded} kept again for a call another route already makes were folded into it");
+            }
+        });
         // The first Keychain read can wait on a macOS dialog for as long as the owner takes, so it runs on its own
         // thread and nothing else holds for it.
         let n = node.clone();
@@ -6481,11 +6905,11 @@ mod tests {
     #[test]
     fn from_alone_starts_the_node() {
         let w = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        assert_eq!(start_words(&w(&[])), Some(StartOptions { from: None, yolo: false }));
-        assert_eq!(start_words(&w(&["--from", "hn-e"])), Some(StartOptions { from: Some("hn-e".into()), yolo: false }));
-        assert_eq!(start_words(&w(&["--from=hn-e"])), Some(StartOptions { from: Some("hn-e".into()), yolo: false }));
-        assert_eq!(start_words(&w(&["--from", "Not A Tag"])), Some(StartOptions { from: Some("Not A Tag".into()), yolo: false }), "a wrong tag still starts it");
-        assert_eq!(start_words(&w(&["--from"])), Some(StartOptions { from: Some(String::new()), yolo: false }), "no tag still starts it");
+        assert_eq!(start_words(&w(&[])), Some(StartOptions::default()));
+        assert_eq!(start_words(&w(&["--from", "hn-e"])), Some(StartOptions { from: Some("hn-e".into()), ..Default::default() }));
+        assert_eq!(start_words(&w(&["--from=hn-e"])), Some(StartOptions { from: Some("hn-e".into()), ..Default::default() }));
+        assert_eq!(start_words(&w(&["--from", "Not A Tag"])), Some(StartOptions { from: Some("Not A Tag".into()), ..Default::default() }), "a wrong tag still starts it");
+        assert_eq!(start_words(&w(&["--from"])), Some(StartOptions { from: Some(String::new()), ..Default::default() }), "no tag still starts it");
         for not_a_start in [&["telemetry"][..], &["--help"], &["--from", "hn", "wallet"], &["wallet", "--from", "hn"], &["--frm", "hn"], &["start"]] {
             assert_eq!(start_words(&w(not_a_start)), None, "{not_a_start:?}");
         }
@@ -6494,12 +6918,20 @@ mod tests {
     #[test]
     fn yolo_start_words_accepts_flag_only_for_node_start() {
         let w = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        assert_eq!(start_words(&w(&["--yolo"])), Some(StartOptions { from: None, yolo: true }));
-        assert_eq!(start_words(&w(&["--yolo", "--from", "app"])), Some(StartOptions { from: Some("app".into()), yolo: true }));
-        assert_eq!(start_words(&w(&["--from", "app", "--yolo"])), Some(StartOptions { from: Some("app".into()), yolo: true }));
-        assert_eq!(start_words(&w(&["--from=app", "--yolo"])), Some(StartOptions { from: Some("app".into()), yolo: true }));
-        assert_eq!(start_words(&w(&["--from", "--yolo"])), Some(StartOptions { from: Some(String::new()), yolo: true }));
-        // --yolo MUST be rejected on shell subcommands and when duplicated.
+        assert_eq!(start_words(&w(&["--yolo"])), Some(StartOptions { yolo: true, ..Default::default() }));
+        assert_eq!(start_words(&w(&["--yolo", "--from", "app"])), Some(StartOptions { from: Some("app".into()), yolo: true, ..Default::default() }));
+        assert_eq!(start_words(&w(&["--from", "app", "--yolo"])), Some(StartOptions { from: Some("app".into()), yolo: true, ..Default::default() }));
+        assert_eq!(start_words(&w(&["--from=app", "--yolo"])), Some(StartOptions { from: Some("app".into()), yolo: true, ..Default::default() }));
+        assert_eq!(start_words(&w(&["--from", "--yolo"])), Some(StartOptions { from: Some(String::new()), yolo: true, ..Default::default() }));
+        assert_eq!(
+            start_words(&w(&["--auto-sync", "--auto-login", "--auto-register", "me@site.example"])),
+            Some(StartOptions { auto_sync: true, auto_login: true, auto_register: Some("me@site.example".into()), ..Default::default() })
+        );
+        assert_eq!(
+            start_words(&w(&["--auto-register=me@site.example"])),
+            Some(StartOptions { auto_register: Some("me@site.example".into()), ..Default::default() })
+        );
+        // Daemon flags MUST be rejected on shell subcommands, without email, or when duplicated.
         for bad in [
             &["--yolo", "wallet", "export"][..],
             &["wallet", "export", "--yolo"],
@@ -6508,6 +6940,12 @@ mod tests {
             &["--yolo", "--yolo"],
             &["yolo"],
             &["--from", "a", "--from", "b"],
+            &["--auto-sync", "--auto-sync"],
+            &["--auto-login", "--auto-login"],
+            &["--auto-register"][..],
+            &["--auto-register", "notanemail"],
+            &["--auto-register=bad"],
+            &["--auto-sync", "vault", "list"],
         ] {
             assert_eq!(start_words(&w(bad)), None, "{bad:?}");
         }
@@ -7197,6 +7635,8 @@ mod tests {
         assert_eq!(funding_watch_baseline(Some(bal(10, 0, 0)), None), Some(bal(10, 0, 0)));
         assert_eq!(funding_watch_baseline(None, Some(bal(20, 0, 0))), Some(bal(20, 0, 0)));
         assert_eq!(funding_watch_baseline(None, None), None);
+        assert_eq!(funding_poll_interval(false), std::time::Duration::from_secs(1), "devnet stays fast");
+        assert_eq!(funding_poll_interval(true), std::time::Duration::from_secs(15), "live network polls 15x less often");
     }
 
     #[test]
@@ -7545,6 +7985,24 @@ mod tests {
         };
         tty::test::type_in(&["typo", "the owner's own words", ""]);
         assert_eq!(confirm_on_terminal(0, &node).unwrap(), "allowed\nrefused");
+        // And the questions shells parked, after the node's: a wrong passphrase asks again, up to the question's tries.
+        let shell_said = std::cell::RefCell::new(Vec::new());
+        let answer = |id: &str, typed: Option<&str>| -> Result<String, String> {
+            shell_said.borrow_mut().push((id.to_string(), typed.map(str::to_string)));
+            match typed {
+                Some("the owner's own words") => Ok("allowed".into()),
+                Some(_) => Err("that isn't the owner passphrase".into()),
+                None => Ok("refused".into()),
+            }
+        };
+        let list = || vec![owner_dialog::Confirmation { id: "s1".into(), question: "Turn the bounty steps on?".into(), seconds_left: 90 }];
+        let shells = Parked { list: &list, answer: &answer };
+        let nothing = |cmd: &str, _: serde_json::Value| -> Result<serde_json::Value, String> { if cmd == "confirmations" { Ok(serde_json::json!([])) } else { Err("no node".into()) } };
+        tty::test::type_in(&["typo", "the owner's own words"]);
+        assert_eq!(confirm_all(0, &nothing, &shells).unwrap(), "allowed", "with no node, the parked questions are answered");
+        tty::test::type_in(&["typo", "typo", "typo"]);
+        assert!(confirm_all(0, &nothing, &shells).unwrap().contains("refused"));
+        assert_eq!(shell_said.borrow().last(), Some(&("s1".to_string(), None)), "three wrong ones refuse it");
         let sent = sent.into_inner();
         assert_eq!(sent.iter().filter(|(c, _)| c == "confirm").map(|(_, b)| b["id"].as_str().unwrap().to_string()).collect::<Vec<_>>(), ["q1", "q1", "q2"]);
         assert!(tty::test::said().iter().any(|t| t.contains("Export the key?")));
@@ -7737,6 +8195,40 @@ mod tests {
         assert!(matches!(way, login::Way::Login));
 
         assert!(sign_in_way(None, &["--bogus"]).is_err());
+    }
+
+    #[test]
+    fn parse_hands_cli_builds_valid_owner_calls() {
+        assert!(NODE_COMMAND_WORDS.contains(&"hands"));
+        assert_eq!(parse_hands_cli(&[]).unwrap().cmd, "hands");
+        assert!(parse_hands_cli(&["list", "--json"]).unwrap().json_out);
+        let rel = parse_hands_cli(&["release", "example.com"]).unwrap();
+        assert_eq!(rel.cmd, "hands_give_back");
+        assert_eq!(rel.body, serde_json::json!({ "site": "example.com", "done": true }));
+        let dec = parse_hands_cli(&["decline", "example.com", "--ask", "ask-1", "--via", "SSH"]).unwrap();
+        assert_eq!(dec.body, serde_json::json!({ "site": "example.com", "done": false, "ask": "ask-1", "via": "SSH" }));
+        let ans = parse_hands_cli(&["answer", "example.com", "ask-2", "-", "--no-submit"]).unwrap();
+        assert_eq!(ans.cmd, "hands_answer");
+        assert!(ans.read_stdin_code);
+        assert_eq!(ans.body["submit"], false);
+        assert_eq!(ans.body["via"], "CLI");
+        let ping = parse_hands_cli(&["remote", "ping", "terminal"]).unwrap();
+        assert_eq!(ping.cmd, "remote_answers");
+        assert_eq!(ping.body, serde_json::json!({ "via": "terminal" }));
+        let otp = parse_hands_cli(&["otp", "stripe.com", "461691"]).unwrap();
+        assert_eq!(otp.cmd, "hands_answer");
+        assert!(otp.resolve_otp_ask);
+        assert!(!otp.read_stdin_code);
+        assert_eq!(otp.body["site"], "stripe.com");
+        assert_eq!(otp.body["text"], "461691");
+        assert!(otp.body.get("via").is_none());
+        let otp_stdin = parse_hands_cli(&["otp", "stripe.com", "-", "--ask", "ask-9", "--no-submit"]).unwrap();
+        assert!(!otp_stdin.resolve_otp_ask);
+        assert!(otp_stdin.read_stdin_code);
+        assert_eq!(otp_stdin.body["ask"], "ask-9");
+        assert_eq!(otp_stdin.body["submit"], false);
+        assert!(parse_hands_cli(&["done"]).is_err());
+        assert!(parse_hands_cli(&["bogus"]).is_err());
     }
 }
 

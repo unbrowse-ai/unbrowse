@@ -256,13 +256,26 @@ pub(crate) async fn do_call_when_settled(node: &Arc<Node>, a: &Agent, id: String
     // Only a route that needs the site's browser waits for it, and not for long: one that answers over plain calls
     // runs beside the second look, and an id the second look replaces is answered by the route that took its place
     // (`standing_for`). A caller held five minutes for the node's own checking was held for nothing it needed.
-    if let Some(route) = store::load_route(&id).filter(waits_for_the_browser) {
+    let kept = store::load_route(&id);
+    // An explicit read with no matching keys would silently replay the example.
+    // Use the same binding rules as execution, including wire names and aliases.
+    let mut asked = inputs.clone();
+    if let Some(route) = kept.as_ref().filter(|r| !r.write && !inputs.is_empty()) {
+        let shown = route.shown_to_an_agent();
+        let (bound, ignored) = bind_inputs(&shown, asked);
+        asked = bound;
+        if ignored.len() == inputs.len() {
+            let names = shown.inputs.iter().filter(|i| !i.secret).map(|i| i.name.as_str()).collect::<Vec<_>>();
+            let hint = if names.is_empty() { "Inspect the route with unbrowse_inspect.".to_owned() } else { format!("Accepted inputs: {}", names.join(", ")) };
+            return Err((StatusCode::BAD_REQUEST, format!("No supplied input name matches this route. {hint}")));
+        }
+    }
+    if let Some(route) = kept.filter(waits_for_the_browser) {
         let waited = std::time::Instant::now();
         while crate::learn::verifying(&route.root) && waited.elapsed() < VERDICT_WAIT {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
     }
-    let asked = inputs.clone();
     let (mut called, whole) = with_call_answer(do_call_fields(node, a, id.clone(), inputs, fields.clone())).await;
     // An answer that says the walked value and no word of the one this call gave answered the walk, whatever the
     // site's status says: handed back as ok, the caller reads another search's results as its own. A read only.
@@ -299,6 +312,11 @@ pub(crate) async fn do_call_when_settled(node: &Arc<Node>, a: &Agent, id: String
             reply["ok"] = json!(false);
             reply["error"] = json!("it answered what the route was learned on, not what this call asked: the value did not reach the site");
             crate::outcome::Said::new(crate::outcome::Outcome::CallFailed, "call.answers_the_walk").put(reply);
+        } else if reply["ok"].as_bool() == Some(true) && whole_data.is_some_and(|data| learn::confirm::repeats_first_answer(&route, &asked, data)) {
+            reply["ok"] = json!(false);
+            reply["error"] = json!("the whole answer was unchanged for a different input");
+            reply["data"] = Value::Null;
+            crate::outcome::Said::new(crate::outcome::Outcome::CallFailed, "call.unchanged_answer").put(reply);
         }
     }
     called
@@ -927,6 +945,9 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     node.events.tell("call", &started.end(&r, paid));
     node.events.emit("activity", ());
     let mut out = json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "paid_usdc": paid, "paid_unb": paid, "possible_commit": r.possible_commit, "retry": r.retry, "truncated": r.truncated, "fields": r.fields, "browser": r.browser });
+    if let Some(after) = r.rate_limited {
+        out["rate_limited"] = json!({ "retry_after_s": after });
+    }
     if !session_refs.is_empty() {
         out["session_refs"] = json!(session_refs);
     }

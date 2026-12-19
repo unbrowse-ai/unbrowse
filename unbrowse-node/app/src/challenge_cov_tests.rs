@@ -632,3 +632,143 @@ fn the_browsers_cookies_for_a_site_are_read_with_their_ends() {
     cookies.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(cookies, vec![("sid".to_string(), "s".to_string(), None), ("x5sec".to_string(), "the-pass".to_string(), Some(1_900_000_000.0))]);
 }
+
+/// The node's proxy pins are global: the wall tests hold this while they set them.
+static PINS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A DevTools line for a page that shows no widget but a wall: its own markup is Cloudflare's interstitial, and the
+/// page moves on once the pass is set. Keeps every command it was sent.
+fn wall_devtools() -> (String, Heard) {
+    let heard: Heard = Arc::default();
+    let kept = heard.clone();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let kept = kept.clone();
+            std::thread::spawn(move || {
+                let Ok(mut socket) = tokio_tungstenite::tungstenite::accept(stream) else { return };
+                let send = |socket: &mut tokio_tungstenite::tungstenite::WebSocket<std::net::TcpStream>, v: Value| {
+                    let _ = socket.send(tokio_tungstenite::tungstenite::Message::text(v.to_string()));
+                };
+                while let Ok(msg) = socket.read() {
+                    let Ok(cmd) = serde_json::from_str::<Value>(msg.to_text().unwrap_or_default()) else { continue };
+                    let method = cmd["method"].as_str().unwrap_or_default().to_string();
+                    kept.locked().push((method.clone(), cmd["params"].clone()));
+                    if method == "Runtime.enable" {
+                        let context = json!({ "id": 1, "auxData": { "frameId": "top", "isDefault": true } });
+                        send(&mut socket, json!({ "method": "Runtime.executionContextCreated", "params": { "context": context }, "sessionId": "S1" }));
+                    }
+                    let result = match method.as_str() {
+                        "Target.attachToTarget" => json!({ "sessionId": "S1" }),
+                        "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "top" } } }),
+                        "Runtime.evaluate" => {
+                            let expression = cmd["params"]["expression"].as_str().unwrap_or_default();
+                            let value = if expression == READ_JS {
+                                doc("https://shop.example/punish", "Just a moment...", "Shop", "<html><body>Shop</body></html>").to_string()
+                            } else if expression == crate::solver::find_js() {
+                                json!({ "url": "https://shop.example/punish", "key": null, "fields": [] }).to_string()
+                            } else if expression == "document.documentElement.outerHTML" {
+                                r#"<html><head><title>Just a moment...</title></head><body><script>window._cf_chl_opt={cvId:'3'};</script></body></html>"#.to_string()
+                            } else if expression == "location.href" {
+                                "https://shop.example/punish".to_string()
+                            } else if expression == "navigator.userAgent" {
+                                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36".to_string()
+                            } else if expression == LANDED_JS {
+                                json!({ "url": "https://shop.example/after", "ready": true }).to_string()
+                            } else {
+                                json!({ "url": "https://shop.example/punish", "title": "x" }).to_string()
+                            };
+                            json!({ "result": { "type": "string", "value": value } })
+                        }
+                        _ => json!({}),
+                    };
+                    send(&mut socket, json!({ "id": cmd["id"], "result": result }));
+                }
+            });
+        }
+    });
+    (format!("ws://127.0.0.1:{port}/devtools/browser/fake"), heard)
+}
+
+/// A solver that answers a wall with the cookies it earned, keeping the createTask body it was sent.
+fn cookie_solver(cookies: Value) -> (String, Arc<Mutex<Option<Value>>>) {
+    use std::io::{Read, Write};
+    let asked: Arc<Mutex<Option<Value>>> = Arc::default();
+    let kept = asked.clone();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            let mut buf = vec![0u8; 65536];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = if req.contains("POST /createTask") {
+                *kept.locked() = req.split("\r\n\r\n").nth(1).and_then(|b| serde_json::from_str(b).ok());
+                r#"{"errorId":0,"taskId":"cs-2f9a1c4e-7b3d-4a51-9e0c-2b6f1d8a4c33"}"#.to_string()
+            } else {
+                json!({ "errorId": 0, "status": "ready", "solution": { "cookies": cookies } }).to_string()
+            };
+            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+        }
+    });
+    (url, asked)
+}
+
+/// A page with no widget on it is not the end of a solve: Cloudflare's interstitial is met with an `AntiCloudflareTask`
+/// that names the node's own proxy and UA, and the cookie it earns is set on the browser for the site.
+#[test]
+fn a_page_with_no_widget_but_a_cloudflare_wall_is_met_with_the_solvers_cookie() {
+    // The pins are the node's one global: the two wall tests take turns.
+    let _turn = PINS.lock().unwrap_or_else(|e| e.into_inner());
+    let (ws, heard) = wall_devtools();
+    let (url, asked) = cookie_solver(json!([{ "name": "cf_clearance", "value": "the-pass" }, { "name": "__cf_bm", "value": "bm" }]));
+    let mut pins = std::collections::BTreeMap::new();
+    pins.insert("shop.example".to_string(), "http://lewis:secret@us.rapidproxy.io:5001".to_string());
+    unbrowse_learn::proxy::pin_all(pins);
+    let solved = page_on(&ws).solve_with(Some(crate::solver::at(&url, "k")));
+    unbrowse_learn::proxy::pin_all(Default::default());
+    let line = solved.expect("the wall is met, not reported as no check");
+    assert!(line.contains("Cloudflare's interstitial"), "{line}");
+    assert!(line.contains("cf_clearance") && line.contains("__cf_bm"), "the cookies it kept are named: {line}");
+    let task = asked.locked().clone().expect("a createTask was sent")["task"].clone();
+    assert_eq!(task["type"], "AntiCloudflareTask");
+    assert_eq!(task["websiteURL"], "https://shop.example/punish");
+    assert_eq!(task["proxy"], "http:us.rapidproxy.io:5001:lewis:secret", "the pass belongs to the IP that solved it");
+    assert!(task["userAgent"].as_str().unwrap_or_default().starts_with("Mozilla/5.0 "));
+    let sent = heard.locked();
+    let set: Vec<&Value> = sent.iter().filter(|(m, _)| m == "Network.setCookie").map(|(_, p)| p).collect();
+    assert_eq!(set.len(), 2, "each cookie is set on the page's host");
+    assert!(set.iter().any(|p| p["name"] == "cf_clearance" && p["value"] == "the-pass" && p["url"] == "https://shop.example/punish"), "{set:?}");
+    assert!(sent.iter().any(|(m, _)| m == "Page.reload"), "the page is read again with the pass on it");
+}
+
+/// A wall no exit is set for is said plainly: its pass would belong to another IP than the walk's, and a gateway that
+/// has none to hand over is the same as the owner having none.
+#[test]
+fn a_wall_with_no_exit_says_why_it_cannot_be_met() {
+    let _turn = PINS.lock().unwrap_or_else(|e| e.into_inner());
+    let (ws, _) = wall_devtools();
+    let (url, _) = cookie_solver(json!([]));
+    unbrowse_learn::proxy::pin_all(Default::default());
+    crate::gateway::refuse("a test's refusal: no exit to hand over");
+    let why = page_on(&ws).solve_with(Some(crate::solver::at(&url, "k"))).unwrap_err();
+    crate::gateway::unrefuse();
+    assert!(why.contains("Cloudflare's interstitial") && why.contains("no exit is set for shop.example"), "{why}");
+}
+
+/// A node with no pin of its own asks the gateway for its exit, and keeps it, so the walk leaves through the address the
+/// solve did. The owner's own pin is never overridden by it.
+#[test]
+fn a_wall_takes_the_gateways_exit_when_the_owner_has_none_and_keeps_it() {
+    let _turn = PINS.lock().unwrap_or_else(|e| e.into_inner());
+    unbrowse_learn::proxy::pin_all(Default::default());
+    let handed = exit_for("gw.example", || Some("http://u:p@exit.example:5001".into()));
+    assert_eq!(handed.as_deref(), Some("http://u:p@exit.example:5001"));
+    assert_eq!(unbrowse_learn::proxy::pinned("gw.example").as_deref(), Some("http://u:p@exit.example:5001"), "kept for the walk");
+    unbrowse_learn::proxy::pin("own.example", "http://owner:p@own.example:5001");
+    let kept = exit_for("own.example", || panic!("the gateway is asked only when the owner has none"));
+    assert_eq!(kept.as_deref(), Some("http://owner:p@own.example:5001"), "the owner's own exit wins");
+    unbrowse_learn::proxy::pin_all(Default::default());
+    assert_eq!(exit_for("none.example", || None), None, "no exit anywhere is none");
+}

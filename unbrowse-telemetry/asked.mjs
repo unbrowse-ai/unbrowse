@@ -18,6 +18,9 @@ export const ASKED_BY_THE_SITE = [
   "error_weeks",
   "arm_weeks",
   "ours",
+  // how much of the network each source tag's installs carry, and how they chose telemetry: the dash's two new panels
+  "routes",
+  "choices",
   "period?days=7",
   "period?days=30",
   "period?days=90",

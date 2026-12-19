@@ -13,7 +13,9 @@ use crate::outcome::{Outcome, Said};
 pub(crate) async fn do_goal_said(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Failed> {
     // `browser: never` holds for everything the ask does, the routes it calls as much as the pages it would walk.
     let shut = matches!(crate::browsers::Use::parse(&body.browser), Ok(crate::browsers::Use::Never));
-    let mut r = call::with_the_browser_shut(shut, do_goal_unsaid(node, a, body)).await;
+    // The ask and the browser policy wrap the whole goal. Keep its large future
+    // off their stack so a worker can still call a route to confirm a new value.
+    let mut r = call::with_the_browser_shut(shut, Box::pin(do_goal_unsaid(node, a, body))).await;
     crate::outcome::stamp("unbrowse_do", &mut r);
     r
 }
@@ -24,18 +26,35 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     do_goal_said(node, a, body).await.map_err(Failed::plain)
 }
 
+/// How long a do's work may go on behind its reply: the page's own walk's time, not the [`super::asks::WALL`] an
+/// ask's work is otherwise ended at. A heavy page's walk outlasts that wall — hundreds of calls, a door's challenge
+/// met before the page, a second walk for the value — and was ended for it (etsy.com, trip.com and dexscreener.com
+/// each read "the work went on 120 s behind its reply and was ended there", 10 December 2026). The walk's own limits
+/// bound it, and it stays under the caller's longest wait ([`super::asks::MOST_WAIT`]) and the answer's keep
+/// ([`super::asks::KEPT`]).
+pub(crate) const WALK_WALL: std::time::Duration =
+    if cfg!(test) { std::time::Duration::from_secs(3) } else { std::time::Duration::from_secs(420) };
+
 async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Failed> {
     if store::load_settings().paused {
         return Err(Failed::new(StatusCode::SERVICE_UNAVAILABLE, crate::outcome::PAUSED, Said::new(Outcome::Paused, "settings.paused")));
     }
+    // The work this ask waits on is a walk of the page, and is given the walk's own wall rather than the one a
+    // stuck ask's work is ended at. Work an ask has to end is still ended: a walk that never settles meets this wall.
+    if let Some(ask) = super::asks::current() {
+        ask.goes_on_for(WALK_WALL);
+    }
     // The ask's time to its reply, as a reply the browser answered says it (`run::as_a_reply`).
     let ask_began = std::time::Instant::now();
-    let goal = body.goal.trim().to_string();
+    let url = body.url.trim().to_string();
+    let goal = match body.goal.trim() {
+        "" if !url.is_empty() => "read the page".to_string(),
+        g => g.to_string(),
+    };
     if goal.is_empty() {
         return Err(Failed::new(StatusCode::BAD_REQUEST, "say what you want in goal, e.g. 'search Hacker News stories'", Said::new(Outcome::BadRequest, "args")));
     }
     let browser = crate::browsers::Use::parse(&body.browser).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let url = body.url.trim().to_string();
     #[cfg(test)]
     if let Some(r) = slow::run(&url).await {
         return r;
@@ -190,6 +209,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                         Err(why) => (StatusCode::UNPROCESSABLE_ENTITY, why),
                     }
                 }
+                Ok((r, _)) if r.get("rate_limited").is_some() => return Err(rate_limited(&r)),
                 Ok((r, None)) if r["ok"].as_bool() == Some(true) => (StatusCode::BAD_GATEWAY, "the call returned no data to confirm".to_string()),
                 Ok((r, _)) => (StatusCode::BAD_GATEWAY, r["error"].as_str().unwrap_or("its call failed").to_string()),
                 Err(failure) => failure,
@@ -310,6 +330,8 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                     };
                     return Ok(json!({ "how": how, "route": route_json(answered), "result": records_for_ask(r, answered, &ask, &body.fields, whole.as_deref()) }));
                 }
+                // The site's rate limit: no walk clears it, so the page is not walked or confirmed for it.
+                Some(_) if r.get("rate_limited").is_some() => return Err(rate_limited(&r)),
                 Some(why) => {
                     if let Some(out) = empty_page_reply(&r, &route, &ask, whole.as_deref(), &body.fields, why.as_str()) {
                         return Ok(out);
@@ -617,8 +639,16 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             let page = do_browse(node, a, vec!["snapshot".into(), "-i".into(), "--urls".into()], site.clone(), String::new(), &body.session).await?;
             let mut reply = json!({ "how": "browse", "site": site, "page": page["output"], "why": why,
                     "note": "The page is open in the node's browser. Drive it with unbrowse_browse (click, fill, press): the call your steps send becomes a route, named in the reply's learned, and next time unbrowse_do calls it." });
-            let owner = crate::hands::owner_reach(node.events.watchers(), crate::browsers::headless_only()) != "off";
-            hands_said(&unlearned, &goal, &url, Some(&site), owner).put(&mut reply);
+            let owner = crate::hands::owner_reach_of(node) != "off";
+            let vault_refs: Vec<String> = opened["vault_logins"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .filter(|v: &Vec<String>| !v.is_empty())
+                .unwrap_or_else(|| super::browse::vault_refs_for(&site, Some(&url)));
+            if !vault_refs.is_empty() {
+                reply["vault_logins"] = json!(vault_refs);
+            }
+            hands_said_with_vault(&unlearned, &goal, &url, Some(&site), owner, &vault_refs).put(&mut reply);
             reply
         }
     };
@@ -648,6 +678,10 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
 /// node's browser (`site`) or to be asked for alone; the site's check, for the agent's own eyes; the owner's sign-in,
 /// where the owner can be asked (`owner`, as `unbrowse_whoami` says it); a door that held, nothing.
 pub(super) fn hands_said(why: &Unlearned, goal: &str, url: &str, site: Option<&str>, owner: bool) -> Said {
+    hands_said_with_vault(why, goal, url, site, owner, &[])
+}
+
+pub(super) fn hands_said_with_vault(why: &Unlearned, goal: &str, url: &str, site: Option<&str>, owner: bool, vault_refs: &[String]) -> Said {
     let (outcome, from) = why.outcome();
     let said = Said::new(outcome, from);
     match (outcome, site) {
@@ -664,6 +698,10 @@ pub(super) fn hands_said(why: &Unlearned, goal: &str, url: &str, site: Option<&s
             said.then("unbrowse_challenge", look)
         }
         (Outcome::Refused, _) => said,
+        (Outcome::NeedsPerson, Some(site)) if !vault_refs.is_empty() => {
+            Said::new(Outcome::NeedsHands, "goal.vault_sign_in")
+                .then("unbrowse_browse", json!({ "do": ["snapshot", "-i", "--urls"], "site": site }))
+        }
         (Outcome::NeedsPerson, Some(site)) if owner => {
             said.then("unbrowse_browse", json!({ "do": ["ask_owner", format!("sign in to {site}: it sent the page to its sign-in")], "site": site }))
         }
@@ -1259,6 +1297,17 @@ pub(super) fn superseded<'a>(routes: &'a [store::Route], goal: &str, url: &str, 
 
 /// The routes that do `goal`: what each does says the same words, in any order and case, on the page's site or
 /// the call's site when `url` is given. Never a guess: sharing only some words is not enough.
+/// A call that ended on the site's rate limit, said as what it is: the site's own wait, and that nothing else was tried.
+/// A browser walk meets the same limit, and asking again at once makes it longer.
+fn rate_limited(r: &Value) -> Failed {
+    let wait = r["rate_limited"]["retry_after_s"].as_u64();
+    let why = match wait {
+        Some(s) => format!("the site is rate-limiting this node (429) and asked to be left alone {s} s: ask again after that. The page was not walked again, which no walk clears"),
+        None => "the site is rate-limiting this node (429): ask again in a while. The page was not walked again, which no walk clears".to_string(),
+    };
+    Failed::new(StatusCode::TOO_MANY_REQUESTS, why, Said::new(Outcome::CallFailed, "goal.rate_limited"))
+}
+
 pub(super) fn routes_for<'a>(routes: &'a [store::Route], goal: &str, url: &str) -> Vec<&'a store::Route> {
     let said = unbrowse_learn::goal::words(goal);
     let site_of_url = |u: &str| url::Url::parse(u).ok().and_then(|u| u.host_str().map(unbrowse_learn::identity::site_of));
@@ -1964,6 +2013,23 @@ pub(super) fn unreached(route: &store::Route, given: &HashMap<String, String>) -
 /// The agent's inputs by the route's own names. A name the route doesn't take, but under which one of its calls sends
 /// an input (`query`, for a route whose input `q` goes out as `?query=`), is that input. Any other name is ignored,
 /// and comes back to be said in the reply: a value the call never sends must never look as if it were used.
+fn strip_wrapping_quotes(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2 && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\''))) {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+fn norm_input_key(s: &str) -> String {
+    s.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
 pub(super) fn bind_inputs(route: &store::Route, given: HashMap<String, String>) -> (HashMap<String, String>, Vec<String>) {
     use unbrowse_learn::{slots::Loc, Class};
     let takes = |n: &str| route.inputs.iter().any(|i| i.name == n);
@@ -1978,7 +2044,20 @@ pub(super) fn bind_inputs(route: &store::Route, given: HashMap<String, String>) 
     let mut bound: HashMap<String, String> = given.iter().filter(|(k, _)| takes(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
     let mut ignored = Vec::new();
     for (k, v) in given.into_iter().filter(|(k, _)| !takes(k)) {
-        match sent_as(&k).filter(|name| !bound.contains_key(name)) {
+        let unquoted = strip_wrapping_quotes(&k);
+        let matched = if takes(unquoted) && !bound.contains_key(unquoted) {
+            Some(unquoted.to_string())
+        } else if let Some(name) = sent_as(&k).or_else(|| sent_as(unquoted)).filter(|name| !bound.contains_key(name)) {
+            Some(name)
+        } else {
+            let nk = norm_input_key(unquoted);
+            let mut hits = route.inputs.iter().filter(|i| !nk.is_empty() && norm_input_key(&i.name) == nk);
+            match (hits.next(), hits.next()) {
+                (Some(only), None) if !bound.contains_key(&only.name) => Some(only.name.clone()),
+                _ => None,
+            }
+        };
+        match matched {
             Some(name) => {
                 bound.insert(name, v);
             }
@@ -2041,7 +2120,7 @@ pub(super) async fn do_walk(node: &Arc<Node>, a: &Agent, url: String, goal: Stri
     let (url2, id2) = (url.clone(), id.clone());
     let view = tokio::task::spawn_blocking(move || match learn::view(&n.walks, &id2) {
         Some(v) => Ok(v),
-        None => learn::walk_as(&n.walks, &url2, &id2, &who, &|_| {}),
+        None => learn::walk_with_auth(&n.walks, &url2, &id2, &who, Some(&n), &|_| {}),
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?

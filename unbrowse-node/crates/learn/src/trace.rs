@@ -1024,10 +1024,65 @@ fn unpack_devalue(value: &serde_json::Value) -> Option<serde_json::Value> {
     Some(resolved)
 }
 
-/// Each script on the page whose tag says it holds JSON, and that parses, in the page's order.
+/// Extracts pure JSON objects from inline global-state assignments inside a `<script>` tag
+/// (e.g. `window.__INITIAL_STATE__ = {...};`, `window['__CONFIG__']={...};window['__STATE__']={...};`).
+fn window_state_jsons(script: &str) -> Vec<(&str, serde_json::Value)> {
+    const PREFIXES: [&str; 6] = ["window.", "window[", "self.", "self[", "globalThis.", "globalThis["];
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < script.len() {
+        let rest = &script[pos..];
+        let trimmed_start = rest.len() - rest.trim_start_matches(|c: char| c.is_whitespace() || c == ';').len();
+        pos += trimmed_start;
+        if pos >= script.len() {
+            break;
+        }
+        let s = &script[pos..];
+        if !PREFIXES.iter().any(|p| s.starts_with(p)) {
+            break;
+        }
+        let Some(eq) = s.get(..128.min(s.len())).and_then(|head| head.find('=')) else {
+            break;
+        };
+        let lhs = s[..eq].trim();
+        if lhs.is_empty()
+            || !lhs
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'[' | b']' | b'\'' | b'"' | b'$' | b' '))
+        {
+            break;
+        }
+        let after_eq = &s[eq + 1..];
+        let ws = after_eq.len() - after_eq.trim_start().len();
+        let rhs_start = pos + eq + 1 + ws;
+        if !script[rhs_start..].starts_with('{') {
+            break;
+        }
+        let mut stream = serde_json::Deserializer::from_str(&script[rhs_start..]).into_iter::<serde_json::Value>();
+        match stream.next() {
+            Some(Ok(val)) if val.is_object() => {
+                let consumed = stream.byte_offset();
+                if consumed == 0 {
+                    break;
+                }
+                out.push((&script[rhs_start..rhs_start + consumed], val));
+                pos = rhs_start + consumed;
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+/// Each script on the page whose tag says it holds JSON (or that assigns pure JSON objects to global
+/// window state variables), and that parses, in the page's order.
 fn json_blobs(body: &str) -> impl Iterator<Item = (&str, serde_json::Value, bool)> {
     let mut from = 0;
+    let mut pending: std::collections::VecDeque<(&str, serde_json::Value, bool)> = std::collections::VecDeque::new();
     std::iter::from_fn(move || loop {
+        if let Some(item) = pending.pop_front() {
+            return Some(item);
+        }
         let start = body[from..].find("<script")?;
         let tag_start = from + start;
         let tag_len = body[tag_start..].find('>')?;
@@ -1038,12 +1093,22 @@ fn json_blobs(body: &str) -> impl Iterator<Item = (&str, serde_json::Value, bool
         let json = attrs.contains(r#"type="application/json""#) || attrs.contains("type='application/json'");
         let candidate = &body[content_start..content_start + rel_end];
         from = content_start + rel_end;
-        if let Some(value) = json.then(|| serde_json::from_str(candidate).ok()).flatten() {
-            let (value, unpacked) = match unpack_devalue(&value) {
-                Some(v) => (v, true),
-                None => (value, false),
-            };
-            return Some((candidate, value, unpacked));
+        if json {
+            if let Ok(value) = serde_json::from_str(candidate) {
+                let (value, unpacked) = match unpack_devalue(&value) {
+                    Some(v) => (v, true),
+                    None => (value, false),
+                };
+                return Some((candidate, value, unpacked));
+            }
+        } else {
+            for (raw, value) in window_state_jsons(candidate) {
+                let (value, unpacked) = match unpack_devalue(&value) {
+                    Some(v) => (v, true),
+                    None => (value, false),
+                };
+                pending.push_back((raw, value, unpacked));
+            }
         }
     })
 }

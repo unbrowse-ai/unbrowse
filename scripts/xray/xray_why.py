@@ -91,6 +91,8 @@ WHY = {
                                gap='The door is read from the walk before any call is scored; a call it takes is never a candidate, so a door read wrong leaves a learn with nothing to pick.'),
     'door-took-calls': dict(seam=['trace.rs::door_why', 'learn.rs::door_taken', 'graph.rs::without_its_door'], tree=None, rebuild=[]),
     'picked-below-top': dict(seam=['learn.rs::pick_and_keep'], tree='answer.step', rebuild=['lab/answer.rs::settle', 'lab/answer.rs::answer_of_two']),
+    'narrow-list': dict(seam=['learn.rs::ranked_pick', 'learn.rs::lists_far_less'], tree='answer.step', rebuild=['lab/answer.rs::settle']),
+    'unchanged-answer': dict(seam=['learn/experiment.rs::unchanged_in_walk', 'learn.rs::ranked_pick', 'learn.rs::learn_plain', 'learn.rs::hears_with'], tree='answer.step', rebuild=['lab/answer.rs::answer_of_two']),
     'connection-as-refusal': dict(seam=['learn/links.rs::borne_out', 'learn/links.rs::put_to_the_site', 'client.rs::call_with_ledger'], tree=None, rebuild=['lab/call.rs::call'],
                                   gap='A refusal, a changed answer and a connection that failed are one outcome to the pass that asked, so a trial that never reached the site is counted against the route.'),
     'opaque-leaf': dict(seam=['graph.rs::opaque_leaves', 'signing.rs::discover', 'slice.rs::module_call', 'learn.rs::route_of_by'], tree='every value a node of route.value-dag: an input, an earlier answer, the session, the page markup, a transform, a page function with its argument edges', rebuild=['signing.rs::written_at', 'signing.rs::samples_for']),

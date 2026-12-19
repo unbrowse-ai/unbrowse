@@ -1,0 +1,22 @@
+{
+  "claim": "unb act sends speculative role-filtered multi-head Clef requests (click_target, type_text_target, select_target), supports --model clef|clef-flash (default clef), uses --fast snapshots with fallback, stops on repeated no-progress actions, and never leaks raw input values",
+  "test": [
+    "cargo",
+    "test",
+    "--manifest-path",
+    "unbrowse-node/Cargo.toml",
+    "-p",
+    "unbrowse-node-app",
+    "--bin",
+    "unb",
+    "act::tests"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/bin/unb/act.rs"
+  ],
+  "qualified": {
+    "at": "2026-12-11T02:10:00+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}

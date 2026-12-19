@@ -1,0 +1,20 @@
+{
+  "claim": "Routes a node already kept more than once for one call are folded into the one that stands or is most used, keeping goals and counts, and each old id leads to it",
+  "test": [
+    ".contracts/regressions/node_test.sh",
+    "store::route_record_tests::routes_already_kept_twice_for_one_call_are_merged_into_one"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/store.rs"
+  ],
+  "role": "source",
+  "against": "e808c9ee",
+  "verifier_inputs": [
+    ".contracts/regressions/node_test.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-09T11:53:48.482113+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}
