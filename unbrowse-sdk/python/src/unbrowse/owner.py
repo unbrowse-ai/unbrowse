@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import re
 import urllib.parse
 import warnings
 from typing import Any, Callable, Dict, Iterator, Optional, Tuple, Union
@@ -16,6 +17,25 @@ from .client import DEFAULT_NODE, _send, error_for
 
 # A call the owner runs may heal by walking the site again: it can take minutes.
 DEFAULT_TIMEOUT = float(wire.CALL_WAIT_SECS)
+
+
+_LINE_END = re.compile(rb"\r\n?|\n")
+
+
+def _event_lines(response: Any) -> Iterator[str]:
+    """Emit a line immediately on CR or LF, even when the connection stays open."""
+    pending = bytearray()
+    after_cr = False
+    while chunk := response.read1(8192):
+        # A CR at the end of the last read already emitted a line.
+        start = 1 if after_cr and chunk.startswith(b"\n") else 0
+        after_cr = chunk.endswith(b"\r")
+        for ending in _LINE_END.finditer(chunk, start):
+            pending.extend(chunk[start:ending.start()])
+            yield pending.decode("utf-8", "replace")
+            pending.clear()
+            start = ending.end()
+        pending.extend(chunk[start:])
 
 
 class UnbrowseOwner(OwnerCommands):
@@ -99,8 +119,7 @@ class UnbrowseOwner(OwnerCommands):
         with res:
             yield "open", None
             name, data, ident = "message", [], ""
-            for raw in res:
-                line = raw.decode("utf-8", "replace").rstrip("\r\n")
+            for line in _event_lines(res):
                 if not line:
                     if data:
                         text = "\n".join(data)

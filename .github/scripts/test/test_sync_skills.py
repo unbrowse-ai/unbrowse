@@ -41,6 +41,12 @@ class SyncSkills(unittest.TestCase):
         self.assertIn("the platform way in", copy)
         self.assertIn("## Rest", copy)
 
+    def test_an_argument_that_is_not_check_is_refused_not_read_as_write(self):
+        # A mistyped --chek must not rewrite the copies and exit green:
+        # the check that was asked for would never name the stale copy.
+        for argv in (["--chek"], ["--check", "extra"], ["write"]):
+            with self.assertRaises(SystemExit, msg=argv):
+                sync_skills.main(argv)
 
 if __name__ == "__main__":
     unittest.main()
