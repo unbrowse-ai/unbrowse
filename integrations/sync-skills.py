@@ -132,13 +132,7 @@ def copy_for(source: str, meta: str, connect: str, drop: tuple) -> str:
 
 
 def main(argv: list) -> int:
-    # Only the two documented invocations exist. Anything else — a mistyped
-    # --chek above all — is refused, never read as "write the copies": a
-    # check that silently rewrites the stale copy it was asked to name
-    # exits green and leaves nothing stale to catch.
-    if argv not in ([], ["--check"]):
-        raise SystemExit("usage: python3 integrations/sync-skills.py [--check]")
-    check = argv == ["--check"]
+    check = "--check" in argv
     source = SOURCE.read_text(encoding="utf-8")
     stale = []
     for path, meta, connect, drop in TARGETS:

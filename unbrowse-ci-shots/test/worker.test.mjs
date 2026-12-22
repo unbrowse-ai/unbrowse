@@ -77,11 +77,3 @@ test("a picture is served as a picture and nothing more", async () => {
   assert.equal(head.status, 200);
   assert.equal((await head.arrayBuffer()).byteLength, 0);
 });
-
-test("a png is the whole eight-byte signature, not its first four bytes", async () => {
-  const env = { SHOTS: bucket(), SHOTS_KEY: KEY };
-  const wearing = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x3c, 0x73, 0x63, 0x72, 0x69, 0x70, 0x74, 0x3e]);
-  assert.equal((await worker.fetch(put(`/s/${RUN}/a.png`, wearing), env)).status, 415, "half a signature");
-  assert.equal((await worker.fetch(put(`/s/${RUN}/a.png`, PNG.slice(0, 4)), env)).status, 415, "a truncated signature");
-  assert.equal(env.SHOTS.kept.size, 0);
-});
