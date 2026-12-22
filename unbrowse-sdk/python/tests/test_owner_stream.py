@@ -65,6 +65,13 @@ class EventLines(WithoutOwnerToken, unittest.TestCase):
             self.assertEqual(response.read1.call_count, 4)
             self.assertEqual(list(events), [("message", 2)])
 
+    def test_unterminated_final_line_is_flushed_at_eof(self):
+        from io import BytesIO
+        from unbrowse.owner import _event_lines
+
+        response = BytesIO(b"data: 1\n\ndata: trailing-no-newline")
+        self.assertEqual(list(_event_lines(response)), ["data: 1", "", "data: trailing-no-newline"])
+
     def test_an_event_with_no_name_is_a_message_and_a_value_may_have_no_space_after_the_colon(self):
         self.assertEqual(self.events("data:{\"a\":1}\n\nid: 9\nretry: 5\ndata: plain\n\n"), [("open", None), ("message", {"a": 1}), ("message", "plain")])
 

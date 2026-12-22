@@ -271,6 +271,10 @@ def attributions_invalid(root=ROOT):
                 errors.append(
                     f"{ATTRIBUTIONS}: contributor {login!r} email must be canonical {expected_email!r}, got {email!r}"
                 )
+            elif _is_internal_or_bot(name if isinstance(name, str) else login, email, extra_internal_emails=_extra_internal_emails(root)):
+                errors.append(
+                    f"{ATTRIBUTIONS}: contributor {login!r} must not be an internal maintainer, AI tool, or bot"
+                )
 
     skip = excluded(root)
     entries = doc.get("attributions")
@@ -461,6 +465,9 @@ def harvest_attributions(src, dest=None, source="HEAD", since=None, include_ledg
     emitted trailer matches `forbidden(src)`.
     """
     src = pathlib.Path(src)
+    ledger_errs = attributions_invalid(src)
+    if ledger_errs:
+        raise ValueError(f"invalid attribution ledger: {ledger_errs[0]}")
     ledger = load_attributions(src) or {}
     public_repo = ledger.get("public_repo") or DEFAULT_PUBLIC_REPO
     ledger_contributors = ledger.get("contributors") or {}
@@ -498,7 +505,12 @@ def harvest_attributions(src, dest=None, source="HEAD", since=None, include_ledg
         info = ledger_contributors.get(login)
         if not info:
             return None
-        return {"login": login, "name": info["name"], "email": info["email"]}
+        email = str(info.get("email") or "").strip()
+        if not NOREPLY_ID_RE.match(email):
+            return None
+        if _is_internal_or_bot(info.get("name", ""), email, extra_internal_emails=extra_internal):
+            return None
+        return {"login": login, "name": info["name"], "email": email}
 
     # Index ledger by PR and core_commits
     pr_to_entries = {}
@@ -523,14 +535,19 @@ def harvest_attributions(src, dest=None, source="HEAD", since=None, include_ledg
 
         # Harvest Author and Co-authored-by trailers
         c_idents = []
+        has_internal_coauthor = False
         author_ident = _canonicalize_identity(
             c["author_name"], c["author_email"], ledger_contributors, extra_internal_emails=extra_internal
         )
         if author_ident is not None:
             c_idents.append(author_ident)
         for m in COAUTHOR_RE.finditer(c["body"]):
+            co_name, co_email = m.group(1), m.group(2)
+            if _is_internal_or_bot(co_name, co_email, extra_internal_emails=extra_internal):
+                has_internal_coauthor = True
+                continue
             co_ident = _canonicalize_identity(
-                m.group(1), m.group(2), ledger_contributors, extra_internal_emails=extra_internal
+                co_name, co_email, ledger_contributors, extra_internal_emails=extra_internal
             )
             if co_ident is not None and all(x["email"] != co_ident["email"] for x in c_idents):
                 c_idents.append(co_ident)
@@ -538,14 +555,19 @@ def harvest_attributions(src, dest=None, source="HEAD", since=None, include_ledg
         for ident in c_idents:
             record_contrib(ident, prs=c_prs, paths=c_files)
 
-        # Match ledger entries by PR
+        # Match ledger entries by PR (scoped to entry paths when the ledger lists paths)
         matched_ledger = False
+        ledger_attributed_files = set()
         for pr_num in c_prs:
             for entry in pr_to_entries.get(pr_num, []):
                 ident = ledger_ident(entry["contributor"])
                 if ident is not None:
-                    matched_ledger = True
-                    record_contrib(ident, prs=[pr_num], paths=c_files)
+                    entry_paths = set(entry.get("paths") or [])
+                    scoped = [p for p in c_files if p in entry_paths] if entry_paths else list(c_files)
+                    if scoped:
+                        matched_ledger = True
+                        ledger_attributed_files.update(scoped)
+                        record_contrib(ident, prs=[pr_num], paths=scoped)
 
         # Match ledger entries by core_commits
         sha = c["sha"].lower()
@@ -554,15 +576,20 @@ def harvest_attributions(src, dest=None, source="HEAD", since=None, include_ledg
                 if sha == csha.lower() or sha.startswith(csha.lower()):
                     ident = ledger_ident(entry["contributor"])
                     if ident is not None:
-                        matched_ledger = True
-                        record_contrib(ident, prs=entry.get("prs", []), paths=entry.get("paths", []))
+                        entry_paths = set(entry.get("paths") or [])
+                        scoped = [p for p in c_files if p in entry_paths] if entry_paths else list(c_files)
+                        if scoped:
+                            matched_ledger = True
+                            ledger_attributed_files.update(scoped)
+                            record_contrib(ident, prs=entry.get("prs", []), paths=scoped)
                     break
 
-        # Record internal/unattributed ownership when commit author was not an external contributor
-        # (unless this commit explicitly ported an external PR via ledger/co-author without mixed authorship).
-        if author_ident is None and (not matched_ledger or c_idents):
+        # Record internal/unattributed ownership for files authored or co-authored by an internal
+        # maintainer that are not exclusively attributed to an external PR port.
+        if author_ident is None or has_internal_coauthor:
             for p in c_files:
-                file_owners.setdefault(p, set()).add(INTERNAL_OWNER_SENTINEL)
+                if has_internal_coauthor or not matched_ledger or c_idents or p not in ledger_attributed_files:
+                    file_owners.setdefault(p, set()).add(INTERNAL_OWNER_SENTINEL)
 
     # Match ledger entries by staged/changed paths when include_ledger=True
     if include_ledger and ledger_entries:
