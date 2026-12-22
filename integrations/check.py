@@ -79,6 +79,26 @@ def named_inside(p: Path, what: str) -> bool:
     return len(problems) == before
 
 
+def as_path(value, what: str):
+    """A relative path a manifest can name. Empty and non-strings are not paths."""
+    if (
+        isinstance(value, str)
+        and value not in ("", ".", "..")
+        and not value.startswith(("/", "\\"))
+        and ".." not in Path(value).parts
+    ):
+        return value
+    fail(f"{what} should be a path, not {value!r}")
+    return None
+
+
+def as_list(value, what: str):
+    if isinstance(value, list):
+        return value
+    fail(f"{what} should be a list, not {value!r}")
+    return []
+
+
 # ---- every JSON file, every link ----
 
 json_files = [REPO / ".claude-plugin" / "marketplace.json", REPO / ".agents" / "plugins" / "marketplace.json"]
@@ -97,7 +117,13 @@ for p in json_files:
 # ---- the Claude Code marketplace and plugin ----
 
 claude_market = load_json(REPO / ".claude-plugin" / "marketplace.json") or {}
-for entry in claude_market.get("plugins", []):
+if not isinstance(claude_market, dict):
+    fail(f".claude-plugin/marketplace.json should be an object, not {claude_market!r}")
+    claude_market = {}
+for entry in as_list(claude_market.get("plugins", []), ".claude-plugin/marketplace.json plugins"):
+    if not isinstance(entry, dict):
+        fail(f".claude-plugin/marketplace.json: a plugin entry should be an object, not {entry!r}")
+        continue
     src = entry.get("source")
     if not isinstance(src, str) or not src.startswith("./"):
         fail(f".claude-plugin/marketplace.json: {entry.get('name')}'s source should be a ./ path, not {src!r}")
@@ -117,8 +143,18 @@ for entry in claude_market.get("plugins", []):
         for name in re.findall(r"\$\{user_config\.([A-Za-z0-9_]+)\}", text):
             if name not in user_config:
                 fail(f"{rel(mcp_path)}: ${{user_config.{name}}} isn't in plugin.json's userConfig")
-        servers = (load_json(mcp_path) or {}).get("mcpServers", {})
+        loaded = load_json(mcp_path) or {}
+        if not isinstance(loaded, dict):
+            fail(f"{rel(mcp_path)} should be an object, not {loaded!r}")
+            loaded = {}
+        servers = loaded.get("mcpServers", {})
+        if not isinstance(servers, dict):
+            fail(f"{rel(mcp_path)}: mcpServers should be an object, not {servers!r}")
+            servers = {}
         for sname, server in servers.items():
+            if not isinstance(server, dict):
+                fail(f"{rel(mcp_path)}: server {sname} should be an object, not {server!r}")
+                continue
             # The token goes through `unbrowse mcp`, which proves the node first; an HTTP entry hands it to the client.
             if server.get("command") != "unbrowse" or (server.get("args") or [None])[0] != "mcp" or "--agent" not in (server.get("args") or []) or "UNBROWSE_AGENT_TOKEN" in json.dumps(server) or "url" in server or "headers" in server:
                 fail(f"{rel(mcp_path)}: server {sname} should start `unbrowse mcp`, never send the token itself")
@@ -130,8 +166,18 @@ for entry in claude_market.get("plugins", []):
 # ---- the Codex marketplace and plugin ----
 
 codex_market = load_json(REPO / ".agents" / "plugins" / "marketplace.json") or {}
-for entry in codex_market.get("plugins", []):
-    src = (entry.get("source") or {}).get("path")
+if not isinstance(codex_market, dict):
+    fail(f".agents/plugins/marketplace.json should be an object, not {codex_market!r}")
+    codex_market = {}
+for entry in as_list(codex_market.get("plugins", []), ".agents/plugins/marketplace.json plugins"):
+    if not isinstance(entry, dict):
+        fail(f".agents/plugins/marketplace.json: a plugin entry should be an object, not {entry!r}")
+        continue
+    source = entry.get("source")
+    if not isinstance(source, dict):
+        fail(f".agents/plugins/marketplace.json: {entry.get('name')}'s source should be an object, not {source!r}")
+        continue
+    src = source.get("path")
     if not isinstance(src, str) or not src.startswith("./"):
         fail(f".agents/plugins/marketplace.json: {entry.get('name')}'s source.path should be a ./ path, not {src!r}")
         continue
@@ -141,19 +187,40 @@ for entry in codex_market.get("plugins", []):
     if not must_exist(plugin / ".codex-plugin" / "plugin.json", f"Codex plugin {entry.get('name')}"):
         continue
     manifest = load_json(plugin / ".codex-plugin" / "plugin.json") or {}
+    if not isinstance(manifest, dict):
+        fail(f"{src}: plugin.json should be an object, not {manifest!r}")
+        continue
     if manifest.get("name") != entry.get("name"):
         fail(f"{src}: plugin.json names {manifest.get('name')!r}, the marketplace {entry.get('name')!r}")
-    for key in ("skills", "mcpServers"):
-        if key in manifest and isinstance(manifest[key], str):
-            if named_inside(plugin / manifest[key], f"Codex plugin.json's {key}"):
-                must_exist(plugin / manifest[key], f"Codex plugin.json's {key}")
-    skills_dir = plugin / manifest.get("skills", "skills") if isinstance(manifest.get("skills", "skills"), str) else plugin / "skills"
-    for skill in skills_dir.iterdir() if skills_dir.is_dir() and REPO in skills_dir.resolve().parents else []:
+    skills_rel = "skills"
+    if "skills" in manifest:
+        skills_rel = as_path(manifest["skills"], f"{src}: plugin.json's skills")
+        if isinstance(skills_rel, str) and named_inside(plugin / skills_rel, f"{src}: plugin.json's skills"):
+            must_exist(plugin / skills_rel, f"{src}: plugin.json's skills")
+    mcp_rel = ".mcp.json"
+    if "mcpServers" in manifest:
+        mcp_rel = as_path(manifest["mcpServers"], f"{src}: plugin.json's mcpServers")
+        if isinstance(mcp_rel, str) and named_inside(plugin / mcp_rel, f"{src}: plugin.json's mcpServers"):
+            must_exist(plugin / mcp_rel, f"{src}: plugin.json's mcpServers")
+    skills_dir = plugin / skills_rel if isinstance(skills_rel, str) else plugin / "skills"
+    for skill in skills_dir.iterdir() if isinstance(skills_rel, str) and skills_dir.is_dir() and REPO in skills_dir.resolve().parents else []:
         if skill.is_symlink():
             fail(f"{rel(skill)}: Codex skips links when it installs a plugin; carry a copy (integrations/sync-skills.py)")
         must_exist(skill / "SKILL.md", f"Codex plugin skill {skill.name}")
-    servers = (load_json(plugin / manifest.get("mcpServers", ".mcp.json")) or {}).get("mcpServers", {})
+    servers = {}
+    if isinstance(mcp_rel, str):
+        loaded = load_json(plugin / mcp_rel) or {}
+        if not isinstance(loaded, dict):
+            fail(f"{src}: {mcp_rel} should be an object, not {loaded!r}")
+            loaded = {}
+        servers = loaded.get("mcpServers", {})
+        if not isinstance(servers, dict):
+            fail(f"{src}: mcpServers should be an object, not {servers!r}")
+            servers = {}
     for sname, server in servers.items():
+        if not isinstance(server, dict):
+            fail(f"{src}: server {sname} should be an object, not {server!r}")
+            continue
         if (
             server.get("command") != "unbrowse"
             or (server.get("args") or [None])[0] != "mcp"
@@ -167,19 +234,41 @@ for entry in codex_market.get("plugins", []):
 # ---- the tools each plugin declares, against what the node serves ----
 
 api = load_json(REPO / "unbrowse-node" / "agent-api.json") or {}
-served = [p["tool"] for p in api.get("primitives", [])]
+if not isinstance(api, dict):
+    fail(f"unbrowse-node/agent-api.json should be an object, not {api!r}")
+    api = {}
+prims = api.get("primitives", [])
+if not isinstance(prims, list):
+    fail(f"unbrowse-node/agent-api.json primitives should be a list, not {prims!r}")
+    prims = []
+served = []
+for p in prims:
+    if not isinstance(p, dict) or not isinstance(p.get("tool"), str) or not p["tool"]:
+        fail(f"unbrowse-node/agent-api.json: a primitive needs a tool name, not {p!r}")
+        continue
+    served.append(p["tool"])
 if not served:
     fail("unbrowse-node/agent-api.json lists no primitives")
 
 
 openclaw = load_json(HERE / "openclaw" / "openclaw.plugin.json") or {}
-for d in openclaw.get("skills", []):
-    if isinstance(d, str) and named_inside(HERE / "openclaw" / d, "openclaw.plugin.json's skills"):
-        must_exist(HERE / "openclaw" / d, "openclaw.plugin.json's skills")
+if not isinstance(openclaw, dict):
+    fail(f"openclaw.plugin.json should be an object, not {openclaw!r}")
+    openclaw = {}
+for d in as_list(openclaw.get("skills", []), "openclaw.plugin.json skills"):
+    rel_path = as_path(d, "openclaw.plugin.json's skills entry")
+    if rel_path is not None and named_inside(HERE / "openclaw" / rel_path, "openclaw.plugin.json's skills"):
+        must_exist(HERE / "openclaw" / rel_path, "openclaw.plugin.json's skills")
 openclaw_pkg = load_json(HERE / "openclaw" / "package.json") or {}
-for f in openclaw_pkg.get("files", []):
-    if f != "dist" and isinstance(f, str) and named_inside(HERE / "openclaw" / f, "openclaw/package.json's files"):
-        must_exist(HERE / "openclaw" / f, "openclaw/package.json's files")
+if not isinstance(openclaw_pkg, dict):
+    fail(f"openclaw/package.json should be an object, not {openclaw_pkg!r}")
+    openclaw_pkg = {}
+for f in as_list(openclaw_pkg.get("files", []), "openclaw/package.json files"):
+    if f == "dist":
+        continue
+    rel_path = as_path(f, "openclaw/package.json's files entry")
+    if rel_path is not None and named_inside(HERE / "openclaw" / rel_path, "openclaw/package.json's files"):
+        must_exist(HERE / "openclaw" / rel_path, "openclaw/package.json's files")
 
 # ---- the skill and its copies ----
 
