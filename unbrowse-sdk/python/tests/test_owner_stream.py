@@ -48,13 +48,22 @@ class EventLines(WithoutOwnerToken, unittest.TestCase):
         text = ': keep-alive\r\n\r\nevent: call\r\ndata: {"phase":"start",\r\ndata: "route":"hn-search"}\r\n\r\nevent: eye\r\ndata: not json\r\n\r\nevent: activity\r\ndata: null\r\n\r\n'
         self.assertEqual(self.events(text), EXPECTED)
 
-    # UNB-181. Fails on the current src: the reader splits on LF only, so a stream whose lines end in a lone CR (which
-    # the event-stream format allows) reads as one long line and no event comes out of it. Marked as the failure it is
-    # until src/unbrowse/owner.py reads such a stream; then this reports an unexpected success, and the mark goes.
-    @unittest.expectedFailure
     def test_a_stream_with_bare_cr_line_endings_is_read_event_by_event(self):
         text = ': keep-alive\r\revent: call\rdata: {"phase":"start",\rdata: "route":"hn-search"}\r\revent: eye\rdata: not json\r\revent: activity\rdata: null\r\r'
         self.assertEqual(self.events(text), EXPECTED)
+
+    def test_split_crlf_and_utf8_across_reads(self):
+        from unittest.mock import patch
+        from io import BytesIO
+
+        response = BytesIO()
+        chunks = [b"event: item\r", b"\ndata: \xc3", b"\xa9\r", b"\n\r", b"\ndata: 2\r\r", b""]
+        with patch.object(response, "read1", side_effect=chunks), patch("unbrowse.owner._send", return_value=response):
+            events = UnbrowseOwner().events()
+            self.assertEqual(next(events), ("open", None))
+            self.assertEqual(next(events), ("item", "é"))
+            self.assertEqual(response.read1.call_count, 4)
+            self.assertEqual(list(events), [("message", 2)])
 
     def test_an_event_with_no_name_is_a_message_and_a_value_may_have_no_space_after_the_colon(self):
         self.assertEqual(self.events("data:{\"a\":1}\n\nid: 9\nretry: 5\ndata: plain\n\n"), [("open", None), ("message", {"a": 1}), ("message", "plain")])
