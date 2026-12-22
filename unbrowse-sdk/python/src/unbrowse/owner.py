@@ -36,8 +36,6 @@ def _event_lines(response: Any) -> Iterator[str]:
             pending.clear()
             start = ending.end()
         pending.extend(chunk[start:])
-    if pending:
-        yield pending.decode("utf-8", "replace")
 
 
 class UnbrowseOwner(OwnerCommands):

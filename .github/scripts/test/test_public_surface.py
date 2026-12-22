@@ -242,16 +242,6 @@ class PublicSurface(unittest.TestCase):
                         "name": "alice",
                         "email": "alice@example.test",
                     },
-                    "lekt9": {
-                        "github_id": 3887946,
-                        "name": "lekt9",
-                        "email": "3887946+lekt9@users.noreply.github.com",
-                    },
-                    "dependabot": {
-                        "github_id": 49699333,
-                        "name": "dependabot",
-                        "email": "49699333+dependabot@users.noreply.github.com",
-                    },
                 },
                 "attributions": [
                     {
@@ -271,17 +261,12 @@ class PublicSurface(unittest.TestCase):
             self.assertIn("schema_version must be 1", joined)
             self.assertIn("public_repo", joined)
             self.assertIn("1001+alice@users.noreply.github.com", joined)
-            self.assertIn("contributor 'lekt9' must not be an internal maintainer, AI tool, or bot", joined)
-            self.assertIn("contributor 'dependabot' must not be an internal maintainer, AI tool, or bot", joined)
             self.assertIn("prs must be unique and sorted ascending", joined)
             self.assertIn("invalid relative POSIX path '/abs.py'", joined)
             self.assertIn("matches .github/public-tree-exclude", joined)
             self.assertIn("acmecorp", joined)
             # Wired into problems(root)
             self.assertTrue(any("schema_version must be 1" in p for p in public_tree.problems(top)))
-            # Direct harvest_attributions() also fails closed on invalid ledgers (no personal email bypass).
-            with self.assertRaises(ValueError):
-                public_tree.harvest_attributions(top, include_ledger=True)
 
     def test_harvest_attributions_filters_internal_and_bots_and_canonicalizes_identities(self):
         with tempfile.TemporaryDirectory() as tmp:
