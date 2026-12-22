@@ -20,7 +20,7 @@ function same(a, b) {
 /** The bytes start the way the named type's do: a picture, not something wearing its name. */
 function looksLike(kind, bytes) {
   const b = new Uint8Array(bytes.slice(0, 12));
-  if (kind === "png") return b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47;
+  if (kind === "png") return [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a].every((v, i) => b[i] === v);
   if (kind === "jpg" || kind === "jpeg") return b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff;
   if (kind === "webp") return String.fromCharCode(...b.slice(0, 4)) === "RIFF" && String.fromCharCode(...b.slice(8, 12)) === "WEBP";
   return false;
