@@ -63,14 +63,14 @@ INTERNAL_NAMES = frozenset({
     "renovate",
 })
 INTERNAL_EMAILS = frozenset({
+    "lewistham9x@gmail.com",
+    "garan2314@gmail.com",
     "noreply@anthropic.com",
     "noreply@openai.com",
     "noreply@github.com",
     "actions@github.com",
     "unbrowse-sync@users.noreply.github.com",
 })
-INTERNAL_EMAILS_LIST = ".github/public-tree-internal-emails"
-INTERNAL_OWNER_SENTINEL = "__internal__"
 
 
 def forbidden(root=ROOT):
@@ -318,11 +318,7 @@ def problems(root=ROOT):
     return list_kept_private(root) + attributions_invalid(root) + names_found(root, files) + links_out(root, files)
 
 
-def _extra_internal_emails(root):
-    return {line.strip().lower() for line in listed(root, INTERNAL_EMAILS_LIST) if line.strip()}
-
-
-def _is_internal_or_bot(name, email, extra_internal_emails=frozenset()):
+def _is_internal_or_bot(name, email):
     """Return True if (name, email) is an internal maintainer, local address, AI tool, or bot."""
     n = (name or "").strip().lower()
     e = (email or "").strip().lower()
@@ -330,7 +326,7 @@ def _is_internal_or_bot(name, email, extra_internal_emails=frozenset()):
         return True
     if e.endswith(".local") or e.endswith(".localhost") or e.endswith("@localhost"):
         return True
-    if e in INTERNAL_EMAILS or e in extra_internal_emails:
+    if e in INTERNAL_EMAILS:
         return True
     if e.endswith("@anthropic.com") or e.startswith(("claude@", "codex@", "copilot@", "cursor@")):
         return True
@@ -351,13 +347,9 @@ def _is_internal_or_bot(name, email, extra_internal_emails=frozenset()):
     return False
 
 
-def _canonicalize_identity(name, email, ledger_contributors, extra_internal_emails=frozenset()):
-    """Filter internal/bot/local identities and canonicalize to `<id>+<login>@users.noreply.github.com`.
-
-    Fails closed for unknown personal/company emails: returns None unless the identity resolves to
-    a ledger entry or an explicit GitHub `<id>+<login>@users.noreply.github.com` address.
-    """
-    if _is_internal_or_bot(name, email, extra_internal_emails=extra_internal_emails):
+def _canonicalize_identity(name, email, ledger_contributors):
+    """Filter internal/bot/local identities and canonicalize to ledger `<id>+<login>@users.noreply.github.com`."""
+    if _is_internal_or_bot(name, email):
         return None
     raw_name = (name or "").strip()
     raw_email = (email or "").strip()
@@ -401,19 +393,17 @@ def _canonicalize_identity(name, email, ledger_contributors, extra_internal_emai
             canon_login, info = by_name[candidate]
             return {"login": canon_login, "name": info["name"], "email": info["email"]}
 
-    # Fail closed: never emit unmapped personal or company emails or guess logins from local-parts.
-    return None
+    # Unknown external contributor with non-local, non-bot email
+    login = local_part if LOGIN_RE.match(local_part) else ""
+    return {"login": login, "name": raw_name or local_part, "email": raw_email}
 
 
 def _git_commits_in_range(src, source, since):
-    """Return list of dicts {sha, author_name, author_email, body, files} for commits in `since..source`."""
-    if not since:
+    """Return list of dicts {sha, author_name, author_email, body, files} for commits in range."""
+    verify = subprocess.run(["git", "rev-parse", "--verify", "--quiet", source], cwd=src, capture_output=True)
+    if verify.returncode != 0:
         return []
-    for ref in (since, source):
-        verify = subprocess.run(["git", "rev-parse", "--verify", "--quiet", ref], cwd=src, capture_output=True)
-        if verify.returncode != 0:
-            raise ValueError(f"unresolvable git ref: {ref}")
-    rev_range = f"{since}..{source}"
+    rev_range = f"{since}..{source}" if since else source
     sep_rec = "\x1e"
     sep_fld = "\x1f"
     fmt = f"{sep_rec}%H{sep_fld}%an{sep_fld}%ae{sep_fld}%B{sep_fld}"
@@ -454,23 +444,20 @@ def _staged_paths(dest):
 
 
 def harvest_attributions(src, dest=None, source="HEAD", since=None, include_ledger=False):
-    """Harvest external contributor attributions from git history (`since..source`) and `.github/public-attributions.json`.
+    """Harvest external contributor attributions from git history and `.github/public-attributions.json`.
 
-    Only walks git commit history when `since` is explicitly supplied so default sync calls never scan
-    unrelated historical commits. Fails closed (raises ValueError) if refs cannot be resolved or any
-    emitted trailer matches `forbidden(src)`.
+    Fails closed (raises ValueError) if any emitted trailer matches `forbidden(src)`.
     """
     src = pathlib.Path(src)
     ledger = load_attributions(src) or {}
     public_repo = ledger.get("public_repo") or DEFAULT_PUBLIC_REPO
     ledger_contributors = ledger.get("contributors") or {}
     ledger_entries = ledger.get("attributions") or []
-    extra_internal = _extra_internal_emails(src)
 
     # Map contributor canonical email -> {login, name, email, prs: set, paths: set}
     found_contribs = {}
     all_prs = set()
-    file_owners = {}  # path -> set[email | INTERNAL_OWNER_SENTINEL]
+    file_owners = {}  # path -> set[email]
 
     def record_contrib(ident, prs=(), paths=()):
         if ident is None:
@@ -514,24 +501,17 @@ def harvest_attributions(src, dest=None, source="HEAD", since=None, include_ledg
         range_changed_files.update(c_files)
         c_prs = []
         for m in PUBLIC_PR_RE.finditer(c["body"]):
-            repo_ref = m.group(1)
-            if repo_ref and repo_ref.lower() != public_repo.lower():
-                continue
             pr_num = int(m.group(2))
             c_prs.append(pr_num)
             all_prs.add(pr_num)
 
         # Harvest Author and Co-authored-by trailers
         c_idents = []
-        author_ident = _canonicalize_identity(
-            c["author_name"], c["author_email"], ledger_contributors, extra_internal_emails=extra_internal
-        )
+        author_ident = _canonicalize_identity(c["author_name"], c["author_email"], ledger_contributors)
         if author_ident is not None:
             c_idents.append(author_ident)
         for m in COAUTHOR_RE.finditer(c["body"]):
-            co_ident = _canonicalize_identity(
-                m.group(1), m.group(2), ledger_contributors, extra_internal_emails=extra_internal
-            )
+            co_ident = _canonicalize_identity(m.group(1), m.group(2), ledger_contributors)
             if co_ident is not None and all(x["email"] != co_ident["email"] for x in c_idents):
                 c_idents.append(co_ident)
 
@@ -539,12 +519,10 @@ def harvest_attributions(src, dest=None, source="HEAD", since=None, include_ledg
             record_contrib(ident, prs=c_prs, paths=c_files)
 
         # Match ledger entries by PR
-        matched_ledger = False
         for pr_num in c_prs:
             for entry in pr_to_entries.get(pr_num, []):
                 ident = ledger_ident(entry["contributor"])
                 if ident is not None:
-                    matched_ledger = True
                     record_contrib(ident, prs=[pr_num], paths=c_files)
 
         # Match ledger entries by core_commits
@@ -554,15 +532,8 @@ def harvest_attributions(src, dest=None, source="HEAD", since=None, include_ledg
                 if sha == csha.lower() or sha.startswith(csha.lower()):
                     ident = ledger_ident(entry["contributor"])
                     if ident is not None:
-                        matched_ledger = True
                         record_contrib(ident, prs=entry.get("prs", []), paths=entry.get("paths", []))
                     break
-
-        # Record internal/unattributed ownership when commit author was not an external contributor
-        # (unless this commit explicitly ported an external PR via ledger/co-author without mixed authorship).
-        if author_ident is None and (not matched_ledger or c_idents):
-            for p in c_files:
-                file_owners.setdefault(p, set()).add(INTERNAL_OWNER_SENTINEL)
 
     # Match ledger entries by staged/changed paths when include_ledger=True
     if include_ledger and ledger_entries:
@@ -759,9 +730,9 @@ def commit_sync(src, dest, title, attributions=None, per_contributor=False):
 
     sole_by_email = {}
     for p in changed_paths:
-        raw_owners = file_owners.get(p, [])
-        if len(raw_owners) == 1 and raw_owners[0] in contrib_by_email:
-            sole_by_email.setdefault(raw_owners[0], []).append(p)
+        owners = [e for e in file_owners.get(p, []) if e in contrib_by_email]
+        if len(owners) == 1:
+            sole_by_email.setdefault(owners[0], []).append(p)
 
     # Reset index to HEAD (or clear index on unborn branch) while preserving the synced working tree.
     has_head = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "HEAD"], cwd=dest, capture_output=True).returncode == 0

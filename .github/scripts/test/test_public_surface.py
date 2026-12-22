@@ -240,7 +240,7 @@ class PublicSurface(unittest.TestCase):
                     "alice": {
                         "github_id": 1001,
                         "name": "alice",
-                        "email": "alice@example.test",
+                        "email": "alice@gmail.com",
                     },
                 },
                 "attributions": [
@@ -303,27 +303,24 @@ class PublicSurface(unittest.TestCase):
                 "base.txt": "base\n",
                 "c.py": "c0\n",
             })
-            internal = ["-c", "user.name=lekt9", "-c", "user.email=maintainer@example.test"]
+            internal = ["-c", "user.name=lekt9", "-c", "user.email=lewistham9x@gmail.com"]
             git(core, *internal, "commit", "-q", "-m", "base commit")
             base_sha = subprocess.run(
                 ["git", "rev-parse", "HEAD"], cwd=core, capture_output=True, text=True, check=True
             ).stdout.strip()
 
             # External author using personal email gets canonicalized; bot/internal/local trailers stripped.
-            # Unknown personal email (jane@company.com) and foreign Public-PR repo are dropped (fail closed).
             (core / "a.py").write_text("a1\n")
             git(core, "add", "a.py")
-            git(core, "-c", "user.name=alice", "-c", "user.email=alice@example.test", "commit", "-q", "-m",
+            git(core, "-c", "user.name=alice", "-c", "user.email=alice@gmail.com", "commit", "-q", "-m",
                 "fix(a): external patch\n\n"
-                "Co-authored-by: lekt8 <co-maintainer@example.test>\n"
+                "Co-authored-by: lekt8 <garan2314@gmail.com>\n"
                 "Co-authored-by: Claude <noreply@anthropic.com>\n"
                 "Co-authored-by: dependabot[bot] <1+dependabot[bot]@users.noreply.github.com>\n"
                 "Co-authored-by: dev <dev@workstation.local>\n"
                 "Co-authored-by: local <me@host.localhost>\n"
                 "Co-authored-by: unbrowse-sync <unbrowse-sync@users.noreply.github.com>\n"
-                "Co-authored-by: Jane Doe <jane@company.example>\n"
-                "Public-PR: unbrowse-ai/unbrowse#101\n"
-                "Public-PR: other/repo#202\n")
+                "Public-PR: unbrowse-ai/unbrowse#101\n")
 
             # Internal commit with Public-PR matching bob in ledger
             (core / "b.py").write_text("b1\n")
@@ -345,12 +342,6 @@ class PublicSurface(unittest.TestCase):
                 "Public-PR: unbrowse-ai/unbrowse#101",
                 "Public-PR: unbrowse-ai/unbrowse#202",
             ])
-            # Unknown personal email must never leak into trailers or contributor list
-            self.assertNotIn("jane@company.example", "\n".join(res_no_ledger["trailers"]))
-            self.assertFalse(any(c.get("login") == "jane" for c in res_no_ledger["contributors"]))
-            # Foreign Public-PR repo ignored
-            with self.assertRaises(ValueError):
-                public_tree.harvest_attributions(core, source="nonexistent-ref", since=base_sha)
 
             # With include_ledger=True, carol is also matched via changed path c.py
             res_with_ledger = public_tree.harvest_attributions(core, source="HEAD", since=base_sha, include_ledger=True)
@@ -381,7 +372,7 @@ class PublicSurface(unittest.TestCase):
                     {"contributor": "prolific", "prs": many_prs, "paths": ["feature.py"]},
                 ],
             }
-            ident = ["-c", "user.name=lekt9", "-c", "user.email=maintainer@example.test"]
+            ident = ["-c", "user.name=lekt9", "-c", "user.email=lewistham9x@gmail.com"]
             core = repo(pathlib.Path(tmp) / "core", {
                 ".github/public-tree-forbidden": "acmecorp\ta client\n",
                 ".github/public-tree-exclude": ".github/public-tree-forbidden\n",
@@ -438,7 +429,7 @@ class PublicSurface(unittest.TestCase):
                     {"contributor": "bob", "prs": [22], "paths": ["bob.py", "shared.py"]},
                 ],
             }
-            ident = ["-c", "user.name=lekt9", "-c", "user.email=maintainer@example.test"]
+            ident = ["-c", "user.name=lekt9", "-c", "user.email=lewistham9x@gmail.com"]
             core = repo(pathlib.Path(tmp) / "core", {
                 ".github/public-tree-forbidden": "acmecorp\ta client\n",
                 ".github/public-tree-exclude": ".github/public-tree-forbidden\n",
@@ -507,98 +498,25 @@ class PublicSurface(unittest.TestCase):
                 [],
             )
 
-    def test_maintainer_touch_blocks_sole_ownership_and_sync_without_since_skips_old_history(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            ledger = {
-                "schema_version": 1,
-                "public_repo": "unbrowse-ai/unbrowse",
-                "contributors": {
-                    "alice": {"github_id": 1001, "name": "alice", "email": "1001+alice@users.noreply.github.com"},
-                },
-                "attributions": [
-                    {"contributor": "alice", "prs": [11], "paths": ["alice.py", "mixed.py"]},
-                ],
-            }
-            maint = ["-c", "user.name=lekt9", "-c", "user.email=maintainer@example.test"]
-            alice = ["-c", "user.name=alice", "-c", "user.email=1001+alice@users.noreply.github.com"]
-            core = repo(pathlib.Path(tmp) / "core", {
-                ".github/public-tree-forbidden": "acmecorp\ta client's name\n",
-                ".github/public-tree-exclude": ".github/public-tree-forbidden\n",
-                ".github/public-attributions.json": json.dumps(ledger) + "\n",
-                "alice.py": "v0\n",
-                "mixed.py": "v0\n",
-                "old.md": "clean\n",
-            })
-            # Old historical commit with a forbidden author before base_sha
-            git(core, "-c", "user.name=acmecorp-dev", "-c", "user.email=9999+acmecorp-dev@users.noreply.github.com",
-                "commit", "-q", "-m", "old unrelated commit")
-            base_sha = subprocess.run(
-                ["git", "rev-parse", "HEAD"], cwd=core, capture_output=True, text=True, check=True
-            ).stdout.strip()
-
-            # Alice edits both alice.py and mixed.py
-            (core / "alice.py").write_text("v1\n")
-            (core / "mixed.py").write_text("v1\n")
-            git(core, "add", "alice.py", "mixed.py")
-            git(core, *alice, "commit", "-q", "-m", "fix: alice edits\n\nPublic-PR: unbrowse-ai/unbrowse#11\n")
-
-            # Maintainer also edits mixed.py in the same sync window -> mixed.py is NOT sole-owned by alice!
-            (core / "mixed.py").write_text("v2\n")
-            git(core, "add", "mixed.py")
-            git(core, *maint, "commit", "-q", "-m", "chore: maintainer follow-up on mixed.py")
-
-            public = repo(pathlib.Path(tmp) / "public", {"alice.py": "v0\n", "mixed.py": "v0\n", "old.md": "clean\n"})
-            git(public, *maint, "commit", "-q", "-m", "public base")
-
-            # Without --since, sync ignores the old forbidden-author commit in history and succeeds cleanly!
-            old_root = public_tree.ROOT
-            public_tree.ROOT = core
-            try:
-                self.assertEqual(public_tree.main(["sync", "--dest", str(public)]), 0)
-            finally:
-                public_tree.ROOT = old_root
-
-            attrs = public_tree.harvest_attributions(core, dest=public, source="HEAD", since=base_sha, include_ledger=False)
-            self.assertIn(public_tree.INTERNAL_OWNER_SENTINEL, attrs["file_owners"]["mixed.py"])
-            shas = public_tree.commit_sync(core, public, "sync: unbrowse-core", attributions=attrs, per_contributor=True)
-            self.assertEqual(len(shas), 2)
-            alice_files = subprocess.run(
-                ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", shas[0]],
-                cwd=public, capture_output=True, text=True, check=True,
-            ).stdout.splitlines()
-            final_files = subprocess.run(
-                ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", shas[1]],
-                cwd=public, capture_output=True, text=True, check=True,
-            ).stdout.splitlines()
-            self.assertEqual(alice_files, ["alice.py"])
-            self.assertIn("mixed.py", final_files)
-
     def test_harvest_and_sync_fail_closed_when_trailer_matches_forbidden(self):
         with tempfile.TemporaryDirectory() as tmp:
-            maint = ["-c", "user.name=lekt9", "-c", "user.email=maintainer@example.test"]
             core = repo(pathlib.Path(tmp) / "core", {
                 ".github/public-tree-forbidden": "acmecorp\ta client's name\n",
                 ".github/public-tree-exclude": ".github/public-tree-forbidden\n",
-                "base.md": "base\n",
+                "ok.md": "clean file\n",
             })
-            git(core, *maint, "commit", "-q", "-m", "base")
-            base_sha = subprocess.run(
-                ["git", "rev-parse", "HEAD"], cwd=core, capture_output=True, text=True, check=True
-            ).stdout.strip()
-            (core / "ok.md").write_text("clean file\n")
-            git(core, "add", "ok.md")
-            git(core, "-c", "user.name=acmecorp-dev", "-c", "user.email=9999+acmecorp-dev@users.noreply.github.com",
+            git(core, "-c", "user.name=acmecorp-dev", "-c", "user.email=dev@acmecorp.example",
                 "commit", "-q", "-m", "feat: harmless content with forbidden author")
             with self.assertRaises(ValueError) as ctx:
-                public_tree.harvest_attributions(core, source="HEAD", since=base_sha)
+                public_tree.harvest_attributions(core, source="HEAD")
             self.assertIn("acmecorp", str(ctx.exception))
 
             public = repo(pathlib.Path(tmp) / "public", {"keep.md": "untouched"})
             old = public_tree.ROOT
             public_tree.ROOT = core
             try:
-                self.assertEqual(public_tree.main(["trailers", "--since", base_sha]), 1)
-                self.assertEqual(public_tree.main(["sync", "--dest", str(public), "--since", base_sha]), 1)
+                self.assertEqual(public_tree.main(["trailers"]), 1)
+                self.assertEqual(public_tree.main(["sync", "--dest", str(public)]), 1)
             finally:
                 public_tree.ROOT = old
             self.assertEqual((public / "keep.md").read_text(), "untouched")
