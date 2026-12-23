@@ -289,6 +289,32 @@ class Shapes(unittest.TestCase):
                 waits = [(args["wait_ms"], wait) for _, args, wait in calls[1:]]
                 self.assertEqual(waits, [(250, 0.25)] if limit == 1 else [(1250, 1.25), (500, 0.5)])
 
+    def test_browse_paces_immediate_still_working_collects_without_tight_looping(self):
+        from unittest.mock import Mock, patch
+
+        node = UnbrowseNode(token=TOKEN, timeout=1.2)
+        clock = Mock()
+        clock.monotonic.return_value = 10.0
+        sleeps = []
+
+        def fake_sleep(seconds):
+            sleeps.append(round(seconds, 6))
+            clock.monotonic.return_value += seconds
+
+        clock.sleep.side_effect = fake_sleep
+        calls = []
+
+        def send(tool, args, timeout=None):
+            calls.append((tool, args, timeout))
+            return {"outcome": "still_working", "ask": "pending"}
+
+        with patch("unbrowse.client.time", clock), patch.object(node, "_primitive", send):
+            with self.assertRaises(NodeTimeoutError):
+                node.browse(["ask_owner", "sign in"])
+        # Initial browse + 3 paced collects at t=10.0, 10.5, 11.0, then final sleep to t=11.2 -> timeout.
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(sleeps, [0.5, 0.5, 0.2])
+
     def test_a_browse_reply_names_the_next_command_as_a_tool_call_or_bare(self):
         step = lambda nxt: self.stub(lambda *a: (200, {"site": "shop.example", "output": "clicked", "next": nxt})).browse(["click", "@e1"]).next
         self.assertEqual(step({"tool": "unbrowse_browse", "args": {"do": ["ask_owner", "a code", 3]}}), ["ask_owner", "a code"])

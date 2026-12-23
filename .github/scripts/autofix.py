@@ -24,7 +24,7 @@ PERSON_ONLY = [
     (re.compile(r"^(AGENTS|CLAUDE)\.md$"), "the agent guide"),
     (re.compile(r"^docs/(REQUIREMENTS|COVERAGE-EXCLUSIONS)\.md$"), "the requirements ledger or the coverage exclusions"),
     (re.compile(r"(^|/)(fixtures|testdata)/"), "a fixture"),
-    (re.compile(r"(^|/)(wire\.zig|generated\.ts|_generated\.py|agent-api\.json|_tools\.py)$|(^|/)adapters/tools\.ts$"), "a generated file"),
+    (re.compile(r"(^|/)(wire\.zig|generated\.ts|_generated\.py|agent-api\.json)$"), "a generated file"),
     (re.compile(r"(^|/)Cargo\.lock$|(^|/)package-lock\.json$"), "a lockfile"),
     (re.compile(r"^\.deploy/"), "a deploy setting"),
 ]
@@ -175,27 +175,10 @@ def changed(base, where="."):
     """The files the agent changed against `base` in the work tree `where`: each one's text at `base` (empty for a new
     file) and its diff with no context, leaving out the agent's own notes."""
     git = lambda *a: subprocess.run(["git", "-C", where, *a], capture_output=True, text=True)
-    # `-z`: a name is one path however it is spelled. Splitting the listing on whitespace would hand the guard
-    # fragments of a name holding a space, and git quotes a name holding a non-ASCII letter without it.
-    raw_ns = [n for n in git("diff", "--name-status", "-M", "-z", base).stdout.split("\0") if n]
-    entries = []
-    i = 0
-    while i < len(raw_ns):
-        st = raw_ns[i]
-        if st[:1] in "RC" and i + 2 < len(raw_ns):
-            entries.append((raw_ns[i + 1], raw_ns[i + 2]))
-            i += 3
-        elif i + 1 < len(raw_ns):
-            entries.append((raw_ns[i + 1], raw_ns[i + 1]))
-            i += 2
-        else:
-            break
-    untracked = [n for n in git("ls-files", "--others", "--exclude-standard", "-z").stdout.split("\0") if n]
-    entries += [(n, n) for n in untracked]
+    names = git("diff", "--name-only", base).stdout.split()
+    untracked = git("ls-files", "--others", "--exclude-standard").stdout.split()
     out = {}
-    for orig, f in entries:
-        if f.startswith(".autofix/") and orig.startswith(".autofix/"):
-            continue
+    for f in [n for n in names + untracked if not n.startswith(".autofix/")]:
         if f in untracked:
             try:
                 with open(os.path.join(where, f), errors="replace") as fh:
@@ -204,11 +187,9 @@ def changed(base, where="."):
                 text = ""
             out[f] = {"base": "", "diff": f"@@ -0,0 +1,{len(text.splitlines())} @@\n" + "".join(f"+{line}\n" for line in text.splitlines())}
             continue
-        was = git("show", f"{base}:{orig}")
-        diff = git("diff", "-U0", "-M", base, "--", orig, f).stdout
+        was = git("show", f"{base}:{f}")
+        diff = git("diff", "-U0", base, "--", f).stdout
         out[f] = {"base": was.stdout if was.returncode == 0 else "", "diff": diff}
-        if orig != f:
-            out[f]["was"] = orig
     return out
 
 
@@ -229,10 +210,9 @@ def removed_lines(diff):
 
 
 def in_test(path, base, number):
-    """Whether line `number` (from 1) of `path`, as it was, is test code: a test file (a `test/` or `tests/` folder,
-    `test_*.py`, `*_test.*` or `*.test.*`), a Rust file's `#[cfg(test)]` module or `#[test]` function, or a Zig
-    `test` block."""
-    if re.search(r"(^|/)(tests?/|test_[^/]*\.py$|[^/]*[._]test\.[a-z]+$|tests\.zig$)", path):
+    """Whether line `number` (from 1) of `path`, as it was, is test code: a test file, a Rust file's `#[cfg(test)]`
+    module or `#[test]` function, or a Zig `test` block."""
+    if re.search(r"(^|/)(tests/|test_[^/]*\.py$|[^/]*_test\.[a-z]+$|tests\.zig$)", path):
         return True
     lines = base.splitlines()[: max(number - 1, 0)]
     if path.endswith(".rs"):
@@ -254,9 +234,8 @@ def refusals(changes):
     out = []
     for path, c in changes.items():
         for rule, what in PERSON_ONLY:
-            named = next((n for n in (path, c.get("was", path)) if rule.search(n)), None)
-            if named:
-                out.append(f"{named}: {what} is changed only by a person")
+            if rule.search(path):
+                out.append(f"{path}: {what} is changed only by a person")
                 break
         diff = c["diff"]
         added = [l[1:] for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++")]

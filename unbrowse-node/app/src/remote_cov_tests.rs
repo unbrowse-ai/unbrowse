@@ -1,6 +1,7 @@
 //! UNB-208: the remote's gateway lookup, its link loop and its shell commands, on a gateway of the test's own.
 
 use super::*;
+use crate::sync::Locked;
 
 /// A gateway on loopback that answers every request with `status` and `body`, and counts them.
 async fn gateway_saying(status: u16, body: String) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
@@ -214,7 +215,7 @@ fn a_clean_home_becomes_a_public_peer_with_one_key_of_its_own() {
     assert_eq!(own.len(), 1);
     assert_eq!(own[0].name, "Public callers");
     assert_eq!(run(&[]), 0);
-    assert_eq!(run(&["public"]), 0);
+    assert_eq!(run(&["public", "https://gateway.example"]), 0);
     assert_eq!(live_keys("public@gateway.example").len(), 1, "no second key");
     assert_eq!(run(&["key"]), 1, "a public peer takes no remote keys");
 }
@@ -238,7 +239,10 @@ fn the_gateway_signs_an_app_in_through_the_door_only_on_the_owners_yes() {
     let _home = store::scratch_home("remote-door-authorize");
     turn_on("https://unbrowse.ai").unwrap();
     let door = RemoteDoor { node: node(), arrival: "unbrowse.ai".into(), public: false };
-    assert_eq!(heard(&door, door_ask("/remote/role", "{}")), (200, json!({ "role": "own" })));
+    let (role_status, role_said) = heard(&door, door_ask("/remote/role", "{}"));
+    assert_eq!(role_status, 200);
+    assert_eq!(role_said["role"], json!("own"));
+    assert!(role_said["chain"].is_string() && role_said["ready"].is_boolean() && role_said["peers_joined"].is_boolean() && role_said["settlement_ok"].is_boolean(), "{role_said}");
     let ask = door_ask("/remote/authorize", r#"{"client":"Claude","redirect_host":"claude.ai"}"#);
     // Not expecting one and no dialog to show (a test has no screen): a refusal saying why, whatever the owner would say.
     crate::owner_dialog::answer_in_test(Some(true));
@@ -258,7 +262,10 @@ fn the_gateway_signs_an_app_in_through_the_door_only_on_the_owners_yes() {
     assert_eq!((status, said["error"]["code"].clone()), (400, json!(-32700)));
     // A public peer takes no sign-ins, and answers nothing before it has a key of its own.
     let public = RemoteDoor { node: node(), arrival: "public@unbrowse.ai".into(), public: true };
-    assert_eq!(heard(&public, door_ask("/remote/role", "{}")), (200, json!({ "role": "public" })));
+    let (pub_status, pub_said) = heard(&public, door_ask("/remote/role", "{}"));
+    assert_eq!(pub_status, 200);
+    assert_eq!(pub_said["role"], json!("public"));
+    assert!(pub_said["chain"].is_string() && pub_said["ready"].is_boolean() && pub_said["peers_joined"].is_boolean() && pub_said["settlement_ok"].is_boolean(), "{pub_said}");
     assert_eq!(heard(&public, door_ask("/remote/authorize", "{}")).0, 404);
     let (status, said) = heard(&public, door_ask("/mcp", r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#));
     assert_eq!((status, said["id"].clone()), (503, json!(4)));
@@ -308,4 +315,90 @@ async fn a_message_over_the_peer_network_arrives_as_the_peer_network_and_a_publi
     assert!(!Remote::load().on);
     Remote { public: true, ..Remote::load() }.save().unwrap();
     assert_eq!(expect_sign_in().unwrap_err(), "a public peer takes no sign-ins");
+}
+
+/// `/remote/role` exposes full peer readiness (`chain`, `ready`, `peers_joined`, `settlement_ok`, `join_error`)
+/// alongside `role` so gateways and watchdogs can observe degraded or off-chain peers, while scrubbing addresses/URLs
+/// from `join_error`.
+#[test]
+fn remote_role_exposes_peer_readiness_and_scrubs_join_error() {
+    let _home = store::scratch_home("remote-role-readiness");
+    crate::testchain::keep_local();
+    turn_on("https://gateway.example").unwrap();
+
+    let door = RemoteDoor { node: node(), arrival: "gateway.example".into(), public: false };
+    *crate::health::JOIN_ERROR.locked() = Some("wallet 0x1111111111111111111111111111111111111111 via https://rpc.example/secret-key".into());
+    let (status, said) = heard(&door, door_ask("/remote/role", "{}"));
+    *crate::health::JOIN_ERROR.locked() = None;
+
+    assert_eq!(status, 200, "{said}");
+    assert_eq!(said["role"], json!("own"));
+    assert_eq!(said["chain"], json!("devnet"), "expected chain field in /remote/role: {said}");
+    assert!(said["ready"].is_boolean(), "expected ready bool in /remote/role: {said}");
+    assert_eq!(said["peers_joined"], json!(false), "expected peers_joined=false: {said}");
+    assert!(said["settlement_ok"].is_boolean(), "expected settlement_ok bool: {said}");
+    let join_err = said["join_error"].as_str().expect("expected scrubbed join_error string");
+    assert!(!join_err.contains("0x1111"), "join_error must not leak wallet address: {join_err}");
+    assert!(!join_err.contains("secret-key"), "join_error must not leak RPC URL: {join_err}");
+    assert!(join_err.contains("[an address]"), "expected redacted marker: {join_err}");
+
+    let (status2, said2) = heard(&door, door_ask("/remote/role", "{}"));
+    assert_eq!(status2, 200);
+    assert!(said2["join_error"].is_null(), "cleared join_error must be null: {said2}");
+
+    // A degraded public peer (e.g., off-mainnet on prod gateway or cap=0) MUST report settlement_ok=false and ready=false.
+    crate::chain::pick("arc-mainnet").unwrap();
+    turn_on_as("https://unbrowse.ai", true).unwrap();
+    let pub_node = node();
+    let keys = pub_node.key().expect("node key");
+    agents::create_for_gateway(keys, "Public callers", 5.0, 3650, "public@unbrowse.ai").unwrap();
+    crate::health::set_public_settlement(Some(crate::health::PublicSettlementStatus {
+        agent_cap_usdc: 0.0,
+        spendable_deposit_usdc: 10.0,
+        wallet_gas_usdc: 1.0,
+        min_gas_usdc: 0.25,
+        probe_error: None,
+    }));
+    let pub_door = RemoteDoor { node: pub_node, arrival: "public@unbrowse.ai".into(), public: true };
+    let (pub_status, pub_said) = heard(&pub_door, door_ask("/remote/role", "{}"));
+    crate::health::set_public_settlement(None);
+    assert_eq!(pub_status, 200, "{pub_said}");
+    assert_eq!(pub_said["role"], json!("public"));
+    assert_eq!(pub_said["ready"], json!(false), "degraded public peer must report ready=false: {pub_said}");
+    assert_eq!(pub_said["settlement_ok"], json!(false), "degraded public peer must report settlement_ok=false: {pub_said}");
+}
+
+/// A public peer refuses to configure or attach to production `https://unbrowse.ai` while on a non-mainnet chain
+/// (`devnet` or `arc-testnet`), preventing silent testnet/devnet attachment to production.
+#[tokio::test]
+async fn a_public_peer_refuses_production_gateway_off_mainnet() {
+    let _home = store::scratch_home("remote-public-mainnet-gate");
+    // Default scratch home is on `devnet`: production gateway must refuse.
+    assert_eq!(run(&["public", "https://unbrowse.ai"]), 1, "devnet must be refused on prod unbrowse.ai");
+
+    // `arc-testnet` must also be refused on prod unbrowse.ai (both CLI and `link_once`).
+    crate::chain::pick("arc-testnet").unwrap();
+    assert_eq!(run(&["public", "https://unbrowse.ai"]), 1, "arc-testnet must be refused on prod unbrowse.ai");
+
+    let r = turn_on_as("https://unbrowse.ai", true).unwrap();
+    let err = link_once(node(), &r).await.unwrap_err();
+    assert!(
+        err.contains("arc-mainnet") && err.contains("arc-testnet"),
+        "link_once must fail loud on off-mainnet prod gateway: {err}"
+    );
+
+    // Switching to `arc-mainnet` satisfies the gate.
+    crate::chain::pick("arc-mainnet").unwrap();
+    assert_eq!(run(&["public", "https://unbrowse.ai"]), 0, "arc-mainnet must be allowed on prod unbrowse.ai");
+
+    // Pure gate rules: override flag & non-prod gateways are allowed; all production hosts/aliases/ports/FQDN dots are refused off-mainnet.
+    assert!(check_public_mainnet_gate("https://unbrowse.ai:443", "arc-testnet", false).is_err());
+    assert!(check_public_mainnet_gate("https://www.unbrowse.ai", "arc-testnet", false).is_err());
+    assert!(check_public_mainnet_gate("https://unbrowse.si", "arc-testnet", false).is_err());
+    assert!(check_public_mainnet_gate("https://www.unbrowse.si:443", "devnet", false).is_err());
+    assert!(check_public_mainnet_gate("https://unbrowse.ai.", "arc-testnet", false).is_err());
+    assert!(check_public_mainnet_gate("https://www.unbrowse.si.", "arc-testnet", false).is_err());
+    assert!(check_public_mainnet_gate("https://unbrowse.ai", "arc-testnet", true).is_ok());
+    assert!(check_public_mainnet_gate("https://gateway.example", "devnet", false).is_ok());
+    assert!(check_public_mainnet_gate("http://127.0.0.1:8787", "arc-testnet", false).is_ok());
 }

@@ -102,6 +102,10 @@ fn site_for_background_learn(result: Result<&str, &str>, stopped: bool, previous
     }
 }
 
+fn should_learn_on_leave(learning: bool, closes: bool, leaves: bool, has_page: bool) -> bool {
+    learning && (closes || (leaves && has_page))
+}
+
 fn should_relaunch_no_window(done_ok: bool, closes: bool, windowed: bool, headless_only: bool) -> bool {
     done_ok && !closes && !windowed && !headless_only
 }
@@ -113,17 +117,521 @@ fn background_learn_site(result: Result<&str, &str>, stopped: bool, relaunching:
     site_for_background_learn(result, stopped, previous)
 }
 
-pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String, goal: String, named: &str) -> Result<Value, Fail> {
-    // A command whose words came as one item is the agent's to resend, said before any browser starts.
-    if let Some(said) = crate::browse::words_run_together(&args) {
-        return Err((StatusCode::BAD_REQUEST, said));
+/// Normalizes explicit visible-window browse requests:
+/// - `["open_window", "<url>"]` -> `(Some("<url>"), true)`
+/// - `["open", "<url>", "--headed"]` or `["open", "--headed", "<url>"]` -> `(Some("<url>"), true)`
+/// - `["show_window"]` -> `(None, true)`
+pub(super) fn parse_headed_window_request(args: &[String]) -> Option<(Option<String>, bool)> {
+    let verb = args.first()?.as_str();
+    match verb {
+        "show_window" => Some((None, true)),
+        "open_window" => Some((args.get(1).cloned(), true)),
+        "open" | "goto" | "navigate" if args.iter().any(|a| a == "--headed" || a == "--window") => {
+            let url = args[1..].iter().find(|a| !a.starts_with('-')).cloned();
+            Some((url, true))
+        }
+        _ => None,
     }
+}
+
+fn is_federated_or_aux_button(lower: &str) -> bool {
+    const EXCLUDED: &[&str] = &[
+        "with google",
+        "with apple",
+        "with microsoft",
+        "with github",
+        "with facebook",
+        "with sso",
+        "with okta",
+        "with x",
+        "with twitter",
+        "with slack",
+        "single sign-on",
+        "sso",
+        "passkey",
+        "magic link",
+        "forgot",
+        "reset password",
+        "sign up",
+        "create account",
+        "register",
+        "cancel",
+        "back",
+    ];
+    EXCLUDED.iter().any(|needle| lower.contains(needle))
+}
+
+fn is_submit_button_label(lower: &str) -> bool {
+    if is_federated_or_aux_button(lower) {
+        return false;
+    }
+    lower.contains("next")
+        || lower.contains("continue")
+        || lower.contains("sign in")
+        || lower.contains("log in")
+        || lower.contains("submit")
+        || lower.contains("verify")
+}
+
+/// Extracts `(email_ref, password_ref, next_button_ref)` from an interactive `snapshot -i` output
+/// so `unbrowse_browse ["login", ...]` can drive both single-step and two-step password sign-in forms
+/// while avoiding third-party OAuth/passkey buttons.
+pub(super) fn extract_login_refs(snapshot: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let mut email_ref: Option<String> = None;
+    let mut password_ref: Option<String> = None;
+    let mut next_before_input: Option<String> = None;
+    let mut next_after_input: Option<String> = None;
+    let mut saw_credential_input = false;
+
+    for raw in snapshot.lines() {
+        let line = raw.trim();
+        let Some(ref_pos) = line.find("[ref=") else { continue };
+        let after = &line[ref_pos + 5..];
+        let Some(close_pos) = after.find(']') else { continue };
+        let token = after[..close_pos].trim();
+        if token.is_empty() {
+            continue;
+        }
+        let formatted = if token.starts_with('@') { token.to_string() } else { format!("@{token}") };
+        let lower = line.to_ascii_lowercase();
+        let is_input = lower.contains("textbox") || lower.contains("searchbox") || lower.contains("input");
+        let is_button = lower.contains("button") || lower.contains("submit");
+
+        if password_ref.is_none() && (lower.contains("password") || lower.contains("passcode")) && is_input {
+            password_ref = Some(formatted.clone());
+            saw_credential_input = true;
+        } else if email_ref.is_none()
+            && is_input
+            && (lower.contains("email")
+                || lower.contains("e-mail")
+                || lower.contains("username")
+                || lower.contains("user name")
+                || lower.contains("login")
+                || lower.contains("account")
+                || lower.contains("phone"))
+        {
+            email_ref = Some(formatted.clone());
+            saw_credential_input = true;
+        } else if is_button && is_submit_button_label(&lower) {
+            if saw_credential_input && next_after_input.is_none() {
+                next_after_input = Some(formatted);
+            } else if !saw_credential_input && next_before_input.is_none() {
+                next_before_input = Some(formatted);
+            }
+        }
+    }
+    (email_ref, password_ref, next_after_input.or(next_before_input))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PostLoginStatus {
+    Verified,
+    Rejected,
+    OtpRequired,
+    PendingConfirmation,
+    Challenge,
+    Unverified,
+}
+
+impl PostLoginStatus {
+    pub(super) fn stage(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::Rejected => "rejected",
+            Self::OtpRequired => "otp_required",
+            Self::PendingConfirmation => "pending_confirmation",
+            Self::Challenge => "challenge",
+            Self::Unverified => "unverified",
+        }
+    }
+
+    pub(super) fn is_logged_in(self) -> bool {
+        matches!(self, Self::Verified)
+    }
+}
+
+fn looks_like_auth_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    [
+        "/login",
+        "/signin",
+        "/sign-in",
+        "/sign_in",
+        "/auth",
+        "/session",
+        "/oauth",
+        "/mfa",
+        "/2fa",
+        "/verify",
+        "/challenge",
+        "/checkpoint",
+        "/otp",
+        "/confirm",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+}
+
+fn has_generic_code_prompt(snapshot: &str) -> bool {
+    let mut has_code_input = false;
+    let mut has_verify_btn = false;
+    for raw in snapshot.lines() {
+        let lower = raw.to_ascii_lowercase();
+        let is_input = lower.contains("textbox") || lower.contains("searchbox") || lower.contains("input");
+        let is_button = lower.contains("button") || lower.contains("submit");
+        if is_input && (lower.contains("code") || lower.contains("otp") || lower.contains("pin") || lower.contains("token")) {
+            has_code_input = true;
+        }
+        if is_button && (lower.contains("verify") || lower.contains("confirm") || lower.contains("continue") || lower.contains("submit")) {
+            has_verify_btn = true;
+        }
+    }
+    has_code_input && has_verify_btn
+}
+
+/// Classifies the post-submit page snapshot and URL transition so `login` only reports `logged_in: true`
+/// when there is strong, unambiguous evidence of an authenticated session (explicit sign-out/log-out
+/// control on a non-auth URL with no login inputs remaining).
+pub(super) fn classify_post_login_snapshot(
+    snapshot: &str,
+    _before_url: Option<&str>,
+    after_url: Option<&str>,
+) -> PostLoginStatus {
+    let lower = snapshot.to_ascii_lowercase();
+    const REJECTED: &[&str] = &[
+        "invalid password",
+        "incorrect password",
+        "wrong password",
+        "invalid credentials",
+        "invalid email or password",
+        "invalid username or password",
+        "authentication failed",
+        "couldn't sign you in",
+        "unable to sign in",
+        "incorrect username or password",
+    ];
+    if REJECTED.iter().any(|s| lower.contains(s)) {
+        return PostLoginStatus::Rejected;
+    }
+
+    const CHALLENGE: &[&str] = &[
+        "verify you are human",
+        "captcha",
+        "recaptcha",
+        "hcaptcha",
+        "turnstile",
+        "just a moment",
+        "security check",
+    ];
+    if CHALLENGE.iter().any(|s| lower.contains(s))
+        || after_url.is_some_and(|u| {
+            let ul = u.to_ascii_lowercase();
+            ul.contains("/challenge") || ul.contains("/checkpoint")
+        })
+    {
+        return PostLoginStatus::Challenge;
+    }
+
+    const OTP: &[&str] = &[
+        "verification code",
+        "two-factor",
+        "2-step verification",
+        "2fa",
+        "authenticator",
+        "one-time code",
+        "one-time password",
+        "security code",
+        "enter the code",
+        "6-digit",
+    ];
+    if OTP.iter().any(|s| lower.contains(s))
+        || has_generic_code_prompt(snapshot)
+        || after_url.is_some_and(|u| {
+            let ul = u.to_ascii_lowercase();
+            ul.contains("/mfa") || ul.contains("/2fa") || ul.contains("/otp")
+        })
+    {
+        return PostLoginStatus::OtpRequired;
+    }
+
+    const PENDING_CONFIRM: &[&str] = &[
+        "check your inbox",
+        "check your email",
+        "confirm it's you",
+        "confirm your email",
+        "confirmation email",
+        "verify your email",
+        "magic link",
+        "approval requested",
+        "approve sign-in",
+    ];
+    if PENDING_CONFIRM.iter().any(|s| lower.contains(s)) {
+        return PostLoginStatus::PendingConfirmation;
+    }
+
+    // If any credential input is still visible or we are still on an auth/verify URL, login is not verified.
+    let (email_ref, password_ref, _) = extract_login_refs(snapshot);
+    if email_ref.is_some() || password_ref.is_some() || after_url.is_some_and(looks_like_auth_url) {
+        return PostLoginStatus::Unverified;
+    }
+
+    // Require strong signed-in session evidence (an explicit sign-out / log-out control).
+    const STRONG_SIGNED_IN_CUES: &[&str] = &["sign out", "log out", "logout", "signout"];
+    if STRONG_SIGNED_IN_CUES.iter().any(|s| lower.contains(s)) {
+        PostLoginStatus::Verified
+    } else {
+        PostLoginStatus::Unverified
+    }
+}
+
+fn normalized_host(host: &str) -> String {
+    let h = host.trim().to_ascii_lowercase();
+    h.strip_prefix("www.").unwrap_or(&h).to_string()
+}
+
+pub(super) fn select_login_vault_ref(
+    arg: Option<&str>,
+    on: &str,
+    candidates: &[crate::vault::Login],
+    vault_refs: &[String],
+) -> Result<crate::vault::Ref, Fail> {
+    if let Some(raw) = arg.map(str::trim).filter(|s| !s.is_empty()) {
+        // Handle `vault:ask:<site>:<account>` before generic `Ref::parse` so `ask` is not misparsed as the host.
+        let parse_input: std::borrow::Cow<'_, str> = if let Some(rest) = raw.strip_prefix("vault:ask:") {
+            std::borrow::Cow::Owned(format!("vault:{rest}"))
+        } else {
+            std::borrow::Cow::Borrowed(raw)
+        };
+        if let Some(r) = crate::vault::Ref::parse(&parse_input) {
+            if r.new || r.code || r.session {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("'{raw}' is not a password login reference (use vault:<site>:<account>)."),
+                ));
+            }
+            let target = normalized_host(on);
+            let ref_host = normalized_host(&r.site);
+            let allowed = !target.is_empty()
+                && (ref_host == target || candidates.iter().any(|c| normalized_host(&c.site) == ref_host));
+            if !allowed {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!("vault reference '{}' is for {} and cannot be used on {}", raw, r.site, on),
+                ));
+            }
+            return Ok(r);
+        }
+        if let Some(found) = candidates.iter().find(|l| l.account.eq_ignore_ascii_case(raw)) {
+            return Ok(crate::vault::Ref {
+                site: found.site.clone(),
+                account: found.account.clone(),
+                new: false,
+                code: false,
+                session: false,
+            });
+        }
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!(
+                "No saved vault login matches '{raw}' for {on}. Check unbrowse_logins, add it in the Unbrowse app's Passwords tab, or fill the password field with vault:ask:{on}:{raw}."
+            ),
+        ));
+    }
+    vault_refs
+        .first()
+        .and_then(|s| crate::vault::Ref::parse(s))
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!(
+                    "No saved vault login found for {on}. Save one in the Unbrowse app's Passwords tab, or use fill <ref> vault:ask:{on}:<account> / open_window."
+                ),
+            )
+        })
+}
+
+pub(super) fn reject_headed_window_if_headless_only(args: &[String], headless_only: bool) -> Result<(), Fail> {
+    if parse_headed_window_request(args).is_some() && headless_only {
+        return Err((StatusCode::BAD_REQUEST, "the owner keeps windows off this node".into()));
+    }
+    Ok(())
+}
+
+pub(super) async fn execute_password_login_flow<Run, Fut, UrlFn, UrlFut>(
+    on: &str,
+    chosen: &crate::vault::Ref,
+    before_url: Option<String>,
+    mut run_cmd: Run,
+    mut current_url: UrlFn,
+) -> Result<Value, Fail>
+where
+    Run: FnMut(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, Fail>>,
+    UrlFn: FnMut() -> UrlFut,
+    UrlFut: std::future::Future<Output = Option<String>>,
+{
+    let snap = run_cmd(vec!["snapshot".into(), "-i".into()]).await?;
+    let snap_text = snap["output"].as_str().unwrap_or_default().to_string();
+    let (email_ref, mut password_ref, mut submit_ref) = extract_login_refs(&snap_text);
+
+    // Two-step sign-in form: email/username first, then Next/Enter reveals the password box.
+    if password_ref.is_none() {
+        if let Some(eref) = email_ref {
+            let _ = run_cmd(vec!["fill".into(), eref, chosen.account.clone()]).await?;
+            if let Some(btn) = submit_ref.take() {
+                let _ = run_cmd(vec!["click".into(), btn]).await?;
+            } else {
+                let _ = run_cmd(vec!["press".into(), "Enter".into()]).await?;
+            }
+            let _ = run_cmd(vec!["wait".into(), "1500".into()]).await;
+            let snap2 = run_cmd(vec!["snapshot".into(), "-i".into()]).await?;
+            let (_, pw2, btn2) = extract_login_refs(snap2["output"].as_str().unwrap_or_default());
+            password_ref = pw2;
+            submit_ref = btn2;
+        }
+    } else if let Some(eref) = email_ref {
+        // One-step form with both username/email and password visible: always fill the account field first.
+        let _ = run_cmd(vec!["fill".into(), eref, chosen.account.clone()]).await?;
+    }
+
+    let Some(pw_ref) = password_ref else {
+        return Ok(json!({
+            "site": on,
+            "logged_in": false,
+            "vault_ref": chosen.name(),
+            "stage": "no_password_field",
+            "output": format!("Filled or checked account {} on {}, but no password field is visible yet. Inspect snapshot -i (or check if the site asked for a code/passkey).", chosen.account, on),
+            "page": snap_text,
+        }));
+    };
+
+    let mut filled = run_cmd(vec!["fill".into(), pw_ref, chosen.name()]).await?;
+    if let Some(btn) = submit_ref {
+        let _ = run_cmd(vec!["click".into(), btn]).await;
+    } else {
+        let _ = run_cmd(vec!["press".into(), "Enter".into()]).await;
+    }
+    let _ = run_cmd(vec!["wait".into(), "1500".into()]).await;
+    let post_snap = run_cmd(vec!["snapshot".into(), "-i".into()]).await?;
+    let post_text = post_snap["output"].as_str().unwrap_or_default().to_string();
+    let after_url = current_url().await;
+    let status = classify_post_login_snapshot(&post_text, before_url.as_deref(), after_url.as_deref());
+
+    if let Some(o) = filled.as_object_mut() {
+        o.insert("logged_in".into(), json!(status.is_logged_in()));
+        o.insert("stage".into(), json!(status.stage()));
+        o.insert("vault_ref".into(), json!(chosen.name()));
+        o.insert("page".into(), json!(post_text));
+        if let Some(u) = after_url {
+            o.insert("url".into(), json!(u));
+        }
+    }
+    Ok(filled)
+}
+
+async fn do_password_login(node: &Arc<Node>, a: &Agent, args: &[String], site: &str, goal: &str, named: &str) -> Result<Value, Fail> {
+    let session = browse_session(a, named);
+    let (named2, session2) = (site.trim().to_string(), session.clone());
+    let (on, page_url) = tokio::task::spawn_blocking(move || -> Result<(String, Option<String>), String> {
+        let on = crate::browse::site(&["snapshot".into()], Some(named2.as_str()).filter(|s| !s.is_empty()), &session2)?;
+        let tab = crate::browse::tab_of(&session2);
+        let url = crate::browse::page_url(&on, Some(&tab));
+        Ok((on, url))
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+
+    let arg = args.get(1).map(String::as_str);
+    let candidates = crate::vault::candidate_logins_for_site(&on);
+    let refs = vault_refs_for(&on, page_url.as_deref());
+    let chosen = select_login_vault_ref(arg, &on, &candidates, &refs)?;
+
+    if args.get(1).is_some_and(|s| s.starts_with("vault:ask:")) {
+        ask_for_login(node, a, args, &on, &session, &chosen).await?;
+    }
+
+    let on_for_url = on.clone();
+    let session_for_url = session.clone();
+    execute_password_login_flow(
+        &on,
+        &chosen,
+        page_url,
+        |cmd| {
+            let node = Arc::clone(node);
+            let a = a.clone();
+            let on = on.clone();
+            let goal = goal.to_string();
+            let named = named.to_string();
+            async move { Box::pin(do_browse(&node, &a, cmd, on, goal, &named)).await }
+        },
+        move || {
+            let on_u = on_for_url.clone();
+            let sess_u = session_for_url.clone();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let tab = crate::browse::tab_of(&sess_u);
+                    crate::browse::page_url(&on_u, Some(&tab))
+                })
+                .await
+                .ok()
+                .flatten()
+            }
+        },
+    )
+    .await
+}
+
+pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String, goal: String, named: &str) -> Result<Value, Fail> {
+    // Normalize a single run-together command (`["open https://..."]` -> `["open", "https://..."]`) instead of
+    // returning 400 bad_request; multi-command batches are still refused before any browser starts.
+    let mut args = crate::browse::normalize_run_together(&args).map_err(|said| (StatusCode::BAD_REQUEST, said))?;
     // Every command runs in the node's browser: none here is `browser_missing`, after fetching it when the owner lets
     // the node.
     ready(node, crate::browsers::Need::Hands, crate::browsers::Use::Auto).await?;
     let session = browse_session(a, named);
+    if matches!(args.first().map(String::as_str), Some("login" | "password_login")) {
+        return do_password_login(node, a, &args, &site, &goal, named).await;
+    }
+    if let Some((maybe_url, true)) = parse_headed_window_request(&args) {
+        reject_headed_window_if_headless_only(&args, crate::browsers::headless_only())?;
+        let target_url: String = if let Some(u) = maybe_url {
+            u
+        } else {
+            let (named2, session2) = (site.trim().to_string(), session.clone());
+            tokio::task::spawn_blocking(move || -> Result<String, String> {
+                let on = crate::browse::site(&["snapshot".into()], Some(named2.as_str()).filter(|s| !s.is_empty()), &session2)?;
+                let tab = crate::browse::tab_of(&session2);
+                crate::browse::page_url(&on, Some(&tab)).ok_or_else(|| "open a page first: [\"open_window\", \"https://…\"]".into())
+            })
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?
+        };
+        let open_args = vec!["open".into(), target_url.clone()];
+        let (named2, session2, open_args2) = (site.trim().to_string(), session.clone(), open_args.clone());
+        let on = tokio::task::spawn_blocking(move || -> Result<String, String> {
+            let on = crate::browse::site(&open_args2, Some(named2.as_str()).filter(|s| !s.is_empty()), &session2)?;
+            if !crate::browse::windowed(&on) {
+                crate::browse::relaunch_in_a_window(&on);
+            }
+            Ok(on)
+        })
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+        let _ = on;
+        args = open_args;
+    }
     if args.first().map(String::as_str) == Some("ask_owner") {
         return ask_owner(node, a, &args, &site, &session).await;
+    }
+    if args.first().map(String::as_str) == Some("wait_otp") {
+        return wait_otp(node, a, &args, &site, &session).await;
+    }
+    if let Some(target) = otp_fill(&args) {
+        let synth = vec!["wait_otp".into(), target];
+        return wait_otp(node, a, &synth, &site, &session).await;
     }
     // A card goes into a checkout only once the owner approved paying with it there (`approve_checkout`); the
     // browser's own fill refuses one they haven't (`browse::fill_card`).
@@ -184,7 +692,8 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         // The flow being left (a tab closing, another page opening) is learned before the reply, so the reply names
         // what it learned: the agent judges it (`unbrowse_judge`) before a goal calls it.
         let leaving = (leaves || (learning && closes)).then(|| learn::leaving(&on, &session, started));
-        if learning && (closes || leaves) {
+        let has_page = leaving.as_ref().is_some_and(learn::Leaving::has_page);
+        if should_learn_on_leave(learning, closes, leaves, has_page) {
             if let Some((r, sent)) = learn::learn_auto(&on, &session, Some(started), &who2, &eye2) {
                 crate::browse::credit_learned(&on, &session, &r.id, sent);
             }
@@ -217,10 +726,11 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         // Whether the tab takes a vault fill before the step: a script that runs in it ends that, and the reply says so
         // before the agent finds out by a refused fill.
         let scripted_before = crate::browse::script_may_have_run(&on, crate::browse::Scope::Tab(&tab));
-        let done = match (crate::browse::card_fill(&args), crate::browse::vault_fill(&args)) {
-            (Some(_), _) => n.key().and_then(|keys| crate::browse::fill_card(&args, named, &who2, &session, keys)),
-            (None, Some(_)) => n.key().and_then(|keys| crate::browse::fill_from_vault(&args, named, &who2, &session, keys, true)),
-            (None, None) => crate::browse::act(&args, named, &who2, &session),
+        let done = match (crate::browse::card_fill(&args), crate::browse::vault_fill(&args), crate::browse::profile_fill(&args)) {
+            (Some(_), _, _) => n.key().and_then(|keys| crate::browse::fill_card(&args, named, &who2, &session, keys)),
+            (None, Some(_), _) => n.key().and_then(|keys| crate::browse::fill_from_vault(&args, named, &who2, &session, keys, true)),
+            (None, None, Some(_)) => n.key().and_then(|keys| crate::browse::fill_profile(&args, named, &who2, &session, keys)),
+            (None, None, None) => crate::browse::act(&args, named, &who2, &session),
         };
         if let Some(leaving) = leaving {
             let reached = leaving.over(done.is_ok(), learning);
@@ -265,6 +775,8 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
                     // none of the site's (the browser's own page for a site it couldn't reach). A click that loaded no
                     // page has none, and isn't waited on for one. A navigation is read until it lands on a page: past a
                     // door that only waits on its own code, and once its document is written (`browse::landed_settled`).
+                    // A door's tab is read as the browser holds it now too: a script that drew the page in place
+                    // made it the page (`browse::drew_its_page`).
                     let read = || {
                         let after = crate::browse::look(&on, &tab);
                         let at = after.as_ref().map(|l| l.url.clone()).or_else(|| asked.map(String::from));
@@ -272,21 +784,29 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
                             true => crate::browse::landed_read(&on, mark, |lines| crate::browse::landed_in(lines, &at)),
                             false => crate::browse::landed_in(&crate::browse::lines_since(&on, mark), &at),
                         });
-                        (after, landed)
+                        let rendered = landed.as_ref().filter(|d| crate::browse::waits_on_its_own_code(d)).and_then(|_| crate::browse::rendered_body(&on, &tab));
+                        ((after, rendered), landed)
                     };
-                    let (after, landed, looks) = match leaves {
-                        true => crate::browse::landed_settled(read, std::thread::sleep),
+                    let drawn = |tab: &(Option<crate::browse::Look>, Option<String>), d: &unbrowse_learn::trace::Exchange| tab.1.as_deref().is_some_and(|r| crate::browse::drew_its_page(d, r));
+                    let ((after, rendered), landed, looks) = match leaves {
+                        true => crate::browse::landed_settled(read, drawn, std::thread::sleep),
                         false => {
-                            let (after, landed) = read();
-                            (after, landed, 0)
+                            let (tab, landed) = read();
+                            (tab, landed, 0)
                         }
                     };
+                    let drew = landed.as_ref().zip(rendered.as_deref()).is_some_and(|(d, r)| crate::browse::drew_its_page(d, r));
                     // The program's words name the page it returned on: past a door, that was the door.
                     if looks > 0 {
                         passed = landed.as_ref().map(crate::browse::landed_said);
                     }
                     let status = landed.as_ref().map(|d| d.status);
-                    (crate::browse::came_to_page(&verb2, asked, before.as_ref(), after.as_ref(), landed.as_ref()), status)
+                    let came = match crate::browse::came_to_page(&verb2, asked, before.as_ref(), after.as_ref(), landed.as_ref()) {
+                        // Its document read as a door, and its script drew the page in place: the page, asking nobody.
+                        crate::browse::Came::Check { .. } if drew => crate::browse::Came::Done,
+                        came => came,
+                    };
+                    (came, status)
                 }
                 Err(_) if unreached => (crate::browse::Came::Gone { status: 0 }, Some(0)),
                 _ => (crate::browse::Came::Done, None),
@@ -439,13 +959,36 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
     let mut reply = json!({ "site": on, "output": output });
     // A step that landed elsewhere than asked, on a page that isn't there or asks for a person, or a click that
     // changed nothing, isn't done: the reply says where it landed, and what to do next.
-    let owner = || crate::hands::owner_reach(node.events.watchers(), crate::browsers::headless_only()) != "off";
-    if let Some(landed) = came_said(&came, &on, came != crate::browse::Came::Done && owner()) {
+    // Check the vault first (for both the target site and any redirected sign-in host such as accounts.google.com)
+    // so ask_owner is strictly a last resort when no vault login applies.
+    let landed_at = match &came {
+        crate::browse::Came::Walled { at } | crate::browse::Came::SignIn { at } => Some(at.as_str()),
+        _ => None,
+    };
+    let vault_refs = if matches!(came, crate::browse::Came::Walled { .. } | crate::browse::Came::SignIn { .. } | crate::browse::Came::Unchanged) {
+        vault_refs_for(&on, landed_at)
+    } else {
+        Vec::new()
+    };
+    let owner = || crate::hands::owner_reach_of(node) != "off";
+    if let Some(landed) = came_said_with_vault(&came, &on, came != crate::browse::Came::Done && owner(), &vault_refs) {
         reply["output"] = json!(landed.said);
         if landed.needs_owner {
             reply["needs_owner"] = json!(true);
         }
         landed.outcome.put(&mut reply);
+    }
+    if !vault_refs.is_empty() {
+        reply["vault_logins"] = json!(vault_refs);
+    }
+    if matches!(came, crate::browse::Came::SignIn { .. } | crate::browse::Came::Walled { .. }) {
+        let keys = node.key().ok().map(|k| k as &dyn unbrowse_core::KeyStore);
+        let auto_login = crate::owner_dialog::is_auto_login_active(keys);
+        let auto_reg = crate::owner_dialog::auto_register_email(keys);
+        let candidates = crate::vault::candidate_logins_for_site(&on);
+        if let Some((key, val)) = auto_auth_hint(&on, &candidates, auto_login, auto_reg.as_deref()) {
+            reply[key] = val;
+        }
     }
     // A fallback says so: the page was opened a second time in a window, and the reply names what each answer was.
     if let Some((before, after)) = shown {
@@ -643,12 +1186,45 @@ fn signed_out_at<'a>(came: &'a crate::browse::Came, asked: Option<&str>) -> Opti
     }
 }
 
-/// What the reply says when a step came to something other than done (`browse::came_to_page`): a page that isn't there
-/// is gone, with nothing to do on it; a check for a person is the agent's to try (`unbrowse_challenge`); a sign-in, a
-/// wall or a click that changed nothing needs the owner (`ask_owner`), where the owner can be asked (`can_ask`, as
-/// `unbrowse_whoami`'s owner says it). Where they can't, no next names ask_owner: a sign-in or a wall is
-/// `owner_unavailable`, and the words say to tell the user what the page needs.
+/// Vault login references applicable to `site` or the redirected sign-in URL's host
+/// (e.g. `accounts.google.com` when `youtube.com` redirects to Google sign-in).
+pub(super) fn vault_refs_for(site: &str, landed_url: Option<&str>) -> Vec<String> {
+    let mut refs: Vec<String> = Vec::new();
+    let mut push = |host: &str| {
+        if host.trim().is_empty() {
+            return;
+        }
+        for login in crate::vault::candidate_logins_for_site(host) {
+            let r = format!("vault:{}:{}", login.site, login.account);
+            if !refs.contains(&r) {
+                refs.push(r);
+            }
+        }
+    };
+    push(site);
+    if let Some(host) = landed_url
+        .and_then(|u| url::Url::parse(u).ok())
+        .and_then(|u| u.host_str().map(str::to_string))
+    {
+        push(&host);
+    }
+    refs
+}
+
+/// What the reply says when a step came to something other than done (`browse::came_to_page`), assuming no vault
+/// logins match. Prefer [`came_said_with_vault`] when vault state is available so `ask_owner` is strictly last-resort.
+#[cfg(test)]
 pub(super) fn came_said(came: &crate::browse::Came, site: &str, can_ask: bool) -> Option<Landed> {
+    came_said_with_vault(came, site, can_ask, &[])
+}
+
+/// What the reply says when a step came to something other than done (`browse::came_to_page`):
+/// - When `vault_refs` is non-empty on a sign-in/wall/unchanged step, direct the agent to inspect and sign in via the
+///   vault first (`needs_owner: false`, `next: snapshot -i`), keeping `ask_owner` strictly as a last resort for
+///   interactive 2FA, passkeys, or checks the agent cannot clear.
+/// - Only when no vault login applies does a sign-in or wall hand off to `ask_owner` (`needs_owner: true`), or
+///   `owner_unavailable` when `can_ask` is false.
+pub(super) fn came_said_with_vault(came: &crate::browse::Came, site: &str, can_ask: bool, vault_refs: &[String]) -> Option<Landed> {
     use crate::browse::Came;
     use crate::outcome::{Outcome, Said};
     const NO_OWNER: &str = " The owner keeps windows off this node, so ask_owner is refused: tell the user what the page needs instead.";
@@ -660,8 +1236,24 @@ pub(super) fn came_said(came: &crate::browse::Came, site: &str, can_ask: bool) -
             needs_owner: true,
         },
     };
+    let refs_preview = || -> String {
+        let shown: Vec<&str> = vault_refs.iter().take(3).map(String::as_str).collect();
+        if vault_refs.len() > 3 {
+            format!("{} (+{} more)", shown.join(", "), vault_refs.len() - 3)
+        } else {
+            shown.join(", ")
+        }
+    };
     Some(match came {
         Came::Done | Came::CarriesCheck { .. } => return None,
+        Came::Unchanged if !vault_refs.is_empty() => Landed {
+            said: format!(
+                "The click changed nothing: the page is at the same address and shows the same as before. The vault already holds login(s) ({}): inspect the page with snapshot -i and sign in with fill <password_ref> <vault_ref> first. Use ask_owner only as a last resort.",
+                refs_preview()
+            ),
+            outcome: Said::new(Outcome::NeedsHands, "browse.came_to").then("unbrowse_browse", json!({ "do": ["snapshot", "-i"], "site": site })),
+            needs_owner: false,
+        },
         // A click that changed nothing needs hands the agent hasn't got; a page sent to a sign-in or a check, a person.
         Came::Unchanged => owner(
             "The click changed nothing: the page is at the same address and shows the same as before. A control that does nothing usually needs a sign-in, so this page needs the owner: ask_owner, then take a snapshot and carry on. Don't click it again.".into(),
@@ -669,14 +1261,22 @@ pub(super) fn came_said(came: &crate::browse::Came, site: &str, can_ask: bool) -
             "browse.came_to",
             format!("sign in to {site}: the page's controls do nothing signed out"),
         ),
+        Came::Walled { at } | Came::SignIn { at } if !vault_refs.is_empty() => Landed {
+            said: format!(
+                "The page landed on {at} (a sign-in). The vault already holds login(s) for it ({}): inspect the form with snapshot -i and sign in with fill <password_ref> <vault_ref> first. Use ask_owner only as a last resort if you hit interactive 2FA, a passkey, or a check you cannot clear.",
+                refs_preview()
+            ),
+            outcome: Said::new(Outcome::NeedsHands, "browse.vault_sign_in").then("unbrowse_browse", json!({ "do": ["snapshot", "-i"], "site": site })),
+            needs_owner: false,
+        },
         Came::Walled { at } => owner(
-            format!("The site sent the page to {at} instead of the one asked for, naming it to come back to: a sign-in or a check. The page needs the owner: ask_owner, and the page is yours again once they are done."),
+            format!("The site sent the page to {at} instead of the one asked for, naming it to come back to: a sign-in or a check. The vault has no login listed for it; use ask_owner as a last resort, and the page is yours again once they are done."),
             Outcome::NeedsPerson,
             "browse.came_to",
             format!("sign in to {site}: it sent the page to its sign-in"),
         ),
         Came::SignIn { at } => owner(
-            format!("The page landed on {at} instead of the one asked for, and it asks for a password: a sign-in. Fill it from the vault when unbrowse_logins lists a login for {site}; else the page needs the owner: ask_owner, and the page is yours again once they are done."),
+            format!("The page landed on {at} instead of the one asked for, and it asks for a password: a sign-in. Fill it from the vault when unbrowse_logins lists a login for {site}; else use ask_owner as a last resort, and the page is yours again once they are done."),
             Outcome::NeedsPerson,
             "browse.landed.sign_in",
             format!("sign in to {site}: it sent the page to its sign-in"),
@@ -717,6 +1317,16 @@ pub(super) async fn ask_to_pay(node: &Arc<Node>, a: &Agent, on: &str, session: O
     if crate::hands::asks().iter().any(|x| x.site == on) {
         return Err((StatusCode::CONFLICT, format!("{on} is already waiting on the owner")));
     }
+    if crate::browsers::headless_only()
+        && node.events.watchers() == 0
+        && !crate::hands::away_active(node)
+        && !crate::owner_dialog::sdk_approves_payments(node.key().ok().map(|k| k as &dyn unbrowse_core::KeyStore))
+    {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the owner can't approve this card payment right now: headless mode is on with no window watching and no remote/SDK approver active. Open the Unbrowse window to watch and approve, or enable `payment_approver sdk` or `remote_answers` first.".into(),
+        ));
+    }
     let why = format!("approve paying with {} on {}", pay.card, pay.merchant);
     let (card, merchant) = (pay.card.clone(), pay.merchant.clone());
     store::log_activity(&store::Activity {
@@ -755,8 +1365,16 @@ pub(super) async fn ask_to_pay(node: &Arc<Node>, a: &Agent, on: &str, session: O
 /// the tab is locked and before they are asked, and again after, and every fill and the hand-off are held to it. From
 /// the moment the owner is asked until they say the checkout is finished or dismissed, the site is held (`payhold`), and once
 /// the card is in, the page is the owner's to submit.
+/// Publishes the active checkout hold for `site` synchronously inside `payhold::with_hold_locked`, so a concurrent
+/// release can never be followed by a stale `hold` event.
+pub(super) fn publish_checkout_hold(events: &Events, site: &str) {
+    crate::payhold::with_hold_locked(site, |hold| {
+        events.emit("checkout", json!({ "kind": "hold", "site": hold.site, "hold": hold }));
+    });
+}
+
 async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &str, session: &str, card: &vault::CardRef) -> Result<(), Fail> {
-    let (named, args2, session2, label) = (site.trim().to_string(), args.to_vec(), session.to_string(), card.label.clone());
+    let (named, args2, session2, label, events) = (site.trim().to_string(), args.to_vec(), session.to_string(), card.label.clone(), node.events.clone());
     let asked = tokio::task::spawn_blocking(move || -> Result<Option<Checkout>, String> {
         let browser = crate::browse::site(&args2, Some(named.as_str()).filter(|s| !s.is_empty()), &session2)?;
         // The owner reads the amount and the order on this page: one an agent's script ran in is never shown to them,
@@ -776,6 +1394,7 @@ async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &s
                 crate::payhold::warn(&browser, &format!("the node couldn't pause one of the agent's other pages or workers ({failed}); it connects nowhere while the checkout waits all the same"));
             }
         }
+        publish_checkout_hold(&events, &browser);
         // The owner already said yes to this card on this very page: its other fields ask nothing.
         if crate::browse::card_approved_here(&on, &label, &session2, &measured.document) {
             return Ok(None);
@@ -794,22 +1413,26 @@ async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &s
 }
 
 /// The checkout page a card approval is asked for, as the browser measured it before the owner was asked.
-struct Checkout {
-    browser: String,
-    on: String,
-    page: String,
-    measured: crate::checkout::Measured,
+pub(super) struct Checkout {
+    pub(super) browser: String,
+    pub(super) on: String,
+    pub(super) page: String,
+    pub(super) measured: crate::checkout::Measured,
 }
 
 /// The owner's answer on `checkout`, and the check that the page is still the one they were shown.
-async fn ask_and_check(node: &Arc<Node>, a: &Agent, session: &str, card: &vault::CardRef, checkout: Checkout) -> Result<(), Fail> {
+pub(super) async fn ask_and_check(node: &Arc<Node>, a: &Agent, session: &str, card: &vault::CardRef, checkout: Checkout) -> Result<(), Fail> {
     let shown = card.shown().map_err(|e| (StatusCode::NOT_FOUND, e))?;
     let held = crate::payhold::of(&checkout.browser).map(|h| crate::payhold::shown(&h)).unwrap_or_else(|| checkout.browser.clone());
     let over = Some(format!("the node can't vouch for the amount or the order this page shows: read them on the page. One yes covers filling this card here, now. Held for this checkout: {held}. From now until you say it is finished or dismissed, the agent can't act on these, no route reaches them, and the node changes nothing anywhere; the final look and the pay click are yours"));
     let answered = ask_to_pay(node, a, &checkout.browser, Some(session), crate::hands::Pay { card: shown, merchant: checkout.on.clone(), route: None, inputs: Vec::new(), over, amount: None }).await;
     // The owner's own "no" to the card dismisses the checkout; no answer leaves it held for them to finish or dismiss.
     if matches!(&answered, Err((StatusCode::FORBIDDEN, _))) {
-        let _ = crate::payhold::release(&checkout.browser);
+        let _ = crate::payhold::release_and_emit(&checkout.browser, None, |n| {
+            if n > 0 {
+                node.events.emit("checkout", json!({ "kind": "released", "site": checkout.browser, "count": n }));
+            }
+        });
     }
     answered?;
     let (browser2, session2) = (checkout.browser.clone(), session.to_string());
@@ -823,6 +1446,13 @@ async fn ask_and_check(node: &Arc<Node>, a: &Agent, session: &str, card: &vault:
     }
     crate::browse::approve_card(&checkout.browser, &checkout.on, &card.label, session, checkout.measured);
     Ok(())
+}
+
+/// `fill <target> vault:otp`: waits for the owner to inject a one-time code into `<target>` immediately.
+pub(super) fn otp_fill(args: &[String]) -> Option<String> {
+    (args.len() == 3 && args[0] == "fill" && args[2].trim().eq_ignore_ascii_case("vault:otp"))
+        .then(|| args[1].trim().to_string())
+        .filter(|t| !t.is_empty())
 }
 
 /// The `vault:ask:` login a command fills, if it is `fill <target> vault:ask:<site>:<account>`, and where it sits.
@@ -871,7 +1501,8 @@ async fn ask_for_login(node: &Arc<Node>, a: &Agent, args: &[String], site: &str,
         return Err((StatusCode::CONFLICT, format!("{on}'s page is already waiting on the owner")));
     }
     let watching = node.events.clone();
-    crate::hands::reach_owner_with(move || watching.watchers(), crate::hands::open_window_watching, crate::hands::WINDOW_WAIT)
+    let away = crate::hands::away_active(node);
+    crate::hands::reach_owner_with(move || watching.watchers() + usize::from(away), crate::hands::open_window_watching, crate::hands::WINDOW_WAIT)
         .await
         .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     let why = format!("add the login for {} on {} to the vault", r.account, r.site);
@@ -949,7 +1580,7 @@ pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site
     // UNB-147: with remote answers on (off by default), a device of the owner's that answers away from the machine
     // (the daemon hub's Telegram bot, calling `remote_answers` with `via`) reaches them too.
     let watching = node.events.clone();
-    let away = crate::hands::away_there() && crate::owner_dialog::remote_answers(node.key().ok().map(|k| k as &dyn unbrowse_core::KeyStore)).on;
+    let away = crate::hands::away_active(node);
     crate::hands::reach_owner_with(move || watching.watchers() + usize::from(away), crate::hands::open_window_watching, crate::hands::WINDOW_WAIT)
         .await
         .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
@@ -992,13 +1623,20 @@ pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site
     // can ask the owner for anything (a click, a check to solve), and the page it gets back must not keep the next
     // passkey the agent has the site make.
     if answer == crate::hands::Answer::Done {
+        // The owner just interacted directly with the site's browser (sign-in or sign-out), so the browser's
+        // cookie jar is authoritative again on the next `refresh_jar`.
+        crate::browse::mark_seeded(&on);
         if let (true, Ok(keys)) = (crate::browse::owner_signed_in_since(&on, typed_before), node.key()) {
             crate::passkey::signed_in(crate::passkey::SignIn::Owner, &on, keys);
         }
         // The owner's own "done" on a held checkout's hand-off says it is finished: the one release besides their
         // finish or dismiss in the window (`checkout_release`).
         if held.is_some() {
-            let _ = crate::payhold::release(&on);
+            let _ = crate::payhold::release_and_emit(&on, None, |n| {
+                if n > 0 {
+                    node.events.emit("checkout", json!({ "kind": "released", "site": on, "count": n }));
+                }
+            });
         }
     }
     let (output, note) = match answer {
@@ -1010,6 +1648,88 @@ pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site
         crate::hands::Answer::NoAnswer => {
             node.events.emit("hands", json!({ "kind": "lapsed", "site": on }));
             ("The owner didn't answer in time.", "The page is as it was. Ask again later, or tell the user what you need them to do.")
+        }
+    };
+    Ok(json!({ "site": on, "output": output, "owner": answer, "url": url, "waited_s": asked_at.elapsed().as_secs().min(wait.as_secs()), "note": note }))
+}
+
+/// `["wait_otp", [@ref], [what…], "--timeout", seconds, "--no-submit"]` (or `["fill", "@ref", "vault:otp"]`):
+/// waits for the owner to enter a one-time code in the window's immediate OTP input field (or via CLI / remote
+/// responder) and injects it straight into the target field (or the page's detected code field). The agent never sees
+/// the code and wakes as soon as injection finishes.
+pub(super) async fn wait_otp(node: &Arc<Node>, a: &Agent, args: &[String], site: &str, session: &str) -> Result<Value, Fail> {
+    if store::load_settings().paused {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, crate::outcome::PAUSED.into()));
+    }
+    let (target, why, wait, submit) = crate::hands::parse_wait_otp(args).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    if let Some(ask) = super::asks::current() {
+        ask.goes_on_for(wait + crate::hands::WINDOW_WAIT + std::time::Duration::from_secs(60));
+    }
+    super::asks::phase("owner");
+    let (named, session2, target2) = (site.trim().to_string(), session.to_string(), target.clone());
+    let on = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let on = crate::browse::site(&["snapshot".to_string()], Some(named.as_str()).filter(|s| !s.is_empty()), &session2)?;
+        crate::browse::cdp_of(&on).ok_or_else(|| format!("{on}'s browser isn't open: open the page that needs the code first ([\"open\", \"https://…\"]), then wait_otp"))?;
+        if crate::browse::script_may_have_run(&on, crate::browse::Scope::Tab(&crate::browse::tab_of(&session2))) {
+            return Err(crate::browse::SCRIPTED_FOR_THE_OWNER.to_string());
+        }
+        crate::browse::to_front(&on, &session2);
+        if let Some(ref t) = target2 {
+            let tab = crate::browse::tab_of(&session2);
+            let _ = crate::browse::focus_for_owner(&on, Some(&tab), t);
+        }
+        Ok(on)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    if crate::hands::asks().iter().any(|x| x.site == on) {
+        return Err((StatusCode::CONFLICT, format!("{on}'s page is already waiting on the owner")));
+    }
+    let watching = node.events.clone();
+    let away = crate::hands::away_active(node);
+    crate::hands::reach_owner_with(move || watching.watchers() + usize::from(away), crate::hands::open_window_watching, crate::hands::WINDOW_WAIT)
+        .await
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: a.name.clone(),
+        site: on.clone(),
+        what: format!("Waiting for a one-time code: {why}"),
+        kind: "hands".into(),
+        result: "waiting".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
+    let events = node.events.clone();
+    let tab = crate::browse::tab_of(session);
+    let otp = crate::hands::Otp { target: target.clone(), field: target.clone(), submit };
+    let typed_before = crate::browse::owner_secrets_typed(&on);
+    let asked_at = std::time::Instant::now();
+    let answer = crate::hands::ask_otp(&on, Some(&tab), &why, &a.name, wait, otp, |ask| {
+        events.tell("hands", &json!({ "kind": "ask", "site": ask.site, "ask": ask }));
+        events.emit("activity", ());
+    })
+    .await
+    .ok_or((StatusCode::CONFLICT, format!("{on}'s page is already waiting on the owner")))?;
+    let (s2, tab) = (on.clone(), crate::browse::tab_of(session));
+    let url = tokio::task::spawn_blocking(move || crate::browse::page_url(&s2, Some(&tab))).await.ok().flatten().unwrap_or_default();
+    if answer == crate::hands::Answer::Done {
+        if let (true, Ok(keys)) = (crate::browse::owner_signed_in_since(&on, typed_before), node.key()) {
+            crate::passkey::signed_in(crate::passkey::SignIn::Owner, &on, keys);
+        }
+    }
+    let (output, note) = match answer {
+        crate::hands::Answer::Done => (
+            "The owner injected the one-time code and gave the page back.",
+            "The code was typed straight into the page and never shown to you. Take a snapshot (snapshot -i) to check the signed-in page and carry on.",
+        ),
+        crate::hands::Answer::Declined => ("The owner declined to enter the one-time code.", "Don't ask again for the same code straight away: tell the user what you needed."),
+        crate::hands::Answer::NoAnswer => {
+            node.events.emit("hands", json!({ "kind": "lapsed", "site": on }));
+            ("The owner didn't enter the one-time code in time.", "The page is as it was. Ask again later, or tell the user what you need them to do.")
         }
     };
     Ok(json!({ "site": on, "output": output, "owner": answer, "url": url, "waited_s": asked_at.elapsed().as_secs().min(wait.as_secs()), "note": note }))
@@ -1134,6 +1854,14 @@ mod observe_tests {
         assert_eq!(background_learn_site(Ok("site.example"), false, false, previous).as_deref(), Some("site.example"));
     }
 
+    #[test]
+    fn fresh_session_open_skips_leaving_learn() {
+        assert!(!should_learn_on_leave(true, false, true, false), "opening a fresh session with no open page must not wait on a running learn");
+        assert!(should_learn_on_leave(true, false, true, true), "navigating away from an open page still runs leaving learn");
+        assert!(should_learn_on_leave(true, true, false, false), "closing still runs leaving learn");
+        assert!(!should_learn_on_leave(false, true, true, true), "learning off never runs leaving learn");
+    }
+
     /// Loom's library, opened signed in, was told "a check that asks for a person, not the page asked for": its first
     /// HTML is an app's shell with a check's widget in it. At the address asked, a page that renders its own controls
     /// is the page carrying a check; a check standing in for the page renders little but its widget, and stays a check.
@@ -1188,6 +1916,87 @@ mod observe_tests {
         assert_eq!(nested[0]["role"], "LabelText");
         assert_eq!(nested[0]["name"], "Stories");
     }
+
+    #[test]
+    fn auto_auth_hint_never_guesses_across_multiple_logins() {
+        let one = vec![crate::vault::Login {
+            site: "site.example".into(),
+            account: "me@site.example".into(),
+            kind: "stored".into(),
+            counter: 0,
+            created: 1,
+            code: true,
+            derivation: 1,
+        }];
+        // Off by default -> None.
+        assert_eq!(super::auto_auth_hint("site.example", &one, false, None), None);
+        // Single unambiguous match with --auto-login -> emits vault: ref + vault:code: ref.
+        let (k, v) = super::auto_auth_hint("site.example", &one, true, None).unwrap();
+        assert_eq!(k, "auto_login");
+        assert_eq!(v["ref"], "vault:site.example:me@site.example");
+        assert_eq!(v["code_ref"], "vault:code:site.example:me@site.example");
+        // Multiple matches -> emits candidate_logins without guessing.
+        let mut two = one;
+        two.push(crate::vault::Login {
+            site: "site.example".into(),
+            account: "other@site.example".into(),
+            kind: "stored".into(),
+            counter: 0,
+            created: 2,
+            code: false,
+            derivation: 1,
+        });
+        let (k2, v2) = super::auto_auth_hint("site.example", &two, true, Some("new@site.example")).unwrap();
+        assert_eq!(k2, "candidate_logins");
+        assert_eq!(v2.as_array().map(Vec::len), Some(2));
+        // Zero matches + --auto-register -> emits vault:new: ref.
+        let (k3, v3) = super::auto_auth_hint("site.example", &[], true, Some("new@site.example")).unwrap();
+        assert_eq!(k3, "auto_register");
+        assert_eq!(v3["ref"], "vault:new:site.example:new@site.example");
+    }
+}
+
+/// Computes a structured, secret-free sign-in hint when `open` lands on a sign-in page under opt-in
+/// `--auto-login` or `--auto-register <email>`: never guesses across multiple logins, never exposes passwords,
+/// and never bypasses interactive 2FA/passkeys/CAPTCHAs.
+pub(crate) fn auto_auth_hint(
+    site: &str,
+    candidates: &[crate::vault::Login],
+    auto_login: bool,
+    auto_register_email: Option<&str>,
+) -> Option<(&'static str, Value)> {
+    if auto_login {
+        if candidates.len() == 1 {
+            let l = &candidates[0];
+            let mut info = json!({
+                "ref": format!("vault:{}:{}", l.site, l.account),
+                "account": l.account,
+                "has_code": l.code,
+                "note": "Fill via unbrowse_browse with vault: reference (pause for owner on 2FA/passkey/captcha).",
+            });
+            if l.code {
+                info["code_ref"] = json!(format!("vault:code:{}:{}", l.site, l.account));
+            }
+            return Some(("auto_login", info));
+        }
+        if candidates.len() > 1 {
+            let refs: Vec<String> = candidates.iter().map(|l| format!("vault:{}:{}", l.site, l.account)).collect();
+            return Some(("candidate_logins", json!(refs)));
+        }
+    }
+    if candidates.is_empty() {
+        if let Some(email) = auto_register_email.map(str::trim).filter(|e| !e.is_empty()) {
+            return Some((
+                "auto_register",
+                json!({
+                    "ref": format!("vault:new:{site}:{email}"),
+                    "email": email,
+                    "note": "Fill sign-up password via vault:new: reference (pause for owner on verification/captcha).",
+                }),
+            ));
+        }
+    }
+    None
 }
 
 #[cfg(test)]

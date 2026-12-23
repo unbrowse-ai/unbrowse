@@ -55,6 +55,20 @@ pub const AnswerField = struct {
     example: []const u8 = "",
 };
 
+pub const AutoLoginHint = struct {
+    ref: []const u8 = "",
+    account: []const u8 = "",
+    has_code: bool = false,
+    code_ref: []const u8 = "",
+    note: []const u8 = "",
+};
+
+pub const AutoRegisterHint = struct {
+    ref: []const u8 = "",
+    email: []const u8 = "",
+    note: []const u8 = "",
+};
+
 pub const BoardRow = struct {
     contributor: []const u8 = "",
     entries: f64 = 0,
@@ -128,6 +142,9 @@ pub const BrowseReply = struct {
     outcome_from: []const u8 = "",
     next: ?Next = null,
     ask: []const u8 = "",
+    auto_login: ?AutoLoginHint = null,
+    candidate_logins: []const []const u8 = &.{},
+    auto_register: ?AutoRegisterHint = null,
 };
 
 pub const BrowserFound = struct {
@@ -249,6 +266,15 @@ pub const ChallengeReply = struct {
     ask: []const u8 = "",
 };
 
+pub const CheckoutHold = struct {
+    site: []const u8 = "",
+    hosts: []const []const u8 = &.{},
+    since: f64 = 0,
+    remind_at: f64 = 0,
+    warnings: []const []const u8 = &.{},
+    more: f64 = 0,
+};
+
 pub const CoinDone = struct {
     tx: []const u8 = "",
     coin: []const u8 = "",
@@ -270,6 +296,12 @@ pub const Coins = struct {
     coin_stakes: []const u8 = "",
     coin_fetch: []const u8 = "",
     coin_bounties: []const u8 = "",
+};
+
+pub const Confirmation = struct {
+    id: []const u8 = "",
+    question: []const u8 = "",
+    seconds_left: f64 = 0,
 };
 
 pub const Cut = struct {
@@ -395,6 +427,15 @@ pub const GasShort = struct {
     chain_id: f64 = 0,
 };
 
+pub const GoogleProfile = struct {
+    profile: []const u8 = "",
+    email: []const u8 = "",
+    browser: []const u8 = "",
+    subdir: []const u8 = "",
+    cookies: f64 = 0,
+    updated: f64 = 0,
+};
+
 pub const Hands = struct {
     browsers: []const HandsBrowser = &.{},
     asks: []const HandsAsk = &.{},
@@ -414,6 +455,11 @@ pub const HandsAsk = struct {
         site: []const u8 = "",
         account: []const u8 = "",
     };
+    pub const Otp = struct {
+        target: []const u8 = "",
+        field: []const u8 = "",
+        submit: bool = false,
+    };
     id: []const u8 = "",
     site: []const u8 = "",
     why: []const u8 = "",
@@ -422,6 +468,7 @@ pub const HandsAsk = struct {
     expires_at: f64 = 0,
     pay: ?Pay = null,
     login: ?HandsAskLogin = null,
+    otp: ?Otp = null,
 };
 
 pub const HandsBrowser = struct {
@@ -789,6 +836,13 @@ pub const PaymentRefused = struct {
     why: []const u8 = "",
 };
 
+pub const PendingApprovals = struct {
+    hands: []const HandsAsk = &.{},
+    checkout_holds: []const CheckoutHold = &.{},
+    confirmations: []const Confirmation = &.{},
+    checkout_holds_error: ?[]const u8 = null,
+};
+
 pub const Pricing = struct {
     auto: bool = false,
     floor: f64 = 0,
@@ -796,6 +850,14 @@ pub const Pricing = struct {
     epoch: f64 = 0,
     block: f64 = 0,
     lines: f64 = 0,
+};
+
+pub const ProfileField = struct {
+    ref: []const u8 = "",
+    profile: []const u8 = "",
+    field: []const u8 = "",
+    label: []const u8 = "",
+    hint: []const u8 = "",
 };
 
 pub const Remote = struct {
@@ -969,11 +1031,15 @@ pub const Settings = struct {
     keep_card_codes: bool = false,
     accept_bearer: bool = false,
     listing_budget_usdc_per_day: ?f64 = null,
+    telemetry: bool = false,
 };
 
 pub const Setup = struct {
+    pub const Account = enum { signed_out, pending, linked, failed, unavailable };
     steps: []const SetupStep = &.{},
     left: []const []const u8 = &.{},
+    account: []const u8 = "",
+    hosted_rpc: bool = false,
     did: []const u8 = "",
     ok: bool = false,
     said: []const u8 = "",
@@ -981,8 +1047,11 @@ pub const Setup = struct {
 };
 
 pub const SetupStatus = struct {
+    pub const Account = enum { signed_out, pending, linked, failed, unavailable };
     steps: []const SetupStep = &.{},
     left: []const []const u8 = &.{},
+    account: []const u8 = "",
+    hosted_rpc: bool = false,
 };
 
 pub const SetupStep = struct {
@@ -1023,6 +1092,14 @@ pub const Split = struct {
     platform: f64 = 0,
     serving: f64 = 0,
     burn: f64 = 0,
+};
+
+pub const SsoBinding = struct {
+    site: []const u8 = "",
+    provider: []const u8 = "",
+    email: []const u8 = "",
+    profile: []const u8 = "",
+    updated: f64 = 0,
 };
 
 pub const TermsText = struct {
@@ -1083,6 +1160,14 @@ pub const VaultLogin = struct {
     created: f64 = 0,
     code: bool = false,
     derivation: f64 = 0,
+};
+
+pub const VaultProfile = struct {
+    profile: []const u8 = "",
+    field: []const u8 = "",
+    label: []const u8 = "",
+    hint: []const u8 = "",
+    updated: f64 = 0,
 };
 
 pub const Wallet = struct {
@@ -1164,6 +1249,9 @@ pub const Command = enum {
     agent_set_cap,
     agents_list,
     agents_spend,
+    auto_login,
+    auto_register,
+    auto_sync,
     board,
     bounty_auto,
     bounty_confirm,
@@ -1209,6 +1297,7 @@ pub const Command = enum {
     faucet,
     forget_session,
     funding,
+    google_profiles,
     hands,
     hands_answer,
     hands_give_back,
@@ -1216,6 +1305,7 @@ pub const Command = enum {
     hands_stop,
     hands_watch,
     identity,
+    import_google_profiles,
     import_session,
     keep_card_codes,
     link_message,
@@ -1236,6 +1326,7 @@ pub const Command = enum {
     passkey_use,
     passkeys,
     payment_approver,
+    pending_approvals,
     remote_answers,
     remote_key_create,
     remote_link,
@@ -1269,9 +1360,15 @@ pub const Command = enum {
     vault_code,
     vault_import,
     vault_list,
+    vault_profile,
+    vault_profile_remove,
+    vault_profile_set,
     vault_remove,
     vault_reveal,
     vault_rotate,
+    vault_sso,
+    vault_sso_remove,
+    vault_sso_set,
     wallet,
     wallet_export,
     wallet_grant,
@@ -1299,6 +1396,9 @@ pub fn Returns(comptime c: Command) type {
         .agent_set_cap => Agent,
         .agents_list => []const Agent,
         .agents_spend => []const AgentSpend,
+        .auto_login => std.json.Value,
+        .auto_register => std.json.Value,
+        .auto_sync => std.json.Value,
         .board => []const BoardRow,
         .bounty_auto => BountyAuto,
         .bounty_confirm => BountyDone,
@@ -1344,6 +1444,7 @@ pub fn Returns(comptime c: Command) type {
         .faucet => []const u8,
         .forget_session => ?std.json.Value,
         .funding => Funding,
+        .google_profiles => []const GoogleProfile,
         .hands => Hands,
         .hands_answer => std.json.Value,
         .hands_give_back => std.json.Value,
@@ -1351,6 +1452,7 @@ pub fn Returns(comptime c: Command) type {
         .hands_stop => std.json.Value,
         .hands_watch => HandsPage,
         .identity => Identity,
+        .import_google_profiles => []const GoogleProfile,
         .import_session => std.json.Value,
         .keep_card_codes => CardCodes,
         .link_message => LinkMessage,
@@ -1371,6 +1473,7 @@ pub fn Returns(comptime c: Command) type {
         .passkey_use => std.json.Value,
         .passkeys => Passkeys,
         .payment_approver => PaymentApprover,
+        .pending_approvals => PendingApprovals,
         .remote_answers => std.json.Value,
         .remote_key_create => NewRemoteKey,
         .remote_link => std.json.Value,
@@ -1404,9 +1507,15 @@ pub fn Returns(comptime c: Command) type {
         .vault_code => VaultLogin,
         .vault_import => VaultImport,
         .vault_list => []const VaultLogin,
+        .vault_profile => []const VaultProfile,
+        .vault_profile_remove => ?std.json.Value,
+        .vault_profile_set => VaultProfile,
         .vault_remove => ?std.json.Value,
         .vault_reveal => []const u8,
         .vault_rotate => VaultLogin,
+        .vault_sso => []const SsoBinding,
+        .vault_sso_remove => ?std.json.Value,
+        .vault_sso_set => SsoBinding,
         .wallet => Wallet,
         .wallet_export => KeyBackup,
         .wallet_grant => WalletGrant,
@@ -1435,6 +1544,9 @@ pub fn Input(comptime c: Command) type {
         .agent_set_cap => struct { index: ?f64 = null, cap_usdc: ?f64 = null },
         .agents_list => struct {},
         .agents_spend => struct {},
+        .auto_login => struct { on: ?bool = null },
+        .auto_register => struct { email: ?[]const u8 = null },
+        .auto_sync => struct { on: ?bool = null },
         .board => struct {},
         .bounty_auto => struct { on: ?bool = null },
         .bounty_confirm => struct { id: ?f64 = null, entry: ?[]const u8 = null },
@@ -1480,6 +1592,7 @@ pub fn Input(comptime c: Command) type {
         .faucet => struct { amount: ?f64 = null },
         .forget_session => struct { host: ?[]const u8 = null },
         .funding => struct {},
+        .google_profiles => struct {},
         .hands => struct {},
         .hands_answer => struct { site: ?[]const u8 = null, ask: ?[]const u8 = null, text: ?[]const u8 = null, submit: ?bool = null, via: ?[]const u8 = null },
         .hands_give_back => struct { site: ?[]const u8 = null, done: ?bool = null, ask: ?[]const u8 = null, via: ?[]const u8 = null },
@@ -1487,6 +1600,7 @@ pub fn Input(comptime c: Command) type {
         .hands_stop => struct {},
         .hands_watch => struct { site: ?[]const u8 = null },
         .identity => struct {},
+        .import_google_profiles => struct {},
         .import_session => struct { host: ?[]const u8 = null },
         .keep_card_codes => struct { on: ?bool = null },
         .link_message => struct { owner: ?[]const u8 = null },
@@ -1507,6 +1621,7 @@ pub fn Input(comptime c: Command) type {
         .passkey_use => struct { site: ?[]const u8 = null, cdp: ?[]const u8 = null, minutes: ?f64 = null },
         .passkeys => struct {},
         .payment_approver => struct { approver: ?std.json.Value = null },
+        .pending_approvals => struct {},
         .remote_answers => struct { on: ?bool = null, via: ?[]const u8 = null },
         .remote_key_create => struct { name: ?[]const u8 = null },
         .remote_link => struct {},
@@ -1540,9 +1655,15 @@ pub fn Input(comptime c: Command) type {
         .vault_code => struct { site: ?[]const u8 = null, account: ?[]const u8 = null, key: ?[]const u8 = null },
         .vault_import => struct { csv: ?[]const u8 = null },
         .vault_list => struct {},
+        .vault_profile => struct {},
+        .vault_profile_remove => struct { profile: ?[]const u8 = null, field: ?[]const u8 = null },
+        .vault_profile_set => struct { profile: ?[]const u8 = null, field: ?[]const u8 = null, value: ?[]const u8 = null, label: ?[]const u8 = null },
         .vault_remove => struct { site: ?[]const u8 = null, account: ?[]const u8 = null },
         .vault_reveal => struct { site: ?[]const u8 = null, account: ?[]const u8 = null },
         .vault_rotate => struct { site: ?[]const u8 = null, account: ?[]const u8 = null },
+        .vault_sso => struct {},
+        .vault_sso_remove => struct { site: ?[]const u8 = null },
+        .vault_sso_set => struct { site: ?[]const u8 = null, email: ?[]const u8 = null, provider: ?[]const u8 = null, profile: ?[]const u8 = null },
         .wallet => struct {},
         .wallet_export => struct { passphrase: ?[]const u8 = null },
         .wallet_grant => struct {},

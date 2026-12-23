@@ -67,6 +67,10 @@ pub struct Seen {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Held {
     pub bytes: usize,
+    /// A node-private mark of the whole answer, before field selection. Keeping
+    /// the order and the keys distinguishes two lists made of the same words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
     /// Where the route's records were seen (`Heard::records_at`), and how many this answer holds there; None where
     /// the route has no such place yet, or the answer lacks it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -226,7 +230,17 @@ pub fn asked(route: &crate::store::Route, given: &HashMap<String, String>) -> Ve
 pub fn held(route: &crate::store::Route, data: &serde_json::Value) -> Held {
     let place = route.heard.records_at.clone();
     let records = place.as_deref().and_then(|p| super::confirm::count_at(data, p));
-    Held { bytes: data.to_string().len(), records_at: place, records, lines: super::confirm::lines_of(data), marks: marks_of(data), said: said_of(data), named: None, rows: rows_of(data).unwrap_or_default(), query_records: None }
+    let content = data.to_string();
+    Held { bytes: content.len(), content: Some(mark(&content)), records_at: place, records, lines: super::confirm::lines_of(data), marks: marks_of(data), said: said_of(data), named: None, rows: rows_of(data).unwrap_or_default(), query_records: None }
+}
+
+impl Held {
+    pub(super) fn unchanged(&self, data: &serde_json::Value) -> bool {
+        self.content.as_ref().is_some_and(|first| {
+            let content = data.to_string();
+            content.len() == self.bytes && mark(&content) == *first
+        })
+    }
 }
 
 /// An answer's own lines (`confirm::lines_said`) by mark, sorted, the lowest [`SAID`].

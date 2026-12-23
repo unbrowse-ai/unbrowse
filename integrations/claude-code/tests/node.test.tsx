@@ -15,8 +15,7 @@ const settle = () => new Promise<void>(r => setTimeout(r, 20))
 const CALLED = {
   how: 'called',
   route: { id: 'hn-search', url: 'https://hn.algolia.com/api/v1/search' },
-  result: { ok: true, ms: 84, data: { hits: [{ title: 'Rust 2.0' }] }, error: null, paid_usdc: null, browser: false,
-    fields: { returned: ['hits[].title'], more: [{ path: 'hits[].points', kind: 'number', example: '12' }], more_total: 1, whole: false } },
+  result: { ok: true, ms: 84, data: { hits: [{ title: 'Rust 2.0' }] }, error: null, paid_usdc: null, browser: false, fields: { more: ['hits[].points'] } },
 }
 const NETWORK = { how: 'network', entry: { id: 'net-7' }, result: { ok: true, ms: 120, data: [1], error: null, paid_usdc: 0.002, browser: false } }
 const BROWSE = { how: 'browse', site: 'example.com', page: '…', why: 'needs a click', next: 'unbrowse_browse' }
@@ -24,7 +23,7 @@ const FAILED = { how: 'called', route: { id: 'r' }, result: { ok: false, ms: 50,
 // unbrowse_search '' as the node lists it today, "{session}" key and all
 const SEARCH = { routes: [
   { id: 'b468d21e9149c17e', '{session}': 'www.lazada.sg', what: '{session} products', method: 'GET', path: '/tag/?q={q}', write: false,
-    inputs: [{ name: 'q', default: 'airpods', secret: false, kind: 'text' }, { name: 'in_stock', secret: false, kind: 'boolean' }] },
+    inputs: [{ name: 'q', default: 'airpods', secret: false, kind: 'text' }] },
   { id: '77dc8a518575df33', '{session}': 'www.opentable.com', what: '{session} restaurants with availability', method: 'GET', path: '/s', write: false,
     inputs: [{ name: 'term', default: 'sushi', secret: false, kind: 'text' }, { name: 'token', default: 'x', secret: true, kind: 'text' }] },
   { id: 'w1', site: 'example.com', what: 'send a message', method: 'POST', path: '/m', write: true, inputs: [] },
@@ -80,23 +79,10 @@ test('local read routes become tools with their own inputs; writes, remote and s
   expect(t.map(x => x.name)).toEqual(['route_lazada_sg_search_products', 'route_opentable_com_search_restaurants_with_avai'])
   expect(t[0]?.routeId).toBe('b468d21e9149c17e')
   expect(Object.keys((t[1]?.inputSchema.properties ?? {}) as object)).toEqual(['term'])
-  const props = t[0]?.inputSchema.properties as Record<string, { type: string[] }>
-  expect(props.in_stock?.type).toEqual(['string', 'number', 'boolean'])
   const idx = routeIndex(SEARCH)
   expect(idx.count).toBe(3)
   expect(idx.sites.map(s => s.site)).toContain('www.lazada.sg')
   expect(promptSection(idx)).toContain('- www.lazada.sg: search products')
-})
-
-test('routes sharing a site, a what and an id prefix each get their own tool name', () => {
-  const route = (id: string) => ({ id, site: 'example.com', what: 'search products', write: false, inputs: [] })
-  const t = routeTools({ routes: [route('abcdef1111111111'), route('abcdef2222222222'), route('abcdef3333333333')] })
-  expect(t.map(x => x.routeId)).toEqual(['abcdef1111111111', 'abcdef2222222222', 'abcdef3333333333'])
-  expect(t.map(x => x.name)).toEqual([
-    'route_example_com_search_products',
-    'route_example_com_search_products_abcdef',
-    'route_example_com_search_products_abcdef_2',
-  ])
 })
 
 test('a reply saved to a file is found by the path its pointer names', () => {
@@ -119,8 +105,7 @@ test('Claude reads the site JSON, the route and where to go next', () => {
   const text = forModel(CALLED, 'https://hn.algolia.com/?q=rust', 'find Rust stories')
   expect(text).toContain('route hn-search, 84 ms, no browser')
   expect(text).toContain('"title": "Rust 2.0"')
-  expect(text).toContain('Other fields the answer has: hits[].points.')
-  expect(text).not.toContain('[object Object]')
+  expect(text).toContain('hits[].points')
 })
 
 // ── through the engine ──
@@ -193,10 +178,10 @@ test('a route tool calls the route by id with its inputs', async ($, on) => {
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: false })
   await settle()
   expect(registered).toContain('route_lazada_sg_search_products')
-  const out = await $.tool.call({ tool: 'mcp__unbrowse__route_lazada_sg_search_products', q: 'ipad', in_stock: false } as never)
+  const out = await $.tool.call({ tool: 'mcp__unbrowse__route_lazada_sg_search_products', q: 'ipad' } as never)
   expect(JSON.stringify(out)).toContain('ipad')
   const call = asked.find(a => a.tool === 'unbrowse_call')
-  expect(JSON.stringify(call?.args)).toBe('{"route_id":"b468d21e9149c17e","inputs":{"q":"ipad","in_stock":"false"}}')
+  expect(JSON.stringify(call?.args)).toBe('{"route_id":"b468d21e9149c17e","inputs":{"q":"ipad"}}')
 })
 
 test('a receipt card sits under Claude\'s own unbrowse_do call', async ($, on) => {

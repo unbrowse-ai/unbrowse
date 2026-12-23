@@ -1,0 +1,26 @@
+{
+  "claim": "An ask whose route ends on the site's rate limit is answered 429 with the site's wait, at once, with one request to the site and no browser walk or confirmation",
+  "test": [
+    ".contracts/regressions/node_test.sh",
+    "api::tests::a_site_that_asks_for_a_rest_is_answered_that_and_not_walked_again"
+  ],
+  "requires": [
+    "long-rest-left-alone"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/api/goal.rs",
+    "unbrowse-node/app/src/api/call.rs",
+    "unbrowse-node/app/src/run.rs",
+    "unbrowse-node/crates/learn/src/replay.rs"
+  ],
+  "role": "source",
+  "against": "e808c9ee",
+  "verifier_inputs": [
+    ".contracts/regressions/node_test.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-09T12:08:04.492708+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

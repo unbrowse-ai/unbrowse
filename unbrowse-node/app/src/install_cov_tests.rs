@@ -40,6 +40,32 @@ fn read_at(p: &Path) -> String {
     std::fs::read_to_string(p).unwrap_or_default()
 }
 
+/// An installer wires the node's MCP server into the agents it finds, the way a tool like treg's `mcp install` does:
+/// so an agent has Unbrowse's tools the moment it opens, with nothing connected by hand. Before: each agent that starts
+/// MCP servers lacks the entry (`mcp_missing` names it); after: the entry is there and `mcp_missing` is empty.
+#[test]
+fn the_installer_wires_the_mcp_server_into_each_agent_it_finds() {
+    // A file-based client (opencode) beside two that edit their own files, so none is written through a CLI that a
+    // fake machine has no real program for.
+    let (_s, m) = machine("mcp-wire", &["opencode", "cursor", "codex"]);
+    let before = mcp_missing(&m);
+    assert!(before.contains(&"opencode".to_string()), "opencode starts MCP servers and has no entry yet: {before:?}");
+    assert!(before.contains(&"Codex".to_string()), "Codex starts MCP servers and has no entry yet: {before:?}");
+
+    let done = run(&m, &m.programs[0], Parts::ALL, false);
+    let wired: Vec<&str> = done.mcp.iter().filter(|p| p.changed).map(|p| p.what.as_str()).collect();
+    assert!(wired.contains(&"opencode"), "opencode's entry was written: {done:?}");
+    assert!(mcp_missing(&m).is_empty(), "every found agent that starts MCP servers now has the entry: {:?}", mcp_missing(&m));
+
+    // opencode's config file now names `unbrowse`, pointed at this machine's node.
+    let config = read_at(&m.home.join(".config/opencode/opencode.json"));
+    assert!(config.contains("\"mcp\"") && config.contains("unbrowse") && config.contains("mcp --agent first") || config.contains("--agent"), "opencode's config carries the entry: {config}");
+
+    // Running again changes nothing: the entry is already the node's.
+    let again = run(&m, &m.programs[0], Parts::ALL, false);
+    assert!(again.mcp.iter().all(|p| !p.changed), "a second install leaves the entry as it is: {again:?}");
+}
+
 /// The skill goes into the skills folder of every agent found here, and nowhere else: an agent that isn't installed gets
 /// nothing, so no folder an agent never reads is made to look like one it does.
 #[test]
@@ -61,7 +87,7 @@ fn a_copy_unbrowse_didnt_write_is_kept_beside_the_skills_and_never_deleted() {
     let own = m.home.join(".claude/skills/unbrowse");
     std::fs::create_dir_all(&own).unwrap();
     std::fs::write(own.join("SKILL.md"), "the owner's own skill").unwrap();
-    let done = run(&m, &m.programs[0], Parts { skill: true, commands: false, remove_commands: false }, false);
+    let done = run(&m, &m.programs[0], Parts { skill: true, commands: false, mcp: false, remove_commands: false }, false);
     assert_eq!(read_at(&own.join("SKILL.md")), SKILL);
     let kept = done.skill[0].kept.as_ref().expect("what was there is kept");
     assert_eq!(read_at(&kept.join("SKILL.md")), "the owner's own skill");
@@ -73,9 +99,9 @@ fn a_copy_unbrowse_didnt_write_is_kept_beside_the_skills_and_never_deleted() {
 fn a_copy_edited_after_its_install_is_the_owners() {
     let (_s, m) = machine("edited", &["claude"]);
     let own = m.home.join(".claude/skills/unbrowse");
-    run(&m, &m.programs[0], Parts { skill: true, commands: false, remove_commands: false }, false);
+    run(&m, &m.programs[0], Parts { skill: true, commands: false, mcp: false, remove_commands: false }, false);
     std::fs::write(own.join("SKILL.md"), "a line the owner added").unwrap();
-    let done = run(&m, &m.programs[0], Parts { skill: true, commands: false, remove_commands: false }, false);
+    let done = run(&m, &m.programs[0], Parts { skill: true, commands: false, mcp: false, remove_commands: false }, false);
     let kept = done.skill[0].kept.as_ref().expect("the edit is kept");
     assert_eq!(read_at(&kept.join("SKILL.md")), "a line the owner added");
     assert_eq!(read_at(&own.join("SKILL.md")), SKILL);
@@ -320,7 +346,7 @@ fn a_skills_folder_that_cant_be_made_is_said_and_the_file_there_kept() {
     let (_s, m) = machine("noskills", &["claude"]);
     std::fs::create_dir_all(m.home.join(".claude")).unwrap();
     std::fs::write(m.home.join(".claude/skills"), "a file of the owner's").unwrap();
-    let done = run(&m, &m.programs[0], Parts { skill: true, commands: false, remove_commands: false }, false);
+    let done = run(&m, &m.programs[0], Parts { skill: true, commands: false, mcp: false, remove_commands: false }, false);
     assert!(done.skill.is_empty(), "{done:?}");
     assert!(done.skipped.as_deref().unwrap_or_default().contains("skills"), "{done:?}");
     assert_eq!(read_at(&m.home.join(".claude/skills")), "a file of the owner's");
@@ -333,7 +359,7 @@ fn commands_that_cant_be_linked_are_said_and_add_no_path_line() {
     let (_s, m) = machine("nobin", &[]);
     std::fs::create_dir_all(m.home.join(".local")).unwrap();
     std::fs::write(m.home.join(".local/bin"), "a file of the owner's").unwrap();
-    let done = run(&m, &m.programs[0], Parts { skill: false, commands: true, remove_commands: false }, false);
+    let done = run(&m, &m.programs[0], Parts { skill: false, commands: true, mcp: false, remove_commands: false }, false);
     assert!(done.commands.is_empty(), "{done:?}");
     assert!(done.path_file.is_none(), "{done:?}");
     assert!(done.skipped.is_some(), "{done:?}");
@@ -348,7 +374,7 @@ fn a_path_line_that_cant_be_written_is_said() {
     for f in [".zprofile", ".bash_profile", ".profile", ".config/fish/config.fish"] {
         std::fs::create_dir_all(m.home.join(f)).unwrap();
     }
-    let done = run(&m, &m.programs[0], Parts { skill: false, commands: true, remove_commands: false }, false);
+    let done = run(&m, &m.programs[0], Parts { skill: false, commands: true, mcp: false, remove_commands: false }, false);
     assert_eq!(done.commands.len(), 3, "{done:?}");
     assert!(done.path_file.is_none(), "{done:?}");
     assert!(done.skipped.is_some(), "{done:?}");
@@ -509,7 +535,7 @@ fn windows_path_remove_deletes_only_matching_entries() {
     assert_eq!(windows_path_owners_remove(Some(&owners_after_nsis), zip_dir).as_deref(), Some(""));
     // `remove_commands` runs cleanly without touching skills or failing on Unix.
     let (_s, m) = machine("win-remove-parts", &[]);
-    let removed = run(&m, &m.programs[0], Parts { skill: false, commands: false, remove_commands: true }, true);
+    let removed = run(&m, &m.programs[0], Parts { skill: false, commands: false, mcp: false, remove_commands: true }, true);
     assert!(removed.skipped.is_none(), "{removed:?}");
     assert!(removed.skill.is_empty());
 }
@@ -567,4 +593,75 @@ fn windows_alias_creates_idempotent_unbrowse_exe_and_preserves_foreign_file() {
     let said = done.said();
     assert!(said.contains(r"added to HKCU\Environment\Path"), "{said}");
     assert!(!said.contains("one line added"), "{said}");
+}
+
+/// Setup always binds the Unbrowse steering block into CLAUDE.md and AGENTS.md (plus any detected agent
+/// instruction files), preserves existing user instructions with a backup, replaces only the bounded block on
+/// upgrade, and is idempotent on repeat runs.
+#[test]
+fn setup_binds_steering_instructions_in_claude_md_and_agents_md_idempotently() {
+    let (_s, m) = machine("instructions", &["claude", "codex", "cursor"]);
+    let claude_md = m.home.join(".claude/CLAUDE.md");
+    let codex_agents = m.home.join(".codex/AGENTS.md");
+    let cursor_agents = m.home.join(".cursor/AGENTS.md");
+    std::fs::create_dir_all(claude_md.parent().unwrap()).unwrap();
+    std::fs::write(&claude_md, "# My Custom Rules\nKeep my rules intact.\n").unwrap();
+
+    // Dry run writes nothing.
+    let dry = run(&m, &m.programs[0], Parts { skill: true, commands: false, mcp: false, remove_commands: false }, true);
+    assert!(!codex_agents.exists(), "dry run must not create AGENTS.md");
+    assert_eq!(read_at(&claude_md), "# My Custom Rules\nKeep my rules intact.\n");
+    assert!(dry.instructions.iter().any(|p| p.at == claude_md && p.changed));
+
+    // Real run binds CLAUDE.md, AGENTS.md, and detected agent AGENTS.md while preserving user text.
+    let first = run(&m, &m.programs[0], Parts { skill: true, commands: false, mcp: false, remove_commands: false }, false);
+    assert!(first.instructions.iter().any(|p| p.at == claude_md && p.changed && p.kept.is_some()));
+    assert!(first.instructions.iter().any(|p| p.at == codex_agents && p.changed));
+    assert!(first.instructions.iter().any(|p| p.at == cursor_agents && p.changed));
+
+    let claude_text = read_at(&claude_md);
+    assert!(claude_text.contains("# My Custom Rules\nKeep my rules intact."), "{claude_text}");
+    assert!(claude_text.contains(INSTRUCTION_START) && claude_text.contains(INSTRUCTION_END), "{claude_text}");
+    assert!(claude_text.contains("unbrowse_do"), "{claude_text}");
+    assert!(read_at(&codex_agents).contains(INSTRUCTION_BLOCK));
+    assert!(read_at(&cursor_agents).contains(INSTRUCTION_BLOCK));
+    assert!(read_at(&m.home.join(".agents/skills/unbrowse/SKILL.md")) == SKILL);
+
+    // Repeat run is a strict no-op (changed == false everywhere).
+    let second = run(&m, &m.programs[0], Parts { skill: true, commands: false, mcp: false, remove_commands: false }, false);
+    assert!(second.instructions.iter().all(|p| !p.changed), "{second:?}");
+    assert_eq!(read_at(&claude_md), claude_text);
+
+    // Upgrading an older marker-bounded block replaces only the block and keeps surrounding text.
+    let older = format!("# Top\n\n{INSTRUCTION_START}\nold copy\n{INSTRUCTION_END}\n\n# Bottom\n");
+    let upgraded = upsert_instruction_block(&older).unwrap();
+    assert!(upgraded.starts_with("# Top\n\n"));
+    assert!(upgraded.ends_with("\n\n# Bottom\n"));
+    assert!(!upgraded.contains("old copy"));
+    assert!(upgraded.contains(INSTRUCTION_BLOCK));
+
+    // Stripping removes only the bounded block and preserves surrounding text.
+    let stripped = strip_instruction_block(&upgraded).unwrap();
+    assert_eq!(stripped, "# Top\n\n# Bottom\n");
+
+    // Uninstall (remove_commands) removes the steering block from instruction files and keeps user text intact.
+    let removed = run(&m, &m.programs[0], Parts { skill: false, commands: false, mcp: false, remove_commands: true }, false);
+    assert!(removed.instructions.iter().any(|p| p.at == claude_md && p.changed));
+    assert_eq!(read_at(&claude_md), "# My Custom Rules\nKeep my rules intact.\n");
+    assert!(!codex_agents.exists(), "newly created AGENTS.md removed when stripped empty");
+
+    // Non-UTF-8 file fails closed without modifying the file.
+    let bad_utf8 = m.home.join(".claude/BAD.md");
+    let bad_bytes = [0xffu8, 0xfe, 0x00, 0x80];
+    std::fs::write(&bad_utf8, bad_bytes).unwrap();
+    assert!(bind_instruction_file(&bad_utf8, "bad", false).is_err());
+    assert_eq!(std::fs::read(&bad_utf8).unwrap(), bad_bytes);
+
+    // Orphaned start marker fails closed on BOTH first and second runs, never eating user text.
+    let orphan = m.home.join(".claude/ORPHAN.md");
+    let orphan_content = format!("{INSTRUCTION_START}\n# User text that must survive\n");
+    std::fs::write(&orphan, &orphan_content).unwrap();
+    assert!(bind_instruction_file(&orphan, "orphan", false).is_err());
+    assert!(bind_instruction_file(&orphan, "orphan", false).is_err());
+    assert_eq!(read_at(&orphan), orphan_content);
 }

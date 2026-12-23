@@ -20,7 +20,11 @@ class WindowsInstallerTests(unittest.TestCase):
         # ReadRegStr/WriteRegExpandStr silently truncates long user PATHs.
         self.assertNotRegex(nsi, r'(?i)(ReadRegStr|WriteRegStr|WriteRegExpandStr).*"Environment"')
 
-        stop_body = re.search(r"!macro StopUnbrowse(.*?)!macroend", nsi, re.S)
+        self.assertNotIn("taskkill", nsi.lower())
+        self.assertEqual(nsi.count("!insertmacro CheckPrograms"), 2)
+        self.assertIn("CreateFileW", nsi)
+        self.assertIn("SetErrorLevel 32", nsi)
+        stop_body = re.search(r"!macro CheckPrograms(.*?)!macroend", nsi, re.S)
         self.assertIsNotNone(stop_body)
         assert stop_body is not None
         for exe in ("unbrowse-window.exe", "unbrowse-node.exe", "agent-browser.exe", "unb.exe", "unbrowse.exe"):

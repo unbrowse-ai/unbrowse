@@ -402,9 +402,9 @@ class OwnerTest(unittest.TestCase):
             self.assertIsNone(owner_token(home), "a token file that is not UTF-8 names no usable token")
             # A port no listener can hold is no port: the settings file is read the way UNBROWSE_PORT is, and
             # the default stands instead of an address nothing can answer at.
-            Path(home, "settings.json").write_text(json.dumps({"api_port": 65536}))
-            self.assertEqual(node_port(home), 7788)
-
+            for bad_port in (65536, 70000):
+                Path(home, "settings.json").write_text(json.dumps({"api_port": bad_port}))
+                self.assertEqual(node_port(home), 7788)
 
     def test_a_named_port_that_is_not_a_port_falls_back_instead_of_raising(self):
         # UNBROWSE_PORT is read the way the TypeScript package reads it: a value that is not a port
@@ -424,7 +424,6 @@ class OwnerTest(unittest.TestCase):
                     os.environ.pop("UNBROWSE_PORT", None)
                 else:
                     os.environ["UNBROWSE_PORT"] = was
-
 
 
 if __name__ == "__main__":

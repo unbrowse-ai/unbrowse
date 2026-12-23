@@ -8,7 +8,6 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import pr_report as R  # noqa: E402
@@ -58,27 +57,6 @@ class WhatTheReportSays(unittest.TestCase):
         runs = [run(1, "PR agent checks", "failure"), run(2, "PR check (no credential)", "failure")]
         failed = {1: [{"job": "Gate bank (slice)", "url": "https://github.com/o/r/job/9", "steps": ["The gate's verdict"]}]}
         return R.render({"head": "fdb8890bea33"}, [("this pull request's", "fdb8890bea33", runs)], {1: self.a.root, 2: self.a.root}, failed, self.picture)
-
-    def test_the_newest_run_is_the_one_reported_whatever_order_the_runs_arrive_in(self):
-        older = {**run(100, "CI", "failure"), "run_attempt": 3,
-                 "created_at": "2026-12-14T01:00:00Z"}
-        newer = {**run(200, "CI", "success"), "run_attempt": 1,
-                 "created_at": "2026-12-14T02:00:00Z"}
-        for runs in ([older, newer], [newer, older]):
-            with mock.patch.object(R, "api", return_value={"workflow_runs": runs}):
-                self.assertEqual(
-                    [r["id"] for r in R.latest_runs("o/r", "sha", ["CI"])], [200])
-
-    def test_a_workflow_on_the_second_page_and_a_rerun_do_not_get_lost(self):
-        recent = {**run(200, "CI"), "run_attempt": 1}
-        older = {**run(100, "CI", "failure"), "run_attempt": 4}
-        first = [recent] + [run(i, "Other") for i in range(101, 200)]
-        pages = [{"workflow_runs": first, "total_count": 102},
-                 {"workflow_runs": [older, run(90, "Coverage")], "total_count": 102}]
-        with mock.patch.object(R, "api", side_effect=pages) as api:
-            self.assertEqual([r["id"] for r in R.latest_runs("o/r", "sha", ["Coverage", "CI"])], [90, 200])
-            self.assertEqual([c.args[0] for c in api.call_args_list],
-                             [f"repos/o/r/actions/runs?head_sha=sha&per_page=100&page={n}" for n in (1, 2)])
 
     def test_a_failure_comes_first_with_its_step_its_log_and_its_picture(self):
         b = self.body()

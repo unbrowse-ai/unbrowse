@@ -100,16 +100,29 @@ pub fn confirm_cost(cap: Option<U256>, fresh: U256) -> U256 {
 /// How long a bounty stays open by default when the owner names no deadline, in seconds: 30 days.
 pub const BOUNTY_OPEN: u64 = 30 * 86_400;
 
-/// How long a bounty stays open, in seconds, for the `days` its owner named: at least a second, and no longer than a
-/// deadline can name. A span under a second used to round to none and be refused as unnamed; a span past the largest
-/// deadline saturated, and adding it to now wrapped to a deadline already past, posting a bounty that was over before
-/// it began. Both are refused here, before anything is approved or sent.
+/// How long a bounty stays open, in seconds, as the owner named it in days: at least a second and no longer than a
+/// deadline can name. A cast saturates past the last `u64` and turns a span under a second into 0, which the contract
+/// refuses after the allowance was approved. Ordinary spans are unchanged: 30 days is `BOUNTY_OPEN`, half a day is
+/// 43,200 seconds.
 pub fn open_seconds(days: f64) -> Result<u64, String> {
-    let seconds = days * 86_400.0;
-    if !(seconds >= 1.0) || seconds >= 18_446_744_073_709_551_616.0 {
-        return Err(format!("days: a bounty stays open at least a second and no longer than a deadline can name; {days} days isn't"));
+    let secs = days * 86_400.0;
+    // `u64::MAX as f64` is 2^64: every float below it fits in a `u64`, and one at it saturates.
+    if !days.is_finite() || secs < 1.0 || secs >= u64::MAX as f64 {
+        return Err(format!(
+            "a bounty stays open for at least a second and no longer than a deadline can name; {days} days isn't"
+        ));
     }
-    Ok(seconds as u64)
+    Ok(secs as u64)
+}
+
+/// When a bounty open for `open_for` seconds ends, counted from `now` (the chain's latest timestamp): the deadline it
+/// is posted with, refused rather than wrapped past the last one a `uint64` can name.
+pub fn deadline_at(now: u64, open_for: u64) -> Result<u64, String> {
+    now.checked_add(open_for).ok_or_else(|| {
+        format!(
+            "a bounty open for {open_for} seconds from {now} would end past the latest deadline the chain can name"
+        )
+    })
 }
 
 /// A bounty's limit price as the contract takes it: UNB a coin, scaled by 1e18, fees and tax included; zero buys at
@@ -206,7 +219,7 @@ pub async fn bounty_post(chain: &Chain, keys: &(dyn KeyStore + Sync), site: &str
         }
     }
     let now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0);
-    let deadline = now.checked_add(open_for).ok_or("a bounty stays open no longer than a deadline can name: name fewer days")?;
+    let deadline = deadline_at(now, open_for)?;
     crate::rpc::once_allowed()?;
     let units = unb_units(amount);
     approve(&p, &d, b, d.unb, me, units).await?;
@@ -406,7 +419,20 @@ pub async fn bounty_release_by_use(chain: &Chain, keys: &(dyn KeyStore + Sync), 
     let p = as_signer(owner_signer(keys)?).await?;
     let bt = CoinBounties::new(bounties_of(&d)?, &p);
     let call = bt.releaseByUse(U256::from(id), entry);
-    call.call().await.map_err(|e| format!("entry {entry:#x} has nothing of bounty #{id} to release now (a release launches an uncoined live entry, or buys a trading coin at a steady price within the bounty's limit, and is tried again later): {e}"))?;
+    if let Err(e) = call.call().await {
+        // A release the coin's own mean holds back (`Unsteady`) is tried again later: the sample that brings the mean to
+        // the price goes now.
+        use alloy::sol_types::SolError;
+        if e.as_revert_data().is_some_and(|d| d.starts_with(&CoinBounties::Unsteady::SELECTOR)) {
+            let coin = RouteCoins::new(d.coins.route_coins, &p).coinOf(entry).call().await.unwrap_or_default();
+            if coin != Address::ZERO {
+                if let Err(e) = super::coins::sample_coin_if_held(&p, &d, coin).await {
+                    eprintln!("bounty: {e}");
+                }
+            }
+        }
+        return Err(format!("entry {entry:#x} has nothing of bounty #{id} to release now (a release launches an uncoined live entry, or buys a trading coin at a steady price within the bounty's limit, and is tried again later): {e}"));
+    }
     let call = match super::gas::swap_limit(&call).await { Some(g) => call.gas(g), None => call };
     let tx = send!(call, "releasing a bounty by use");
     log("Released a bounty by use", "bounty", None, &tx, Some(format!("#{id}: entry {entry:#x}'s share of its site's use is released: it launched or bought the entry's coin, or returned to the poster if the entry could no longer take it")));
@@ -511,17 +537,6 @@ impl Board {
 mod tests {
     use super::*;
 
-    /// The days a bounty is open for become the seconds its deadline is set by, or are refused: a span under a second
-    /// is not none, and a span past the largest deadline is not a deadline already past.
-    #[test]
-    fn a_bounty_is_open_for_the_days_named_or_not_posted() {
-        assert_eq!(open_seconds(30.0), Ok(BOUNTY_OPEN));
-        assert_eq!(open_seconds(0.5), Ok(43_200));
-        for bad in [0.0, -1.0, 0.000_001, f64::NAN, f64::INFINITY, 1e15] {
-            assert!(open_seconds(bad).is_err(), "{bad}");
-        }
-    }
-
     #[test]
     fn a_limit_is_unb_a_coin_or_market() {
         assert_eq!(limit_units(None), Ok(U256::ZERO), "no limit buys at market");
@@ -529,6 +544,42 @@ mod tests {
         for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             assert!(limit_units(Some(bad)).is_err(), "{bad}");
         }
+    }
+
+    /// A bounty's span is at least a second and no longer than a deadline can name: no zeroed sub-second span and no
+    /// saturated span that a `u64` deadline would wrap.
+    #[test]
+    fn a_span_is_at_least_a_second_and_no_longer_than_a_deadline_can_name() {
+        assert_eq!(open_seconds(30.0), Ok(BOUNTY_OPEN), "30 days stays the default");
+        assert_eq!(open_seconds(0.5), Ok(43_200), "half a day");
+        assert_eq!(open_seconds(1.0 / 86_400.0), Ok(1), "one second");
+        assert_eq!(
+            open_seconds(213_503_982_334_601.0),
+            Ok(18_446_744_073_709_527_040),
+            "the last whole second a deadline can hold"
+        );
+        for bad in [
+            0.0,
+            -1.0,
+            f64::NAN,
+            f64::INFINITY,
+            0.000001,
+            1e-9,
+            1_000_000_000_000_000.0,
+            213_503_982_334_602.0,
+        ] {
+            assert!(open_seconds(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// A deadline added to the chain's time is checked before the allowance is approved: one past `u64::MAX` is
+    /// refused, never wrapped into the past.
+    #[test]
+    fn a_deadline_past_the_last_uint64_is_refused_not_wrapped() {
+        assert_eq!(deadline_at(1_700_000_000, 86_400), Ok(1_700_086_400));
+        assert_eq!(deadline_at(u64::MAX - 10, 10), Ok(u64::MAX));
+        assert!(deadline_at(u64::MAX - 10, 11).is_err());
+        assert!(deadline_at(1, u64::MAX).is_err());
     }
 
     fn bounty(deadline: u64) -> BountyView {

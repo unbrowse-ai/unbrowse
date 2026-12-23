@@ -7,9 +7,9 @@
 //!   earlier stake and buys and stakes for the payer in the same claim (`coin.fetch-pays`, `-buys`, `-stakes`). The
 //!   node sends nothing for it; it shows what its owner's wallets hold (`holdings`). A buy that couldn't run is parked
 //!   for (coin, payer): the claim pass completes the owner's own (`complete_own_buys`), never anyone else's unless
-//!   the owner turned `coin_complete_others` on, and samples a coin's price for the fetch's drift bound when one is due
-//!   (`poke_due`), as it does for UNB's pool. A route share Settlement held because its call failed is sent on for the
-//!   owner's own payers (`LeanSettlement.sendHeld`).
+//!   the owner turned `coin_complete_others` on, and samples a coin's price only when that is what refused such a buy
+//!   (`samples_coin`), as it does for UNB's pool: an idle node pays for no sample. A route share Settlement held because
+//!   its call failed is sent on for the owner's own payers (`LeanSettlement.sendHeld`).
 //! - **The listing's first buy is on by default** (`decide.dev-buy-default-on`). Once an entry of the wallet's is first
 //!   credited on chain (its first claim, R2.18: the contract launches no uncredited entry), the node launches its coin
 //!   with `coin_dev_buy_bps` of the UNB the wallet holds then, 1% by default, and stakes what that buys for the owner
@@ -736,9 +736,12 @@ pub async fn complete_own_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> R
         }
         let call = f.completeBuy(ev.coin, ev.payer);
         // Still can't buy (a pushed price, a coin younger than the fetch's window): it waits for the next pass. Its swap
-        // is held to UNB's pool's mean, so when that is what refused it the pool is sampled for the passes after.
+        // is held to UNB's pool's mean and the coin's own, so the one that refused it is sampled for the passes after.
         if call.call().await.is_err() {
             let _ = super::sample_pool_if_held(chain, keys).await;
+            if let Err(e) = sample_coin_if_held(&p, &d, ev.coin).await {
+                eprintln!("coins: {e}");
+            }
             continue;
         }
         let call = match super::gas::swap_limit(&call).await { Some(g) => call.gas(g), None => call };
@@ -787,41 +790,62 @@ pub async fn send_own_held(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Resul
     Ok(sent)
 }
 
-/// How long after its last sample a coin's price is sampled again for the fetch's drift bound (`CoinFetch.poke`): an
-/// eighth of the fetch's window, as UNB's pool is.
-pub const POKE_EVERY: u64 = FETCH_WINDOW / 8;
-
-/// Whether a coin whose price record last moved at `last` is due a sample at `now`.
-pub fn poke_due_at(last: u64, now: u64) -> bool {
-    now.saturating_sub(last) >= POKE_EVERY
+/// What the node knows of a coin whose parked buy was just refused, before it pays to sample the coin's price
+/// (`samples_coin`).
+#[derive(Clone, Copy, Debug)]
+pub struct CoinSampling {
+    /// The chain's clock, and when the coin last traded (`RouteCoins.lastTradeAt`).
+    pub now: u64,
+    pub last_trade: u64,
+    /// When this node last sampled the coin, if it has since it started.
+    pub last_sample: Option<u64>,
+    /// The coin's time-weighted price is what holds the buy back: it has none yet, or the price now stands further from
+    /// it than a fetch buys at (`coin_mean_holds`).
+    pub mean_holds: bool,
 }
 
-/// Samples the price of the coins the owner's wallets hold or stake, once a sample is due (`CoinFetch.poke`), as the
-/// claim pass samples UNB's pool: the fetch's buy is held to
-/// that record (`MAX_DRIFT_BPS` over `WINDOW`), so a node keeps the samples coming for the coins it buys.
-pub async fn poke_due(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Vec<String>, String> {
-    let d = chain.deployed()?;
-    let Ok(c) = coins_of(&d) else { return Ok(Vec::new()) };
-    let p = as_signer(owner_signer(keys)?).await?;
-    let me = p.default_signer_address();
+/// Whether this pass samples a coin's price (`CoinFetch.poke`): only for a buy (parked, or a bounty's) the coin's mean refused, and only
+/// where the contract does anything with the sample. A coin nobody traded for `FETCH_WINDOW` is read at its price now
+/// (`CoinFetch.referenceOf`), so its sample changes nothing; and the contract keeps one sample a window, so another
+/// inside it changes nothing either. Every claim and every completed buy samples its own coin. Never on an idle pass, as
+/// for UNB's pool (`samples_pool`, UNB-355).
+pub fn samples_coin(s: CoinSampling) -> bool {
+    s.mean_holds && s.now.saturating_sub(s.last_trade) < FETCH_WINDOW && s.last_sample.is_none_or(|at| s.now.saturating_sub(at) >= FETCH_WINDOW)
+}
+
+/// Whether a coin's time-weighted price refuses a fetch's buy at `spot` (`CoinFetch._within`): no mean yet, or `spot`
+/// more than `FETCH_MAX_DRIFT_BPS` from it either way.
+pub fn coin_mean_holds(mean: U256, spot: U256) -> bool {
+    let bps = |n: u64| U256::from(n);
+    mean.is_zero() || spot * bps(10_000) > mean * bps(10_000 + FETCH_MAX_DRIFT_BPS) || spot * bps(10_000) < mean * bps(10_000 - FETCH_MAX_DRIFT_BPS)
+}
+
+/// When this node last sampled each coin, by the chain's clock.
+static COIN_SAMPLES: LazyLock<std::sync::Mutex<HashMap<Address, u64>>> = LazyLock::new(Default::default);
+
+/// Samples `coin`'s price when that is what a refused parked buy, or a bounty's release into the coin, waits on (`samples_coin`): the transaction, if one went.
+pub(super) async fn sample_coin_if_held<P>(p: &P, d: &Deployment, coin: Address) -> Result<Option<String>, String>
+where
+    P: Provider + WalletProvider<Wallet = crate::rpc::NodeWallet> + Clone,
+{
+    let c = coins_of(d)?;
+    let f = CoinFetch::new(c.coin_fetch, p);
+    let last_trade = RouteCoins::new(c.route_coins, p).lastTradeAt(coin).call().await.map_err(|e| e.to_string())?;
+    let r = f.referenceOf(coin).call().await.map_err(|e| e.to_string())?;
     let now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0);
-    let rc = RouteCoins::new(c.route_coins, &p);
-    let mut sent = Vec::new();
-    for coin in coins_held(chain, me).await? {
-        let last = rc.lastTradeAt(coin).call().await.map_err(|e| e.to_string())?;
-        if !poke_due_at(last, now) {
-            continue;
-        }
-        let f = CoinFetch::new(c.coin_fetch, &p);
-        let call = f.poke(coin);
-        if call.call().await.is_err() {
-            continue;
-        }
-        let tx = send!(call, "sampling a route coin's price");
-        log("Sampled a route coin's price", "coin", None, &tx, Some(format!("{coin:#x}, so the fetch's next buy of it can read it")));
-        sent.push(tx);
+    let last_sample = COIN_SAMPLES.locked().get(&coin).copied();
+    if !samples_coin(CoinSampling { now, last_trade, last_sample, mean_holds: coin_mean_holds(r.mean, r.spot) }) {
+        return Ok(None);
     }
-    Ok(sent)
+    let call = f.poke(coin);
+    if call.call().await.is_err() {
+        return Ok(None);
+    }
+    // Kept before it goes: a sample whose receipt is late isn't sent again inside the window.
+    COIN_SAMPLES.locked().insert(coin, now);
+    let tx = send!(call, "sampling a route coin's price");
+    log("Sampled a route coin's price", "coin", None, &tx, Some(format!("{coin:#x}, so a buy a fetch parked can go through")));
+    Ok(Some(tx))
 }
 
 /// One launch the listing's first buy made (`coin_dev_buy_bps`), as the owner is shown it on Money (`first_buys`).
@@ -2679,11 +2703,38 @@ mod tests {
         assert!(completes_for(stranger, &own, true), "anyone's once coin_complete_others is on");
     }
 
+    /// Lewis, 22 December 2026: "stop the spamming of rpc usage please its overusing it". A node on Arc mainnet holding
+    /// 42 route coins nobody was trading sent 4 to 8 `CoinFetch.poke` transactions a minute, each a write and its dozens
+    /// of reads, for samples the contract ignores: a coin untraded for a window is read at its price now. A day of
+    /// minute-long passes over those coins sends nothing, and neither does a buy refused for something else.
     #[test]
-    fn a_coin_is_poked_once_a_sample_is_due() {
-        assert!(!poke_due_at(1_000, 1_000 + POKE_EVERY - 1));
-        assert!(poke_due_at(1_000, 1_000 + POKE_EVERY));
-        assert!(!poke_due_at(2_000, 1_000), "a clock behind the record isn't due");
+    fn a_coin_nobody_trades_is_never_sampled() {
+        let day = 86_400u64;
+        let samples_in_a_day = |mean_holds: bool, traded_every: Option<u64>| {
+            let (mut last_sample, mut sent) = (None, 0u32);
+            for now in (day..2 * day).step_by(60) {
+                let last_trade = traded_every.map_or(0, |n| now - now % n);
+                if samples_coin(CoinSampling { now, last_trade, last_sample, mean_holds }) {
+                    last_sample = Some(now);
+                    sent += 1;
+                }
+            }
+            sent
+        };
+        assert_eq!(samples_in_a_day(true, None), 0, "an untraded coin's mean is its price: a sample changes nothing");
+        assert_eq!(samples_in_a_day(false, Some(60)), 0, "the mean isn't what refused the buy");
+        let busy = samples_in_a_day(true, Some(60));
+        assert!(busy > 0 && u64::from(busy) <= day / FETCH_WINDOW, "a buy held back on a coin that keeps trading is sampled for, once a window at most: {busy}");
+    }
+
+    /// `coin_mean_holds` is `CoinFetch._within` the other way round: no mean, or a price past the drift on either side.
+    #[test]
+    fn a_coins_mean_holds_a_buy_only_past_the_drift() {
+        let u = |n: u64| U256::from(n);
+        assert!(coin_mean_holds(U256::ZERO, u(5)), "no mean a window old yet");
+        assert!(!coin_mean_holds(u(10_000), u(10_000)));
+        assert!(!coin_mean_holds(u(10_000), u(10_000 + FETCH_MAX_DRIFT_BPS)) && coin_mean_holds(u(10_000), u(10_001 + FETCH_MAX_DRIFT_BPS)));
+        assert!(!coin_mean_holds(u(10_000), u(10_000 - FETCH_MAX_DRIFT_BPS)) && coin_mean_holds(u(10_000), u(9_999 - FETCH_MAX_DRIFT_BPS)));
     }
 
     #[test]

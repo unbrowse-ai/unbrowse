@@ -1,0 +1,21 @@
+{
+  "claim": "python passes scoped and unfiltered login requests",
+  "test": [
+    "sh",
+    ".contracts/regressions/login_clients.sh",
+    "python"
+  ],
+  "inputs": [
+    ".contracts/regressions/login_clients.sh"
+  ],
+  "on": [
+    "contract.tick"
+  ],
+  "role": "source",
+  "against": "9a4a3659",
+  "qualified": {
+    "at": "2026-12-12T07:38:56.686511+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

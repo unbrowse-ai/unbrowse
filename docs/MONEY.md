@@ -190,7 +190,7 @@ exactly the amount it is about to take.
 | Claim what a stake earned | `CoinStakes.claim(coin)` | | USDC, paid at once: nothing vests | Owner (`coin_claim`, or `collect_earnings` for everything waiting) |
 | Take the route shares owed as a contributor | `CoinFetch.withdraw` | | USDC | Owner (`collect_earnings`): the route share of lines on the wallet's entries that had no coin to buy |
 | Complete a held buy | `CoinFetch.completeBuy(coin, payer)` | | none of the caller's; the coins are staked for the payer | The node, for its own owner's held buys on each claim pass; anyone may for anyone |
-| Sample a coin's price | `CoinFetch.poke(coin)` | | | The node, when a sample is due, for the coins its owner holds, so the next fetch's buy has a price to be held to |
+| Sample a coin's price | `CoinFetch.poke(coin)` | | | The node, only when a parked buy of its owner's, or a bounty's release into the coin, was refused because of that price, and once a window at most: a coin nobody trades needs no sample |
 | Prove a domain's wallet | `Domains.claimEscrow(domain, proof)` | 571,405 for a four-set chain (forge, a signed test zone); more for a longer one | | Anyone, with the domain's DNSSEC proof (R4.14). A domain without DNSSEC can't be proven |
 | Release a domain's escrow | `Domains.releaseEscrow(domain)` | 71,504 median (forge) | the escrow, Settlement USDC, to the domain's wallet | Anyone, 14 epochs after the proof (`escrowWait`) |
 

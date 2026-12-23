@@ -1,3 +1,7 @@
 target/
 app/gen/
 /vendor
+
+# Vibestack derives these from spec/.
+.spec-cache/
+gen/

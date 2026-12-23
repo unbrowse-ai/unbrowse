@@ -157,7 +157,20 @@ pub fn a_page_with_a_check(html: &str, at: &url::Url) -> bool {
 }
 
 pub fn asks_a_person(html: &str, at: &url::Url) -> bool {
-    crate::page::a_door(200, html, at) || shows_a_widget(html, at)
+    challenge_address(at) || crate::page::a_door(200, html, at) || shows_a_widget(html, at)
+}
+
+/// Whether an address is itself a challenge endpoint: a check screen whose path segment names a captcha or a
+/// `__` challenge token, whatever its markup says. A challenge page can be an empty shell whose widget is wired by
+/// script, or a redirect to a hosted check. The address itself says a person check is here, so an absent checkbox in
+/// the DOM does not read the page as clear. The shape is generic: a whole segment that is or ends in `captcha` (not a
+/// word inside a slug), or a `__` token naming a challenge. A host name alone and a bare `/challenge` page are not
+/// enough: many ordinary sites live at names containing those words, or have a page by that name that asks nobody.
+pub fn challenge_address(at: &url::Url) -> bool {
+    let path = at.path().to_ascii_lowercase();
+    path.split('/').any(|segment| {
+        segment.ends_with("captcha") || (segment.starts_with("__") && segment.contains("challenge"))
+    })
 }
 
 /// Whether a page shows a check's widget (the second half of `asks_a_person`): a container carrying the widget's
@@ -282,6 +295,20 @@ pub fn controls_in(snapshot: &str) -> Vec<Control> {
     out
 }
 
+/// Whether an accessibility snapshot shows a person check: an unticked box a person ticks (a checkbox or a radio)
+/// drawn inside a frame. A check's box is always drawn in its widget's frame, and a page's own box (a form's, a
+/// newsletter's) is always in the page itself, so "a box inside a frame" tells them apart without naming a vendor.
+///
+/// The snapshot is the browser's own account of what a person reads, and the one view that pierces a closed shadow
+/// root: a Turnstile or reCAPTCHA drawn there is in no light-DOM document (`document.querySelectorAll('iframe')` is
+/// empty and the page's `outerHTML` is a bare shell), so the DOM read misses it while the box is plainly on screen. A
+/// widget that has answered (its box ticked, or gone) asks no more.
+pub fn snapshot_shows_a_check(snapshot: &str) -> bool {
+    controls_in(snapshot)
+        .iter()
+        .any(|c| matches!(c.role.to_ascii_lowercase().as_str(), "checkbox" | "radio") && c.checked != Some(true) && c.in_a_frame)
+}
+
 /// The one act a page that asks for a person offers and only a person can make: a box nobody has ticked. A check's
 /// box is inside the widget's frame; a page whose own form carries the only box offers that one. The page's own
 /// reading of what it asks for is what makes a box the check's: this is asked only of a page that asks, and it takes
@@ -388,6 +415,29 @@ mod tests {
         ));
     }
 
+    /// A challenge redirect whose DOM is only a logo or an empty shell still asks: its address names a check endpoint.
+    /// Ordinary hosts and ordinary paths that merely contain a check word do not ask a person for their every page.
+    #[test]
+    fn a_challenge_address_asks_a_person_even_when_the_dom_is_an_empty_shell() {
+        let at = |u: &str| url::Url::parse(u).unwrap();
+        let instagram = at("https://www.instagram.com/auth_platform/recaptcha/?apc=abc");
+        assert!(challenge_address(&instagram));
+        assert!(asks_a_person("<html><body><img alt=\"Meta\"></body></html>", &instagram));
+        assert!(!asks_a_person("<html><body><img alt=\"Meta\"></body></html>", &at("https://www.instagram.com/accounts/login/")));
+        assert!(challenge_address(&at("https://www.google.com/recaptcha/api2/anchor?k=x")));
+        assert!(challenge_address(&at("https://geo.captcha-delivery.com/captcha/?t=fe")));
+        assert!(challenge_address(&at("https://example.com/check/__challenge_token")));
+        assert!(!challenge_address(&at("https://example.com/blog/how-recaptcha-works")));
+        assert!(!challenge_address(&at("https://example.com/products")));
+        assert!(!challenge_address(&at("https://example.com/blog/challenge-coin")));
+        assert!(!challenge_address(&at("https://example.com/challenge")), "a bare challenge page is not a check endpoint");
+        assert!(!challenge_address(&at("https://example.com/challenges/30-day")), "a challenge slug is not a check endpoint");
+        assert!(!challenge_address(&at("https://example.com/cdn-cgi/l/email-protection")), "an ordinary infrastructure path is not a check endpoint");
+        assert!(!challenge_address(&at("https://challenger.example/")), "a host whose name contains a check word is not a check endpoint");
+        assert!(!challenge_address(&at("https://captchaland.example/products")), "a host whose name contains a check word is not a check endpoint");
+        assert!(!asks_a_person("<html><body><h1>Products</h1></body></html>", &at("https://captchaland.example/products")));
+    }
+
     /// The walk that exposed it: a search page that links around its own site, has already served the caller its
     /// results, and carries another site's frame whose address says captcha (the widget's own bootstrap, mounted on a
     /// page that never gates on it) was read as a page asking for a person. The door then rested, the walk was given
@@ -463,5 +513,42 @@ mod tests {
         let got: Vec<(&str, bool)> = all.iter().map(|c| (c.name.as_str(), c.in_a_frame)).collect();
         assert_eq!(got, vec![("first", false), ("a", true), ("b", false), ("second", false), ("c", true)]);
         assert_eq!(the_check_offers(snapshot).map(|c| c.handle), Some("e2".into()), "the frame's box is the first taken");
+    }
+
+    /// The accessibility snapshot is the one view that pierces a closed shadow root: a Turnstile's iframe and its
+    /// "Verify you are human" box are in no light-DOM document (`document.querySelectorAll('iframe')` is empty and the
+    /// page's `outerHTML` is a bare shell), so `asks_a_person` read from the DOM says the page asks nobody while the
+    /// box is plainly on screen. The snapshot names the widget as a frame carrying a challenge, and the box inside it.
+    /// This was nopecha's Turnstile demo (2026-12-09) and Instagram's reCAPTCHA: the challenge tool said "no check
+    /// here" and the owner clicked by hand. The same generic words for every site, never a vendor's name.
+    #[test]
+    fn a_widget_in_a_closed_shadow_root_asks_for_a_person_as_the_snapshot_shows_it() {
+        // What `snapshot -i` gives: a frame line, its box indented under it, refs as the browser names them.
+        let turnstile = "- generic\n  - StaticText \"Cloudflare Turnstile\"\n  - link \"More info\" [ref=e7]\n  - Iframe \"Widget containing a Cloudflare security challenge\" [ref=e8]\n    - generic\n      - alert\n        - LabelText\n          - checkbox \"Verify you are human\" [checked=false, ref=e12]\n";
+        assert!(snapshot_shows_a_check(turnstile), "a challenge frame with an unticked box asks");
+
+        // A reCAPTCHA drawn in a cross-site frame, read the same way.
+        let recaptcha = "- document\n  - heading \"Sign in\" [ref=e1]\n  - Iframe \"reCAPTCHA\" [ref=e2]\n    - checkbox \"I'm not a robot\" [checked=false, ref=e3]\n";
+        assert!(snapshot_shows_a_check(recaptcha), "a reCAPTCHA's frame and box ask");
+
+        // A box drawn in ANY frame asks, even one whose name doesn't say "challenge" (Cloudflare names its frame
+        // "Widget containing a Cloudflare security challenge"; another vendor's frame may be named for a company).
+        let unnamed_frame = "- document\n  - Iframe \"Widget\" [ref=e1]\n    - checkbox \"\" [checked=false, ref=e2]\n";
+        assert!(snapshot_shows_a_check(unnamed_frame), "a box inside a frame is a check's box");
+
+        // The site's own box in no frame (a newsletter) is not a check.
+        let own_box = "- document\n  - heading \"Newsletter\" [ref=e1]\n  - checkbox \"Subscribe\" [checked=false, ref=e2]\n";
+        assert!(!snapshot_shows_a_check(own_box), "a page's own box is not a challenge");
+
+        // A frame with no box (a video, a map) asks nobody.
+        let plain_frames = "- document\n  - Iframe \"Video player\" [ref=e1]\n    - button \"Play\" [ref=e2]\n";
+        assert!(!snapshot_shows_a_check(plain_frames), "a frame with no box asks nobody");
+
+        // A box already ticked is the site saying it no longer asks.
+        let ticked = "- document\n  - Iframe \"Widget containing a Cloudflare security challenge\" [ref=e1]\n    - checkbox \"Verify you are human\" [checked=true, ref=e2]\n";
+        assert!(!snapshot_shows_a_check(ticked), "a box already ticked asks no more");
+
+        assert!(!snapshot_shows_a_check(""));
+        assert!(!snapshot_shows_a_check("- document\n  - heading \"Nothing here\" [ref=e1]\n"));
     }
 }

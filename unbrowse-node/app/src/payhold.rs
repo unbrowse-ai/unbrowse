@@ -367,8 +367,13 @@ pub fn begin(site: &str, hosts: &[String]) -> Result<(), String> {
     // The hold is made durable and said under the commit lock every browser connection's final authorisation reads
     // (`unbrowse_learn::hold::committing`): no connection checked before it can be committed after it. The visit lock is
     // taken first, so a visit's own connections, which need the commit lock to be authorised, finish rather than wait.
-    unbrowse_learn::hold::with_no_visit(|| unbrowse_learn::hold::committing(|| with(|h| h.begin(site, hosts, store::now()))))
-        .map_err(|e| format!("the node couldn't keep the checkout hold on {site} ({e}), so it fills no card there"))
+    unbrowse_learn::hold::with_no_visit(|| {
+        unbrowse_learn::hold::committing(|| {
+            let _pending = crate::commands::pending_write_guard();
+            with(|h| h.begin(site, hosts, store::now()))
+        })
+    })
+    .map_err(|e| format!("the node couldn't keep the checkout hold on {site} ({e}), so it fills no card there"))
 }
 
 /// Notes `warning` for the owner about `site`'s checkout.
@@ -407,35 +412,64 @@ pub fn shown(h: &Hold) -> String {
     said
 }
 
+/// Runs `f` with the active hold for `site` while holding both the commit lock and the pending-approvals write guard,
+/// so emitting a `checkout` hold event is linearized with concurrent releases and snapshot reads (if a concurrent
+/// release already cleared `site`, `f` is not called and no stale `hold` event can be published after `released`).
+pub fn with_hold_locked(site: &str, f: impl FnOnce(&Hold)) {
+    unbrowse_learn::hold::committing(|| {
+        let _pending = crate::commands::pending_write_guard();
+        with(|h| {
+            if let Some(hold) = h.of(site) {
+                f(&hold);
+            }
+        });
+    });
+}
+
 /// Ends the hold on `site` (`*`: all). The owner's own act only: a command in their window or dialog, their "done" on
 /// the hand-off, or their "no" to the card.
 pub fn release(site: &str) -> Result<usize, String> {
-    let released = unbrowse_learn::hold::committing(|| with(|h| h.release(site)));
-    // The last hold released: every page the hold paused runs again (`quiet::wake`).
-    if released.is_ok() && list().is_ok_and(|l| l.is_empty()) {
-        crate::quiet::wake();
-    }
-    released
+    release_and_emit(site, None, |_| {})
 }
 
 /// [`release`], said in the activity log as the owner's: the checkout `how` they called it (finished or dismissed).
 pub fn release_by(site: &str, how: &str) -> Result<usize, String> {
-    let n = release(site)?;
-    if n > 0 {
-        store::log_activity(&store::Activity {
-            at: store::now(),
-            who: "you".into(),
-            site: site.to_string(),
-            what: format!("Said the card checkout was {how}: agents may act on the site again"),
-            kind: "vault".into(),
-            result: "done".into(),
-            ms: None,
-            unb: None,
-            tx: None,
-            note: None,
-        });
+    release_and_emit(site, Some(how), |_| {})
+}
+
+/// Releases the hold on `site` (`*`: all) and invokes `emit(released_count)` synchronously inside the same commit +
+/// pending-snapshot lock before releasing it, guaranteeing `released` events are strictly ordered against `hold`
+/// emissions and `pending_approvals()` snapshots.
+pub fn release_and_emit(site: &str, how: Option<&str>, emit: impl FnOnce(usize)) -> Result<usize, String> {
+    let released = unbrowse_learn::hold::committing(|| {
+        let _pending = crate::commands::pending_write_guard();
+        let res = with(|h| h.release(site));
+        if let Ok(n) = res {
+            emit(n);
+        }
+        res
+    });
+    if let Ok(n) = released {
+        if let (Some(how), true) = (how, n > 0) {
+            store::log_activity(&store::Activity {
+                at: store::now(),
+                who: "you".into(),
+                site: site.to_string(),
+                what: format!("Said the card checkout was {how}: agents may act on the site again"),
+                kind: "vault".into(),
+                result: "done".into(),
+                ms: None,
+                unb: None,
+                tx: None,
+                note: None,
+            });
+        }
+        // The last hold released: every page the hold paused runs again (`quiet::wake`).
+        if list().is_ok_and(|l| l.is_empty()) {
+            crate::quiet::wake();
+        }
     }
-    Ok(n)
+    released
 }
 
 #[cfg(test)]

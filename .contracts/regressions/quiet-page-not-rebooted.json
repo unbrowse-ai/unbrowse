@@ -1,0 +1,21 @@
+{
+  "claim": "A page whose sandbox boot made no call for a plain read is not booted again for that read on the next call",
+  "test": [
+    ".contracts/regressions/sandbox_learn_test.sh",
+    "client::client_state_tests::a_page_whose_boot_made_no_call_for_a_plain_read_is_not_booted_again_for_the_next_call"
+  ],
+  "inputs": [
+    "unbrowse-node/crates/learn/src/client.rs"
+  ],
+  "role": "source",
+  "against": "e808c9ee",
+  "verifier_inputs": [
+    ".contracts/regressions/sandbox_learn_test.sh",
+    ".contracts/regressions/learn_test.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-09T12:20:00.251764+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

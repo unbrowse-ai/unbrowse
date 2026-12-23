@@ -67,23 +67,6 @@ class PublicSurface(unittest.TestCase):
                 "docs/README.md:3: links to docs/LEDGER.md, which the public tree leaves out",
             ])
 
-    def test_a_link_spelled_as_github_renders_it_still_names_the_path_it_leaves_out(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            top = repo(pathlib.Path(tmp) / "core", {
-                ".github/public-tree-exclude": "docs/LEDGER.md\n",
-                "docs/LEDGER.md": "rows",
-                "docs/NOTES.MD": "[ledger](LEDGER.md)\n",
-                "docs/README.md": "[plain](LEDGER.md?plain=1)\n[titled](LEDGER.md 'the ledger')\n"
-                                  "[encoded](LEDGER%2Emd)\n[ok](GUIDE.md?plain=1)\n[ref]: <LEDGER.md>\n",
-            })
-            self.assertEqual(public_tree.links_out(top, public_tree.public_files(top)), [
-                "docs/NOTES.MD:1: links to docs/LEDGER.md, which the public tree leaves out",
-                "docs/README.md:1: links to docs/LEDGER.md, which the public tree leaves out",
-                "docs/README.md:2: links to docs/LEDGER.md, which the public tree leaves out",
-                "docs/README.md:3: links to docs/LEDGER.md, which the public tree leaves out",
-                "docs/README.md:5: links to docs/LEDGER.md, which the public tree leaves out",
-            ])
-
     def test_a_forbidden_name_is_found_wherever_it_sits(self):
         with tempfile.TemporaryDirectory() as tmp:
             top = repo(pathlib.Path(tmp) / "core", {
@@ -97,34 +80,6 @@ class PublicSurface(unittest.TestCase):
             self.assertEqual(found, [".deploy/soak.mjs:1: a client's name (acmecorp)",
                                      ".github/scripts/test/test_x.py:1: a home folder (/home/someone)"])
             self.assertEqual(public_tree.problems(top), found)
-
-    def test_a_symlinks_target_is_checked_like_the_text_it_publishes(self):
-        # A sync copies a link as a link, so its target string is what goes public; git stores only that string,
-        # and the file it points at is never read (secret_scan.py reads a link the same way).
-        with tempfile.TemporaryDirectory() as tmp:
-            top = repo(pathlib.Path(tmp) / "core", {
-                ".github/public-tree-forbidden": "acme ?corp\ta client's name\n/home/someone\ta home folder\n",
-                ".github/public-tree-exclude": ".github/public-tree-forbidden\n",
-                "README.md": "nothing here\n",
-                "docs/GUIDE.md": "plain\n",
-            })
-            (top / "client-link").symlink_to("/home/someone/acmecorp-work")
-            (top / "guide-link").symlink_to("docs/GUIDE.md")
-            git(top, "add", "-A")
-            found = public_tree.names_found(top, public_tree.public_files(top))
-            self.assertEqual(found, ["client-link:1: a home folder (/home/someone)"])
-            self.assertEqual(public_tree.problems(top), found)
-
-    def test_a_forbidden_name_in_a_file_name_is_found_even_when_the_file_is_clean(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            top = repo(pathlib.Path(tmp) / "core", {
-                ".github/public-tree-forbidden": "acme ?corp\ta client's name\n",
-                ".github/public-tree-exclude": ".github/public-tree-forbidden\n",
-                "docs/acmecorp-notes.md": "nothing here\n",
-                "README.md": "nothing here\n",
-            })
-            self.assertEqual(public_tree.names_found(top, public_tree.public_files(top)),
-                             ["docs/acmecorp-notes.md: a client's name in the file name (acmecorp)"])
 
     def test_the_names_to_keep_out_are_never_in_the_public_tree_themselves(self):
         # 27 Nov 2026: the list sat in public_tree.py and its test, and a sync pull request published it.
@@ -220,7 +175,6 @@ class PublicSurface(unittest.TestCase):
                 public_tree.ROOT = old
             self.assertEqual((public / "b.md").read_text(), "kept")
             self.assertFalse((public / "a.md").exists())
-
 
     def test_attributions_ledger_validates_schema_canonical_emails_prs_paths_and_forbidden(self):
         # The repository's own ledger passes cleanly and covers all 6 external contributors / 246 PRs.

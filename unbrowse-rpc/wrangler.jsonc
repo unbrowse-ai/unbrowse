@@ -1,6 +1,8 @@
 // The RPC gateway in production: rpc.unbrowse.ai. Deployed by the release train (.deploy/manifest.json), never by hand.
-// Secrets, never here: ALCHEMY_KEY (the "Unbrowse" team's app on Alchemy, Arc mainnet and testnet enabled), GAS_KEY,
-// SOLVER_KEY (the captcha solver account, src/captcha.js).
+// Secrets, never here: RPC_URL_ARC_MAINNET / RPC_URL_ARC_TESTNET (full upstream URLs, e.g. QuickNode; preferred when set),
+// ALCHEMY_KEY (fallback Arc RPC provider key), GAS_KEY, SOLVER_KEY (the captcha solver account, src/captcha.js),
+// CAPSOLVER_API_KEY (the walls 2captcha does not take), UNBROWSE_PROXY (the residential exit a member node is handed
+// when it has none of its own, src/exit.js).
 {
   "$schema": "https://unpkg.com/wrangler/config-schema.json",
   "name": "unbrowse-rpc",

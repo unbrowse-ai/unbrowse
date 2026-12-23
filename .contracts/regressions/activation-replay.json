@@ -1,0 +1,18 @@
+{
+  "claim": "An explicit replay using only unknown input names cannot return the example as a successful answer",
+  "test": [
+    "sh",
+    ".contracts/regressions/activation-replay.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/api/call.rs",
+    "unbrowse-node/app/src/api/call_cov_tests.rs"
+  ],
+  "role": "behavioral",
+  "against": "11821796",
+  "qualified": {
+    "at": "2026-12-12T18:06:08.429500+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}

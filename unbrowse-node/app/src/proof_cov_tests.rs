@@ -160,7 +160,7 @@ fn calls(n: usize) -> Vec<(&'static str, serde_json::Value)> {
 #[tokio::test]
 async fn a_batch_of_nothing_is_not_sent() {
     let (url, taken) = crate::rpc::tests::scripted_rpc(vec![]).await;
-    assert!(fetch_batch(&url, &[], 1_024).await.unwrap().is_empty());
+    assert!(fetch_batch(&url, &[], 1_024).await.unwrap().unwrap().is_empty());
     assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
@@ -168,7 +168,7 @@ async fn a_batch_of_nothing_is_not_sent() {
 async fn a_batch_is_answered_call_by_call_in_the_order_asked_whatever_order_it_came_in() {
     let reply = r#"[{"jsonrpc":"2.0","id":2,"result":null},{"jsonrpc":"2.0","id":0,"result":"first"},{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"no"}},{"jsonrpc":"2.0","id":99,"result":"stray"},{"jsonrpc":"2.0","result":"no id"}]"#;
     let (url, _) = crate::rpc::tests::scripted_rpc(vec![(200, reply.into())]).await;
-    let got = fetch_batch(&url, &calls(3), 4_096).await.unwrap();
+    let got = fetch_batch(&url, &calls(3), 4_096).await.unwrap().unwrap();
     assert!(matches!(&got[0], Answer::Value(v) if v == "first"));
     assert!(matches!(&got[1], Answer::Refused(e) if e.contains("\"no\"")));
     assert!(matches!(&got[2], Answer::Null));
@@ -188,9 +188,9 @@ async fn an_rpc_that_takes_no_batches_says_why_and_nothing_of_it_is_used() {
         (200, r#"{"jsonrpc":"2.0","id":1,"result":1}"#.into()),
     ])
     .await;
-    let e = fetch_batch(&url, &calls(2), 4_096).await.unwrap_err();
+    let e = fetch_batch(&url, &calls(2), 4_096).await.unwrap().unwrap_err();
     assert!(e.contains("batch unsupported"), "{e}");
-    let e = fetch_batch(&url, &calls(2), 4_096).await.unwrap_err();
+    let e = fetch_batch(&url, &calls(2), 4_096).await.unwrap().unwrap_err();
     assert!(e.contains("not a batch answer"), "{e}");
 }
 
@@ -206,4 +206,38 @@ async fn a_batch_answer_past_its_byte_cap_is_refused_unread() {
 async fn a_batch_that_is_not_json_is_an_error() {
     let (url, _) = crate::rpc::tests::scripted_rpc(vec![(200, "nope".into())]).await;
     assert!(fetch_batch(&url, &calls(1), 1_024).await.unwrap_err().starts_with("a batch of 1 eth_getBlockByNumber:"));
+}
+
+/// A batch turned away for its rate is the same batch sent again after a wait, never each of its calls alone; one the
+/// RPC refuses call by call (drpc's free plan) is refused whole.
+#[tokio::test]
+async fn a_batch_turned_away_is_sent_again_and_one_refused_call_by_call_is_refused_whole() {
+    let limited = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32005,"message":"rate limit exceeded"}}"#;
+    let both = r#"[{"jsonrpc":"2.0","id":0,"result":1},{"jsonrpc":"2.0","id":1,"result":2}]"#;
+    let each = r#"[{"id":0,"error":{"code":31,"message":"Batch of more than 10 requests"}},{"id":1,"error":{"code":31,"message":"Batch of more than 10 requests"}}]"#;
+    let (url, taken) = crate::rpc::tests::scripted_rpc(vec![(200, limited.into()), (200, both.into()), (400, each.into())]).await;
+    assert_eq!(fetch_batch(&url, &calls(2), 4_096).await.unwrap().unwrap().len(), 2);
+    assert!(fetch_batch(&url, &calls(2), 4_096).await.unwrap().unwrap_err().contains("more than 10"));
+    assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn a_batch_refused_in_plain_words_is_a_refusal_and_a_server_that_broke_is_no_answer() {
+    let (url, _) = crate::rpc::tests::scripted_rpc(vec![(400, "batches are not supported".into()), (502, "bad gateway".into())]).await;
+    assert!(fetch_batch(&url, &calls(1), 1_024).await.unwrap().unwrap_err().contains("HTTP 400"));
+    assert!(fetch_batch(&url, &calls(1), 1_024).await.unwrap_err().starts_with("a batch of 1"));
+}
+
+/// An RPC that says to stay away for longer than a request waits in all is answered as refusing at once, not waited on
+/// with a turn held; and every wait together stays inside that bound.
+#[tokio::test(start_paused = true)]
+async fn the_waits_of_one_request_end_within_their_bound() {
+    let start = tokio::time::Instant::now();
+    assert!(!Waits::default().again(TurnedAway(Some(std::time::Duration::from_secs(3_600)))).await);
+    assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+    for said in [None, Some(std::time::Duration::from_secs(50))] {
+        let (mut waits, start) = (Waits::default(), tokio::time::Instant::now());
+        while waits.again(TurnedAway(said)).await {}
+        assert!(start.elapsed() > std::time::Duration::from_secs(90) && start.elapsed() <= RATE_LIMIT_WAIT_IN_ALL, "{said:?}: {:?}", start.elapsed());
+    }
 }

@@ -1085,6 +1085,13 @@ pub fn routes_dir() -> PathBuf {
     home().join("routes")
 }
 
+/// How many routes this node keeps: one per route file, counted without reading one. What a node reports holding on its
+/// start (`telemetry::start_event`), as a number, never a site.
+pub fn routes_on_disk() -> u64 {
+    let Ok(dir) = fs::read_dir(routes_dir()) else { return 0 };
+    dir.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json")).count() as u64
+}
+
 /// Routes as last read from their files, each by its file's length and when it was last written: a route's file
 /// holds its graph and its page's code (megabytes for a busy page), every ask reads every route, and each call writes
 /// one. A file changed since, by this node or anything else, is read again. Holds no route that isn't on disk.
@@ -1140,8 +1147,18 @@ pub fn load_routes() -> Vec<Route> {
 /// Every route, newest first, as the cache holds them: shared, not copied, and not yet `relabeled`. For a pass that
 /// reads them all and keeps few (a search ranks every route and answers with the ones that match).
 pub fn load_routes_shared() -> Vec<std::sync::Arc<Route>> {
-    let Ok(dir) = fs::read_dir(routes_dir()) else { return Vec::new() };
-    let mut out: Vec<std::sync::Arc<Route>> = dir.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json")).filter_map(|e| read_route_shared(&e.path())).collect();
+    let routes_root = routes_dir();
+    let Ok(dir) = fs::read_dir(&routes_root) else { return Vec::new() };
+    let paths: Vec<PathBuf> = dir
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .collect();
+    let live: std::collections::HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    if let Some(cache) = READ_ROUTES.locked().as_mut() {
+        cache.retain(|p, _| !p.starts_with(&routes_root) || live.contains(p.as_path()));
+    }
+    let mut out: Vec<std::sync::Arc<Route>> = paths.iter().filter_map(|p| read_route_shared(p)).collect();
     out.sort_by_key(|r| std::cmp::Reverse(r.learned_at));
     if READ_FROM_FILES.swap(false, std::sync::atomic::Ordering::Relaxed) {
         give_back_memory();
@@ -1155,12 +1172,24 @@ pub fn relabeled(r: &Route) -> Route {
 }
 
 /// Gives the system back what the allocator holds free: reading routes whole from their files (at start, or after
-/// many were written) takes their page's code in for a moment, and the allocator otherwise keeps that peak.
-fn give_back_memory() {
+/// many were written) or completing a learn takes megabytes into memory for a moment, and the allocator otherwise
+/// keeps that peak across threads' arenas/magazines.
+pub(crate) fn give_back_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: malloc_trim only returns free memory at the top of the allocator's heaps to the system.
     unsafe {
         libc::malloc_trim(0);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut libc::c_void, goal: libc::size_t) -> libc::size_t;
+        }
+        // SAFETY: passing a null zone asks macOS libmalloc to purge free pages across all zones (including
+        // MALLOC_SMALL magazines on blocking worker threads) without touching any live allocation.
+        unsafe {
+            malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
     }
 }
 
@@ -1278,6 +1307,14 @@ pub fn keep_learned(mut route: Route) -> Result<(Route, bool), String> {
     // (`decide.delist-on-failure-and-backfill-listing`).
     let since = crate::link::on_network_now();
     route.local = Some(route.local.unwrap_or(false) || since.is_none());
+    // A route is its call, not the value it was learned on: the same call learned on another value's page is the
+    // route the node already keeps for it, under that route's id, never a second route beside it.
+    if load_route(&route.id).is_none() {
+        if let Some(same) = kept_for_the_call(&route) {
+            eprintln!("   [route] {} is the call route {} already makes, learned on another value: kept as that one route", route.id, same.id);
+            route.id = same.id;
+        }
+    }
     if let Some(old) = load_route(&route.id) {
         if old.listing.is_some() || (old.yours && !route.yours) {
             return Ok((old, false));
@@ -1323,6 +1360,61 @@ fn goals_asked(what: &str, mut asked: Vec<String>, had: String) -> Vec<String> {
     let over = asked.len().saturating_sub(ASKED_KEPT);
     asked.drain(..over);
     asked
+}
+
+/// The call a route makes, said the same whatever value it was learned on: its site, the method and address its last
+/// step sends (each caller's value a hole, the query's pairs in order), and the operation its body names. Two learns of
+/// one search for two values say the same; two operations at one GraphQL address don't.
+pub fn call_of(r: &Route) -> String {
+    let step = r.graph.steps.last();
+    let at = step.map_or(r.path.as_str(), |s| s.url.as_str());
+    let (address, query) = at.split_once('?').unwrap_or((at, ""));
+    let mut pairs: Vec<&str> = query.split('&').filter(|p| !p.is_empty()).collect();
+    pairs.sort_unstable();
+    let method = step.map_or(r.method.as_str(), |s| s.method.as_str()).to_ascii_uppercase();
+    let operation = step.map(crate::learn::operation_of).unwrap_or_default();
+    format!("{} {method} {}?{}{operation}", r.site, address.trim_end_matches('/'), pairs.join("&"))
+}
+
+/// The route this node already keeps for the call `route` makes, under another id: the one that stands, else the one
+/// most used. A kept copy of another contributor's route is that contributor's, and never one of these.
+fn kept_for_the_call(route: &Route) -> Option<Route> {
+    if route.fetched.is_some() {
+        return None;
+    }
+    let call = call_of(route);
+    load_routes().into_iter().filter(|r| r.id != route.id && r.fetched.is_none() && call_of(r) == call).max_by_key(|r| (r.stands(), r.stats.passed, r.stats.calls))
+}
+
+/// Folds the routes kept more than once for one call into one (`call_of`): the one that stands, else the one most used,
+/// takes the others' goals and counts, and each other id leads to it (`took_the_place_of`). A route that stands (listed,
+/// the owner's, judged) is never folded away. How many were folded. Nodes kept a route per value learned before a learn
+/// found the call's route by its call (`keep_learned`); this makes those one.
+pub fn merge_same_calls() -> usize {
+    let mut calls: std::collections::BTreeMap<String, Vec<Route>> = std::collections::BTreeMap::new();
+    for r in load_routes().into_iter().filter(|r| r.fetched.is_none()) {
+        calls.entry(call_of(&r)).or_default().push(r);
+    }
+    let mut folded = 0;
+    for (_, mut same) in calls.into_iter().filter(|(_, same)| same.len() > 1) {
+        same.sort_by_key(|r| std::cmp::Reverse((r.stands(), r.stats.passed, r.stats.calls, r.learned_at)));
+        let keeper = same.remove(0);
+        for other in same.into_iter().filter(|r| !r.stands()) {
+            if retire_route_for(&other.id, &keeper.id) != Ok(true) {
+                continue;
+            }
+            let _ = update_route(&keeper.id, |k| {
+                k.stats.calls += other.stats.calls;
+                k.stats.passed += other.stats.passed;
+                let mut asked = std::mem::take(&mut k.asked);
+                asked.extend(other.asked.iter().cloned());
+                k.asked = goals_asked(&k.what, asked, other.what.clone());
+            });
+            eprintln!("   [route] {} was kept again for the call {} makes: folded into it", other.id, keeper.id);
+            folded += 1;
+        }
+    }
+    folded
 }
 
 /// Deletes route `id` because a newer one does what it did, unless, as it is on disk now, it `stands`: a learn never
@@ -1731,6 +1823,10 @@ pub struct Settings {
     /// on`). An agent still set up to send one is told how to sign instead (`BEARER_OFF`).
     #[serde(default)]
     pub accept_bearer: bool,
+    /// Usage telemetry (`telemetry.json`): on by default; can be turned off hidden in Advanced Settings or via
+    /// `unbrowse-node telemetry off`.
+    #[serde(default = "on")]
+    pub telemetry: bool,
 }
 
 fn claim_gas_share() -> f64 {
@@ -2045,6 +2141,7 @@ impl Default for Settings {
             bounty_auto: false,
             keep_card_codes: false,
             accept_bearer: false,
+            telemetry: true,
         }
     }
 }
@@ -2265,7 +2362,31 @@ fn shell_yes() -> Option<SettingsYes> {
     SHELL_YES.get().copied()
 }
 
+/// Validates pinned per-site proxy entries before persisting settings so unsupported schemes or malformed URLs
+/// fail closed at write time instead of breaking browser navigation later.
+pub fn check_proxies(proxies: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+    for (site, raw) in proxies {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(format!("proxy for '{site}' cannot be empty"));
+        }
+        let normalized = if trimmed.contains("://") { trimmed.to_string() } else { format!("socks5://{trimmed}") };
+        let parsed = url::Url::parse(&normalized).map_err(|_| format!("proxy for '{site}' is not a valid URL"))?;
+        if !matches!(parsed.scheme(), "socks5" | "socks5h" | "http") {
+            return Err(format!(
+                "proxy for '{site}' uses unsupported scheme '{}' (use socks5://, socks5h://, or http://)",
+                parsed.scheme()
+            ));
+        }
+        if parsed.host_str().is_none_or(|h| h.trim().is_empty()) {
+            return Err(format!("proxy for '{site}' is missing a host"));
+        }
+    }
+    Ok(())
+}
+
 pub fn save_settings(s: &Settings) -> Result<(), String> {
+    check_proxies(&s.proxies)?;
     if let Some(yes) = shell_yes() {
         yes(s)?;
     }
@@ -2913,6 +3034,73 @@ mod route_record_tests {
         assert!(kept && now.what == "list all items" && now.stats.calls == 4);
     }
 
+    /// A route of one search, as a learn on the page for `value` keeps it: the address with the caller's value a hole.
+    fn search_route(id: &str, value: &str) -> Route {
+        let mut r = route(id);
+        r.path = "/search?q={q}".into();
+        r.what = "products with name and price".into();
+        r.root = format!("https://shop.example/search?q={value}");
+        r
+    }
+
+    /// A route is its call, not the value it was first learned on: the same address learned again on the page for
+    /// another value is kept as the route the call already is, with its history, and never as a second route that
+    /// the next ask for a third value would add to again (dynacoretech's `/search?q={q}` was kept nine times).
+    #[test]
+    fn a_call_learned_again_for_another_value_is_kept_as_the_one_route_it_already_is() {
+        scratch_home("one-call-one-route");
+        let mut first = search_route("b550", "b550");
+        first.stats.calls = 8;
+        first.stats.passed = 8;
+        save_route(&first).unwrap();
+        let mut again = search_route("nvme", "nvme+1tb");
+        again.what = "search store products by keyword with prices".into();
+        let (now, kept) = keep_learned(again).unwrap();
+        assert!(kept, "the learn is kept, as the call's one route");
+        assert_eq!(now.id, "b550", "the call's one route");
+        assert_eq!(now.stats.calls, 8, "its history kept");
+        assert!(now.what == "products with name and price" || now.asked.iter().any(|a| a == "products with name and price"), "the first goal still finds it: {now:?}");
+        assert!(load_route("nvme").is_none(), "no second route for the same call");
+        assert_eq!(load_routes().len(), 1);
+        // Another call of the same site is its own route.
+        let mut cart = route("cart");
+        cart.path = "/cart.js".into();
+        assert_eq!(keep_learned(cart).unwrap().0.id, "cart");
+        assert_eq!(load_routes().len(), 2);
+    }
+
+    /// Routes a node already kept twice for one call are made one: the one that stands (listed, the owner's, judged),
+    /// else the one most used, keeps the others' goals and counts, and each other id leads to it.
+    #[test]
+    fn routes_already_kept_twice_for_one_call_are_merged_into_one() {
+        scratch_home("merge-same-calls");
+        let mut a = search_route("a", "b550");
+        a.stats.calls = 8;
+        a.stats.passed = 8;
+        let mut b = search_route("b", "nvme");
+        b.stats.calls = 2;
+        b.stats.passed = 1;
+        b.what = "search products price".into();
+        let mut c = listed(search_route("c", "case"));
+        c.stats.calls = 1;
+        c.stats.passed = 1;
+        let mut cart = route("cart");
+        cart.path = "/cart.js".into();
+        for r in [&a, &b, &c, &cart] {
+            save_route(r).unwrap();
+        }
+        assert_eq!(merge_same_calls(), 2, "two routes folded into the one that stands");
+        let mut ids: Vec<String> = load_routes().into_iter().map(|r| r.id).collect();
+        ids.sort();
+        assert_eq!(ids, ["c", "cart"]);
+        let kept = load_route("c").unwrap();
+        assert_eq!((kept.stats.calls, kept.stats.passed), (11, 10), "the counts of all three");
+        assert!(kept.asked.iter().any(|g| g == "search products price"), "b's goal finds it: {:?}", kept.asked);
+        assert_eq!(took_the_place_of("a").map(|r| r.id).as_deref(), Some("c"));
+        assert_eq!(took_the_place_of("b").map(|r| r.id).as_deref(), Some("c"));
+        assert_eq!(merge_same_calls(), 0, "nothing left to merge");
+    }
+
     #[test]
     fn a_route_learned_after_the_owner_turned_the_network_off_stays_on_the_node() {
         scratch_home("off-after-joining-learns");
@@ -3197,5 +3385,58 @@ mod node_lock_tests {
         let safe = r.callable_by_an_agent().expect("agent-safe copy must clear walked example from description and remain callable");
         assert!(safe.graph.steps[0].fields[0].description.is_none());
         assert!(safe.inputs[0].default.is_none());
+    }
+
+    #[test]
+    fn read_routes_prunes_deleted_files() {
+        let _home = super::scratch_home("prune-read-routes");
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [{
+                "exchange": 0,
+                "method": "GET",
+                "status": 200,
+                "url": "https://shop.example/api/items",
+                "needs_browser": false,
+                "sets_cookie": false,
+                "fields": []
+            }]
+        }))
+        .unwrap();
+        let r = super::Route::from_graph("r-prune-1".into(), "list".into(), "https://shop.example/".into(), graph).unwrap();
+        super::save_route(&r).unwrap();
+        let path = super::routes_dir().join("r-prune-1.json");
+        assert_eq!(super::load_routes_shared().len(), 1);
+        assert!(super::READ_ROUTES.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&path)));
+        std::fs::remove_file(&path).unwrap();
+        assert!(super::load_routes_shared().is_empty());
+        assert!(super::READ_ROUTES.lock().unwrap().as_ref().is_none_or(|m| !m.contains_key(&path)));
+    }
+
+    #[test]
+    fn check_proxies_validates_schemes_and_rejects_bad_urls() {
+        let _home = super::scratch_home("check-proxies-validation");
+        let mut s = super::load_settings();
+        s.proxies.insert("google.com".into(), "socks5://user:pass@proxy.example:5001".into());
+        s.proxies.insert("tiktok.com".into(), "http://user:pass@proxy.example:5001".into());
+        s.proxies.insert("x.com".into(), "proxy.example:1080".into());
+        super::check_proxies(&s.proxies).expect("socks5, http, and bare host:port must pass");
+        super::save_settings(&s).expect("valid proxies save cleanly");
+
+        let mut bad = s.clone();
+        bad.proxies.insert("bad.example".into(), "ftp://proxy.example:21".into());
+        assert!(super::save_settings(&bad).is_err(), "unsupported ftp:// scheme must fail closed on save");
+
+        let mut empty = s.clone();
+        empty.proxies.insert("empty.example".into(), "   ".into());
+        assert!(super::check_proxies(&empty.proxies).is_err(), "empty proxy value must fail closed");
+    }
+
+    #[test]
+    fn give_back_memory_runs_cleanly() {
+        let chunks: Vec<Vec<u8>> = (0..1024).map(|_| vec![0xAB; 4096]).collect();
+        assert_eq!(chunks.len(), 1024);
+        drop(chunks);
+        super::give_back_memory();
     }
 }

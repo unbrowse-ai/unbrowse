@@ -1,0 +1,20 @@
+{
+  "claim": "unbrowse-browser snapshot --fast extracts visible interactive elements with row context in one DOM evaluation and resolves selector-backed refs without Accessibility.getFullAXTree, and unbrowse-node browse allows --fast on snapshot",
+  "test": [
+    "sh",
+    "-c",
+    "cargo test --manifest-path unbrowse-browser/cli/Cargo.toml fast_dom_snapshot && grep -q '\"--fast\"' unbrowse-node/app/src/browse.rs"
+  ],
+  "inputs": [
+    "unbrowse-browser/cli/src/commands.rs",
+    "unbrowse-browser/cli/src/native/snapshot.rs",
+    "unbrowse-browser/cli/src/native/element.rs",
+    "unbrowse-browser/cli/src/native/actions.rs",
+    "unbrowse-node/app/src/browse.rs"
+  ],
+  "qualified": {
+    "at": "2026-12-11T02:10:00+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

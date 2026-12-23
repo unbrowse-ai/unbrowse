@@ -127,8 +127,8 @@ impl Share {
         self.withdrawn.locked().whole(entry, all.get(&entry).map_or(&[], Vec::as_slice))
     }
 
-    fn withdraw(&self, listing: &listing::SignedListing, at: u64) {
-        self.withdrawn.locked().add(listing, at);
+    fn withdraw(&self, listing: &listing::SignedListing, version: u64, at: u64) {
+        self.withdrawn.locked().add(listing, version, at);
     }
 
     /// Every listing of `entry` this node read since it started, withdrawn or not.
@@ -362,13 +362,23 @@ struct Withdrawn {
     kept: Option<std::path::PathBuf>,
 }
 
-/// One withdrawn listing, as the file keeps it: whose it was, the version, and when its contributor signed.
+/// Protocol version bound into the withdrawal signature (`2` = `withdrawal/2`, Core #533).
+const WITHDRAWAL_DIGEST_V2: u8 = 2;
+
+/// One withdrawn listing, as the file keeps it: whose it was, the version, when its contributor signed, and the
+/// withdrawal digest version that authenticated it (`2` = `withdrawal/2`, `0` = legacy pre-upgrade record accepted
+/// under a valid v1 signature before `digest_version` existed). Legacy records with a nonzero `version` stay
+/// honoured across upgrades (covering `<= version`, restorable by any later listing version) and are upgraded to
+/// `digest_version = 2` once a v2 withdrawal arrives; unversioned (`version == 0`) records fail closed on load.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct KeptWithdrawal {
     entry: FixedBytes<32>,
     agent_id: String,
+    #[serde(default)]
     version: u64,
     at: u64,
+    #[serde(default)]
+    digest_version: u8,
 }
 
 impl Withdrawn {
@@ -376,6 +386,9 @@ impl Withdrawn {
     fn open(path: std::path::PathBuf) -> Withdrawn {
         let mut entries: HashMap<FixedBytes<32>, Vec<KeptWithdrawal>> = HashMap::new();
         for k in unbrowse_net::load_kept::<KeptWithdrawal>(&path, &unbrowse_files::WITHDRAWN) {
+            if k.version == 0 {
+                continue;
+            }
             entries.entry(k.entry).or_default().push(k);
         }
         Withdrawn { entries, kept: Some(path) }
@@ -391,12 +404,33 @@ impl Withdrawn {
         self.entries.contains_key(&entry) && listings.iter().all(|p| self.covers(&p.listing))
     }
 
-    /// Notes that `l`'s contributor withdrew it, in a withdrawal signed at `at`.
-    fn add(&mut self, l: &listing::SignedListing, at: u64) {
+    /// Notes that `l`'s contributor withdrew through `version`, in a withdrawal signed at `at` (Core #533).
+    /// Fails closed on an unversioned (`0`) withdrawal and never downgrades a higher withdrawn version already heard.
+    fn add(&mut self, l: &listing::SignedListing, version: u64, at: u64) {
+        if version == 0 {
+            return;
+        }
         let entry = l.entry();
         let ws = self.entries.entry(entry).or_default();
-        ws.retain(|w| w.agent_id != l.agent_id);
-        ws.push(KeptWithdrawal { entry, agent_id: l.agent_id.clone(), version: l.version, at });
+        if let Some(existing) = ws.iter_mut().find(|w| w.agent_id == l.agent_id) {
+            if existing.version > version {
+                return;
+            }
+            if existing.version == version && existing.at >= at && existing.digest_version >= WITHDRAWAL_DIGEST_V2 {
+                return;
+            }
+            existing.version = version;
+            existing.at = existing.at.max(at);
+            existing.digest_version = WITHDRAWAL_DIGEST_V2;
+        } else {
+            ws.push(KeptWithdrawal {
+                entry,
+                agent_id: l.agent_id.clone(),
+                version,
+                at,
+                digest_version: WITHDRAWAL_DIGEST_V2,
+            });
+        }
         // Past the bound, the withdrawals signed longest ago are forgotten first.
         while self.entries.len() > unbrowse_net::MAX_KEPT {
             let Some(oldest) = self.entries.iter().min_by_key(|(_, ws)| ws.iter().map(|w| w.at).max()).map(|(e, _)| *e) else { break };
@@ -768,19 +802,26 @@ pub async fn provide_all(node: &Node) {
     // site opted out for Unbrowse isn't announced again (`autolist::opted_out`, `listed_today`).
     crate::autolist::opted_out(node).await;
     let on_disk: std::collections::HashSet<String> = recipe::kept_bodies().into_iter().map(|(c, _, _)| c).collect();
-    let live: std::collections::HashSet<String> = store::load_routes().iter().filter(|r| listed_today(r)).map(|r| r.id.clone()).collect();
+    let book_current = listing::load_book(&node.chain).current();
+    let live: std::collections::HashSet<String> = book_current
+        .iter()
+        .map(|p| p.listing.route_id.as_str())
+        .collect::<std::collections::HashSet<&str>>()
+        .into_iter()
+        .filter_map(|id| store::load_route(id).filter(listed_today).map(|r| r.id))
+        .collect();
     let mut said = std::collections::HashSet::new();
-    for p in listing::load_book(&node.chain).current().into_iter().filter(|p| live.contains(&p.listing.route_id)) {
+    for p in book_current.into_iter().filter(|p| live.contains(&p.listing.route_id)) {
         if on_disk.contains(&p.listing.content_id) && said.insert(p.listing.content_id.clone()) {
             provide(node, &p.listing.content_id, true).await;
         }
     }
-    for r in store::load_routes() {
+    for r in store::load_routes_shared() {
         // Nor is a kept body announced whose site opted out for Unbrowse (R4.32).
         if crate::optout::known_refusal(&r).is_some() {
             continue;
         }
-        if let Some(f) = r.fetched {
+        if let Some(f) = &r.fetched {
             if on_disk.contains(&f.content_id) && said.insert(f.content_id.clone()) {
                 provide(node, &f.content_id, false).await;
             }
@@ -1209,15 +1250,23 @@ fn publish(node: &Node, notices: Vec<Change>) {
 /// has credited it, and until then the signature is the contributor's word that the listing is withdrawn (R2.16).
 pub async fn announce_delist(node: &Node, site: &str, entry: FixedBytes<32>) {
     let signed = async {
-        let content = listing::load_book(&node.chain).listings.into_iter().find(|k| k.listing.entry() == entry).map(|k| k.listing.content_id).ok_or("no listing of it")?;
         let lister = listing::lister(&node.chain, node.keys.as_ref(), &node.info.name).await?;
+        let book = listing::load_book(&node.chain);
+        let listing = book
+            .listings
+            .iter()
+            .filter(|k| k.listing.entry() == entry && k.listing.agent_id == lister.agent_id)
+            .max_by_key(|k| k.listing.version)
+            .map(|k| &k.listing)
+            .ok_or("no listing of it")?;
         let domain = chain::domain(&node.chain.deployed()?);
         let site = unbrowse_net::site_of(site).ok_or("not a site")?;
         let mut c = Change::now(&site, ChangeKind::Delisted, vec![format!("{entry:#x}")]);
         // A withdrawal is a raw digest, which a wallet's provider won't sign, so a node under its owner's wallet says
         // it unsigned: the chain's entry, once a claim credits it, is the wallet's to delist (`EntryStep::Wallet`).
         let key = lister.key.ok_or("this node lists under its owner's wallet, whose key it doesn't hold")?;
-        c.signed = vec![listing::sign_withdrawal(&key, &domain, entry, &content, c.at)?];
+        c.signed = vec![listing::sign_withdrawal(&key, &domain, entry, &listing.content_id, listing.version, c.at)?];
+        c.versions = vec![listing.version];
         Ok::<_, String>(c)
     };
     match signed.await {
@@ -1229,23 +1278,40 @@ pub async fn announce_delist(node: &Node, site: &str, entry: FixedBytes<32>) {
     }
 }
 
-/// The listings of `listings`, all of `entry`, that `sig`, a withdrawal signed at `at`, takes back: those the same key
-/// signed. Any other contributor's listing of the body is theirs to withdraw.
-fn withdrawn_by<'a>(listings: &'a [listing::Proven], domain: &alloy::sol_types::Eip712Domain, entry: FixedBytes<32>, sig: &str, at: u64) -> Vec<&'a listing::Proven> {
+/// The listings of `listings`, all of `entry`, that `sig`, a withdrawal of `version` signed at `at`, takes back: those
+/// the same key signed, provided that contributor does not already have a newer standing version of `entry` in
+/// `listings`. Any other contributor's listing of the body is theirs to withdraw.
+fn withdrawn_by<'a>(
+    listings: &'a [listing::Proven],
+    domain: &alloy::sol_types::Eip712Domain,
+    entry: FixedBytes<32>,
+    sig: &str,
+    version: u64,
+    at: u64,
+) -> Vec<&'a listing::Proven> {
+    if version == 0 {
+        return vec![];
+    }
     listings
         .iter()
-        .filter(|p| match (p.listing.signer(domain), listing::withdrawal_signer(sig, domain, entry, &p.listing.content_id, at)) {
-            (Ok(lister), Ok(signer)) => lister == signer,
-            _ => false,
+        .filter(|p| {
+            !listings.iter().any(|other| other.listing.agent_id == p.listing.agent_id && other.listing.version > version)
+                && match (p.listing.signer(domain), listing::withdrawal_signer(sig, domain, entry, &p.listing.content_id, version, at)) {
+                    (Ok(lister), Ok(signer)) => lister == signer,
+                    _ => false,
+                }
         })
         .collect()
 }
 
-/// Reads `sig`, the signed withdrawal of `entry` a notice carried: an entry no claim has put on the chain is withdrawn
-/// by its contributor's signature alone (R2.16). Noted whether or not this node keeps a copy, since a node that only
-/// read the listing must not fetch it either. The listings read before a restart are gone from memory, so those kept
-/// on disk are read too. Whether the entry is now withdrawn.
-async fn hear_withdrawal(node: &Node, entry: FixedBytes<32>, sig: &str, at: u64) -> bool {
+/// Reads `sig`, the signed withdrawal of `entry` at `version` a notice carried: an entry no claim has put on the chain
+/// is withdrawn by its contributor's signature alone (R2.16, Core #533). Noted whether or not this node keeps a copy,
+/// since a node that only read the listing must not fetch it either. The listings read before a restart are gone from
+/// memory, so those kept on disk are read too. Whether the entry is now withdrawn.
+async fn hear_withdrawal(node: &Node, entry: FixedBytes<32>, sig: &str, version: u64, at: u64) -> bool {
+    if version == 0 {
+        return false;
+    }
     let Ok(d) = node.chain.deployed() else { return false };
     if !matches!(chain::entry_by_hash(&node.chain, entry).await, Ok(None)) {
         return false;
@@ -1254,8 +1320,8 @@ async fn hear_withdrawal(node: &Node, entry: FixedBytes<32>, sig: &str, at: u64)
         node.share.saw(&p);
     }
     let read = node.share.listings_of(entry);
-    for p in withdrawn_by(&read, &chain::domain(&d), entry, sig, at) {
-        node.share.withdraw(&p.listing, at);
+    for p in withdrawn_by(&read, &chain::domain(&d), entry, sig, version, at) {
+        node.share.withdraw(&p.listing, version, at);
     }
     node.share.withdrawn(entry)
 }
@@ -1290,8 +1356,14 @@ pub async fn on_change(node: &Node, heard: Heard, arrived: Instant) {
                 rechecked.retain(|_, began| now.saturating_duration_since(*began) < RECHECKED_FOR);
             }
         }
-        let withdrawn = match heard.change.signed.get(i).filter(|_| heard.change.kind == ChangeKind::Delisted) {
-            Some(sig) => hear_withdrawal(node, entry, sig, heard.change.at).await,
+        let withdrawn = match heard
+            .change
+            .signed
+            .get(i)
+            .zip(heard.change.versions.get(i).copied())
+            .filter(|(_, version)| heard.change.kind == ChangeKind::Delisted && *version > 0)
+        {
+            Some((sig, version)) => hear_withdrawal(node, entry, sig, version, heard.change.at).await,
             None => false,
         };
         for r in store::load_routes().into_iter().filter(|r| r.fetched.as_ref().is_some_and(|f| f.entry_id.parse::<FixedBytes<32>>().ok() == Some(entry))) {
@@ -2257,11 +2329,12 @@ mod tests {
         listing::Proven { listing: l.signed(key, &domain).unwrap(), leaf: FixedBytes::ZERO, root: FixedBytes::ZERO, index: 0, proof: vec![] }
     }
 
-    /// The notice carrying the withdrawal `key` signs of `entry`.
-    fn withdrawal_by(n: &Node, key: &alloy::signers::local::PrivateKeySigner, entry: FixedBytes<32>, content_id: &str) -> Heard {
+    /// The notice carrying the withdrawal `key` signs of `entry` at `version`.
+    fn withdrawal_by(n: &Node, key: &alloy::signers::local::PrivateKeySigner, entry: FixedBytes<32>, content_id: &str, version: u64) -> Heard {
         let domain = chain::domain(&n.chain.deployed().unwrap());
         let mut change = Change::now("shop.example", ChangeKind::Delisted, vec![format!("{entry:#x}")]);
-        change.signed = vec![listing::sign_withdrawal(key, &domain, entry, content_id, change.at).unwrap()];
+        change.signed = vec![listing::sign_withdrawal(key, &domain, entry, content_id, version, change.at).unwrap()];
+        change.versions = vec![version];
         Heard { change, from: PeerId::random(), identity: "7".into() }
     }
 
@@ -2278,7 +2351,7 @@ mod tests {
         let key = alloy::signers::local::PrivateKeySigner::random();
         listing::remember(&n.chain, &listed_by(&n, &key, "7", "route-items", &cid, 1));
 
-        on_change(&n, withdrawal_by(&n, &key, entry, &cid), Instant::now()).await;
+        on_change(&n, withdrawal_by(&n, &key, entry, &cid, 1), Instant::now()).await;
 
         assert!(store::load_route(&r.id).is_none(), "the copy is dropped");
         assert!(Share::kept(&store::home()).withdrawn(entry), "and a restart doesn't bring the entry back");
@@ -2299,7 +2372,7 @@ mod tests {
         n.share.saw(&listed_by(&n, &key, "7", "route-items", &cid, 1));
         assert_eq!(n.share.known_on("https://shop.example/").len(), 1);
 
-        on_change(&n, withdrawal_by(&n, &key, entry, &cid), Instant::now()).await;
+        on_change(&n, withdrawal_by(&n, &key, entry, &cid, 1), Instant::now()).await;
 
         assert!(n.share.withdrawn(entry));
         assert!(n.share.known_on("https://shop.example/").is_empty(), "nothing is offered");
@@ -2319,13 +2392,125 @@ mod tests {
             .unwrap()
         };
         let mut w = Withdrawn::default();
-        w.add(&listing(2), 100);
+        w.add(&listing(2), 2, 100);
         for read in [1, 2] {
             w.republished(&listing(read));
             assert!(w.covers(&listing(read)), "version {read}");
         }
         w.republished(&listing(3));
         assert!(!w.covers(&listing(3)) && w.entries.is_empty());
+    }
+
+    /// Core #533: a withdrawal a peer has heard holds for its signed version (and every version before it), not only
+    /// for the older version this peer happened to have read.
+    #[test]
+    fn a_withdrawal_heard_holds_against_its_signed_version_when_peer_only_read_older() {
+        let domain = chain::domain(&chain::Deployment::default());
+        let key = alloy::signers::local::PrivateKeySigner::random();
+        let cid = "sha256:ab";
+        let entry = chain::content_entry_id(cid);
+        let mk = |version: u64| -> listing::Proven {
+            let terms = listing::Terms { description: "Search items".into(), response: None, price: listing::Price::default() };
+            let l = listing::SignedListing { route_id: "r1".into(), site: "shop.example".into(), content_id: cid.into(), agent_id: "7".into(), version, supersedes: None, terms, sig: String::new() };
+            listing::Proven { listing: l.signed(&key, &domain).unwrap(), leaf: FixedBytes::ZERO, root: FixedBytes::ZERO, index: 0, proof: vec![] }
+        };
+        let share = Share::default();
+        // 1. Peer only read v1.
+        let v1 = mk(1);
+        share.saw(&v1);
+        assert_eq!(share.known_on("https://shop.example/").len(), 1);
+        // 2. Contributor withdrew v1, republished same body as v2, and withdrew v2.
+        //    Peer hears v2's withdrawal while holding only v1.
+        let sig_v2 = listing::sign_withdrawal(&key, &domain, entry, cid, 2, 200).unwrap();
+        let read = share.listings_of(entry);
+        let matched = withdrawn_by(&read, &domain, entry, &sig_v2, 2, 200);
+        assert_eq!(matched.len(), 1, "v2 withdrawal verifies against contributor's key via v1");
+        for p in matched {
+            share.withdraw(&p.listing, 2, 200);
+        }
+        assert!(share.withdrawn(entry));
+        // 3. A stale copy of v2 reaches the peer: must remain withdrawn, not be treated as republished.
+        let v2 = mk(2);
+        share.saw(&v2);
+        assert!(share.withdrawn(entry), "stale v2 must stay withdrawn after hearing v2's withdrawal");
+        assert!(share.known_on("https://shop.example/").is_empty(), "withdrawn v2 is not offered");
+        // 4. A delayed withdrawal of v1 arriving later must not downgrade the recorded withdrawn version below 2.
+        let sig_v1 = listing::sign_withdrawal(&key, &domain, entry, cid, 1, 150).unwrap();
+        for p in withdrawn_by(&read, &domain, entry, &sig_v1, 1, 150) {
+            share.withdraw(&p.listing, 1, 150);
+        }
+        share.saw(&v2);
+        assert!(share.withdrawn(entry), "delayed v1 withdrawal must not downgrade recorded v2 withdrawal");
+        // 5. A genuinely newer v3 restores the listing.
+        let v3 = mk(3);
+        share.saw(&v3);
+        assert!(!share.withdrawn(entry), "v3 restores the listing");
+        assert_eq!(share.known_on("https://shop.example/").len(), 1);
+    }
+
+    /// Core #533: an out-of-order stale withdrawal for an older version must not withdraw a newer version already read,
+    /// and tampered/unversioned withdrawals fail closed (including unversioned disk records).
+    #[test]
+    fn stale_or_unversioned_withdrawal_fails_closed_and_does_not_withdraw_newer_version() {
+        let domain = chain::domain(&chain::Deployment::default());
+        let key = alloy::signers::local::PrivateKeySigner::random();
+        let cid = "sha256:cd";
+        let entry = chain::content_entry_id(cid);
+        let mk = |version: u64| -> listing::Proven {
+            let terms = listing::Terms { description: "Search items".into(), response: None, price: listing::Price::default() };
+            let l = listing::SignedListing { route_id: "r1".into(), site: "shop.example".into(), content_id: cid.into(), agent_id: "7".into(), version, supersedes: None, terms, sig: String::new() };
+            listing::Proven { listing: l.signed(&key, &domain).unwrap(), leaf: FixedBytes::ZERO, root: FixedBytes::ZERO, index: 0, proof: vec![] }
+        };
+        let share = Share::default();
+        let v3 = mk(3);
+        share.saw(&v3);
+        let read = share.listings_of(entry);
+        // Stale withdrawal of v2 arrives after peer already read v3.
+        let sig_v2 = listing::sign_withdrawal(&key, &domain, entry, cid, 2, 200).unwrap();
+        assert!(withdrawn_by(&read, &domain, entry, &sig_v2, 2, 200).is_empty(), "stale v2 withdrawal is superseded by v3");
+        // Tampering the version field on the wire to claim v3 with v2's signature fails closed.
+        assert!(withdrawn_by(&read, &domain, entry, &sig_v2, 3, 200).is_empty(), "v2 signature cannot claim v3");
+        // Version 0 (unversioned) fails closed even if signed for 0.
+        let sig_v0 = listing::sign_withdrawal(&key, &domain, entry, cid, 0, 200).unwrap();
+        assert!(withdrawn_by(&read, &domain, entry, &sig_v0, 0, 200).is_empty(), "version 0 fails closed");
+        assert!(!share.withdrawn(entry));
+        // Upgrade compatibility: legacy pre-v2 on-disk records already accepted under a valid v1 signature
+        // carry a nonzero `version` without `digest_version` (decoded as 0). They remain honoured up to their
+        // recorded version across upgrades (never failing open), while a newer listing version restores the
+        // entry, unversioned (`version == 0`) records fail closed, and a v2 withdrawal upgrades `digest_version`.
+        let legacy_v1: KeptWithdrawal = serde_json::from_value(serde_json::json!({
+            "entry": format!("{entry:#x}"),
+            "agent_id": "7",
+            "version": 2,
+            "at": 100
+        }))
+        .unwrap();
+        assert_eq!(legacy_v1.version, 2);
+        assert_eq!(legacy_v1.digest_version, 0);
+        let legacy_v0: KeptWithdrawal = serde_json::from_value(serde_json::json!({
+            "entry": format!("{entry:#x}"),
+            "agent_id": "8",
+            "at": 100
+        }))
+        .unwrap();
+        assert_eq!(legacy_v0.version, 0);
+        let dir = store::scratch_home("withdrawn-legacy-compat");
+        let path = dir.join(WITHDRAWN_FILE);
+        unbrowse_net::save_kept(&path, &unbrowse_files::WITHDRAWN, &[legacy_v1, legacy_v0]);
+        let loaded = Withdrawn::open(path.clone());
+        let v2 = mk(2);
+        assert!(loaded.covers(&v2.listing), "legacy v1 record with nonzero version stays honoured across upgrade");
+        assert!(!loaded.covers(&v3.listing), "newer v3 listing still restores past a legacy v2 withdrawal");
+        assert_eq!(loaded.entries.get(&entry).map(|ws| ws.len()), Some(1), "unversioned v0 record on disk fails closed");
+        // A v2 withdrawal upgrades the legacy record in place to digest_version=2 even at the same version/timestamp.
+        let mut live = Withdrawn::open(path.clone());
+        live.add(&v2.listing, 2, 100);
+        let reloaded = Withdrawn::open(path);
+        assert!(reloaded.whole(entry, &[]), "v2 withdrawal with digest_version=2 persists across reload");
+        assert!(reloaded.covers(&v2.listing));
+        assert!(!reloaded.covers(&v3.listing), "persisted v2 withdrawal does not cover newer v3 listing");
+        assert_eq!(reloaded.entries[&entry][0].digest_version, WITHDRAWAL_DIGEST_V2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Two contributors list one body, so it is one entry (R2.4). Either can withdraw only its own listing: a second
@@ -2341,13 +2526,13 @@ mod tests {
         n.share.saw(&listed_by(&n, &a, "7", "route-items", &cid, 1));
         n.share.saw(&listed_by(&n, &b, "8", "route-copied", &cid, 1));
 
-        on_change(&n, withdrawal_by(&n, &b, entry, &cid), Instant::now()).await;
+        on_change(&n, withdrawal_by(&n, &b, entry, &cid, 1), Instant::now()).await;
 
         assert!(store::load_route(&r.id).is_some(), "the first contributor's listing still stands, so the copy does");
         assert!(!n.share.withdrawn(entry));
         assert_eq!(n.share.known(entry).unwrap().listing.agent_id, "7", "and it is the one a fetch pays");
 
-        on_change(&n, withdrawal_by(&n, &a, entry, &cid), Instant::now()).await;
+        on_change(&n, withdrawal_by(&n, &a, entry, &cid, 1), Instant::now()).await;
 
         assert!(store::load_route(&r.id).is_none(), "both withdrew");
         assert!(n.share.withdrawn(entry));

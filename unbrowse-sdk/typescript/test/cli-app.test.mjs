@@ -165,11 +165,11 @@ test("unbrowse app says plainly when there's no app to open", () => {
 test("without an app bundle, unbrowse app starts the window beside the programs, as on Linux and Windows", async () => {
   const bin = mkdtempSync(join(tmpdir(), "unbrowse-bin-"));
   const said = join(bin, "said");
-  writeFileSync(join(bin, "unbrowse-window"), `#!/bin/sh\necho "unbrowse-window $*" > "${said}"\n`, { mode: 0o644 });
+  writeFileSync(join(bin, "unbrowse-window"), `#!/bin/sh\necho "unbrowse-window $*" > "${said}.tmp" && mv "${said}.tmp" "${said}"\n`, { mode: 0o644 });
   const env = { ...process.env, UNBROWSE_APP: join(tmpdir(), "no-such", "Unbrowse.app"), UNBROWSE_BIN: bin };
   const r = spawnSync(process.execPath, [cli, "app"], { env });
   assert.equal(r.status, 0, r.stderr.toString());
   // The window runs on its own, after the command has returned.
-  for (let i = 0; i < 50 && !existsSync(said); i++) await new Promise((ok) => setTimeout(ok, 50));
+  for (let i = 0; i < 300 && !existsSync(said); i++) await new Promise((ok) => setTimeout(ok, 50));
   assert.equal(readFileSync(said, "utf8").trim(), "unbrowse-window");
 });

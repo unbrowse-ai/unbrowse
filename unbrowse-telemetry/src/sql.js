@@ -32,7 +32,12 @@ export function execute(exec, { sql, values = [], mode = "run" }) {
 
 /** Columns added to a table after a store was first made: CREATE TABLE IF NOT EXISTS leaves a table that is already
     there as it was, so each is added here when it is missing. */
-export const ADDED_COLUMNS = [{ table: "events", column: "from_tag", type: "TEXT" }];
+export const ADDED_COLUMNS = [
+  { table: "events", column: "from_tag", type: "TEXT" },
+  { table: "events", column: "intent", type: "TEXT" },
+  { table: "events", column: "routes", type: "INTEGER" },
+  { table: "events", column: "choice", type: "TEXT" },
+];
 
 /** Brings a store made from an older schema.sql up to this one, on `exec(sql, ...values)`: adds each missing column.
     Safe to run on every start: a column already there is left alone, and one added meanwhile is not an error. */

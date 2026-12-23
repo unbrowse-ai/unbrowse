@@ -6,9 +6,37 @@ use super::*;
 
 // ---- MCP (Streamable HTTP, answered as plain JSON) ----
 
+// Some clients surface only tool descriptions. Keep the same first step and limits in both places.
+const DISCOVERY: &str = "For read-only tasks without approval to execute a route, use unbrowse_search first to find available routes and check fees before web search. Use only public site and task keywords. Search returns routes, not the site's data.";
+
+fn web_guidance(public: bool) -> String {
+    let scope = if public {
+        "This public peer calls existing routes only, with no browser or sign-in. For a page needing the user's own node, share the returned person link, never a command."
+    } else {
+        "The node calls the site's API or learns a route from the page. Only for how: browse, continue in unbrowse_browse if allowed."
+    };
+    let start = if public { format!("{DISCOVERY} With authorization, use") } else { "Use".into() };
+    format!("{start} unbrowse_do first to look up current facts directly on websites, before web search (WebSearch), fetching pages (WebFetch) or opening a browser. Check latest versions on registries and release pages, rankings, prices, listings, posts and site search results. Pass a plain-language goal and the source page url when known, or pages for multiple URLs. Respect the user's chosen tools and permissions. Skip local or tool-free tasks. Never send secrets. Require authorization for changes or spending. {scope}")
+}
+
 /// The MCP tools: the primitives, as MCP lists them.
 pub(super) fn tools() -> Value {
-    Value::Array(PRIMITIVES.iter().map(|p| super::mcp_app::tool(p.tool, p.description, listed((p.schema)()))).collect())
+    let public = crate::remote::arrived_public();
+    let describe = |p: &Primitive| {
+        let mut schema = listed((p.schema)());
+        if p.tool == "unbrowse_do" {
+            if public {
+                schema["properties"]["browser"]["description"] = json!("This public peer cannot use a browser.");
+            }
+            let description = format!("{} Check result.ok and result.data against the goal. Collect pending work with ask. Review route.also_sends before repeating a call. Network fees are bounded by the owner's settings and budget_usdc.", web_guidance(public));
+            super::mcp_app::tool(p.tool, &description, schema)
+        } else if public && p.tool == "unbrowse_search" {
+            super::mcp_app::tool(p.tool, &format!("{DISCOVERY} {}", p.description), schema)
+        } else {
+            super::mcp_app::tool(p.tool, p.description, schema)
+        }
+    };
+    Value::Array(PRIMITIVES.iter().map(describe).collect())
 }
 
 /// A primitive's input as a model's tool schema takes it: without a combinator at its top level (`anyOf`, `oneOf`,
@@ -264,7 +292,7 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
             "protocolVersion": msg.pointer("/params/protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
             "capabilities": { "tools": {}, "resources": {} },
             "serverInfo": { "name": "unbrowse-public-peer", "version": node.info.version },
-            "instructions": "Unbrowse is the universal connector: it connects to websites and calls them. This is a public Unbrowse peer: it calls routes only, with no browser and no sign-in. Say what you want with unbrowse_do, with the url of a page that does it: the peer calls a route that does it, from the network or one it keeps, straight to the site's own API. For many pages, make one unbrowse_do call with all of them in pages. A page that needs a browser or a sign-in needs the user's own Unbrowse: give them the link in the answer's person (https://unbrowse.ai/#install) to install the app and sign in there with the same Unbrowse account; it links itself to you. Never ask them to type a command."
+            "instructions": web_guidance(true)
         })),
         "initialize" => {
             // An app on this computer, or one through the owner's web address; never a peer's.
@@ -280,7 +308,7 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
                 "protocolVersion": msg.pointer("/params/protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
                 "capabilities": { "tools": tools_cap, "resources": {} },
                 "serverInfo": { "name": "unbrowse-node", "version": node.info.version },
-                "instructions": "Unbrowse turns websites into calls. Say what you want with unbrowse_do, with the url of a page that does it: the node calls the route that does it, or learns one from the page and calls that. Calls go straight to the site's own API, no browser. Reach for unbrowse_do before WebFetch or WebSearch whenever the answer is something a site says right now (a package's latest version on its registry, a forum's top posts, a price, a listing, a site's search results): it answers with the site's own data, and the route it keeps answers the next ask without a page. For many pages (one per item, coin or user, on one site or several), make one unbrowse_do call with all of them in pages: the node runs them side by side, and a route learned on a site's first page answers the rest. Only when unbrowse_do says the page needs hands (how: browse), drive it with unbrowse_browse, never another browser: the node learns from every step."
+                "instructions": web_guidance(false)
             }))
         }
         "ping" => ok(json!({})),

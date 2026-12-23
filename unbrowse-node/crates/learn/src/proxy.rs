@@ -90,6 +90,18 @@ pub fn pin_all(pins: BTreeMap<String, String>) {
         .collect();
 }
 
+/// Pins one site's upstream for the running node, as the owner's settings do, without touching the rest: the gateway
+/// hands a node with no exit of its own one, and every walk to that site then leaves through it (`gateway::exit_url`).
+pub fn pin(host: &str, upstream: &str) {
+    let host = host.trim().to_ascii_lowercase();
+    let upstream = upstream.trim();
+    if host.is_empty() || upstream.is_empty() {
+        return;
+    }
+    let mut held = PINS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    held.insert(host, upstream.to_string());
+}
+
 /// The upstream `host` leaves through, if one is pinned: its own site's, else `*`.
 pub fn pinned(host: &str) -> Option<String> {
     let held = PINS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -237,7 +249,23 @@ fn start_stoppable(carries: Carries, label: Option<std::sync::Arc<str>>, mut sto
                 },
                 None => listener.accept().await,
             };
-            let Ok((client, _)) = accepted else { continue };
+            let client = match accepted {
+                Ok((client, _)) => client,
+                Err(_) => {
+                    // Back off on accept errors (e.g. EMFILE/ENFILE) instead of zero-sleep spinning a CPU core at 100%.
+                    match stop.as_mut() {
+                        Some(rx) => tokio::select! {
+                            biased;
+                            _ = stop_signalled(rx) => break,
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => continue,
+                        },
+                        None => {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            continue;
+                        }
+                    }
+                }
+            };
             tokio::spawn(serve(client, carries, label.clone(), stop.clone()));
         }
         drop(listener);
@@ -704,19 +732,94 @@ fn named(upstream: &str) -> String {
     url::Url::parse(upstream).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| "(not a URL)".to_string())
 }
 
-/// Opens a tunnel to one of `addrs` through `upstream`, a SOCKS5 proxy: the CONNECT names the address this proxy
-/// resolved and checked, so the address used is the address checked, while the public address is the upstream's. The
-/// upstream's user and password, when its URL names them, go in SOCKS5's own authentication.
+/// Opens a tunnel to one of `addrs` through `upstream`, supporting both SOCKS5 (`socks5://`, `socks5h://`) and
+/// HTTP CONNECT (`http://`) upstreams: the CONNECT names the address this proxy resolved and checked, so the address
+/// used is the address checked, while the public address is the upstream's. Any username/password in the URL is sent
+/// via SOCKS5 RFC 1929 auth or HTTP `Proxy-Authorization: Basic`.
 async fn chain(upstream: &str, addrs: &[SocketAddr]) -> Option<TcpStream> {
     let url = url::Url::parse(upstream).ok()?;
-    if url.scheme() != "socks5" && url.scheme() != "socks5h" {
-        eprintln!("browser proxy: {}: only a socks5:// upstream can carry a pinned site", named(upstream));
-        return None;
+    match url.scheme() {
+        "socks5" | "socks5h" => chain_socks5(&url, addrs).await,
+        "http" => chain_http_connect(&url, addrs).await,
+        _ => {
+            eprintln!("browser proxy: {}: only a socks5:// or http:// upstream can carry a pinned site", named(upstream));
+            None
+        }
     }
-    let host = url.host_str()?;
+}
+
+async fn connect_upstream(url: &url::Url, port: u16) -> Option<TcpStream> {
+    match url.host()? {
+        url::Host::Ipv4(v4) => tokio::time::timeout(CONNECT, TcpStream::connect(SocketAddr::new(IpAddr::V4(v4), port))).await.ok()?.ok(),
+        url::Host::Ipv6(v6) => tokio::time::timeout(CONNECT, TcpStream::connect(SocketAddr::new(IpAddr::V6(v6), port))).await.ok()?.ok(),
+        url::Host::Domain(domain) => tokio::time::timeout(CONNECT, TcpStream::connect((domain, port))).await.ok()?.ok(),
+    }
+}
+
+fn http_connect_port(url: &url::Url) -> Option<u16> {
+    url.port_or_known_default()
+}
+
+/// Sends a single HTTP CONNECT request and reads response headers up to `\r\n\r\n` under one total deadline.
+async fn http_connect_handshake(server: &mut TcpStream, req: &[u8], timeout: Duration) -> bool {
+    tokio::time::timeout(timeout, async {
+        if server.write_all(req).await.is_err() {
+            return false;
+        }
+        // Read response headers byte-by-byte up to `\r\n\r\n` so we never over-read tunneled bytes.
+        let mut head = Vec::with_capacity(256);
+        let mut byte = [0u8; 1];
+        while head.len() < 8192 {
+            if server.read_exact(&mut byte).await.is_err() {
+                return false;
+            }
+            head.push(byte[0]);
+            if head.ends_with(b"\r\n\r\n") {
+                let status_line = std::str::from_utf8(&head).ok().and_then(|s| s.lines().next()).unwrap_or_default();
+                return status_line.starts_with("HTTP/1.") && status_line.split_whitespace().nth(1) == Some("200");
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false)
+}
+
+async fn chain_http_connect(url: &url::Url, addrs: &[SocketAddr]) -> Option<TcpStream> {
+    use base64::Engine;
+    let port = http_connect_port(url)?;
+    let auth_header = if !url.username().is_empty() || url.password().is_some() {
+        let user = percent_encoding::percent_decode_str(url.username()).decode_utf8_lossy();
+        let pass = percent_encoding::percent_decode_str(url.password().unwrap_or_default()).decode_utf8_lossy();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+        Some(format!("Proxy-Authorization: Basic {encoded}\r\n"))
+    } else {
+        None
+    };
+    for addr in addrs {
+        let Some(mut server) = connect_upstream(url, port).await else {
+            return None;
+        };
+        let authority = match addr {
+            SocketAddr::V4(v4) => format!("{}:{}", v4.ip(), v4.port()),
+            SocketAddr::V6(v6) => format!("[{}]:{}", v6.ip(), v6.port()),
+        };
+        let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+        if let Some(hdr) = &auth_header {
+            req.push_str(hdr);
+        }
+        req.push_str("\r\n");
+        if http_connect_handshake(&mut server, req.as_bytes(), CONNECT).await {
+            return Some(server);
+        }
+    }
+    None
+}
+
+async fn chain_socks5(url: &url::Url, addrs: &[SocketAddr]) -> Option<TcpStream> {
     let port = url.port().unwrap_or(1080);
     let password = url.password().map(str::to_string);
-    let mut server = tokio::time::timeout(CONNECT, TcpStream::connect((host, port))).await.ok()?.ok()?;
+    let mut server = connect_upstream(url, port).await?;
     // Greet: no authentication, and its username/password when the URL names one.
     let methods: Vec<u8> = if password.is_some() { vec![0, 2] } else { vec![0] };
     let mut greet = vec![5u8, methods.len() as u8];
@@ -1278,6 +1381,153 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), ["methods [0, 2]", "2001:db8::7 443", "192.0.2.10 443"]);
     }
 
+    /// An `http://` pinned upstream tunnels via HTTP CONNECT (with optional Basic auth) over the already-checked address.
+    #[test]
+    fn http_connect_pinned_upstream_carries_site_with_and_without_auth() {
+        use base64::Engine;
+        let v4: SocketAddr = "192.0.2.10:443".parse().unwrap();
+        let start_http_proxy = |expected_auth: Option<&'static str>, status_line: &'static str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let seen_c = seen.clone();
+            std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut req = Vec::new();
+                let mut byte = [0u8; 1];
+                while !req.ends_with(b"\r\n\r\n") && req.len() < 4096 {
+                    if s.read(&mut byte).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    req.push(byte[0]);
+                }
+                let text = String::from_utf8_lossy(&req).to_string();
+                *seen_c.lock().unwrap() = text.clone();
+                let auth_ok = match expected_auth {
+                    Some(exp) => text.lines().any(|l| l.eq_ignore_ascii_case(&format!("Proxy-Authorization: {exp}"))),
+                    None => true,
+                };
+                if !auth_ok {
+                    let _ = s.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n");
+                } else if status_line.contains("200") {
+                    let _ = s.write_all(format!("{status_line}\r\n\r\nHELLO").as_bytes());
+                } else {
+                    let _ = s.write_all(format!("{status_line}\r\n\r\n").as_bytes());
+                }
+                let mut rest = [0u8; 1];
+                let _ = s.read(&mut rest);
+            });
+            (port, seen)
+        };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (port, seen) = start_http_proxy(None, "HTTP/1.1 200 Connection Established");
+        let got = rt.block_on(async {
+            let mut stream = chain(&format!("http://127.0.0.1:{port}"), &[v4]).await?;
+            let mut buf = [0u8; 5];
+            stream.read_exact(&mut buf).await.ok()?;
+            Some(buf)
+        });
+        assert_eq!(got, Some(*b"HELLO"), "unauthenticated http:// CONNECT must open tunnel and preserve payload");
+        assert!(seen.lock().unwrap().starts_with("CONNECT 192.0.2.10:443 HTTP/1.1\r\n"));
+
+        let b64 = base64::engine::general_purpose::STANDARD.encode("exit-user:s3cret");
+        let expected_hdr: &'static str = Box::leak(format!("Basic {b64}").into_boxed_str());
+        let (port, seen_auth) = start_http_proxy(Some(expected_hdr), "HTTP/1.1 200 Connection Established");
+        assert!(chained(&format!("http://exit-user:s3cret@127.0.0.1:{port}"), &[v4]), "authenticated http:// CONNECT must open tunnel");
+        assert!(
+            seen_auth.lock().unwrap().lines().any(|l| l == format!("Proxy-Authorization: Basic {b64}")),
+            "captured request must carry exact Proxy-Authorization header"
+        );
+
+        // Percent-encoded credentials in URL must decode before Base64 encoding.
+        let pct_b64 = base64::engine::general_purpose::STANDARD.encode("user@org:p:ss/1");
+        let pct_hdr: &'static str = Box::leak(format!("Basic {pct_b64}").into_boxed_str());
+        let (port, seen_pct) = start_http_proxy(Some(pct_hdr), "HTTP/1.1 200 Connection Established");
+        assert!(
+            chained(&format!("http://user%40org:p%3Ass%2F1@127.0.0.1:{port}"), &[v4]),
+            "percent-encoded http:// CONNECT credentials must authenticate cleanly"
+        );
+        assert!(
+            seen_pct.lock().unwrap().lines().any(|l| l == format!("Proxy-Authorization: Basic {pct_b64}")),
+            "captured request must carry decoded Base64 credentials"
+        );
+
+        // Wrong or missing credentials must be rejected with 407 even when the mock's success status is 200.
+        let (port, _) = start_http_proxy(Some(expected_hdr), "HTTP/1.1 200 Connection Established");
+        assert!(!chained(&format!("http://exit-user:wrong@127.0.0.1:{port}"), &[v4]), "wrong auth must receive 407 and fail closed");
+        let (port, _) = start_http_proxy(Some(expected_hdr), "HTTP/1.1 200 Connection Established");
+        assert!(!chained(&format!("http://127.0.0.1:{port}"), &[v4]), "missing auth must receive 407 and fail closed");
+
+        // Slow-drip CONNECT response must fail under a single total handshake deadline (not reset per byte).
+        let slow_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_port = slow_listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = slow_listener.accept() {
+                s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut req = Vec::new();
+                let mut byte = [0u8; 1];
+                while !req.ends_with(b"\r\n\r\n") && req.len() < 4096 {
+                    if s.read(&mut byte).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    req.push(byte[0]);
+                }
+                for b in b"HTTP/1.1 200 Connection Established\r\n\r\n" {
+                    if s.write_all(&[*b]).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            }
+        });
+        let started = std::time::Instant::now();
+        let slow_ok = rt.block_on(async {
+            let mut stream = TcpStream::connect(("127.0.0.1", slow_port)).await.unwrap();
+            http_connect_handshake(
+                &mut stream,
+                b"CONNECT 192.0.2.10:443 HTTP/1.1\r\nHost: 192.0.2.10:443\r\n\r\n",
+                Duration::from_millis(160),
+            )
+            .await
+        });
+        assert!(!slow_ok, "slow-drip CONNECT headers must time out under single handshake deadline");
+        assert!(started.elapsed() < Duration::from_secs(1), "handshake timeout must not restart per byte");
+
+        // Explicit and implicit HTTP port 80 must resolve to 80 (not 8080).
+        assert_eq!(http_connect_port(&url::Url::parse("http://proxy.example:80").unwrap()), Some(80));
+        assert_eq!(http_connect_port(&url::Url::parse("http://proxy.example").unwrap()), Some(80));
+        assert_eq!(http_connect_port(&url::Url::parse("http://proxy.example:8080").unwrap()), Some(8080));
+
+        // Bracketed IPv6 upstream literal ([::1]:port) must connect cleanly via unbracketed IpAddr.
+        if let Ok(v6_listener) = std::net::TcpListener::bind("[::1]:0") {
+            let v6_port = v6_listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                if let Ok((mut s, _)) = v6_listener.accept() {
+                    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    let mut req = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !req.ends_with(b"\r\n\r\n") && req.len() < 4096 {
+                        if s.read(&mut byte).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        req.push(byte[0]);
+                    }
+                    let _ = s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nV6OK!");
+                    let mut rest = [0u8; 1];
+                    let _ = s.read(&mut rest);
+                }
+            });
+            let got_v6 = rt.block_on(async {
+                let mut stream = chain(&format!("http://[::1]:{v6_port}"), &[v4]).await?;
+                let mut buf = [0u8; 5];
+                stream.read_exact(&mut buf).await.ok()?;
+                Some(buf)
+            });
+            assert_eq!(got_v6, Some(*b"V6OK!"), "IPv6 bracketed http://[::1]:port upstream must connect cleanly");
+        }
+    }
+
     /// A login the upstream refuses, an answer in no address form, or an upstream that speaks no SOCKS5 opens nothing.
     #[test]
     fn a_refused_login_an_unreadable_answer_or_another_scheme_opens_nothing() {
@@ -1288,7 +1538,7 @@ mod tests {
         assert!(!chained(&format!("socks5h://exit-user:s3cret@127.0.0.1:{port}"), &[v4]), "an answer in no address form");
         assert_eq!(seen.lock().unwrap().len(), 2, "the address was asked");
         let (port, seen) = fake_upstream_with_login("exit-user", "s3cret", vec![]);
-        assert!(!chained(&format!("http://exit-user:s3cret@127.0.0.1:{port}"), &[v4]), "only socks5 carries a pinned site");
+        assert!(!chained(&format!("ftp://exit-user:s3cret@127.0.0.1:{port}"), &[v4]), "only socks5 or http carries a pinned site");
         assert!(seen.lock().unwrap().is_empty(), "nothing was sent to it");
     }
 

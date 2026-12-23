@@ -6,6 +6,7 @@
 #   sh .contracts/regressions/solver_on_a_wall.sh learn      the learn asks the solver and keeps the pass
 #   sh .contracts/regressions/solver_on_a_wall.sh person     a page that shows a check is solved where it is shown
 #   sh .contracts/regressions/solver_on_a_wall.sh drawn      a challenge page's own render values reach the solver
+#   sh .contracts/regressions/solver_on_a_wall.sh call       an own route asks the solver even under browser: never
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT/unbrowse-node"
@@ -27,13 +28,18 @@ drawn() {
     cargo test -p unbrowse-learn --test one_reader
     cargo test -p unbrowse-learn --test engine_is_general
 }
+call() {
+    # A call on an own route registers the solver even when browser: never shuts the browser fallback.
+    cargo test -p unbrowse-node-app --bins the_solver_is_asked_on_an_own_route_whether_or_not_the_ask_may_open_a_browser
+}
 
 case "${1:-all}" in
     learn) learn ;;
     person) person ;;
     drawn) drawn ;;
-    all) learn; person; drawn ;;
-    *) echo "usage: $0 [learn|person|drawn]" >&2; exit 2 ;;
+    call) call ;;
+    all) learn; person; drawn; call ;;
+    *) echo "usage: $0 [learn|person|drawn|call]" >&2; exit 2 ;;
 esac
 
 echo "SOLVER_ON_A_WALL_OK: ${1:-every surface} reaches the solver"

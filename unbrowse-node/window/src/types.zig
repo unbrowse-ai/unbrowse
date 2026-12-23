@@ -59,6 +59,8 @@ pub const Settings = struct {
     /// The vault keeps cards' security codes, so agents pay where a checkout asks for one without the owner: off until
     /// the owner turns it on (#185), through its own command (`keep_card_codes`), never a settings save.
     keep_card_codes: bool = false,
+    /// Usage telemetry (`telemetry.json`): on by default; toggled hidden under Advanced Settings.
+    telemetry: bool = true,
 };
 
 /// Where the node's updates stand (update.rs).
@@ -261,6 +263,8 @@ pub const HandsBrowser = wire.HandsBrowser;
 pub const HandsPay = wire.HandsAsk.Pay;
 /// A login an agent asks the owner to add to the vault (`vault:ask:`): its site and account, never a password.
 pub const HandsLogin = wire.HandsAsk.HandsAskLogin;
+/// A one-time code (OTP/2FA) an agent asks the owner to inject (`wait_otp` or `fill <ref> vault:otp`).
+pub const HandsOtp = wire.HandsAsk.Otp;
 /// An agent asking for the owner on a site's page (`ask_owner`): what it needs, and until when it waits. `pay` when
 /// it asks them to approve a payment.
 pub const HandsAsk = wire.HandsAsk;

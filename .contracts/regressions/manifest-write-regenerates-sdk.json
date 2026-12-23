@@ -1,0 +1,20 @@
+{
+  "claim": "Rewriting agent-api.json with UNBROWSE_WRITE_AGENT_API=1 regenerates every file unbrowse-sdk/codegen/generate.py makes, in the same command",
+  "test": [
+    "sh",
+    ".contracts/regressions/manifest_write_regenerates_sdk.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/api/tests.rs",
+    "unbrowse-sdk/codegen/generate.py",
+    "unbrowse-node/agent-api.json"
+  ],
+  "verifier_inputs": [
+    ".contracts/regressions/manifest_write_regenerates_sdk.sh"
+  ],
+  "qualified": {
+    "at": "2026-11-30T05:59:33.350228+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

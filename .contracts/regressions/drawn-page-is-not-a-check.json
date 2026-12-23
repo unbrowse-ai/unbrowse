@@ -1,0 +1,19 @@
+{
+  "claim": "An open whose document only loads a script, and whose script then draws the site's own links in place (no check widget), lands on the page: it is not waited on as a door and never reported as a check that asks for a person (example.com, 9 December 2026: 18.7 s and a false check before)",
+  "test": [
+    "cargo",
+    "test",
+    "--manifest-path",
+    "unbrowse-node/Cargo.toml",
+    "-p",
+    "unbrowse-node-app",
+    "--bin",
+    "unbrowse-node",
+    "a_page_its_own_script_drew_in_place"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/browse.rs",
+    "unbrowse-node/app/src/api/browse.rs"
+  ],
+  "cache": true
+}

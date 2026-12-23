@@ -1,0 +1,21 @@
+{
+  "claim": "unbrowse-rpc transparently fails over createTask between CapSolver and 2Captcha (DatadomeSliderTask -> 2Captcha DataDomeSliderTask; proxyless token tasks -> CapSolver with cs- prefixed IDs) on missing key, network/5xx error, or vendor errorId != 0, and routes getTaskResult back to whichever vendor accepted the task",
+  "test": [
+    "node",
+    "--test",
+    "unbrowse-rpc/test/captcha-failover.test.mjs"
+  ],
+  "inputs": [
+    "unbrowse-rpc/src/captcha.js",
+    "unbrowse-rpc/src/worker.js"
+  ],
+  "verifier_inputs": [
+    "unbrowse-rpc/test/captcha-failover.test.mjs"
+  ],
+  "qualified": {
+    "at": "2026-12-17T20:56:00Z",
+    "by": "pre-work",
+    "original_by": "red-before-fix",
+    "exit": 1
+  }
+}

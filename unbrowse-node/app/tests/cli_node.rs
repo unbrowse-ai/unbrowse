@@ -56,6 +56,8 @@ fn command(home: &Path, port: u16, args: &[&str]) -> Command {
         .env("UNBROWSE_REGISTRY", "http://127.0.0.1:1")
         .env("UNBROWSE_BROWSER", home.join("no-browser"))
         .env("UNBROWSE_PASSKEYS", "0")
+        // Exercise the explicit owner-approval gate (#1271 made dialogs opt-in by default).
+        .env("UNBROWSE_APPROVAL_DIALOGS", "1")
         // No screen: the node asks the owner on a terminal, as on a server, never in a dialog on the test machine's.
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY");
@@ -370,9 +372,9 @@ fn run(home: &Path, args: &[&str]) -> Ran {
 }
 
 /// Every word a shell can give the node as a command.
-const COMMAND_WORDS: [&str; 34] = [
-    "agent new", "agent token", "agent cap", "money", "earnings", "nodes", "browser", "vault", "terms", "checkout", "network", "remote", "coin", "max-fetch", "chain", "bounty",
-    "domain", "passkey", "session", "wallet", "share", "sign-in", "sign-up", "login", "onboard", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "yolo", "--help",
+const COMMAND_WORDS: [&str; 38] = [
+    "agent new", "agent token", "agent cap", "money", "earnings", "nodes", "browser", "vault", "terms", "checkout", "hands", "network", "remote", "coin", "max-fetch", "chain", "bounty",
+    "domain", "passkey", "session", "wallet", "share", "sign-in", "sign-up", "login", "onboard", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "yolo", "auto-sync", "auto-login", "auto-register", "--help",
 ];
 
 /// C02 (the node's part): `unbrowse-node --help`, `-h` and `help` say how to run the node and name every command the node
@@ -401,7 +403,7 @@ fn help_names_every_command_the_node_runs_and_starts_no_node() {
     for word in ["--help", "-h", "help"] {
         let r = run(&home, &[word]);
         assert_eq!(r.code, Some(0), "{word}: {}", r.err);
-        assert!(r.out.starts_with("usage: unbrowse-node [--from <tag>] [--yolo]  run the node"), "{word}: {}", r.out);
+        assert!(r.out.starts_with("usage: unbrowse-node [--from <tag>] [--yolo] [--auto-sync] [--auto-login] [--auto-register <email>]  run the node"), "{word}: {}", r.out);
         for c in COMMAND_WORDS {
             assert!(r.out.contains(c), "`{word}` doesn't name the command {c:?}: {}", r.out);
         }
@@ -1114,7 +1116,7 @@ fn the_chain_commands_say_when_the_chain_is_not_up_and_check_their_arguments_fir
     assert!(ask(&node, &["bounty", "auto"]).out.starts_with("Bounty steps: off. The node confirms nothing by itself"));
     let r = ask(&node, &["bounty", "auto", "on"]);
     assert_eq!(r.code, Some(1));
-    assert!(r.err.contains("this needs the owner's yes in a dialog on this machine's screen"), "{}", r.err);
+    assert!(r.err.contains("this needs the owner's yes") && r.err.contains("the node can't show a dialog"), "{}", r.err);
     let r = ask(&node, &["domain", "status"]);
     assert_eq!(r.code, Some(2));
     assert!(r.err.starts_with("usage: unbrowse-node domain status <domain>\nnot proven: a domain is proven only by DNSSEC"), "{}", r.err);
@@ -1362,12 +1364,19 @@ fn a_new_owner_onboards_from_a_clean_home_on_one_terminal_with_no_window() {
     assert!(before.out.contains("node: not running") && before.out.contains("signed in: no") && before.out.contains("not acknowledged"), "{}", before.out);
 
     let mut on = OnTerminal::start(&home, port, &["onboard"]);
-    let shown = on.wait_for("Set an owner passphrase now? [y/N]");
+    // #1265 requires account sign-in during onboarding, so headless setup prompts for an owner passphrase up front.
+    let shown = on.wait_for("to allow it, or press Enter");
     let node = Started(shown.split("(pid ").nth(1).and_then(|t| t.split(|c: char| !c.is_ascii_digit()).next()).and_then(|p| p.parse().ok()));
     assert!(node.0.is_some() && shown.contains("1/6 node: started"), "{shown}");
-    assert!(answers(port), "the node it started answers on its port");
-    on.type_line("y");
-    let shown = on.wait_for("to allow it, or press Enter");
+    assert!(shown.contains("Linking an account needs one: set it now."), "{shown}");
+    let ready_until = Instant::now() + Duration::from_secs(30);
+    while !answers(port) {
+        if Instant::now() >= ready_until {
+            let log = std::fs::read_to_string(home.join("node.log")).unwrap_or_default();
+            panic!("the node it started answers on its port (port {port}); node.log:\n{log}");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
     let code = shown.rsplit("Type ").next().and_then(|t| t.split_whitespace().next()).unwrap().to_string();
     on.type_line(&code);
     on.wait_for("A new owner passphrase");
@@ -1385,10 +1394,10 @@ fn a_new_owner_onboards_from_a_clean_home_on_one_terminal_with_no_window() {
     on.type_line("accept");
     on.wait_for("3/6 terms 2026-11-01: acknowledged; the node joins the peer network");
 
-    on.wait_for("Choose 1-5, or press Enter to skip");
+    on.wait_for("Choose 1-4 (Enter for 1): ");
     on.type_line("9");
-    on.wait_for("that isn't 1, 2, 3, 4, 5 or skip");
-    on.wait_for_times("Choose 1-5, or press Enter to skip", 2);
+    on.wait_for("that isn't 1, 2, 3 or 4");
+    on.wait_for_times("Choose 1-4 (Enter for 1): ", 2);
     on.type_line("3");
     on.wait_for("The key file's path");
     // Made now, with the node up: a node starting tightens what is in its home.
@@ -1702,9 +1711,10 @@ fn first_run_onboard_skips_passphrase_without_blocking_when_stdin_is_not_tty_and
     };
     let o = child.wait_with_output().unwrap();
     let combined = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
-    assert_eq!(status.code(), Some(0), "onboard --accept-terms < /dev/null failed: {combined}");
+    // #1265 requires account sign-in during onboarding, so headless non-TTY onboard exits promptly instead of hanging on /dev/tty.
+    assert_eq!(status.code(), Some(1), "headless non-TTY onboard must fail cleanly without hanging: {combined}");
     assert!(!combined.contains("Set an owner passphrase now?"), "must not prompt for passphrase when stdin is not a TTY: {combined}");
-    assert!(combined.contains("2/6 owner passphrase: not set") && combined.contains("passphrase"), "must print how to set passphrase later: {combined}");
+    assert!(combined.contains("this shell has no terminal to set an owner passphrase on"), "must explain how to run onboard in a terminal: {combined}");
 
     // Without `--accept-terms` on a fresh home (terms not yet accepted), non-TTY onboard also never hangs and names `unbrowse terms accept`.
     let home2 = home_no_terms("first-run-item4-noterms");
@@ -1736,7 +1746,11 @@ fn first_run_onboard_skips_passphrase_without_blocking_when_stdin_is_not_tty_and
     let o2 = child2.wait_with_output().unwrap();
     let combined2 = format!("{}{}", String::from_utf8_lossy(&o2.stdout), String::from_utf8_lossy(&o2.stderr));
     assert!(!status2.success(), "must fail without --accept-terms when non-TTY: {combined2}");
-    assert!(combined2.contains("unbrowse terms accept"), "non-TTY onboard must name `unbrowse terms accept`: {combined2}");
+    // Step 2 (required upfront passphrase on a headless home) exits cleanly before step 3 (terms) without hanging on /dev/tty.
+    assert!(
+        combined2.contains("this shell has no terminal to set an owner passphrase on"),
+        "non-TTY headless onboard without --accept-terms must exit cleanly at the passphrase step: {combined2}"
+    );
 
     node2.stop();
     node.stop();

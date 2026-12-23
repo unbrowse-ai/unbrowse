@@ -777,14 +777,14 @@ fn a_missing_api_key_stops_before_any_request_in_text_and_json() {
 }
 
 #[test]
-fn with_no_message_all_of_stdin_is_the_message() {
+fn with_no_message_the_first_line_of_stdin_is_the_message() {
     let d = daemon_with_url();
     let g = Gateway::script(vec![sse(&[say("piped")])]);
     let ran = run_cli(
         &d,
         &[("AI_GATEWAY_URL", &g.url), ("AI_GATEWAY_API_KEY", "k")],
         &["chat"],
-        "  what is up  \nand what is down\n",
+        "  what is up  \nsecond line ignored\n",
     );
     assert_eq!(ran.code(), Some(0));
     assert_eq!(ran.stdout(), "piped");
@@ -792,7 +792,7 @@ fn with_no_message_all_of_stdin_is_the_message() {
     assert_eq!(requests.len(), 1);
     assert_eq!(
         requests[0].body["messages"][1],
-        json!({"role": "user", "content": "what is up  \nand what is down"})
+        json!({"role": "user", "content": "what is up"})
     );
 }
 

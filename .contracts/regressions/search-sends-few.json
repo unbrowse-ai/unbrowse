@@ -1,0 +1,20 @@
+{
+  "claim": "A search for an agent's words sends at most the best 10 routes and counts the rest, small enough for an agent's reply",
+  "test": [
+    ".contracts/regressions/node_test.sh",
+    "api::search::tests::a_search_answers_with_the_best_few_routes_and_counts_the_rest"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/api/search.rs"
+  ],
+  "role": "source",
+  "against": "e808c9ee",
+  "verifier_inputs": [
+    ".contracts/regressions/node_test.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-09T12:20:09.270406+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

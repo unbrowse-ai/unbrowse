@@ -177,24 +177,33 @@ impl SignedListing {
     }
 }
 
-/// What a contributor signs to withdraw its listing of a body (R2.16): the body's entry and content id, and when, after
-/// a domain of its own and Settlement's EIP-712 domain separator, so no signature made for anything else, on any other
-/// chain or deployment, reads as one.
-pub fn withdrawal_digest(domain: &Eip712Domain, entry: FixedBytes<32>, content_id: &str, at: u64) -> FixedBytes<32> {
-    keccak256([b"unbrowse/withdrawal/1".as_slice(), domain.separator().as_slice(), entry.as_slice(), content_id.as_bytes(), &at.to_be_bytes()].concat())
+/// What a contributor signs to withdraw its listing of a body (R2.16, Core #533): the body's entry, content id,
+/// version and when, after a domain of its own and Settlement's EIP-712 domain separator, so no signature made for
+/// anything else, on any other chain or deployment, for another version, or under the unversioned v1 format, reads as
+/// one.
+pub fn withdrawal_digest(domain: &Eip712Domain, entry: FixedBytes<32>, content_id: &str, version: u64, at: u64) -> FixedBytes<32> {
+    keccak256([
+        b"unbrowse/withdrawal/2".as_slice(),
+        domain.separator().as_slice(),
+        entry.as_slice(),
+        content_id.as_bytes(),
+        &version.to_be_bytes(),
+        &at.to_be_bytes(),
+    ]
+    .concat())
 }
 
-/// The withdrawal `key` signs, in hex.
-pub fn sign_withdrawal(key: &PrivateKeySigner, domain: &Eip712Domain, entry: FixedBytes<32>, content_id: &str, at: u64) -> Result<String, String> {
-    let sig = key.sign_hash_sync(&withdrawal_digest(domain, entry, content_id, at)).map_err(|e| e.to_string())?;
+/// The withdrawal `key` signs for `version`, in hex.
+pub fn sign_withdrawal(key: &PrivateKeySigner, domain: &Eip712Domain, entry: FixedBytes<32>, content_id: &str, version: u64, at: u64) -> Result<String, String> {
+    let sig = key.sign_hash_sync(&withdrawal_digest(domain, entry, content_id, version, at)).map_err(|e| e.to_string())?;
     Ok(format!("0x{}", hex::encode(sig.as_bytes())))
 }
 
-/// The key that signed a withdrawal, if it reads as one.
-pub fn withdrawal_signer(sig: &str, domain: &Eip712Domain, entry: FixedBytes<32>, content_id: &str, at: u64) -> Result<Address, String> {
+/// The key that signed a withdrawal of `version`, if it reads as one.
+pub fn withdrawal_signer(sig: &str, domain: &Eip712Domain, entry: FixedBytes<32>, content_id: &str, version: u64, at: u64) -> Result<Address, String> {
     let bytes = hex::decode(sig.strip_prefix("0x").unwrap_or(sig)).map_err(|_| "the withdrawal's signature isn't hex")?;
     let sig = Signature::try_from(bytes.as_slice()).map_err(|e| format!("the withdrawal's signature doesn't read: {e}"))?;
-    sig.recover_address_from_prehash(&withdrawal_digest(domain, entry, content_id, at)).map_err(|e| format!("the withdrawal's signature doesn't recover: {e}"))
+    sig.recover_address_from_prehash(&withdrawal_digest(domain, entry, content_id, version, at)).map_err(|e| format!("the withdrawal's signature doesn't recover: {e}"))
 }
 
 /// A listing as it spreads: with its leaf, the root holding it, its leaf's index there and the proof that it is.
@@ -1919,18 +1928,31 @@ mod tests {
         assert_eq!(next_listing(&book, "r1", "sha256:ab", &terms, true, "7", 1), Some((3, Some("sha256:ab".into()))));
     }
 
-    /// A withdrawal recovers to the key that signed it, and only for the entry, body and time it names.
+    /// A withdrawal recovers to the key that signed it, and only for the entry, body, version and time it names
+    /// (Core #533), rejecting legacy unversioned digests as well.
     #[test]
     fn a_withdrawal_recovers_to_its_signer_only_for_what_it_names() {
         let key = PrivateKeySigner::random();
         let domain = chain::domain(&chain::Deployment::default());
         let (entry, other) = (FixedBytes::<32>::repeat_byte(1), FixedBytes::<32>::repeat_byte(2));
-        let sig = sign_withdrawal(&key, &domain, entry, "sha256:aa", 100).unwrap();
-        assert_eq!(withdrawal_signer(&sig, &domain, entry, "sha256:aa", 100), Ok(key.address()));
-        for (e, c, at) in [(other, "sha256:aa", 100), (entry, "sha256:bb", 100), (entry, "sha256:aa", 101)] {
-            assert_ne!(withdrawal_signer(&sig, &domain, e, c, at).ok(), Some(key.address()), "{e} {c} {at}");
+        let sig = sign_withdrawal(&key, &domain, entry, "sha256:aa", 2, 100).unwrap();
+        assert_eq!(withdrawal_signer(&sig, &domain, entry, "sha256:aa", 2, 100), Ok(key.address()));
+        for (e, c, v, at) in [
+            (other, "sha256:aa", 2, 100),
+            (entry, "sha256:bb", 2, 100),
+            (entry, "sha256:aa", 1, 100),
+            (entry, "sha256:aa", 3, 100),
+            (entry, "sha256:aa", 2, 101),
+        ] {
+            assert_ne!(withdrawal_signer(&sig, &domain, e, c, v, at).ok(), Some(key.address()), "{e} {c} {v} {at}");
         }
-        assert!(withdrawal_signer("0xzz", &domain, entry, "sha256:aa", 100).is_err());
+        // Legacy unversioned v1 withdrawal signature fails closed against v2 verification.
+        let legacy_digest = keccak256([b"unbrowse/withdrawal/1".as_slice(), domain.separator().as_slice(), entry.as_slice(), b"sha256:aa".as_slice(), &100u64.to_be_bytes()].concat());
+        let legacy_sig = format!("0x{}", hex::encode(key.sign_hash_sync(&legacy_digest).unwrap().as_bytes()));
+        for v in [0, 1, 2] {
+            assert_ne!(withdrawal_signer(&legacy_sig, &domain, entry, "sha256:aa", v, 100).ok(), Some(key.address()), "legacy v1 sig rejected for v={v}");
+        }
+        assert!(withdrawal_signer("0xzz", &domain, entry, "sha256:aa", 2, 100).is_err());
     }
 
     fn domain(chain_id: u64, settlement: Address) -> Eip712Domain {

@@ -112,6 +112,7 @@ fn checks() -> Vec<Check> {
         Check { format: &f::JAR, at: "jars/shop.example.json", round: round::<BTreeMap<String, String>>, found: |v| v["sid"] == "s-123" && v["v"] == "a cookie named v" },
         // The doors a node has met, by site: the wall's class, the statuses it answers, the credential it issues.
         Check { format: &f::DOORS, at: "doors.json", round: round::<BTreeMap<String, unbrowse_learn::graph::Door>>, found: |v| v["www.shop.example"]["credential"] == "cf_clearance" && v["www.shop.example"]["earn"] == "browser" },
+        Check { format: &f::LOG_WINDOWS, at: "chain/log-windows-line.json", round: round::<crate::chain::gas::KeptWindow>, found: |v| v["at"] == 1_797_900_000 && v["logs"].is_array() },
     ]
 }
 

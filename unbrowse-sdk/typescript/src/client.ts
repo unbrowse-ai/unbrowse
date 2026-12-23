@@ -367,10 +367,10 @@ export class UnbrowseNode {
 
   /**
    * The node's setup, step by step: each step done or not, a line saying where it stands, and the `setup` call that does
-   * it. `do` acts on one (`accept_terms`, `sign_in`, `connect_apps`, `web`, `connect_site` with `host`), asking the owner
+   * it. `do` acts on one (`accept_terms`, `sign_up`, `sign_in`, `connect_apps`, `web`, `connect_site` with `host`), asking the owner
    * on their screen first. `person` in the answer is what to hand them (a link, a place in the app), never a command.
    */
-  async setup(opts: { do?: "accept_terms" | "sign_in" | "connect_apps" | "web" | "connect_site"; host?: string } = {}) {
+  async setup(opts: { do?: "accept_terms" | "sign_up" | "sign_in" | "connect_apps" | "web" | "connect_site"; host?: string } = {}) {
     return this.primitive("unbrowse_setup", { ...(opts.do && { do: opts.do }), ...(opts.host && { host: opts.host }) });
   }
 
@@ -581,8 +581,8 @@ export class UnbrowseNode {
   }
 
   /** Logins saved on the node, as references (`vault:<site>:<account>`). Values never leave the node. */
-  async logins(): Promise<Login[]> {
-    const r = await this.primitive("unbrowse_logins", {});
+  async logins(site?: string): Promise<Login[]> {
+    const r = await this.primitive("unbrowse_logins", site === undefined ? {} : { site });
     return r?.logins ?? [];
   }
 

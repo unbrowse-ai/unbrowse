@@ -473,6 +473,13 @@ pub async fn resolve_element_center(
             // backend_node_id is stale; re-query the accessibility tree below
         }
 
+        // Direct DOM selector ref (e.g. from `snapshot --fast`): resolve without AXTree.
+        if let Some(ref sel) = entry.selector {
+            let (x, y) =
+                resolve_by_selector(client, effective_session_id, sel, require_actionable).await?;
+            return Ok((x, y, effective_session_id.to_string()));
+        }
+
         // Fallback: re-query the accessibility tree to find a fresh node by role/name
         let fresh_id = find_node_id_by_role_name(
             client,
@@ -733,6 +740,27 @@ pub async fn resolve_element_object_id(
                 return Err(format!("Element ref {ref_id} is stale"));
             }
             // backend_node_id is stale; re-query the accessibility tree below
+        }
+
+        // Direct DOM selector ref (e.g. from `snapshot --fast`): resolve without AXTree.
+        if let Some(ref sel) = entry.selector {
+            let js = build_find_element_js(sel);
+            let result: EvaluateResult = client
+                .send_command_typed(
+                    "Runtime.evaluate",
+                    &EvaluateParams {
+                        expression: js,
+                        return_by_value: Some(false),
+                        await_promise: Some(false),
+                    },
+                    Some(effective_session_id),
+                )
+                .await?;
+            let object_id = result
+                .result
+                .object_id
+                .ok_or_else(|| format!("Element ref {ref_id} is stale"))?;
+            return Ok((object_id, effective_session_id.to_string()));
         }
 
         // Fallback: re-query the accessibility tree to find a fresh node by role/name
@@ -1020,6 +1048,23 @@ const BLOCKER_AT_JS: &str = r#"(doc, el, x, y) => {
     if (hitLabel && (hitLabel.control === el || hitLabel.contains(el))) return null;
     const elLabel = el.closest ? el.closest('label') : null;
     if (elLabel && elLabel.contains(hit)) return null;
+    // Decorative sibling overlay (e.g. button ripple / touch-target layer) inside the same wrapper:
+    // empty, non-interactive, not a modal/dialog, and tightly scoped to `el`'s bounding box.
+    if (hit.parentElement && el.parentElement && hit.parentElement === el.parentElement) {
+        const hitText = (hit.innerText || hit.textContent || '').trim();
+        const isInteractiveOrModal = hit.matches && hit.matches(
+            'a,button,input,select,textarea,dialog,[role="dialog"],[role="alertdialog"],[aria-modal="true"],[role="button"],[role="link"],[tabindex]'
+        );
+        if (!hitText && !isInteractiveOrModal) {
+            const er = el.getBoundingClientRect();
+            const hr = hit.getBoundingClientRect();
+            const pad = 16;
+            if (hr.left >= er.left - pad && hr.right <= er.right + pad &&
+                hr.top >= er.top - pad && hr.bottom <= er.bottom + pad) {
+                return null;
+            }
+        }
+    }
     let desc = hit.tagName.toLowerCase();
     if (hit.id) desc += '#' + hit.id;
     else if (typeof hit.className === 'string' && hit.className.trim())

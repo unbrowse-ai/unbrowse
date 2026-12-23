@@ -210,7 +210,7 @@ export default {
       const key = url.searchParams.get("key") || "";
       const uploadId = url.searchParams.get("uploadId") || "";
       const partNumber = Number(url.searchParams.get("partNumber") || "0");
-      if (!validKey(key) || !canWrite(claims, key) || !uploadId || !Number.isInteger(partNumber) || partNumber < 1) {
+      if (!validKey(key) || !canWrite(claims, key) || !uploadId || !Number.isInteger(partNumber) || partNumber < 1 || partNumber > 10_000) {
         return json({ error: "bad request" }, 400);
       }
       const mp = bucket.resumeMultipartUpload(key, uploadId);
@@ -242,6 +242,7 @@ export default {
             typeof p === "object" &&
             Number.isSafeInteger(p.partNumber) &&
             p.partNumber > 0 &&
+            p.partNumber <= 10_000 &&
             (i === 0 || p.partNumber > parts[i - 1].partNumber) &&
             typeof p.etag === "string" &&
             p.etag.trim().length > 0,

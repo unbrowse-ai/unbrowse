@@ -50,6 +50,8 @@ pub(super) struct Ranking {
 /// How long a pick, and a search, wait for the chain's standings. A read that takes longer goes on in the background,
 /// for the next one; this one goes without, every entry unverified.
 pub(super) const STANDINGS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How many routes a search for an agent's words sends; the rest are counted (`more`).
+pub(super) const SEARCH_SHOWS: usize = 10;
 pub(super) const SEARCH_STANDINGS_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Every route's standings, as this node computes them from the chain itself: none when the chain can't say within
@@ -126,7 +128,15 @@ pub(super) async fn with_network(query: &str, local: Vec<store::Route>, network:
             r["site_policy"] = json!(why);
         }
     }
+    // The best few, said in full; the rest counted. A search that answered every route that shared a word with the
+    // query ran past what an agent's reply holds (151 KB), and the agent read none of it.
+    let more = routes.len().saturating_sub(SEARCH_SHOWS);
+    routes.truncate(SEARCH_SHOWS);
     let mut out = json!({ "routes": routes });
+    if more > 0 {
+        out["more"] = json!(more);
+        out["note"] = json!(format!("{more} more routes matched less well: name the site or say more of the goal to see them"));
+    }
     if let Some(checked) = checked {
         out["checked"] = json!(checked);
     }
@@ -205,4 +215,35 @@ pub(super) fn listed_text(s: &str, max: usize) -> String {
 pub(super) fn is_network_entry(id: &str) -> bool {
     let s = id.strip_prefix("0x").unwrap_or(id);
     s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route(n: usize) -> store::Route {
+        serde_json::from_value(json!({
+            "id": format!("r{n}"), "site": "shop.example", "what": format!("list products with name and price, page {n}"), "method": "GET",
+            "path": format!("/search/{n}?q={{q}}"), "root": format!("https://shop.example/search/{n}?q=lamps"), "inputs": [{"name": "q", "secret": false, "default": "lamps"}],
+            "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": store::ReadBy::current(), "write": false,
+            "provisional": false, "learned_at": 1, "graph": { "steps": [], "provisional": false }
+        }))
+        .unwrap()
+    }
+
+    /// A search for an agent's words answers with the routes that best do them, few enough to read: the rest are
+    /// counted, not sent. A search for "carousell search listings" answered 151 KB, past what an agent's reply holds,
+    /// so the agent read none of it.
+    #[test]
+    fn a_search_answers_with_the_best_few_routes_and_counts_the_rest() {
+        store::scratch_home("search-few");
+        let local: Vec<store::Route> = (0..30).map(route).collect();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let none = async { (Vec::new(), None, Ranking::default()) };
+        let out = rt.block_on(with_network("products price", local, none, std::time::Duration::from_millis(10)));
+        let routes = out["routes"].as_array().unwrap();
+        assert!(routes.len() <= 10, "{} routes sent", routes.len());
+        assert_eq!(routes.len() + out["more"].as_u64().unwrap_or(0) as usize, 30, "the rest counted: {out}");
+        assert!(out.to_string().len() < 16 * 1024, "small enough to read: {} bytes", out.to_string().len());
+    }
 }

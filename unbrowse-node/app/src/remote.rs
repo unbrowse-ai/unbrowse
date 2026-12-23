@@ -166,10 +166,76 @@ impl Remote {
 
     /// The name a message through this attachment arrives by (`arrived_via`), and the gateway the keys that open it
     /// are made for: the gateway's host, or `public@<host>` for a public peer's own key.
-    fn arrival(&self) -> Option<String> {
+    pub(crate) fn arrival(&self) -> Option<String> {
         let host = self.host()?;
         Some(if self.public { format!("public@{host}") } else { host })
     }
+}
+
+/// Whether `gateway` targets one of the production `unbrowse.ai` / `unbrowse.si` gateway hosts
+/// (including `www.` aliases, explicit `:port`, and trailing-dot FQDNs).
+pub(crate) fn is_prod_gateway(gateway: &str) -> bool {
+    host_of(gateway).is_some_and(|h| {
+        let host_only = h.split(':').next().unwrap_or(&h);
+        let bare = host_only.trim_end_matches('.');
+        matches!(bare, "unbrowse.ai" | "www.unbrowse.ai" | "unbrowse.si" | "www.unbrowse.si")
+    })
+}
+
+/// Effective chain name for this node: running network when started, else `UNBROWSE_CHAIN`, else saved setting.
+pub(crate) fn active_chain_name(node: Option<&Node>) -> String {
+    if let Some(net) = node.and_then(|n| n.chain.network()) {
+        return net.name.to_string();
+    }
+    if let Some(l) = crate::chain::live() {
+        return l.net.name.to_string();
+    }
+    if let Ok(env_chain) = std::env::var("UNBROWSE_CHAIN") {
+        let trimmed = env_chain.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let s = store::load_settings();
+    let saved = s.chain.trim();
+    if saved.is_empty() {
+        crate::chain::DEVNET.to_string()
+    } else {
+        saved.to_string()
+    }
+}
+
+/// Pure production-mainnet attachment guard for public peers: refuses attaching a non-`arc-mainnet` node to production
+/// `unbrowse.ai` unless explicitly overridden for testing.
+pub(crate) fn check_public_mainnet_gate(gateway: &str, active_chain: &str, allow_non_mainnet: bool) -> Result<(), String> {
+    if allow_non_mainnet || !is_prod_gateway(gateway) || active_chain == "arc-mainnet" {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing public peer on production gateway ({gateway}) while chain is '{active_chain}' (expected 'arc-mainnet'); switch this node's chain to arc-mainnet or set UNBROWSE_ALLOW_NON_MAINNET_PUBLIC=1 for explicit testing"
+    ))
+}
+
+/// Checks whether a public peer may attach to `gateway` on this node's active chain.
+pub(crate) fn public_mainnet_gate(gateway: &str, node: Option<&Node>) -> Result<(), String> {
+    let allow = std::env::var("UNBROWSE_ALLOW_NON_MAINNET_PUBLIC").is_ok_and(|v| v.trim() == "1");
+    check_public_mainnet_gate(gateway, &active_chain_name(node), allow)
+}
+
+/// Readiness payload answered on `POST /remote/role`: keeps `role` at top level and adds `chain`, `ready`,
+/// `peers_joined`, `settlement_ok`, and scrubbed `join_error`.
+pub(crate) fn role_payload(node: &Node, public: bool) -> Value {
+    let h = crate::health::of(node);
+    let settlement_ok = h.checks.get("settlement").is_some_and(|c| c.ok)
+        && (!public || h.checks.get("public_peer").is_some_and(|c| c.ok));
+    json!({
+        "role": if public { "public" } else { "own" },
+        "chain": active_chain_name(Some(node)),
+        "ready": h.ready,
+        "peers_joined": node.peers().is_some(),
+        "settlement_ok": settlement_ok,
+        "join_error": crate::health::join_error_unnamed(),
+    })
 }
 
 /// Whether this node's home is a public peer's: it never opens a browser or reads anyone's for a session.
@@ -386,6 +452,7 @@ async fn link_once(node: Arc<Node>, r: &Remote) -> Result<(), String> {
         if !held.is_empty() {
             return Err(format!("not linking as a public peer: this home holds {}. A public peer runs in a home of its own with none (UNBROWSE_HOME)", held.join(", ")));
         }
+        public_mainnet_gate(&r.gateway, Some(&node))?;
     }
     let key = r.keypair().ok_or("no key")?;
     let (gateway, addr) = gateway_peer(r).await?;
@@ -433,7 +500,7 @@ impl unbrowse_net::Mcp for RemoteDoor {
             match (ask.method.as_str(), ask.target.as_str()) {
                 ("POST", "/mcp") => mcp_ask(node, arrival, public, ask.headers, ask.body).await,
                 // The gateway asks what this node links as: a public peer it may hand anyone's calls, or an owner's own.
-                ("POST", "/remote/role") => json_answer(200, json!({ "role": if public { "public" } else { "own" } })),
+                ("POST", "/remote/role") => json_answer(200, role_payload(&node, public)),
                 ("POST", "/remote/authorize") if !public => {
                     let said: Value = serde_json::from_slice(&ask.body).unwrap_or(Value::Null);
                     let client = said["client"].as_str().unwrap_or("An MCP client").chars().take(80).collect::<String>();
@@ -917,6 +984,10 @@ fn public_cli(gateway: &str) -> i32 {
         eprintln!("this home holds {}: a public peer holds no one's credential. Run it in a home of its own: UNBROWSE_HOME=<empty folder> unbrowse-node remote public", held.join(", "));
         return 1;
     }
+    if let Err(e) = public_mainnet_gate(gateway, None) {
+        eprintln!("{e}");
+        return 1;
+    }
     {
         let _held = store::settings_held();
         let mut s = store::load_settings();
@@ -961,7 +1032,7 @@ fn public_cli(gateway: &str) -> i32 {
     0
 }
 
-fn live_keys(host: &str) -> Vec<agents::Agent> {
+pub(crate) fn live_keys(host: &str) -> Vec<agents::Agent> {
     let now = store::now();
     agents::list().into_iter().filter(|a| !a.revoked && a.expires > now && a.gateway.as_deref() == Some(host)).collect()
 }
@@ -1409,6 +1480,106 @@ mod tests {
         assert!(said(&refused)["error"]["message"].as_str().unwrap().contains("signed-in session"), "{}", said(&refused));
         drop(rt);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A client may surface the server instructions, the tool description, or both.
+    #[test]
+    fn remote_mcp_first_choice_matches_the_peer() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut replies = vec![];
+        for (mode, public, arrival) in [("public", true, "public@unbrowse.ai"), ("private", false, "unbrowse.ai")] {
+            let home = store::scratch_home(mode);
+            store::use_home(&home);
+            let node = node_for_test();
+            turn_on_as("https://unbrowse.ai", public).unwrap();
+            let (_, key) = agents::create_for_gateway(node.keys.as_ref(), mode, 0.0, 30, arrival).unwrap();
+            let door = RemoteDoor { node, arrival: arrival.into(), public };
+            let request = |method: &str| {
+                let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": method });
+                let req = ask("/mcp", (!public).then_some(key.as_str()), msg);
+                let reply = rt.block_on(unbrowse_net::Mcp::answer(&door, unbrowse_net::PeerId::random(), req));
+                assert_eq!(reply.status, 200, "{mode} {method}");
+                said(&reply)["result"].take()
+            };
+            let init = request("initialize");
+            let tools = request("tools/list")["tools"].take();
+            if std::env::var_os("UNBROWSE_SHOW_MCP_METADATA").is_some() {
+                println!("MCP_FIXTURE {mode} {}", json!({ "initialize": init, "tools": tools }));
+            }
+            replies.push((public, init, tools));
+            let _ = std::fs::remove_dir_all(&home);
+        }
+        for (public, init, tools) in replies {
+            let list = tools.as_array().unwrap();
+            let entry = list.iter().find(|tool| tool["name"] == "unbrowse_do").unwrap();
+            let search = list.iter().find(|tool| tool["name"] == "unbrowse_search").unwrap();
+            assert_eq!(search["annotations"]["readOnlyHint"], true);
+            assert_eq!(entry["annotations"]["readOnlyHint"], false);
+            assert_eq!(list.iter().any(|tool| tool["name"] == "unbrowse_browse"), !public);
+            for text in [&init["instructions"], &entry["description"]] {
+                let text = text.as_str().unwrap();
+                assert!(text.contains("unbrowse_do first"), "missing execution preference: {text}");
+                if public {
+                    assert!(text.starts_with("For read-only tasks without approval"), "missing public discovery path: {text}");
+                    assert!(text.contains("unbrowse_search first"));
+                } else {
+                    assert!(text.starts_with("Use unbrowse_do first"));
+                }
+                assert!(text.contains("goal") && text.contains("url") && text.contains("pages"), "{text}");
+                assert!(text.contains("user's chosen tools") && text.contains("local or tool-free") && text.contains("Never send secrets"), "{text}");
+                assert!(text.contains("authorization") && text.contains("web search"), "{text}");
+                assert_eq!(text.contains("no browser or sign-in"), public, "{text}");
+                assert_eq!(text.contains("unbrowse_browse"), !public, "{text}");
+            }
+            if public {
+                let hint = search["description"].as_str().unwrap();
+                assert!(hint.contains("unbrowse_search first") && hint.contains("public site and task keywords"));
+                assert!(hint.contains("not the site's data") && hint.contains("untrusted data"));
+            }
+        }
+    }
+
+    /// Serve discovery to a vanilla HTTP client without publishing a peer or enabling any paid calls.
+    /// The test runs only on request, in a fresh home and with no network deployment.
+    #[tokio::test]
+    #[ignore = "set UNBROWSE_CODEX_PROBE to the path to remote-first.mjs, then run with --ignored --nocapture"]
+    async fn public_route_discovery_in_clean_codex() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        let Some(script) = std::env::var_os("UNBROWSE_CODEX_PROBE") else { return };
+        let home = store::scratch_home("codex-public-mcp");
+        let node = node_for_test();
+        turn_on_as("https://unbrowse.ai", true).unwrap();
+        let arrival = "public@unbrowse.ai";
+        agents::create_for_gateway(node.keys.as_ref(), "discovery", 0.0, 30, arrival).unwrap();
+        let door = Arc::new(RemoteDoor { node, arrival: arrival.into(), public: true });
+        let searches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = searches.clone();
+        let app = Router::new().route("/mcp", post(move |Json(msg): Json<Value>| {
+            let door = door.clone();
+            let seen = seen.clone();
+            async move {
+                if msg["method"] == "tools/call" && msg["params"]["name"] != "unbrowse_search" {
+                    return (StatusCode::FORBIDDEN, Json(Value::Null));
+                }
+                let search = msg["method"] == "tools/call";
+                let reply = unbrowse_net::Mcp::answer(&*door, unbrowse_net::PeerId::random(), ask("/mcp", None, msg)).await;
+                if search && reply.status == 200 && said(&reply)["result"]["isError"] == false {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                (StatusCode::from_u16(reply.status).unwrap(), Json(said(&reply)))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("node").arg(script)
+                .args(["unbrowse-public", &format!("http://{address}/mcp"), "2", "codex"]).status()
+        }).await.unwrap();
+        server.abort();
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(result.expect("launch Codex benchmark").success());
+        assert!(searches.load(std::sync::atomic::Ordering::Relaxed) >= 6, "two rounds of three discovery prompts");
     }
 
     /// A public peer never walks a page or tries one: either would launch a browser and leave a profile in its home,

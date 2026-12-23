@@ -1,0 +1,19 @@
+{
+  "claim": "Decorative empty non-interactive sibling overlays tightly scoped to a button do not block clicks while modals, text banners, interactive siblings, backdrops, and non-siblings still block",
+  "test": [
+    "node",
+    ".contracts/regressions/decorative_sibling_overlay_blocker.mjs"
+  ],
+  "inputs": [
+    "unbrowse-browser/cli/src/native/element.rs"
+  ],
+  "verifier_inputs": [
+    ".contracts/regressions/decorative_sibling_overlay_blocker.mjs"
+  ],
+  "qualified": {
+    "at": "2026-12-11T00:52:00+00:00",
+    "by": "control",
+    "control": "ELEMENT_RS_PATH=<origin/staging:unbrowse-browser/cli/src/native/element.rs> node .contracts/regressions/decorative_sibling_overlay_blocker.mjs",
+    "exit": 1
+  }
+}

@@ -264,10 +264,7 @@ where
     D: alloy::contract::CallDecoder + Clone,
     F: FnOnce(Address, u64, alloy::primitives::B256, &[u8]) -> Result<(), String>,
 {
-    let chain_id = write_gate(&call.provider, pinned, Signs::Ordinary).await.map_err(|e| format!("{what}: {e}"))?;
-    if let Some(short) = crate::chain::short_of(call, payer).await.map_err(|e| format!("{what}: {e}"))? {
-        return Err(format!("{what}: {short}"));
-    }
+    let (chain_id, followed) = write_gate_followed(&call.provider, pinned, Signs::Ordinary).await.map_err(|e| format!("{what}: {e}"))?;
     let gas = match call.as_ref().gas {
         Some(g) => g,
         None => call.clone().from(payer).estimate_gas().await.map_err(|e| not_sent(what, e.to_string()))?.saturating_add(NEXT_BLOCK_GAS),
@@ -278,6 +275,10 @@ where
         (Some(fee), Some(tip)) => held_to_cap(gas, fee, tip, crate::store::load_settings().max_gas_price_wei()).map_err(|e| format!("{what}: {e}"))?,
         _ => priced(&call.provider, gas).await.map_err(|e| format!("{what}: {e}"))?,
     };
+    let head_at = followed.anchored.head().map(|(n, _)| n);
+    if let Some(short) = crate::chain::short_of_need(&call.provider, payer, priced.most(), head_at).await.map_err(|e| format!("{what}: {e}"))? {
+        return Err(format!("{what}: {short}"));
+    }
     take_sub_budget(priced.most()).map_err(|e| format!("{what}: {e}"))?;
     let spend = Spend::reserve(&priced).map_err(|e| format!("{what}: {e}"))?;
     // The nonce is set here, not by a filler, so the node knows which of its kept writes it rules out.
@@ -490,6 +491,11 @@ pub fn followed_now(current: bool, second_named: bool, witness: Option<crate::an
 /// followed to its finalized head on this very call (`followed_now`), which also starts a run of checkpoints before any
 /// block this write can land in. Every write the node signs passes here (`send_write`, `inflight::send`).
 pub async fn write_gate<P: Provider>(p: &P, pinned: Option<u64>, signs: Signs) -> Result<u64, String> {
+    write_gate_followed(p, pinned, signs).await.map(|(chain_id, _)| chain_id)
+}
+
+/// Like `write_gate`, also returning the `Followed` head it just anchored so callers don't re-anchor immediately after.
+pub(crate) async fn write_gate_followed<P: Provider>(p: &P, pinned: Option<u64>, signs: Signs) -> Result<(u64, crate::anchor::Followed), String> {
     if let Some(why) = halted() {
         return Err(why);
     }
@@ -508,7 +514,7 @@ pub async fn write_gate<P: Provider>(p: &P, pinned: Option<u64>, signs: Signs) -
         crate::store::tell_once(&crate::chain::dir().join("not-followed"), &format!("Writes wait: {why}. They go once it is back."));
         return Err(why);
     }
-    Ok(chain_id)
+    Ok((chain_id, followed))
 }
 
 /// Whether two host names share a registrable domain (the name a registrant controls, by the public suffix list):
@@ -638,15 +644,33 @@ pub async fn second_agrees_on_block(number: u64, hash: alloy::primitives::B256) 
     }
 }
 
-/// The second RPC's own finalized block number, as it says it (R9-CHAIN-1): what `anchor::advance` holds the first's
-/// head to.
-pub async fn second_finalized() -> Result<u64, String> {
+/// The second RPC's own finalized block `(number, hash)`, as it says it (R9-CHAIN-1): returning both lets
+/// `anchor::advance` verify the hash directly when both RPCs sit at the same finalized height, skipping a second call.
+pub async fn second_finalized_block() -> Result<(u64, alloy::primitives::B256), String> {
     let Some(url) = second_url()? else { return Err("no second RPC is named".into()) };
     match crate::proof::fetch(&url, "eth_getBlockByNumber", serde_json::json!(["finalized", false]), crate::proof::MAX_HEADER_BYTES).await {
-        Ok(crate::proof::Answer::Value(v)) => v.get("number").and_then(|n| n.as_str()).and_then(|n| u64::from_str_radix(n.trim_start_matches("0x"), 16).ok()).ok_or_else(|| "the second RPC's finalized block names no number".to_string()),
+        Ok(crate::proof::Answer::Value(v)) => {
+            let num = v
+                .get("number")
+                .and_then(|n| n.as_str())
+                .and_then(|n| u64::from_str_radix(n.trim_start_matches("0x"), 16).ok())
+                .ok_or_else(|| "the second RPC's finalized block names no number".to_string())?;
+            let hash = v
+                .get("hash")
+                .and_then(|h| h.as_str())
+                .and_then(|h| h.parse::<alloy::primitives::B256>().ok())
+                .ok_or_else(|| "the second RPC's finalized block names no hash".to_string())?;
+            Ok((num, hash))
+        }
         Ok(crate::proof::Answer::Null) => Err("the second RPC has no finalized block".into()),
         Ok(crate::proof::Answer::Refused(e)) | Err(e) => Err(format!("the second RPC didn't answer: {e}")),
     }
+}
+
+/// The second RPC's own finalized block number, as it says it (R9-CHAIN-1): what `anchor::advance` holds the first's
+/// head to.
+pub async fn second_finalized() -> Result<u64, String> {
+    second_finalized_block().await.map(|(n, _)| n)
 }
 
 /// The finalized height to judge an expiry by right now, in one call (R11-CHAIN-1): the second RPC's own finalized
@@ -749,12 +773,14 @@ impl Head {
     pub async fn read<P: Provider>(&self, p: &P, to: Address, data: alloy::primitives::Bytes) -> Result<Option<alloy::primitives::Bytes>, String> {
         let Some((at, w)) = self.witnessed_at() else { return Ok(None) };
         let req = alloy::rpc::types::TransactionRequest::default().to(to).input(data.into());
-        let Ok(ours) = p.call(req.clone()).block(at.into()).await else { return Ok(None) };
         if w == crate::anchor::Witness::Second {
             let Some(q) = second()? else { return Ok(None) };
-            let Ok(theirs) = q.call(req).block(at.into()).await else { return Ok(None) };
+            let (ours, theirs) = tokio::join!(p.call(req.clone()).block(at.into()), q.call(req).block(at.into()));
+            let (Ok(ours), Ok(theirs)) = (ours, theirs) else { return Ok(None) };
             second_agrees(&format!("a read of {to:#x}"), at, &ours, &theirs)?;
+            return Ok(Some(ours));
         }
+        let Ok(ours) = p.call(req).block(at.into()).await else { return Ok(None) };
         Ok(Some(ours))
     }
 
@@ -769,12 +795,14 @@ impl Head {
     pub async fn read_agreed<P: Provider>(&self, p: &P, to: Address, data: alloy::primitives::Bytes) -> Result<alloy::primitives::Bytes, String> {
         let at = self.agreed_at()?;
         let req = alloy::rpc::types::TransactionRequest::default().to(to).input(data.into());
-        let ours = p.call(req.clone()).block(at.into()).await.map_err(|e| e.to_string())?;
         if let Some(q) = second()? {
-            let theirs = q.call(req).block(at.into()).await.map_err(|e| format!("the second RPC didn't answer: {e}"))?;
+            let (ours, theirs) = tokio::join!(p.call(req.clone()).block(at.into()), q.call(req).block(at.into()));
+            let ours = ours.map_err(|e| e.to_string())?;
+            let theirs = theirs.map_err(|e| format!("the second RPC didn't answer: {e}"))?;
             second_agrees(&format!("a read of {to:#x}"), at, &ours, &theirs)?;
+            return Ok(ours);
         }
-        Ok(ours)
+        p.call(req).block(at.into()).await.map_err(|e| e.to_string())
     }
 
     /// `read_agreed` for a typed call.
@@ -784,14 +812,28 @@ impl Head {
     }
 }
 
+/// Reads `who`'s balance at an already-followed finalized block `at`, checking against the second RPC in parallel when
+/// one is named (`second_agrees`).
+pub async fn agreed_balance_at<P: Provider>(p: &P, who: Address, at: u64) -> Result<alloy::primitives::U256, String> {
+    if let Some(q) = second()? {
+        let (ours, theirs) = tokio::join!(p.get_balance(who).number(at), q.get_balance(who).number(at));
+        let ours = ours.map_err(|e| e.to_string())?;
+        let theirs = theirs.map_err(|e| format!("the second RPC didn't answer: {e}"))?;
+        second_agrees(&format!("the balance of {who:#x}"), at, &ours, &theirs)?;
+        return Ok(ours);
+    }
+    p.get_balance(who).number(at).await.map_err(|e| e.to_string())
+}
+
 /// What the second, when the owner named one, says the balance of `who` is at the head the node just followed with it:
 /// the two must agree, or every write stops (`second_agrees`). Nothing to check with no second RPC.
 pub async fn second_agrees_on_balance<P: Provider>(p: &P, who: Address) -> Result<(), String> {
-    let Some(q) = second()? else { return Ok(()) };
+    if second()?.is_none() {
+        return Ok(());
+    }
     let at = Head::follow(p).await?.agreed_at()?;
-    let ours = p.get_balance(who).number(at).await.map_err(|e| e.to_string())?;
-    let theirs = q.get_balance(who).number(at).await.map_err(|e| format!("the second RPC didn't answer: {e}"))?;
-    second_agrees(&format!("the balance of {who:#x}"), at, &ours, &theirs)
+    agreed_balance_at(p, who, at).await?;
+    Ok(())
 }
 
 /// `Head::read_agreed` at a head followed for this one read.
@@ -945,6 +987,15 @@ pub async fn finalized<P: Provider>(p: &P, mined: TransactionReceipt) -> Result<
             }
             p.get_block_by_number(n.into()).await.map(|b| b.map(|b| b.header.hash)).map_err(|e| e.to_string())
         };
+        // Fast path: when `mined`'s block is already at or below `last` and still canonical, we don't need to re-fetch
+        // `get_transaction_receipt` (and when `at == last`, `canonical(at)` is free too). Cache `canonical_at` so a
+        // reorg path doesn't query block `at` twice either.
+        let canonical_at = if at <= last { Some(canonical(at).await?) } else { None };
+        if let Some(canon) = canonical_at {
+            if mined.block_hash.is_some() && canon == mined.block_hash {
+                return Ok(mined);
+            }
+        }
         let now = p.get_transaction_receipt(tx).await.map_err(|e| e.to_string())?;
         match now.as_ref().and_then(|r| Some((r.block_number?, r.block_hash?))) {
             Some((n, hash)) if n <= last && canonical(n).await? == Some(hash) => {
@@ -954,7 +1005,7 @@ pub async fn finalized<P: Provider>(p: &P, mined: TransactionReceipt) -> Result<
                 return Ok(now.expect("matched above"));
             }
             Some(_) => {}
-            None if at <= last && canonical(at).await? != mined.block_hash && p.get_transaction_by_hash(tx).await.map_err(|e| e.to_string())?.is_none() => {
+            None if at <= last && canonical_at.flatten() != mined.block_hash && p.get_transaction_by_hash(tx).await.map_err(|e| e.to_string())?.is_none() => {
                 return Err(format!("it was mined in block {at}, but a reorg dropped that block and the write with it ({tx:#x})"));
             }
             None => {}
@@ -1019,8 +1070,10 @@ where
     use crate::sync::Locked;
     static BEHIND: std::sync::Mutex<Option<(u64, u64)>> = std::sync::Mutex::new(None);
     let me = p.default_signer_address();
-    let mined = p.get_transaction_count(me).latest().await.map_err(|e| e.to_string())?;
-    let pending = p.get_transaction_count(me).pending().await.map_err(|e| e.to_string())?;
+    let (mined, pending) = tokio::try_join!(
+        async { p.get_transaction_count(me).latest().await.map_err(|e| e.to_string()) },
+        async { p.get_transaction_count(me).pending().await.map_err(|e| e.to_string()) },
+    )?;
     let act = {
         let mut behind = BEHIND.locked();
         let (next, act) = stuck(*behind, mined, pending, crate::store::now());
@@ -1090,15 +1143,19 @@ pub fn signing_chain() -> Option<u64> {
 /// be a write there.
 /// `pinned` is the chain the signing wallet names (`NodeWallet::chain`): the node's own on its own chain's RPC.
 pub async fn same_chain<P: Provider>(p: &P, pinned: Option<u64>) -> Result<u64, String> {
-    let said = p.get_chain_id().await.map_err(|e| format!("asking the RPC which chain it is: {e}"))?;
-    if let (Some(s), Some(want)) = (second()?, pinned) {
-        let theirs = s.get_chain_id().await.map_err(|e| format!("asking the second RPC which chain it is: {e}"))?;
+    let said = if let (Some(s), Some(want)) = (second()?, pinned) {
+        let (ours, theirs) = tokio::join!(p.get_chain_id(), s.get_chain_id());
+        let ours = ours.map_err(|e| format!("asking the RPC which chain it is: {e}"))?;
+        let theirs = theirs.map_err(|e| format!("asking the second RPC which chain it is: {e}"))?;
         if theirs != want {
             let why = format!("the second RPC says it is chain {theirs}, not {want}");
             halt(&why);
             return Err(why);
         }
-    }
+        ours
+    } else {
+        p.get_chain_id().await.map_err(|e| format!("asking the RPC which chain it is: {e}"))?
+    };
     // On a live network a write signs only through the network's own RPC, where the wallet names its chain.
     agrees(pinned, crate::chain::live().is_some(), said)
 }
@@ -1171,19 +1228,22 @@ pub fn agreed_fee(first: (u128, u128), second: Option<(u128, u128)>) -> (u128, u
 
 /// The base fee of the latest block `p` has, and the tip it suggests.
 async fn fee_said<P: Provider>(p: &P) -> Result<(u128, u128), String> {
-    let head = p.get_block_by_number(BlockNumberOrTag::Latest).await.map_err(|e| format!("reading the chain's head: {e}"))?;
+    let (head, tip) = tokio::join!(p.get_block_by_number(BlockNumberOrTag::Latest), p.get_max_priority_fee_per_gas());
+    let head = head.map_err(|e| format!("reading the chain's head: {e}"))?;
     let base = head.and_then(|b| b.header.base_fee_per_gas).map(u128::from).unwrap_or(0);
-    let tip = p.get_max_priority_fee_per_gas().await.unwrap_or(0);
+    let tip = tip.unwrap_or(0);
     Ok((base, tip))
 }
 
 /// `price` for a write of `gas` on the chain `p` reaches now: the base fee of its latest block and the tip it suggests,
 /// no higher than the second RPC says when one is named (`agreed_fee`), held to the owner's cap.
 pub async fn priced<P: Provider>(p: &P, gas: u64) -> Result<Priced, String> {
-    let first = fee_said(p).await?;
-    let second = match second()? {
-        Some(s) => Some(fee_said(&s).await.map_err(|e| format!("the second RPC: {e}"))?),
-        None => None,
+    let (first, second) = match second()? {
+        Some(s) => {
+            let (f, sec) = tokio::join!(fee_said(p), fee_said(&s));
+            (f?, Some(sec.map_err(|e| format!("the second RPC: {e}"))?))
+        }
+        None => (fee_said(p).await?, None),
     };
     let (base, tip) = agreed_fee(first, second);
     price(base, tip, gas, crate::store::load_settings().max_gas_price_wei())
@@ -1598,13 +1658,15 @@ pub(crate) mod tests {
         assert!(crate::network::voucher_open(5, 5, seen, 0, true).is_err(), "a voucher past the real epoch is refused");
         assert!(!crate::chain::ledger_has_room(crate::chain::MAX_HELD_LINES, seen.is_some()), "the one-RPC bounds stay in force");
         assert!(crate::chain::may_take_paid_lines(seen.is_some()).is_ok(), "an empty ledger still has room");
-        // The same RPCs at one head: the second stands behind it, and the reading is witnessed.
+        // The same RPCs at one head: the second stands behind it in a single finalized-block read (no redundant
+        // second_agrees_on_block call), and the reading is witnessed.
         let (first, _) = scripted_rpc(vec![ok("\"0x539\""), ok(&block(100)), ok(&epoch(7))]).await;
-        let (second, _) = scripted_rpc(vec![ok(&block(100)), ok(&block(100)), ok(&epoch(7))]).await;
+        let (second, second_calls) = scripted_rpc(vec![ok(&block(100)), ok(&epoch(7))]).await;
         let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", first.port().unwrap().to_string())]);
         crate::store::save_settings(&crate::store::Settings { check_rpc: Some(second.to_string()), ..crate::store::Settings::default() }).unwrap();
         let p = ProviderBuilder::new().connect_http(first.clone());
         assert_eq!(call_witnessed(&p, settlement, &call).await.unwrap(), Some(7), "a head both stand behind");
+        assert_eq!(second_calls.load(std::sync::atomic::Ordering::SeqCst), 2, "only finalized block + eth_call on second RPC");
         assert!(crate::anchor::fresh_for_second(100, 100 + crate::anchor::HEAD_SKEW) && !crate::anchor::fresh_for_second(100, 101 + crate::anchor::HEAD_SKEW));
         assert!(!crate::anchor::fresh_for_second(1_000, 100), "a second that lags far behind stands behind nothing either");
         let _ = std::fs::remove_dir_all(&home);
@@ -2070,13 +2132,14 @@ pub(crate) mod tests {
         let (head, _) = block_json(9, None, 0);
         let (mined_at, mined_hash) = block_json(5, None, 1);
         let mined: TransactionReceipt = serde_json::from_str(&receipt_json(tx, Some((5, mined_hash)))).unwrap();
-        // Final at 9, the receipt still in block 5 and block 5 still the chain's own: landed.
-        let (url, _) = scripted_rpc(vec![ok(&head), ok(&receipt_json(tx, Some((5, mined_hash)))), ok(&mined_at)]).await;
+        // Final at 9, block 5 still the chain's own: landed in 2 RPC calls (skips redundant get_transaction_receipt).
+        let (url, taken) = scripted_rpc(vec![ok(&head), ok(&mined_at)]).await;
         let landed = finalized(&ProviderBuilder::new().connect_http(url), mined.clone()).await.unwrap();
         assert_eq!((landed.block_number, landed.block_hash), (Some(5), Some(mined_hash)));
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 2);
         // The chain's own block 5 isn't the one it was mined in, and the chain neither has a receipt nor holds the write.
         let (other_at, _) = block_json(5, None, 2);
-        let (url, _) = scripted_rpc(vec![ok(&head), ok("null"), ok(&other_at), ok("null")]).await;
+        let (url, _) = scripted_rpc(vec![ok(&head), ok(&other_at), ok("null"), ok("null")]).await;
         let e = finalized(&ProviderBuilder::new().connect_http(url), mined.clone()).await.unwrap_err();
         assert!(e.contains("a reorg dropped that block"), "{e}");
         // No final block at all.
@@ -2278,6 +2341,37 @@ pub(crate) mod tests {
         assert!(!waiter.is_finished(), "it waits while the first holds its turn");
         drop(first);
         tokio::time::timeout(Duration::from_secs(5), waiter).await.expect("it goes once the turn is free").unwrap();
+    }
+
+    /// When a receipt's block is already the canonical finalized block, `finalized` returns it in one RPC call
+    /// (`eth_getBlockByNumber("finalized")`) without re-fetching `eth_getTransactionReceipt`.
+    #[tokio::test]
+    async fn finalized_fast_path_skips_redundant_receipt_fetch() {
+        let (block, hash) = block_json(42, None, 0);
+        let (url, taken) = scripted_rpc(vec![ok(&block)]).await;
+        let p = ProviderBuilder::new().connect_http(url);
+        let mut mined: TransactionReceipt = serde_json::from_value(serde_json::json!({
+            "transactionHash": format!("{:#x}", alloy::primitives::B256::repeat_byte(0x11)),
+            "transactionIndex": "0x0",
+            "blockHash": format!("{hash:#x}"),
+            "blockNumber": "0x2a",
+            "from": format!("{:#x}", Address::repeat_byte(0x22)),
+            "to": format!("{:#x}", Address::repeat_byte(0x33)),
+            "cumulativeGasUsed": "0x5208",
+            "gasUsed": "0x5208",
+            "effectiveGasPrice": "0x1",
+            "contractAddress": null,
+            "logs": [],
+            "logsBloom": format!("0x{}", "00".repeat(256)),
+            "type": "0x2",
+            "status": "0x1"
+        }))
+        .unwrap();
+        mined.block_number = Some(42);
+        mined.block_hash = Some(hash);
+        let got = finalized(&p, mined).await.unwrap();
+        assert_eq!(got.block_number, Some(42));
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 1, "only eth_getBlockByNumber(finalized) should be called");
     }
 }
 

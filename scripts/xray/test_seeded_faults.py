@@ -221,6 +221,8 @@ SET_ASIDE = "[goal] GET www.shop.example was called and its answer not taken: it
 # name: the log's lines, ending with the learn that saved the route `r`.
 LOG_SEEDS = {
     'picked-below-top': learn('w1', 'r', scores=(5, 9), picked=1),
+    'unchanged-answer': learn('w1', 'r', after=('[hears] candidate 7 gave the same answer for different inputs',)),
+    'narrow-list': learn('w1', 'r', reasons=('set aside 3 records beside 40 for the same ask',)),
     'door-took-calls': learn('w1', 'r', door=DOOR),
     'picked-without-fields': learn('w1', 'r', reasons=(NONE_OF_THE_FIELDS,)),
     'connection-as-refusal': learn('w1', 'r', after=('[call] GET www.shop.example/find error sending request', '[links] the second word was not kept')),
@@ -337,6 +339,15 @@ class ACleanRouteRaisesNothing(Seeded):
 
 
 class EachFaultRaisesItsFindingAlone(Seeded):
+    def test_a_plain_input_trial_that_goes_to_the_browser_is_seen_without_a_walk(self):
+        from wiring import Reader
+        line = '[hears] a plain request for /items/privateterm?q={q} answers the same whatever q says: the page is walked'
+        trial, = Reader(log=self.file('plain.log', [line])).pick()
+        self.assertEqual(ids(trial), {'unchanged-answer'})
+        self.assertEqual(trial['outcome'], 'plain read set aside before a browser walk')
+        self.assertIsNone(trial['early'])
+        self.assertNotIn('privateterm', str(trial))
+
     def test_each_fault_planted_in_a_route_raises_its_finding_and_no_other(self):
         got = {x['id']: ids(x) for x in run_xray(self.routes(*[seeded(n) for n in ROUTE_SEEDS]))['routes']}
         for name in ROUTE_SEEDS:

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -67,15 +68,36 @@ def _is_string_map(s: Optional[Dict[str, Any]]) -> bool:
     return bool(s) and s.get("type") == "object" and (s.get("additionalProperties") or {}).get("type") == "string"
 
 
+def _js_json(v: Any) -> str:
+    """Serializes a JSON value with JavaScript's JSON.stringify number rules: finite floats use
+    ``float_string`` (so ``1.0`` is ``1`` and ``-0.0`` is ``0``), and non-finite floats (NaN/Infinity)
+    serialize as ``null`` instead of invalid JSON tokens."""
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        return float_string(v) if math.isfinite(v) else "null"
+    if isinstance(v, str):
+        return json.dumps(v, ensure_ascii=False)
+    if isinstance(v, (list, tuple)):
+        return "[" + ",".join(_js_json(x) for x in v) + "]"
+    if isinstance(v, dict):
+        return "{" + ",".join(f"{json.dumps(str(k), ensure_ascii=False)}:{_js_json(val)}" for k, val in v.items()) + "}"
+    return json.dumps(v, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
 def _string_value(v: Any) -> str:
     """One value of a string-valued map (a route's inputs) as the string both SDKs send for it: a float as
-    JavaScript writes it, anything else that isn't a string as its JSON, as the node itself reads a bare
-    value in such a map."""
+    JavaScript writes it, anything else that isn't a string as its JS-compatible JSON, as the node itself
+    reads a bare value in such a map."""
     if isinstance(v, str):
         return v
     if isinstance(v, float):
         return float_string(v)
-    return json.dumps(v, ensure_ascii=False, separators=(",", ":"))
+    return _js_json(v)
 
 
 def _as_schema(s: Optional[Dict[str, Any]], v: Any) -> Any:

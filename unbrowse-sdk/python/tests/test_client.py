@@ -350,6 +350,7 @@ class ClientTest(unittest.TestCase):
         self.assertFalse(plain.optional)
         self.assertIsNone(plain.description)
         self.assertEqual(plain.options, [])
+
     def test_a_route_and_its_call_say_what_else_they_send_that_is_not_a_plain_read(self):
         route = self.node().search("hn stories")[0]
         self.assertFalse(route.write)
@@ -580,6 +581,7 @@ class ClientTest(unittest.TestCase):
                                                      "big": "10000000000000000", "bigger": "1e+21",
                                                      "small": "1e-7", "smaller": "0.000001", "zero": "0",
                                                      "inf": "Infinity", "nan": "NaN", "long": "123456789.12345679"}})
+
     def test_a_call_says_what_it_came_to_and_which_inputs_it_ignored(self):
         r = self.node().call("hn-search", {"q": "tauri", "page": 2, "tags": True})
         self.assertEqual((r.outcome, r.outcome_from), ("answered", "call.ok"))
@@ -710,6 +712,10 @@ class ClientTest(unittest.TestCase):
         self.assertEqual((busy.checked, busy.asked_network, busy.not_asked), (None, False, "another link is being looked up"))
         old = LinkPreview.of({"link": "unbrowse://example.com", "site": "example.com", "routes": []})
         self.assertEqual((old.checked, old.asked_network, old.not_asked, old.next), (None, None, None, ""))
+
+    def test_logins_site(self):
+        self.node().logins(site="example.com")
+        self.assertEqual(last()["url"], "/v1/logins?site=example.com")
 
     def test_logins_are_references_only(self):
         [login] = self.node().logins()

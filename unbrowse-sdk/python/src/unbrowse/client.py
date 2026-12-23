@@ -305,7 +305,7 @@ class UnbrowseNode:
 
     def setup(self, do: Optional[str] = None, host: Optional[str] = None) -> Dict[str, Any]:
         """The node's setup, step by step: each step done or not, a line saying where it stands, and the ``setup`` call
-        that does it. ``do`` acts on one (``accept_terms``, ``sign_in``, ``connect_apps``, ``web``, ``connect_site``
+        that does it. ``do`` acts on one (``accept_terms``, ``sign_up``, ``sign_in``, ``connect_apps``, ``web``, ``connect_site``
         with ``host``), asking the owner on their screen first. ``person`` in the answer is what to hand them (a link, a
         place in the app), never a command to type."""
         args: Dict[str, Any] = {}
@@ -573,9 +573,9 @@ class UnbrowseNode:
         """
         return LinkPreview.of(self._primitive("unbrowse_open", {"link": link}))
 
-    def logins(self) -> List[Login]:
+    def logins(self, site: Optional[str] = None) -> List[Login]:
         """Logins saved on the node, as references (``vault:<site>:<account>``). Values never leave the node."""
-        r: wire.LoginsResult = self._primitive("unbrowse_logins", {})
+        r: wire.LoginsResult = self._primitive("unbrowse_logins", {} if site is None else {"site": site})
         return [Login(ref=x.get("ref", ""), site=x.get("site", ""), code=x.get("code"), from_=x.get("from")) for x in (r or {}).get("logins") or []]
 
     def cards(self) -> List[Card]:
@@ -679,13 +679,22 @@ class UnbrowseNode:
         if wait_ms is not None:
             browse["wait_ms"] = int(wait_ms)
         # The initial request and all collections share the caller's deadline.
+        # Pace retries 0.5 s apart after the first collect (matching _collected)
+        # so an immediate still_working answer never busy-polls the node.
         limit = timeout or self.timeout
         until = time.monotonic() + limit
         r = self._primitive("unbrowse_browse", dict(browse), timeout=timeout)
+        next_collect = 0.0
         while isinstance(r, dict) and r.get("outcome") == "still_working" and r.get("ask"):
-            left_ms = int((until - time.monotonic()) * 1000)
+            if next_collect > 0:
+                delay = min(next_collect, until) - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+            now = time.monotonic()
+            left_ms = int((until - now) * 1000)
             if left_ms < 1:
                 raise error_for(f"the node didn't answer within {limit} s", 0, "timeout")
+            next_collect = now + 0.5
             r = self._primitive(
                 "unbrowse_do",
                 {"ask": r["ask"], "session": session or self.session, "wait_ms": min(300000, left_ms)},

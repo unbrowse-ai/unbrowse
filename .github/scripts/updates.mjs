@@ -354,10 +354,8 @@ export function changedTargets(command, args, was, now, releaseManifest) {
       break;
     }
     case "share": {
-      // Digits only: Number("") is 0, and the dispatch's value defaults to "", so a share run with
-      // the value left blank would sign canary_share 0 instead of saying the percent is missing.
-      const share = /^\d+$/.test(String(args[0] ?? "").trim()) ? Number(String(args[0]).trim()) : NaN;
-      if (!(share >= 0 && share <= 100)) throw new Error("the share is a whole percent, 0 to 100");
+      const share = Number(args[0]);
+      if (!(Number.isInteger(share) && share >= 0 && share <= 100)) throw new Error("the share is a whole percent, 0 to 100");
       targets = nextTargets(now, was?.targets, (t) => void (t.canary_share = share));
       break;
     }
@@ -500,8 +498,7 @@ function option(args, name) {
 function role(spec) {
   const [keys, threshold] = (spec ?? "").split(":");
   const r = { keys: keys.split(",").filter(Boolean).map((k) => k.toLowerCase()), threshold: Number(threshold) };
-  if (!r.keys.length || new Set(r.keys).size !== r.keys.length || !r.keys.every((k) => /^[0-9a-f]{64}$/.test(k)) ||
-      !(Number.isInteger(r.threshold) && r.threshold >= 1 && r.threshold <= r.keys.length)) {
+  if (!r.keys.length || !r.keys.every((k) => /^[0-9a-f]{64}$/.test(k)) || !(r.threshold >= 1 && r.threshold <= r.keys.length)) {
     throw new Error(`a role is <hex key>,…:<how many must sign>, not ${spec}`);
   }
   return r;
