@@ -39,7 +39,7 @@ test("a member node holding little is sent the drip on its first read of a netwo
   globalThis.fetch = async (_url, init) => {
     const { method, params } = JSON.parse(init.body);
     const result =
-      method === "eth_getBalance" ? "0x0"
+      method === "eth_getBalance" ? (params[0].toLowerCase() === node ? "0x0" : "0xde0b6b3a7640000")
       : method === "eth_gasPrice" ? "0x2540be400"
       : method === "eth_getTransactionCount" ? "0x7"
       : method === "eth_sendRawTransaction" ? ((raw = params[0]), "0x" + "ab".repeat(32))

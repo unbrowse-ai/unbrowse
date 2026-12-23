@@ -62,6 +62,7 @@ test("a multipart completion whose parts are not a list of numbered etags is a 4
     JSON.stringify({ parts: Array.from({ length: 10_001 }, (_, i) => ({ partNumber: i + 1, etag: "a" })) }),
     JSON.stringify({ parts: [{ partNumber: 1 }] }),
     JSON.stringify({ parts: [{ partNumber: 0, etag: "a" }] }),
+    JSON.stringify({ parts: [{ partNumber: 10_001, etag: "a" }] }),
     JSON.stringify({ parts: [{ partNumber: 1.5, etag: "a" }] }),
     JSON.stringify({ parts: [{ partNumber: 1, etag: "" }] }),
     JSON.stringify({
