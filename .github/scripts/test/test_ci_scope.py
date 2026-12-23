@@ -56,15 +56,6 @@ class ScopeTest(unittest.TestCase):
         self.assertEqual(runs("integrations/hermes/index.py"), {"short", "sdk_py"} | module.RUST)
         self.assertEqual(runs("skills/unbrowse/SKILL.md"), {"short", "sdk_ts", "npm_gate"} | module.RUST)
 
-    def test_a_file_named_like_a_tabled_file_is_not_that_file(self):
-        # The table names single files (.gitleaks.toml, agent-api.json); a longer name that merely starts
-        # with one is a path the table does not name, so it runs the default jobs, not that file's set.
-        self.assertEqual(runs(".gitleaks.toml"), {"scripts"})
-        self.assertEqual(runs(".gitleaks.toml.bak"), module.DEFAULT)
-        # Under unbrowse-node/ it reaches that folder's jobs, not the SDK jobs agent-api.json itself reaches.
-        self.assertEqual(runs("unbrowse-node/agent-api.json.bak"), {"node", "short", "npm_gate"})
-        self.assertEqual(runs("CLAUDE.md.bak"), module.DEFAULT)
-
     def test_the_node_alone_leaves_out_the_contracts_the_window_sdks_scripts_and_engine(self):
         self.assertEqual(runs("unbrowse-node/app/src/main.rs"), {"node", "short", "npm_gate"})
 

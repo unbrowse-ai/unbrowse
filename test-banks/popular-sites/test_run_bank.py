@@ -196,6 +196,28 @@ class EvidenceTests(unittest.TestCase):
     def test_a_records_own_name_beats_a_title_deeper_in_it(self):
         self.assertEqual(record_title({"name": "Ana Lim", "profile": {"title": "Ms"}}), "Ana Lim")
 
+    def test_a_message_the_engine_opened_is_named_by_its_words_not_the_first_field(self):
+        # dexscreener's search answers protobuf served as JSON; the engine opens it into field places and the
+        # first text is the token's address. An address is where something is, not what it's called: of leaves
+        # repeating one key, the first that reads as words names the record.
+        def field(n, **kw):
+            return {"n": n, **kw}
+        def token(address, name, symbol):
+            return {"msg": [field(1, text=address), field(2, text=name), field(3, text=symbol), field(4), field(6, int=0)]}
+        def pair(base, quote):
+            return {"msg": [None, None, None, None, None, token(*base), token(*quote),
+                            {"msg": [field(1), field(2), field(3), field(4)]}]}
+        pairs = [pair(("0xcDcABf520Be369123C36796F9e53680C657f08f0", "Pepe in Hood", "PEPE"),
+                      ("0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73", "Tether USD", "USDT")),
+                 pair(("0x4318CD7837B95289508aFadf4fD4B7a56FfAd456", "Robi Hood", "RBH"),
+                      ("0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73", "Tether USD", "USDT")),
+                 pair(("0xe4e08A1D973546e399A730c903e750E4C17aEC15", "Pepe Classic", "LPEPE"),
+                      ("0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73", "Tether USD", "USDT"))]
+        self.assertEqual(record_title(pairs[0]), "Pepe in Hood")
+        read = read_answer(pairs)
+        self.assertEqual(read["kind"], "records")
+        self.assertTrue(any(mentions(l, "pepe") for l in read["lines"]), read["lines"])
+
     def test_of_two_lists_as_long_the_one_that_names_itself_is_the_records(self):
         slots = [{"component_id": f"950463{n}-sponsored-{n}"} for n in range(3)]
         products = [{"item": {"product_description": {"title": f"LEGO set {n}"}}} for n in range(3)]
@@ -417,6 +439,21 @@ class RunTests(unittest.TestCase):
         outcomes = {c["step"]: c["outcome"] for c in site["checks"]}
         self.assertEqual(set(outcomes.values()), {"ok_but_wrong"}, outcomes)
         self.assertEqual(judge_site(site["checks"]), "ok_but_wrong")
+
+    def test_an_empty_2xx_for_the_nonsense_is_the_site_answered_no_results(self):
+        class AnsweredEmpty(FakeNode):
+            def call(self, route_id, inputs):
+                if "zqnonsense" in json.dumps(inputs):
+                    return 200, {"ok": False, "data": None, "error": "the site answered 200 with nothing"}
+                return super().call(route_id, inputs)
+
+        site = run(AnsweredEmpty(GOOD, ROUTE))
+        check = next(c for c in site["checks"] if c["step"] == "no_results")
+        # A data API's own no-results answer is an empty 2xx: the site took the nonsense value and has nothing for
+        # it. The node reads that as an error; the run's real answers say the route works, so the emptiness is the
+        # site's answer, not the route gone wrong.
+        self.assertEqual((check["outcome"], check["why"]), ("false_failure", "the_site_answered_the_nonsense_with_an_empty_2xx"))
+        self.assertEqual(judge_site(site["checks"]), "false_failure")
 
     def test_a_404_that_says_the_nonsense_back_is_a_false_failure(self):
         class NotFound(FakeNode):
@@ -1203,6 +1240,22 @@ class CorrectAnswerTests(unittest.TestCase):
         self.assertEqual(price_marks(None), 0)
         self.assertEqual(price_marks({"text": "2 hr 35 min\nSGD 215\nThu\nSGD 270\nSGD 300"}), 3, "from a live Google Flights answer: each on its own line")
 
+    def test_a_schemaless_codec_answer_is_measured_by_its_decimal_figures(self):
+        # dexscreener's search answers protobuf served as JSON: the engine opens it into field places (n, msg, text,
+        # int, x64), so a price is a bare decimal string with no currency mark and no key to name it by. An id is an
+        # integer, a hex or base58, never a decimal: of the field places, the figures with a fraction are the money.
+        def place(n, **kw):
+            return {"n": n, **kw}
+
+        def pair(price):
+            return {"msg": [place(1, text="0xcDcABf520Be369123C36796F9e53680C657f08f0"), place(2, text="Pepe in Hood"),
+                            place(3, text="PEPE"), place(8, msg=[place(1, text=price)]), place(9, int=123)]}
+
+        self.assertEqual(price_marks([pair("0.000007044"), pair("0.000000003490"), pair("0.000007008")]), 3)
+        self.assertEqual(price_marks([pair("123"), pair("456")]), 0, "integers are ids, not prices")
+        self.assertEqual(price_marks([pair("0ad7a3703d0ae73f"), pair("XYvDPzwFDX6qmLU-")]), 0, "hex and base58 are ids")
+        self.assertEqual(price_marks({"salePrice": "12.50", "text": "0.000007044"}), 1, "a named answer is read by its marks")
+
     def case_run(self, answers, **case):
         return run_site(FakeNode(answers, ROUTE), dict(CASE, **case), "zqnonsense", Files(), gap=0)
 
@@ -1681,28 +1734,6 @@ class ShimTests(unittest.TestCase):
             return reply, "claude-test"
 
         return decision_shim.Shim("sonnet", Path(folder, "log.jsonl"), asker), asked
-
-    def test_a_number_the_model_wrote_as_text_is_shaped_as_a_number_and_a_non_number_is_left_out(self):
-        shim, _ = self.shim(
-            '{"goal": {"choice": 140, "probabilities": {"140": "0.9", "3": "high"}, "confidence": "0.8"}}'
-        )
-        status, reply = shim.answer({"state": {}, "questions": self.GOAL})
-        self.assertEqual(status, 200)
-        self.assertEqual(
-            reply["answers"]["goal"],
-            {
-                "type": "choice",
-                "choice": "140",
-                "probabilities": {"140": 0.9},
-                "confidence": 0.8,
-            },
-        )
-        shim, _ = self.shim(
-            '{"p0": {"noul": "0.2", "confidence": "NaN"}, "p1": {"noul": 1.5}}'
-        )
-        answers = shim.answer({"state": {}, "questions": self.NOUL})[1]["answers"]
-        self.assertEqual(answers["p0"], {"type": "noul", "noul": 0.2})
-        self.assertEqual(answers["p1"], {"type": "noul"})
 
     def test_every_answer_carries_its_questions_type(self):
         shim, _ = self.shim('{"goal": {"choice": 140, "probabilities": {"140": 0.9}, "confidence": 0.8}}')

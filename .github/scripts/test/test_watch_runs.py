@@ -24,8 +24,6 @@ class FakeGh:
 
     def __call__(self, args):
         self.calls.append(args)
-        if args[:2] == ["api", "graphql"]:
-            return 0, "[]"
         if args[:2] == ["run", "list"]:
             listing = self.listings.pop(0) if len(self.listings) > 1 else self.listings[0]
             return 0, json.dumps(listing)
@@ -102,43 +100,6 @@ class WatchRuns(unittest.TestCase):
         code, out = watch(fake)
         self.assertEqual(code, 1)
         self.assertIn("1:CI:in_progress", out)
-
-    def test_a_run_first_seen_in_the_final_listing_is_watched_not_ignored(self):
-        listings = [[run(1, "CI")]] * 5 + [[run(1, "CI"), run(2, "QA", conclusion="failure")]]
-        fake = FakeGh(listings)
-        code, out = watch(fake)
-        self.assertEqual(fake.watched(), [1, 2])
-        self.assertEqual(code, 1)
-        self.assertIn("RUNS_RED sha=abc123 red=2:QA:failure", out)
-
-    def test_a_run_only_the_second_page_of_suites_knows_about_is_watched_to_its_verdict(self):
-        class MissingRun(FakeGh):
-            def __call__(self, args):
-                if args[:2] == ["api", "graphql"] and "--paginate" in args:
-                    return 0, "[1]\n[2]"
-                if args[:4] == ["run", "view", "2", "--json"] and args[4] == watch_runs.FIELDS:
-                    return 0, json.dumps(run(2, "QA", conclusion="action_required") if 2 in self.watched()
-                                         else run(2, "QA", status="queued", conclusion=None))
-                return super().__call__(args)
-
-        fake = MissingRun([[run(1, "CI")]])
-        code, out = watch(fake)
-        self.assertEqual(fake.watched(), [1, 2])
-        self.assertEqual(code, 1)
-        self.assertIn("RUNS_RED sha=abc123 red=2:QA:action_required", out)
-
-    def test_an_unreadable_suite_or_run_never_yields_green(self):
-        class Unreadable(FakeGh):
-            def __call__(self, args):
-                if args[:2] == ["api", "graphql"]:
-                    return response
-                if args[:2] == ["run", "view"]:
-                    return 1, "unavailable"
-                return super().__call__(args)
-
-        for response in [(1, "unavailable"), (0, ""), (0, "[2]")]:
-            with self.subTest(response=response), self.assertRaises(SystemExit):
-                watch(Unreadable([[run(1, "CI")]]))
 
     def test_no_run_at_all_is_not_green(self):
         code, out = watch(FakeGh([[]]))

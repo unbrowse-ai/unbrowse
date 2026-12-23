@@ -43,8 +43,8 @@ def allowed(relative: PurePosixPath) -> bool:
 
 
 def take(draft: Path, checkout: Path) -> list[str]:
-    """Copies the draft's allowed files into `checkout`; returns what it took. Refuses a link anywhere in the draft; a refused draft changes nothing in the checkout, because every file is checked before any is copied."""
-    planned = []
+    """Copies the draft's allowed files into `checkout`; returns what it took. Refuses a link anywhere in the draft."""
+    taken = []
     for path in sorted(draft.rglob("*")):
         if path.is_symlink():
             raise ValueError(f"{path.relative_to(draft)} is a link")
@@ -61,11 +61,6 @@ def take(draft: Path, checkout: Path) -> list[str]:
             target = target / part
             if target.is_symlink():
                 raise ValueError(f"{target.relative_to(checkout)} is a link in the checkout")
-        planned.append((path, target, relative))
-        pass  # copied below, once every file has been checked
-        pass
-    taken = []
-    for path, target, relative in planned:
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, target)
         taken.append(relative.as_posix())
