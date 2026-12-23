@@ -692,3 +692,75 @@ fn a_walks_capture_reads_back_as_the_calls_it_made() {
     assert!(trace_from_walk(&dir, "never-walked").is_none_or(|t| t.exchanges.is_empty()));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn route_validation_a_titled_subject_varies_among_sibling_pages() {
+    let url = "https://manual.example/fr-CA/reference/Sequence/rotate/";
+    let page = seen("GET", url, r#"<html><title>Sequence.prototype.rotate() | Reference</title>
+        <a href="../reverse/">reverse</a><a href="../slice/">slice</a></html>"#, true);
+    let trace = Trace { exchanges: vec![page], inputs: vec![] };
+    let (inputs, _) = path_inputs(url, "show the documentation for Sequence.rotate", &trace);
+    assert_eq!(inputs, [("sequence".into(), "rotate".into())]);
+    let fixed = "https://manual.example/fr-CA/reference/search/?q=rotate";
+    let page = seen("GET", fixed, "<html><title>Search</title><a href='../'>Home</a></html>", true);
+    assert!(path_inputs(fixed, "show the search results", &Trace { exchanges: vec![page], inputs: vec![] }).0.is_empty());
+}
+
+// Both lists name the word. Only the page has the whole collection. A high score or
+// a confident proposal for the smaller call must not bypass the comparison.
+fn competing_lists(goal: &str, count: usize, model: Option<usize>) -> usize {
+    let url = "https://market.example/search/lantern/";
+    let listed = |n: usize| serde_json::json!({"results": (0..n).map(|i| serde_json::json!({
+        "listing": {"id": i, "title": format!("Paper lantern {i}"), "price": format!("${i}.00")}
+    })).collect::<Vec<_>>()});
+    let state = listed(40);
+    let page = seen("GET", url, &format!(r#"<html><body><script type="application/json">{state}</script></body></html>"#), true);
+    let mut strip = seen("POST", "https://market.example/api/rental-search", &listed(count).to_string(), false);
+    strip.request_body = Some(r#"{"query":{"word":"lantern"}}"#.into());
+    let trace = Trace { exchanges: vec![page, strip], inputs: vec![] };
+    let view = view_of("t", url, "market.example", &trace, 0);
+    let values = vec!["lantern".to_string()];
+    let scores = vec![(28.5, 1, false, vec![]), (18.8, 0, false, vec![])];
+    let shown = page_shown(&trace.exchanges, url, &[]);
+    let passes = |i| may_answer(&trace, i, goal, url, &values, &shown, &view.site);
+    walk_pick(&trace, &view, goal, &values, scores, &passes, model).expect("the page answers").0
+}
+
+#[test]
+fn route_validation_a_small_list_echoing_the_query_is_still_a_side_list() {
+    assert_eq!(competing_lists("search listings", 3, None), 0);
+    assert_eq!(competing_lists("search listings", 12, None), 0);
+    assert_eq!(competing_lists("search listings", 40, None), 1, "the data call wins for comparable results");
+    assert_eq!(competing_lists("search rental listings", 3, None), 1, "the caller asked for the narrower list");
+}
+
+#[test]
+fn route_validation_a_proposed_list_must_compete_on_its_records() {
+    assert_eq!(competing_lists("search listings", 3, Some(1)), 0);
+    assert_eq!(competing_lists("search listings", 0, Some(1)), 0);
+    assert_eq!(competing_lists("search listings", 40, Some(1)), 1);
+    assert_eq!(competing_lists("search rental listings", 3, Some(1)), 1);
+}
+
+#[test]
+fn route_validation_an_identical_reply_to_another_word_loses_to_a_responsive_list() {
+    let url = "https://market.example/browse?q=lantern";
+    let records = |word: &str| serde_json::json!({"items": (0..8).map(|i|
+        serde_json::json!({"id": i, "title": format!("Paper {word} {i}"), "price": format!("${i}.00")})
+    ).collect::<Vec<_>>()}).to_string();
+    let a = records("lantern");
+    let b = records("shade");
+    let trace = Trace { exchanges: vec![
+        seen("GET", "https://market.example/search?q=lantern", &a, false),
+        seen("GET", "https://market.example/search?q=shade", &a, false),
+        seen("GET", "https://market.example/list?q=lantern", &a, false),
+        seen("GET", "https://market.example/list?q=shade", &b, false),
+    ], inputs: vec![] };
+    let view = view_of("t", url, "market.example", &trace, 0);
+    let scores = vec![(30., 0, false, vec![]), (25., 2, false, vec![])];
+    let pick = walk_pick(&trace, &view, "search for titles and prices", &["lantern".into()], scores, &|_| true, Some(0));
+    assert_eq!(pick.expect("a responsive candidate").0, 2);
+    let next = seen("GET", "https://market.example/search?q=lantern&page=2", &a, false);
+    let paged = Trace { exchanges: vec![trace.exchanges[0].clone(), next], inputs: vec![] };
+    assert!(!experiment::unchanged_in_walk(&paged, 0, &["lantern".into()]), "a new cursor did not change the ask");
+}

@@ -61,6 +61,8 @@ pub struct CaptureLog {
     failed: bool,
     /// What `say_open` last wrote beside the log.
     said_open: String,
+    /// How many times `follow_a_rewrite` switched to a newly replaced file (e.g. after compaction).
+    rewrites: u64,
 }
 
 impl CaptureLog {
@@ -151,7 +153,7 @@ impl CaptureLog {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         }
-        let log = Self { file, pending: Vec::new(), secrets, named, count, path, kept, sealer, redacts, failed: false, said_open: String::new() };
+        let log = Self { file, pending: Vec::new(), secrets, named, count, path, kept, sealer, redacts, failed: false, said_open: String::new(), rewrites: 0 };
         // What an older log settled as it opened is named in the file from now on: marked as any secret named here is.
         // One the rewrite couldn't take out is still in the file, and the next open finds it there again.
         if replaced_now {
@@ -242,6 +244,16 @@ impl CaptureLog {
         self.failed
     }
 
+    /// How many times the log handle followed an atomic file replacement.
+    pub fn rewrites(&self) -> u64 {
+        self.rewrites
+    }
+
+    /// Current byte length of the log file being appended to.
+    pub fn byte_len(&self) -> u64 {
+        self.file.metadata().map(|m| m.len()).unwrap_or(0)
+    }
+
     /// A rewrite puts a new file in the log's place, and another process can have the log open: the daemon and a walk
     /// write the same one. What this handle wrote from then on went into the old file, which nobody can read.
     #[cfg(unix)]
@@ -255,6 +267,7 @@ impl CaptureLog {
         if moved {
             if let Ok(file) = OpenOptions::new().append(true).open(&self.path) {
                 self.file = file;
+                self.rewrites = self.rewrites.saturating_add(1);
             }
         }
     }
@@ -1524,6 +1537,24 @@ mod tests {
         std::fs::remove_file(other.path().join("s.secrets")).unwrap();
         std::fs::create_dir(other.path().join("s.secrets")).unwrap();
         assert!(CaptureLog::open_in_sealed(other.path(), "s", Some(Box::new(Keyed(0x5a)))).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follow_a_rewrite_reports_when_log_was_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = CaptureLog::open_in(dir.path(), "compact-watch").unwrap();
+        log.write(serde_json::json!({ "type": "action", "t": 1.0, "action": "navigate", "value": "https://shop.example/" }));
+        assert_eq!(log.rewrites(), 0);
+        assert!(log.byte_len() > 0);
+        let path = dir.path().join("compact-watch.jsonl");
+        let tmp = dir.path().join("compact-watch.jsonl.compacting");
+        std::fs::write(&tmp, "{\"type\":\"action\",\"t\":2.0}\n").unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        log.write(serde_json::json!({ "type": "action", "t": 3.0 }));
+        assert_eq!(log.rewrites(), 1, "handle must report following the atomic replacement");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"t\":2.0") && text.contains("\"t\":3.0"), "{text}");
     }
 
     /// A log with nothing a secret could be in is opened as it is, and again, without a list to settle.

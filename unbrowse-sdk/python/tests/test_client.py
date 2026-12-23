@@ -697,6 +697,10 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(last()["url"], "/v1/open?q=unbrowse%3A%2F%2Fexample.com")
         self.assertEqual((p.site, p.unavailable, p.routes[0].link, p.routes[0].listed_what), ("example.com", "no chain", "unbrowse://example.com/0xe", "flights"))
 
+    def test_logins_site(self):
+        self.node().logins(site="example.com")
+        self.assertEqual(last()["url"], "/v1/logins?site=example.com")
+
     def test_opening_a_link_says_whether_the_network_was_asked_and_checked_it(self):
         from unbrowse import LinkPreview
 

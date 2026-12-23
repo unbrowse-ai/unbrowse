@@ -609,11 +609,16 @@ struct Read {
     /// Whether lists of records inside it are read too: a record's own parts are, an answer read as one record's
     /// lists are not.
     lists: bool,
+    /// How many values in it are amounts, and whether every key is a field's place rather than its name: a reply the
+    /// engine opened from a schema-less codec (a protobuf body served as JSON, dexscreener's search) names its fields
+    /// by number, so a price is an amount with no name to hold it by, and the places stand for the names (`n`, `msg`).
+    amounts: usize,
+    schema_less: bool,
 }
 
 impl Read {
     fn of(record: &Value, most: usize) -> Self {
-        let mut r = Read { lists: true, ..Read::default() };
+        let mut r = Read { lists: true, schema_less: true, ..Read::default() };
         r.walk(record, 0, most, false);
         r.text = r.text.to_lowercase();
         r
@@ -629,13 +634,18 @@ impl Read {
         match v {
             Value::Object(map) => {
                 for (k, x) in map {
+                    if !field_place(k) {
+                        self.schema_less = false;
+                    }
                     let words = key_words(k);
                     let image = image || words.iter().any(|w| image_word(w));
                     if !x.is_boolean() && !x.is_null() {
                         self.release_version |= x.as_str().is_some_and(|value| release_field(&words, value));
                         self.identifier |= words.iter().any(|w| matches!(w.as_str(), "id" | "slug" | "code"))
                             && (x.is_number() || x.as_str().is_some_and(|s| !s.trim().is_empty()));
-                        self.keys.push((words, amount(x)));
+                        let is_amount = amount(x);
+                        self.amounts += usize::from(is_amount);
+                        self.keys.push((words, is_amount));
                     }
                     self.walk(x, depth + 1, most, image);
                 }
@@ -682,11 +692,21 @@ impl Read {
             // answer's `price`, an amount under a key that names any cost.
             || (f.shape == Shape::Money && !f.now && self.keys.iter().any(|(k, amount)| *amount && k.iter().any(|w| names_a_cost(w))))
             || match f.shape {
-                Shape::Money => self.money,
+                // A schema-less answer (a protobuf body) has amounts but no names: a goal for prices is held by
+                // the amounts themselves, never by a count of two (an id and a version).
+                Shape::Money => self.money || (self.schema_less && self.amounts >= 3),
                 Shape::Date => self.date,
                 Shape::Link | Shape::Plain | Shape::ReleaseVersion => false,
             }
     }
+}
+
+/// A key that is a field's place, not its name: what a schema-less codec (protobuf) is opened as.
+fn field_place(key: &str) -> bool {
+    matches!(key,
+        "n" | "msg" | "text" | "num" | "number" | "bytes" | "bool" | "double" | "float" | "int"
+            | "b64" | "x64" | "u32" | "u64" | "i32" | "i64" | "f32" | "f64" | "sint" | "fixed")
+        || key.parse::<u32>().is_ok()
 }
 
 fn image_word(word: &str) -> bool {
@@ -800,7 +820,7 @@ pub(crate) fn release_field(words: &[String], value: &str) -> bool {
     };
     let Some((field, qualifiers)) = words.split_last() else { return false };
     matches!(field.as_str(), "version" | "tag" | "release" | "latest")
-        && qualifiers.iter().all(|w| matches!(w.as_str(), "latest" | "current" | "published" | "release" | "newest" | "max" | "maximum" | "stable"))
+        && qualifiers.iter().all(|w| matches!(w.as_str(), "latest" | "current" | "published" | "release" | "newest" | "max" | "maximum" | "stable" | "default"))
         && release_version_token(value)
 }
 
@@ -1339,6 +1359,46 @@ mod tests {
         let no_cost = serde_json::json!({"itineraryList": (0..6).map(|n| serde_json::json!({"flightNo": format!("CA9{n}"), "seats": 9 - n, "feet": 38000})).collect::<Vec<_>>()});
         assert!(!holding(&no_cost, &goal, &[]).has_shapes(), "a count and a height are no fare");
         assert!(names_a_cost("prices") && names_a_cost("fare") && !names_a_cost("feet") && !names_a_cost("priceless"));
+    }
+
+    /// The pairs a DEX search answers with (dexscreener, 10 Dec 2026): a map of chains to pairs, each pair's
+    /// price a string amount under `priceUsd`. The goal asks for prices; the answer holds them.
+    #[test]
+    fn a_dex_search_answer_holds_its_prices() {
+        let goal = fields("search token pairs with prices");
+        let answer = serde_json::json!({"solana": (0..5).map(|n| serde_json::json!({
+            "baseToken": {"symbol": format!("PEPE{n}")}, "priceUsd": "0.00000123",
+            "priceNative": "0.0000004", "priceChange": {"h24": 1.2 + n as f64},
+            "liquidity": {"usd": 12345.6}, "volume": {"h24": 900.0}})).collect::<Vec<_>>()});
+        let h = holding(&answer, &goal, &[]);
+        assert!(h.has_shapes(), "a pair's priceUsd is a price: {:?}", h.covered);
+        let g = holding_for_goal(&answer, &goal, &[], "search token pairs with prices");
+        assert!(g.has_shapes(), "the walk's own reader holds them too: {:?}", g.covered);
+    }
+
+    /// The real body a dexscreener search answered with (recorded 10 Dec 2026): protobuf, served as
+    /// `application/json`, opened by the engine into a tree of field places. It holds the pairs and their prices, so
+    /// a goal that asks for prices is held.
+    #[test]
+    fn the_dexscreener_body_it_recorded_holds_prices() {
+        use base64::Engine;
+        let Ok(b64) = std::fs::read_to_string("/tmp/dexbody.b64") else { return };
+        let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).expect("base64");
+        let text = unbrowse_route::wire::reply_text("application/json", &bytes).expect("read");
+        let answer: Value = serde_json::from_str(&text).expect("json");
+        let goal = fields("search token pairs with prices");
+        let h = holding_for_goal(&answer, &goal, &["pepe".to_string()], "search token pairs with prices");
+        let keys: std::collections::BTreeSet<String> = {
+            fn walk(v: &Value, out: &mut std::collections::BTreeSet<String>) {
+                match v {
+                    Value::Object(m) => for (k, x) in m { out.insert(k.clone()); walk(x, out); },
+                    Value::Array(a) => for x in a { walk(x, out) },
+                    _ => {}
+                }
+            }
+            let mut out = Default::default(); walk(&answer, &mut out); out
+        };
+        assert!(h.has_shapes(), "keys={:?} covered={:?}", keys, h.covered);
     }
 
     /// An article shows its one date once, in its dateline; a goal for one thing holds it there, while a list still

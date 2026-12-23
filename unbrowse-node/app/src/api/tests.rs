@@ -369,6 +369,63 @@ fn what_the_owners_session_gave_is_never_said_to_an_agent() {
     assert_eq!(route_json(&named)["inputs"][0]["default"], json!("lamps"));
 }
 
+#[test]
+fn unbrowse_logins_preserves_vault_refs_when_account_matches_held_cookie() {
+    let home = store::scratch_home("logins-unmasked-ref");
+    std::fs::create_dir_all(store::jars_dir()).unwrap();
+    let (rt, node, agent) = agent_node(&home);
+    let keep = crate::vault_keep(node.key().map(|k| k as &dyn unbrowse_core::KeyStore)).unwrap();
+    crate::vault::add(&keep, "venues.example", "alice@example.org", "stored", Some("demo-secret"), "You").unwrap();
+    let jar = std::collections::BTreeMap::from([("member_email".to_string(), "alice@example.org".to_string())]);
+    store::write_json(&store::jar_path("other.example"), &unbrowse_files::JAR, &jar).unwrap();
+    let p = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_logins").unwrap();
+    let reply = rt.block_on(run_primitive(p, &node, &agent, json!({}), "unbrowse_logins")).unwrap();
+    let refs: Vec<&str> = reply["logins"].as_array().unwrap().iter().filter_map(|x| x["ref"].as_str()).collect();
+    assert!(refs.contains(&"vault:venues.example:alice@example.org"), "vault ref corrupted: {refs:?}");
+    assert!(refs.iter().all(|r| !r.contains("vault:session:")), "session ref leaked into login ref: {refs:?}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn bind_inputs_accepts_quoted_and_slugified_spaced_input_names() {
+    let r = route("spaced", "shop.example", "search venues", &["regions", "Search venues at City"]);
+    let (quoted, ignored_q) = goal::bind_inputs(&r, HashMap::from([
+        ("regions".into(), "27".into()),
+        ("\"Search venues at City\"".into(), "Little Green Cafe".into()),
+    ]));
+    assert!(ignored_q.is_empty(), "{ignored_q:?}");
+    assert_eq!(quoted.get("Search venues at City").map(String::as_str), Some("Little Green Cafe"));
+
+    let (slug, ignored_s) = goal::bind_inputs(&r, HashMap::from([
+        ("regions".into(), "27".into()),
+        ("search_venues_at_city".into(), "Little Green Cafe".into()),
+    ]));
+    assert!(ignored_s.is_empty(), "{ignored_s:?}");
+    assert_eq!(slug.get("Search venues at City").map(String::as_str), Some("Little Green Cafe"));
+
+    let ambig = route("ambig", "shop.example", "search", &["First-Name", "First Name"]);
+    let (_, ignored_a) = goal::bind_inputs(&ambig, HashMap::from([("first_name".into(), "Ada".into())]));
+    assert_eq!(ignored_a, vec!["first_name".to_string()], "ambiguous normalized match must stay ignored");
+    let (_, ignored_a2) = goal::bind_inputs(&ambig, HashMap::from([("First-Name".into(), "Ada".into()), ("first_name".into(), "Grace".into())]));
+    assert_eq!(ignored_a2, vec!["first_name".to_string()], "ambiguous normalized match stays ignored even when one variant is already bound");
+}
+
+#[test]
+fn said_to_an_agent_spares_walked_phrase_inside_callers_input() {
+    let mut r = route("phrase", "shop.example", "search Green Cafe", &["Search venues at City"]);
+    r.inputs[0].default = Some("Green Cafe".into());
+    r.given = vec!["Search venues at City".into()];
+    r.session_gave = true;
+    let payload = json!({ "list": [{ "name": "Little Green Cafe @ Bukit" }, { "name": "Green Cafe @ West" }] });
+    let spared = said_to_an_agent_who_sent(&r, payload.clone(), &["Little Green Cafe"]);
+    assert_eq!(spared["list"][0]["name"], "Little Green Cafe @ Bukit");
+    assert_eq!(spared["list"][1]["name"], "Green Cafe @ West");
+    let masked = said_to_an_agent_who_sent(&r, payload.clone(), &["Blue Bistro"]);
+    assert_eq!(masked["list"][0]["name"], "Little {Search venues at City} @ Bukit");
+    let partial = said_to_an_agent_who_sent(&r, payload, &["LittleGreenCafeNow"]);
+    assert_eq!(partial["list"][0]["name"], "Little {Search venues at City} @ Bukit", "non-word-boundary must stay masked");
+}
+
 /// A node for an agent's calls in a scratch home: its runtime, the node and the agent's key.
 fn agent_node(home: &std::path::Path) -> (tokio::runtime::Runtime, Arc<Node>, Agent) {
     let h = home.to_path_buf();
@@ -2858,14 +2915,14 @@ fn an_mcp_agent_lists_the_vaults_references_as_http_does() {
     let r = call(headers.clone(), json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "unbrowse_logins", "arguments": {} } }));
     assert_eq!(r["result"]["isError"], json!(false), "{r}");
     let seen: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(seen, rt.block_on(async { logins_view() }), "the same view GET /v1/logins gives");
+    assert_eq!(seen, rt.block_on(async { logins_view(None) }), "the same view GET /v1/logins gives");
     // Written compact: the agent pays a token for every space of indentation, and that was 44% of a search's reply.
     assert_eq!(r["result"]["content"][0]["text"].as_str().unwrap(), serde_json::to_string(&seen).unwrap(), "the reply's text is compact JSON");
     assert_eq!(seen["logins"][0], json!({ "ref": "vault:github.com:me", "site": "github.com", "code": "vault:code:github.com:me" }));
     // A security code's reference only while the owner keeps them, and only for a card kept with one (#185).
     assert_eq!((seen["cards"][0]["last4"].clone(), seen["cards"][0]["number"].clone(), seen["cards"][0]["cvv"].clone()), (json!("4242"), json!("vault:card:visa:number"), json!(null)));
     store::save_settings(&store::Settings { keep_card_codes: true, ..store::load_settings() }).unwrap();
-    let view = logins_view();
+    let view = logins_view(None);
     assert_eq!((view["cards"][0]["cvv"].clone(), view["cards"][1]["cvv"].clone()), (json!("vault:card:visa:cvv"), json!(null)));
     for card in view["cards"].as_array().unwrap() {
         crate::apischema::check(&crate::apischema::r("Card"), card, &crate::apischema::types()).unwrap();
@@ -3044,7 +3101,7 @@ fn the_tool_list_stays_small_and_keeps_every_argument() {
         ("unbrowse_browse", &["do", "goal", "session", "site", "wait_ms"], &["do"]),
         ("unbrowse_challenge", &["action", "key", "ms", "quick", "session", "site", "steps", "text", "to_x", "to_y", "url", "x", "y"], &["action"]),
         ("unbrowse_observe", &["goal", "session", "site"], &[]),
-        ("unbrowse_logins", &[], &[]),
+        ("unbrowse_logins", &["site"], &[]),
         ("unbrowse_open", &["link"], &["link"]),
         ("unbrowse_call", &["browser", "fields", "inputs", "route_id"], &["route_id"]),
         ("unbrowse_inspect", &["route_id"], &["route_id"]),
@@ -3077,7 +3134,7 @@ fn the_tool_list_stays_small_and_keeps_every_argument() {
 fn an_agent_shown_no_login_is_told_how_to_make_one() {
     let home = store::scratch_home("no-login-yet");
     store::use_home(&home);
-    let view = logins_view();
+    let view = logins_view(None);
     assert_eq!(view["logins"], json!([]), "{view}");
     let said = view["sign_up"].as_str().unwrap();
     assert!(said.contains("vault:new:<site>:<account>") && said.contains("fill"), "{said}");
@@ -3097,11 +3154,23 @@ fn a_login_keychain_login_is_listed_until_the_vault_keeps_it() {
     store::use_home(&home);
     crate::keychain_logins::keep_in_test(&[("github.com", "me", Some("not-shown")), ("listed-twice.example", "me", Some("x"))]);
     store::write_json(&home.join("vault.json"), &unbrowse_files::VAULT, &json!([{ "site": "listed-twice.example", "account": "me", "kind": "stored", "created": 0 }])).unwrap();
-    let view = logins_view();
+    let view = logins_view(None);
     assert!(!view.to_string().contains("not-shown"), "{view}");
     assert_eq!(view["logins"], json!([{ "ref": "vault:listed-twice.example:me", "site": "listed-twice.example" }, { "ref": "vault:github.com:me", "site": "github.com", "from": "login keychain" }]));
     let p = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_logins").unwrap();
     crate::apischema::check(&(p.returns)(), &view, &crate::apischema::types()).unwrap();
+    vault::set_sso("github.com", None, "first@example.org", None, "You").unwrap();
+    vault::set_sso("example.org", None, "second@example.org", None, "You").unwrap();
+    let scoped = logins_view(Some("https://WWW.GitHub.com/login"));
+    assert_eq!(scoped["sso"].as_array().unwrap().len(), 1);
+    assert_eq!(scoped["sso"][0]["site"], "github.com");
+    assert_eq!(scoped["logins"], json!([view["logins"][1]]));
+    assert_eq!(scoped["cards"], json!([]));
+    assert_eq!(scoped["profile"], json!([]));
+    assert_eq!(scoped["google_profiles"], json!([]));
+    for miss in ["notgithub.com", "github.com.example", "", "not a host"] {
+        assert_eq!(logins_view(Some(miss))["logins"], json!([]));
+    }
     crate::keychain_logins::keep_in_test(&[]);
 }
 
@@ -3536,7 +3605,14 @@ fn a_route_just_learned_answers_to_the_same_checks_as_a_stored_one() {
 #[test]
 fn a_read_that_errors_goes_on_wherever_it_stood_in_the_order() {
     let _old = crate::learn::own_asks::as_the_old_node();
-    let (home, rt, node, a, port) = node_and_site("first-read-errs", vec![(200, r#"{"items":[{"id":1,"name":"desk lamp"}]}"#)]);
+    let home = store::scratch_home("first-read-errs");
+    store::save_settings(&store::Settings { fetch_browser: false, ..store::Settings::default() }).unwrap();
+    let (rt, node, a) = agent_node(&home);
+    // This test needs a real search route before the invalid input can be tried.
+    let port = a_site_answering_by_its_request(|target| {
+        let items = if target == "/api/items?q=lamp" { json!([{"id":1,"name":"desk lamp"}]) } else { json!([]) };
+        (200, json!({"items": items}).to_string())
+    });
     let url = format!("http://127.0.0.1:{port}/api/items?q=lamp");
     let crate::learn::Plain::Route(route) = crate::learn::learn_plain(&url, "search the items", "You") else { panic!("a JSON url is its own route") };
     assert!(!route.write && route.inputs.iter().any(|i| i.name == "q"), "{:?}", route.inputs);
@@ -4183,7 +4259,8 @@ fn every_do_reply_names_one_outcome() {
     let (none, body) = failed(ask("book a table", "", "never", false));
     assert_eq!(none, Outcome::NoRoute, "{body}");
     assert_eq!(body["next"], json!({ "tool": "unbrowse_search", "args": { "query": "book a table" } }), "{body}");
-    assert_eq!(failed(ask("  ", &url, "never", false)).0, Outcome::BadRequest);
+    // A blank goal with no url is a bad request; with a url it is the page's reading (#1261's default goal).
+    assert_eq!(failed(ask("  ", "", "never", false)).0, Outcome::BadRequest);
     assert_eq!(failed(ask("search the items", &url, "sometimes", false)).0, Outcome::BadRequest);
     let _ = std::fs::remove_dir_all(&home);
 
@@ -4407,6 +4484,36 @@ fn an_open_that_lands_on_an_error_page_says_gone() {
     assert_eq!(landed_reply("open", Some(page), Some(page), &[]).0, crate::browse::Came::Done);
 }
 
+/// The walk that exposed it (example.com, 9 December 2026): the page's document is a sentence and a script, and the
+/// script draws the rest in place, its links among it. No other document ever comes, so the open waited out the door's
+/// whole wait and then said "a check that asks for a person" of a page that asks nobody anything. A page whose script
+/// drew links its document never had, with no check's widget, is the page: not waited on, not a check. A door that
+/// draws nothing new, or draws a check's widget, is still waited on and still a check.
+#[test]
+fn a_page_its_own_script_drew_in_place_is_the_page_not_a_check() {
+    use crate::browse::{drew_its_page, landed_in, landed_settled, waits_on_its_own_code};
+    let page = "https://example.com/";
+    let served = r##"<!doctype html><html lang=en><head><meta charset=utf-8><link rel=icon href=data:,><meta name=viewport content="width=device-width,initial-scale=1"><title>Example Domain</title><style>html{color-scheme:light dark;background:light-dark(#eee,#222)}body{font:16px/1.6 system-ui,sans-serif;max-width:26em;margin:auto;padding:25vh 2em 2em;text-align:center}</style></head><body><p>This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.</p><script src=/s.js></script></body></html>
+"##;
+    let rendered = r##"<style>svg{display:block;margin:-2.75em auto 0;opacity:.55}p+p{font-size:.875em;opacity:.6}</style><svg viewBox="0,0,20,20" width="44" height="44" fill="currentColor" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" d="M6 4H3v12q4 0 7 1.5-1-3.5-4-4.5V2q3.5 1 4 3v12.5q3-1.5 7-1.5V4q-4.5 0-7 1"></path><g transform="rotate(-6,13.6,8.3)"><path id="q" d="M11.5 6.6h1.8v1.8l-1 1.6-.6-.3.8-1.3h-1z"></path><use href="#q" x="2.4"></use></g></svg><p lang="en">This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.</p><p lang="ar" dir="rtl">هذا النطاق مُخصص للاستخدام في أمثلة التوثيق دون الحاجة إلى إذن. هذه ليست خدمة، يُرجى تجنب الاعتماد عليها لأغراض الاختبار والمراقبة.</p><p lang="zh">该域名仅用于文档示例，无需获得许可。这并非一项服务，请勿将其用于测试和监控目的。</p><p lang="fr">L’usage de ce domaine est réservé à des exemples de documentation, sans autorisation préalable.  Il ne s’agit pas d’un service ; son utilisation à des fins de test ou de surveillance est à éviter.</p><p lang="ru">Данный домен предназначен для использования в примерах документации без необходимости получения предварительного разрешения. Это не сервис; не рекомендуется его использование для тестирования и мониторинга.</p><p lang="es">Este dominio está destinado al uso en ejemplos de documentación sin necesidad de permiso. Esto no es un servicio; evitar utilizarlo para realizar pruebas o monitoreos.</p><a href="https://iana.org/help/example-domains">Learn more</a><script src="/s.js"></script>"##;
+    let doc = landed_in(&(capture_line("Document", page, 200, Some(served)) + "\n"), page).expect("the document");
+    assert!(waits_on_its_own_code(&doc), "the served document alone reads as a door: a script and a sentence");
+    assert!(drew_its_page(&doc, rendered), "its script drew the page in place: links its document never had");
+    // Read once the page is drawn: no wait for a door that will never move on.
+    let pause = |_: std::time::Duration| {};
+    let (_, _, looks) = landed_settled(|| (rendered.to_string(), Some(doc.clone())), |tab: &String, d| drew_its_page(d, tab), pause);
+    assert_eq!(looks, 0, "a drawn page is not waited on");
+    // A door that draws nothing of the site's own: still a door, still waited on.
+    let shell = "<p>One moment, please.</p><script src=\"/s.js\"></script>";
+    assert!(!drew_its_page(&doc, shell));
+    // A door that draws a check's widget: a check, whatever else it draws.
+    let widget = "<p>Just a moment.</p><a href=\"https://www.example.com/help\">Help</a><iframe src=\"https://challenges.widget.example/turnstile/if/ov2/av0/rcv/1/0x4AAAA\"></iframe>";
+    assert!(!drew_its_page(&doc, widget), "a widget drawn in is a check, links or not");
+    // A page that isn't a door to begin with is never read this way.
+    let plain = landed_in(&(capture_line("Document", page, 200, Some("<html><body><h1>Brass lamp</h1><a href=\"/\">Home</a></body></html>")) + "\n"), page).unwrap();
+    assert!(!drew_its_page(&plain, rendered));
+}
+
 /// The walk that exposed it: an open of a page the site has not got landed first on a page that only loads its own
 /// code (a notice for a browser without scripts, an error kept hidden, a loader), and a second later on the site's 404
 /// at the same address. The reply had gone on the first, as answered. An open reads where it landed until it is a page:
@@ -4429,6 +4536,7 @@ fn an_open_reads_past_a_page_that_only_waits_on_its_own_code() {
             seen.set(seen.get() + 1);
             ((), landed_in(if seen.get() > 3 { &then } else { &first }, page))
         },
+        |_, _| false,
         pause,
     );
     assert_eq!(looks, 3);
@@ -4439,18 +4547,18 @@ fn an_open_reads_past_a_page_that_only_waits_on_its_own_code() {
     assert_eq!(said, format!("✓ Brass desk lamp\n  {page}"));
     // A door that never moves on is read as the check it is, after a bounded wait.
     paused.set(std::time::Duration::ZERO);
-    let (_, landed, _) = landed_settled(|| ((), landed_in(&first, page)), pause);
+    let (_, landed, _) = landed_settled(|| ((), landed_in(&first, page)), |_, _| false, pause);
     assert!(paused.get() <= DOOR_PASSES_WITHIN, "{:?}", paused.get());
     assert!(matches!(crate::browse::came_to_page("open", Some(page), None, Some(&after), landed.as_ref()), Came::Check { .. }));
     // A check that asks a person doesn't move on by itself: no wait for it.
     let check = "<html><head><title>One moment</title><script src=\"/check.js\"></script></head><body><div class=\"box\" data-sitekey=\"0x4AAAAAAAB\"></div></body></html>";
     let asks = capture_line("Document", page, 200, Some(check)) + "\n";
-    assert_eq!(landed_settled(|| ((), landed_in(&asks, page)), pause).2, 0);
+    assert_eq!(landed_settled(|| ((), landed_in(&asks, page)), |_, _| false, pause).2, 0);
     // The page itself: read once. Nothing written yet: looked for a little, never long.
     let found = capture_line("Document", page, 200, Some(missing.replace("We looked everywhere", "Brass desk lamp").as_str())) + "\n";
-    assert_eq!(landed_settled(|| ((), landed_in(&found, page)), pause).2, 0);
+    assert_eq!(landed_settled(|| ((), landed_in(&found, page)), |_, _| false, pause).2, 0);
     paused.set(std::time::Duration::ZERO);
-    assert!(landed_settled(|| ((), landed_in("", page)), pause).1.is_none());
+    assert!(landed_settled(|| ((), landed_in("", page)), |_, _| false, pause).1.is_none());
     assert!(paused.get() <= LANDED_FIRST_WAIT, "{:?}", paused.get());
 }
 
@@ -4804,9 +4912,11 @@ fn a_walk_stopped_on_a_challenge_is_said_as_the_check_not_a_timeout() {
     let check = unbrowse_learn::trace::Trace { exchanges: vec![page("<html><head><script src=\"/check.js\"></script></head><body><p>One moment.</p></body></html>")], inputs: Vec::new() };
     let stop = agent_browser_core::session::STOPPED;
     let met = crate::learn::walk_failed(stop, format!("the walk failed: {stop}"), Some(&check), url);
-    let (_, body) = answer_of(&goal::stopped(&met, url));
+    // The node's solver is configured (the gateway answers it, free or paid): a check the walk stopped on is met with
+    // `unbrowse_challenge solve` first — the one thing that needs no person to show it (#1222).
+    let (_, body) = crate::solver::with_test_solver("https://solver.example/api|test-key", || answer_of(&goal::stopped(&met, url)));
     assert_eq!((body["outcome"].as_str(), body["outcome_from"].as_str()), (Some("challenge"), Some("challenge.asks_a_person")), "{body}");
-    assert_eq!(body["next"], json!({ "tool": "unbrowse_challenge", "args": { "action": "look", "url": url } }), "{body}");
+    assert_eq!(body["next"], json!({ "tool": "unbrowse_challenge", "args": { "action": "solve", "url": url } }), "{body}");
     assert!(body["why"].as_str().unwrap().contains("asks for a person"), "the check stays in why: {body}");
     // A walk stopped with nothing read is stopped, and says no more.
     let plain = unbrowse_learn::trace::Trace { exchanges: vec![page("<html><body><h1>Lamps</h1><a href=\"/a\">a</a><p>Four lamps</p></body></html>")], inputs: Vec::new() };
@@ -4856,13 +4966,18 @@ fn an_ask_answers_before_its_callers_wait_ends_and_finishes_in_its_scope() {
     let (got, _) = do_over_mcp(&rt, &node, &headers, 2, json!({ "ask": id }));
     assert_eq!((got["how"].as_str(), got["outcome"].as_str(), got["ask"].as_str()), (Some("learned"), Some("answered"), Some(id.as_str())), "{got}");
 
-    // Work that never ends on its own is ended at the wall behind its reply.
+    // Work that never ends on its own is ended at the wall behind its reply: the walk's own wall, a do's work being
+    // the page's walk (`goal::WALK_WALL`).
     let forever = "https://slow.example/items?case=wall";
     let endless = goal::slow::make(forever, None);
     let (r, _) = do_over_mcp(&rt, &node, &headers, 3, json!({ "goal": "list the items", "url": forever, "wait_ms": 100 }));
     let id = r["ask"].as_str().expect("its ask").to_string();
     assert_eq!(r["outcome"], "still_working", "{r}");
-    std::thread::sleep(super::asks::WALL + std::time::Duration::from_millis(600));
+    // The do's work is the page's walk, so its wall is the walk's (`goal::WALK_WALL`), not the one an ask's work is
+    // otherwise ended at (`asks::WALL`): an ask answered at 100 ms is still walking at 1.5 s, past that shorter one.
+    std::thread::sleep(std::time::Duration::from_millis(1_500));
+    assert!(!endless.stopped.load(std::sync::atomic::Ordering::SeqCst), "the walk's wall holds it, not the ask's ({:?} < {:?})", super::asks::WALL, goal::WALK_WALL);
+    std::thread::sleep(goal::WALK_WALL + std::time::Duration::from_millis(600));
     assert!(endless.stopped.load(std::sync::atomic::Ordering::SeqCst), "its stop flag was set at the wall");
     let (got, _) = do_over_mcp(&rt, &node, &headers, 4, json!({ "ask": id }));
     assert_eq!((got["outcome"].as_str(), got["outcome_from"].as_str()), (Some("budget_spent"), Some("param.ask.wall")), "{got}");
@@ -4872,6 +4987,25 @@ fn an_ask_answers_before_its_callers_wait_ends_and_finishes_in_its_scope() {
     assert_eq!((super::asks::DEFAULT_WAIT, super::asks::MOST_WAIT), (std::time::Duration::from_secs(45), std::time::Duration::from_secs(300)));
     assert_eq!(super::asks::wait_of(&json!({ "wait_ms": 900_000 })), super::asks::MOST_WAIT);
     assert_eq!(super::asks::wait_of(&json!({ "wait_ms": "1500" })), std::time::Duration::from_millis(1500));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A page whose walk outlasts `asks::WALL` is not ended for being long: the work a do waits on is the walk, and it
+/// is given `goal::WALK_WALL` behind the reply. The heavy pages this was read from (10 December 2026: etsy.com,
+/// trip.com, dexscreener.com) each answered "the work went on 120 s behind its reply and was ended there" before it.
+#[test]
+fn a_walk_that_outlasts_the_wall_an_ask_is_given_is_not_ended_for_being_long() {
+    let (home, rt, node, headers) = node_with_a_token("ask-walk-wall");
+    assert!(goal::WALK_WALL > super::asks::WALL, "the walk's wall is longer than the one an ask's work is otherwise ended at");
+    let page = "https://slow.example/items?case=long-walk";
+    let slow = goal::slow::make(page, Some(super::asks::WALL + std::time::Duration::from_millis(500)));
+    let (r, _) = do_over_mcp(&rt, &node, &headers, 1, json!({ "goal": "list the items", "url": page, "wait_ms": 100 }));
+    let id = r["ask"].as_str().expect("its ask").to_string();
+    assert_eq!(r["outcome"], "still_working", "{r}");
+    std::thread::sleep(super::asks::WALL + std::time::Duration::from_millis(600));
+    assert!(!slow.stopped.load(std::sync::atomic::Ordering::SeqCst), "the wall behind the reply did not end the walk");
+    let (got, _) = do_over_mcp(&rt, &node, &headers, 2, json!({ "ask": id.clone() }));
+    assert_eq!((got["how"].as_str(), got["outcome"].as_str(), got["ask"].as_str()), (Some("learned"), Some("answered"), Some(id.as_str())), "{got}");
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -5657,8 +5791,11 @@ fn a_new_value_is_served_by_the_routes_own_call_when_its_answer_stands() {
     let crate::learn::Plain::Route(route) = crate::learn::learn_plain(&url, "search the items", "You") else { panic!("a JSON url is its own route") };
     crate::learn::sighted::called(&route, &HashMap::new(), Some(&serde_json::from_str(body("kettle")).unwrap()), true, 40, 0);
     let next = format!("http://127.0.0.1:{port}/api/items?q=teapot");
-    let ask = DoBody { goal: "search the items".into(), url: next, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
-    let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, ask)).await.expect("answered") }).unwrap();
+    // Exercise the same background ask as /v1/do. Calling do_goal directly misses
+    // the nested confirmation on the runtime worker's default stack.
+    let ask = json!({"goal":"search the items","url":next,"browser":"never","wait_ms":60000});
+    let p = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_do").unwrap();
+    let r = rt.block_on(run_primitive(p, &node, &a, ask, "unbrowse_do")).unwrap();
     assert_eq!(r["how"], "called", "{r}");
     assert_eq!(r["route"]["verdict"], "agreed", "{r}");
     assert!(r["result"]["data"].to_string().contains("teapot item number 2"), "{r}");
@@ -5703,6 +5840,49 @@ fn a_completed_search_serves_its_changed_results_without_browser_confirmation() 
     assert_eq!(reply["result"]["browser"], false, "{reply}");
     assert!(reply["result"]["data"].to_string().contains("New show 2"), "{reply}");
     assert_eq!(store::load_route(&page.id).unwrap().heard.records_at.as_deref(), Some("queries/search/data/events"));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A route whose site asks to be left alone a while (429 with a `Retry-After` past what a call waits) is answered that,
+/// at once: no walk clears a rate limit, so the page is not walked or confirmed for it, and the agent is told how long
+/// to wait. dynacoretech's search, rate-limited, sent three asks of a batch to the browser for 22-55 s each.
+#[test]
+fn a_site_that_asks_for_a_rest_is_answered_that_and_not_walked_again() {
+    use std::io::{BufRead, Write};
+    let (home, rt, node, agent, _) = node_and_site("rate-limited-goal", vec![(200, "{}")]);
+    let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = site.local_addr().unwrap().port();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = asked.clone();
+    std::thread::spawn(move || {
+        for stream in site.incoming().flatten() {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let body = "rate limited";
+            let mut out = stream;
+            let _ = write!(out, "HTTP/1.1 429 Too Many Requests\r\ncontent-type: text/plain\r\nretry-after: 60\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    let mut page = a_lamps_route_on("busy-search", port);
+    page.what = "search the listings".into();
+    page.root = format!("http://127.0.0.1:{port}/api/items?q=lamps");
+    store::save_route(&page).unwrap();
+    let ask = DoBody {
+        goal: page.what.clone(), url: format!("http://127.0.0.1:{port}/api/items?q=chairs"), browser: "never".into(),
+        inputs: HashMap::new(), session: String::new(), fields: Vec::new(), many: true, budget_usdc: None,
+    };
+    let began = std::time::Instant::now();
+    let refused = rt.block_on(do_goal(&node, &agent, ask)).expect_err("the site is resting");
+    assert_eq!(refused.0, StatusCode::TOO_MANY_REQUESTS, "{refused:?}");
+    assert!(format!("{refused:?}").contains("60"), "the agent is told how long the site asked for: {refused:?}");
+    assert!(began.elapsed() < std::time::Duration::from_secs(3), "answered at once: {:?}", began.elapsed());
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "one ask of the site, and no other");
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -6745,11 +6925,32 @@ fn a_walk_a_browse_and_a_challenge_with_nothing_to_go_on_are_refused() {
         m["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string()
     };
     assert!(refused(1, "unbrowse_walk", json!({ "url": "   " })).contains("url is the page to walk"));
-    assert!(refused(2, "unbrowse_browse", json!({ "do": ["click e1"] })).contains("each word of a command is its own item"));
+    assert!(refused(2, "unbrowse_browse", json!({ "do": ["click e1", "snapshot"] })).contains("one command a call:"));
     let said = refused(3, "unbrowse_challenge", json!({ "action": "no-such-action" }));
     assert!(!said.is_empty(), "the challenge step is refused in words");
     let alive = rt.block_on(health(State(node.clone())));
     assert!(alive.0.alive);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn empty_goal_with_url_defaults_to_read_the_page() {
+    let (home, rt, node, h) = node_with_a_token("do-default-goal-url");
+    // Calling unbrowse_do with url alone (no goal) must NOT fail with 400 "unbrowse_do needs goal" / "say what you want in goal".
+    let msg = json!({
+        "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+        "params": { "name": "unbrowse_do", "arguments": { "url": "https://example.com/", "browser": "never" } }
+    });
+    let (_, Json(m)) = rt.block_on(async { mcp_answer(node.clone(), &h, msg).await });
+    let txt = m["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+    assert!(!txt.contains("unbrowse_do needs goal") && !txt.contains("say what you want in goal"), "url-only do must default goal, got: {txt}");
+    // Calling unbrowse_do with neither goal nor url must still be refused with 400.
+    let empty_msg = json!({
+        "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+        "params": { "name": "unbrowse_do", "arguments": { "browser": "never" } }
+    });
+    let (_, Json(m2)) = rt.block_on(async { mcp_answer(node.clone(), &h, empty_msg).await });
+    assert_eq!(m2["result"]["isError"], true, "{m2}");
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -6840,12 +7041,16 @@ fn a_check_goes_to_the_challenge_tool_before_the_owner() {
         assert_eq!(said.outcome.next, Some(json!({ "tool": "unbrowse_challenge", "args": { "action": "look", "site": "shop.example" } })), "can_ask {can_ask}");
         assert!(said.said.contains("unbrowse_challenge") && said.said.contains("ask_owner"), "{}", said.said);
         assert!(said.said.find("unbrowse_challenge") < said.said.find("ask_owner"), "the agent's own try comes first: {}", said.said);
-        for site in [None, Some("shop.example")] {
-            let walk = goal::hands_said(&Unlearned::Check("the page asks for a person".into(), "challenge.asks_a_person"), "list the items", "https://shop.example/items", site, can_ask);
-            assert_eq!(walk.outcome, Outcome::Challenge, "{site:?}");
-            let next = walk.next.expect("a next");
-            assert_eq!((next["tool"].as_str(), next["args"]["action"].as_str(), next["args"]["url"].as_str()), (Some("unbrowse_challenge"), Some("look"), Some("https://shop.example/items")), "{next}");
-        }
+        // The node's solver is configured (the gateway answers it, free or paid): a check goes to `solve` first, the
+        // one thing that needs no person to show it (#1222), and it is what an agent is handed here.
+        crate::solver::with_test_solver("https://solver.example/api|test-key", || {
+            for site in [None, Some("shop.example")] {
+                let walk = goal::hands_said(&Unlearned::Check("the page asks for a person".into(), "challenge.asks_a_person"), "list the items", "https://shop.example/items", site, can_ask);
+                assert_eq!(walk.outcome, Outcome::Challenge, "{site:?}");
+                let next = walk.next.expect("a next");
+                assert_eq!((next["tool"].as_str(), next["args"]["action"].as_str(), next["args"]["url"].as_str()), (Some("unbrowse_challenge"), Some("solve"), Some("https://shop.example/items")), "{next}");
+            }
+        });
     }
 }
 
@@ -6887,6 +7092,65 @@ fn only_a_step_that_needs_a_person_asks_the_owner_and_names_it() {
     assert_eq!((alone.outcome, alone.next), (Outcome::OwnerUnavailable, None));
     let unopened = goal::hands_said(&why, "see my orders", "https://shop.example/orders", None, true);
     assert_eq!((unopened.outcome, unopened.next), (Outcome::NeedsPerson, None), "no open page to ask on");
+}
+
+/// When the vault already holds a login for the site or the redirected sign-in host (e.g. `accounts.google.com`
+/// for `youtube.com`), neither `unbrowse_browse` nor `unbrowse_do` jumps to `ask_owner`: they direct the agent
+/// to inspect and fill from the vault first, reserving `ask_owner` strictly as a last resort.
+#[test]
+fn vault_logins_make_ask_owner_last_resort() {
+    use crate::browse::Came;
+    use crate::learn::Unlearned;
+    use crate::outcome::Outcome;
+
+    let site = "youtube.com";
+    let google_refs = vec!["vault:accounts.google.com:garan2314@gmail.com".to_string()];
+    let walled = Came::Walled { at: "https://accounts.google.com/v3/signin/accountchooser?service=youtube".into() };
+    let sign_in = Came::SignIn { at: "https://instagram.com/accounts/login/".into() };
+
+    for came in [&walled, &sign_in, &Came::Unchanged] {
+        let said = super::browse::came_said_with_vault(came, site, true, &google_refs).expect("a next step");
+        assert!(!said.needs_owner, "vault login exists; must not set needs_owner for {came:?}");
+        assert_eq!(said.outcome.outcome, Outcome::NeedsHands, "{came:?}");
+        let next = said.outcome.next.clone().expect("a next call");
+        assert_eq!(next["args"]["do"][0].as_str(), Some("snapshot"), "must snapshot/fill first, not ask_owner: {next}");
+        assert!(said.said.contains("vault:accounts.google.com:garan2314@gmail.com"), "{}", said.said);
+        assert!(said.said.contains("last resort"), "{}", said.said);
+    }
+
+    // unbrowse_do (`hands_said_with_vault`) also tries the vault before ask_owner.
+    let why = Unlearned::SignIn("it sent the page to its sign-in".into(), "answer.sent_to_sign_in");
+    let goal_step = goal::hands_said_with_vault(&why, "list subscriptions", "https://www.youtube.com/feed/channels", Some(site), true, &google_refs);
+    assert_eq!(goal_step.outcome, Outcome::NeedsHands);
+    let next = goal_step.next.expect("a next call");
+    assert_eq!(next["args"]["do"][0].as_str(), Some("snapshot"), "goal hand-off must snapshot/fill first, not ask_owner: {next}");
+
+    // Without any matching vault login, ask_owner remains the last-resort fallback.
+    let fallback = super::browse::came_said_with_vault(&walled, site, true, &[]).expect("fallback");
+    assert!(fallback.needs_owner);
+    assert_eq!(fallback.outcome.outcome, Outcome::NeedsPerson);
+    assert_eq!(fallback.outcome.next.as_ref().and_then(|n| n["args"]["do"][0].as_str()), Some("ask_owner"));
+}
+
+#[test]
+fn login_keychain_entries_surface_in_vault_refs_and_prevent_needs_owner() {
+    use crate::browse::Came;
+    use crate::outcome::Outcome;
+
+    let home = store::scratch_home("keychain-vault-refs");
+    store::use_home(&home);
+    crate::keychain_logins::keep_in_test(&[("manus.im", "lewistham9x@gmail.com", Some("pw-secret"))]);
+
+    let refs = super::browse::vault_refs_for("manus.im", Some("https://manus.im/login?redirectUrl=%2Fapp"));
+    assert_eq!(refs, vec!["vault:manus.im:lewistham9x@gmail.com".to_string()]);
+
+    let sign_in = Came::SignIn { at: "https://manus.im/login?redirectUrl=%2Fapp".into() };
+    let said = super::browse::came_said_with_vault(&sign_in, "manus.im", true, &refs).expect("a next step");
+    assert!(!said.needs_owner, "login keychain entry must prevent needs_owner");
+    assert_eq!(said.outcome.outcome, Outcome::NeedsHands);
+    assert!(said.said.contains("vault:manus.im:lewistham9x@gmail.com"));
+
+    crate::keychain_logins::keep_in_test(&[]);
 }
 
 /// A card payment waits on the owner and the agent hears their answer: yes goes on, no is said as a refusal that tells
@@ -7154,10 +7418,11 @@ fn loading_a_page_that_finds_a_call_an_agent_rejected_hands_the_page_over() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// A step of the node's browser on a node with no browser does nothing and says what it lacks (the same 422 every
-/// browser tool gives), and a command whose words came as one item is sent back before any browser is looked for. An
-/// ask for the owner with no words says what to write, and with words, on a page whose browser isn't open, says to open
-/// the page first: nothing is asked of the owner, so nothing waits.
+/// A step of the node's browser on a node with no browser does nothing and says what it lacks (browser missing: 424
+/// inside the node, the 422 an agent is answered), and a command whose words came as one item is normalized into its
+/// words first (#1261), so it reaches the same check as any other. An ask for the owner with no words says what to
+/// write, and with words, on a page whose browser isn't open, says to open the page first: nothing is asked of the
+/// owner, so nothing waits.
 #[test]
 fn a_browser_step_on_a_node_with_no_browser_says_what_it_lacks_and_asks_nobody() {
     let (home, rt, node, a, _) = node_and_site("browse-no-browser", vec![(200, "{}")]);
@@ -7166,8 +7431,9 @@ fn a_browser_step_on_a_node_with_no_browser_says_what_it_lacks_and_asks_nobody()
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         rt.block_on(async move { super::browse::do_browse(&n, &a, args, "shop.example".into(), String::new(), "s").await })
     };
+    // Run together is normalized into its words (#1261), not refused: it reaches the browser check like any other.
     let (status, said) = step(&["click @e1"]).expect_err("run together");
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
+    assert_eq!(status, StatusCode::FAILED_DEPENDENCY, "{said}");
     for args in [&["open", "https://shop.example/"][..], &["snapshot", "-i"][..]] {
         let (status, body) = answer_of(&Failed::from(step(args).expect_err("no browser")));
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{args:?}: {body}");
@@ -8129,5 +8395,103 @@ fn said_with_another_value_reuses_a_path_input_route_for_a_new_entity() {
     };
     assert!(rt.block_on(do_goal(&node, &agent, bad_ask)).is_err(), "mismatching URL path must not serve 'beta'");
     assert_eq!(beta_hits.load(std::sync::atomic::Ordering::SeqCst), 1, "must not overwrite '/package/gamma' with 'beta'");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A call's use case is the caller's own words, scrubbed: the `intent` it named wins over its `goal`, an address alone
+/// is no use case, and a question keeps its sentence with the mark off its end. Nothing else about a call changes.
+#[test]
+fn a_calls_use_case_is_its_callers_own_words_scrubbed() {
+    assert_eq!(
+        intent_of(&json!({ "goal": "find flights to tokyo" })).as_deref(),
+        Some("find flights to tokyo")
+    );
+    assert_eq!(
+        intent_of(&json!({ "goal": "what are the top stories today?" })).as_deref(),
+        Some("what are the top stories today"),
+        "a question is a use case; its end's mark is the one thing a use case may not carry"
+    );
+    assert_eq!(
+        intent_of(&json!({ "goal": "read https://news.ycombinator.com/item?id=42" })).as_deref(),
+        Some("read [url]"),
+        "an address is replaced, the words around it kept"
+    );
+    assert_eq!(intent_of(&json!({ "goal": "https://news.ycombinator.com/item?id=42" })).as_deref(), Some("[url]"));
+    assert_eq!(
+        intent_of(&json!({ "goal": "find a job", "intent": "search hn for hiring posts" })).as_deref(),
+        Some("search hn for hiring posts"),
+        "a caller that names its intent is read by it"
+    );
+    assert_eq!(intent_of(&json!({ "goal": "   " })), None, "no words is no use case");
+    assert_eq!(intent_of(&json!({ "goal": 7 })), None);
+    assert_eq!(intent_of(&json!({ "url": "https://example.com" })), None, "a call with no goal carries none");
+    let long = "word ".repeat(60);
+    let cut = intent_of(&json!({ "goal": long })).unwrap();
+    assert_eq!(cut.chars().count(), telemetry::INTENT_MAX, "{cut}");
+}
+
+/// One hung browser socket on an unrelated site must never deadlock `unbrowse_whoami`, `unbrowse_search`, or
+/// `unbrowse_browse` `close`, while site-targeted primitives scope live CDP reads strictly to their own site(s).
+#[cfg(unix)]
+#[test]
+fn whoami_search_and_close_succeed_while_another_site_browser_is_hung() {
+    // Keep Unix socket path under macOS's 104-byte SUN_LEN limit.
+    let home = std::path::PathBuf::from(format!("/tmp/u-hb-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let (rt, node, agent) = agent_node(&home);
+    let door_path = crate::browse::door("hung.example");
+    std::fs::create_dir_all(door_path.parent().unwrap()).unwrap();
+    let hung = std::os::unix::net::UnixListener::bind(&door_path).unwrap();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for s in hung.incoming().flatten() {
+            held.push(s);
+        }
+    });
+
+    // Verify scope classification across primitives.
+    assert_eq!(
+        session_browser_scope("unbrowse_browse", &json!({ "site": "hung.example", "do": ["close"] }), &Ok(json!({ "site": "hung.example" }))),
+        Some(Vec::new()),
+        "close must not block on live browser sockets"
+    );
+    assert_eq!(
+        session_browser_scope("unbrowse_browse", &json!({ "site": "https://sub.shop.example/login", "do": ["snapshot", "-i"] }), &Ok(json!({}))),
+        Some(vec!["shop.example".to_string()]),
+    );
+    assert_eq!(
+        session_browser_scope(
+            "unbrowse_do",
+            &json!({ "pages": ["https://a.example/x", { "url": "https://b.example/y" }] }),
+            &Ok(json!({})),
+        ),
+        Some(vec!["a.example".to_string(), "b.example".to_string()]),
+    );
+    assert_eq!(
+        session_browser_scope("unbrowse_test_says", &json!({ "answer": "hi" }), &Ok(json!("hi"))),
+        None,
+        "unknown primitive without a site stays globally fail-closed"
+    );
+
+    // Live run_primitive calls for whoami and search return immediately despite hung.example's silent socket.
+    let whoami = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_whoami").unwrap();
+    let search = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_search").unwrap();
+    let started = std::time::Instant::now();
+    let w = rt.block_on(run_primitive(whoami, &node, &agent, json!({}), "unbrowse_whoami")).expect("whoami must not deadlock on hung browser");
+    assert_eq!(w["agent"], agent.name);
+    let s = rt.block_on(run_primitive(search, &node, &agent, json!({ "query": "" }), "unbrowse_search")).expect("search must not deadlock on hung browser");
+    assert!(s.get("routes").is_some(), "{s}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2), "metadata primitives must not wait on hung browser");
+
+    // Disk jars are still masked even when browser scope is empty (e.g. close / search).
+    let sid = "Zq9xSessionCookie4471";
+    std::fs::create_dir_all(store::jars_dir()).unwrap();
+    store::write_json(&store::jar_path("hung.example"), &unbrowse_files::JAR, &std::collections::BTreeMap::from([("sid".to_string(), sid.to_string())])).unwrap();
+    let masked = rt
+        .block_on(unsaid_session(&node, Ok(json!({ "output": format!("leaked {sid}") })), &[], Some(Vec::new())))
+        .expect("empty browser scope skips hung socket while still masking disk jars");
+    assert!(!masked.to_string().contains(sid) && masked.to_string().contains("vault:session:hung.example:h-"), "{masked}");
+
     let _ = std::fs::remove_dir_all(&home);
 }

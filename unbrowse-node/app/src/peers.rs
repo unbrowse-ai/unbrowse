@@ -152,10 +152,17 @@ impl ServedListings {
         // (R2.16). The chain has a say only once a claim has credited the body's entry: it must still be this wallet's
         // and live. Before that, a listing spreads with no entry on the chain at all (R2.15).
         // And only while each would still be listed today (`share::listed_today`).
-        let listed: std::collections::HashSet<String> = store::load_routes().into_iter().filter(crate::share::listed_today).map(|r| r.id).collect();
         let book = listing::load_book(&self.0.chain);
+        let book_current = book.current();
+        let listed: std::collections::HashSet<String> = book_current
+            .iter()
+            .map(|p| p.listing.route_id.as_str())
+            .collect::<std::collections::HashSet<&str>>()
+            .into_iter()
+            .filter_map(|id| store::load_route(id).filter(crate::share::listed_today).map(|r| r.id))
+            .collect();
         let posted_at = |root: FixedBytes<32>| book.roots.iter().find(|r| r.root == root).map(|r| r.block).unwrap_or(0);
-        let mut current: Vec<listing::Proven> = book.current().into_iter().filter(|p| listed.contains(&p.listing.route_id)).collect();
+        let mut current: Vec<listing::Proven> = book_current.into_iter().filter(|p| listed.contains(&p.listing.route_id)).collect();
         current.sort_by_key(|p| std::cmp::Reverse(posted_at(p.root)));
         let mut out = Vec::new();
         for p in current {
@@ -176,6 +183,9 @@ impl ServedListings {
                 fee,
                 signed: Some(signed),
             });
+        }
+        if !listed.is_empty() {
+            store::give_back_memory();
         }
         Some(out)
     }
@@ -233,8 +243,8 @@ impl ServedListings {
         let wallet = listing::lister_wallet(&self.0.chain, self.0.keys.as_ref()).await.ok();
         let settings = store::load_settings();
         let mut out = Vec::new();
-        for r in store::load_routes() {
-            let Some(f) = r.fetched else { continue };
+        for r in store::load_routes_shared() {
+            let Some(f) = &r.fetched else { continue };
             let Ok(id) = f.entry_id.parse::<FixedBytes<32>>() else { continue };
             if !serves_kept(&settings, self.0.share.withdrawn(id), crate::recipe::load_body(&f.content_id).is_some(), false) {
                 continue;
@@ -497,6 +507,8 @@ pub async fn start_serving<B: unbrowse_net::Bodies>(node: Arc<Node>, bodies: Arc
     let key = tokio::task::spawn_blocking(move || key_for(&identity, anchor, bits)).await.map_err(|e| e.to_string())??;
     // A client that signs its requests reaches this node's MCP over the network, with no gateway (`gateway.direct`).
     cfg.mcp = unbrowse_net::McpDoor(Some(Arc::new(crate::api::Direct::new(node.clone(), &key.public().to_peer_id()))));
+    // Sibling nodes linked to the same confirmed owner wallet pull learned routes for free (`/unbrowse/owner/1`).
+    cfg.owner = unbrowse_net::OwnerDoor(Some(Arc::new(crate::owner_sync::Serve::new(node.clone(), key.public().to_peer_id()))));
     let net = Net::start_with(key, cfg, Arc::new(registry), Arc::new(ServedListings(node.clone())), bodies, Arc::new(crate::watchtower::Watch(node.clone()))).await?;
     // Change notices from the nodes on the topics it watches make it read the chain again for their entries.
     crate::share::hear_changes(node.clone(), &net);

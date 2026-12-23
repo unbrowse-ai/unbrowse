@@ -63,6 +63,13 @@ const cols = [_]look.Col{
     .{ .name = "Time", .w = 64, .end = true },
 };
 
+const cols_simple = [_]look.Col{
+    .{ .name = "When", .w = 84, .end = true },
+    .{ .name = "What" },
+    .{ .name = "Result", .w = 96 },
+    .{ .name = "Time", .w = 64, .end = true },
+};
+
 const row_h: f32 = 58;
 /// Lines a page of Activity shows: more than a table's, since its rows are short and it scrolls them itself.
 const per_page = 50;
@@ -71,7 +78,8 @@ pub fn view(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
     const x = look.x(c);
     const all = a.store.list(.activity);
-    const v: View = @enumFromInt(a.activity_tab);
+    const adv = a.advanced();
+    const v: View = if (adv) @enumFromInt(a.activity_tab) else .all;
     var rows: std.ArrayList(types.Activity) = .empty;
     var counts = [_]usize{ 0, 0, 0, 0 };
     for (all) |r| {
@@ -79,15 +87,24 @@ pub fn view(a: *App, c: *ui.Context) void {
         if (in(v, r.kind)) rows.append(fa, r) catch {};
     }
     {
-        const h = look.header(c, "Activity", "Everything this node did: route calls with how they went, money that moved with its reference, what it learned. A call that failed is never charged.");
+        const h = look.header(
+            c,
+            "Activity",
+            if (adv)
+                "Everything this node did: route calls with how they went, money that moved with its reference, what it learned. A call that failed is never charged."
+            else
+                "Recent activity from your connected AI apps.",
+        );
         defer h.end();
-        if (look.secondary(c, "Export CSV", .{ .size = .md, .disabled = rows.items.len == 0 })) exportCsv(a, rows.items, v);
+        if (adv and look.secondary(c, "Export CSV", .{ .size = .md, .disabled = rows.items.len == 0 })) exportCsv(a, rows.items, v);
     }
-    const names = [_][]const u8{
-        c.print("All  {d}", .{counts[0]}),   c.print("Calls  {d}", .{counts[1]}),
-        c.print("Money  {d}", .{counts[2]}), c.print("Node  {d}", .{counts[3]}),
-    };
-    if (kit.tabs(c, &names, &a.activity_tab, .{ .variant = .underline, .size = .sm })) a.activity_page = 0;
+    if (adv) {
+        const names = [_][]const u8{
+            c.print("All  {d}", .{counts[0]}),   c.print("Calls  {d}", .{counts[1]}),
+            c.print("Money  {d}", .{counts[2]}), c.print("Node  {d}", .{counts[3]}),
+        };
+        if (kit.tabs(c, &names, &a.activity_tab, .{ .variant = .underline, .size = .sm })) a.activity_page = 0;
+    }
     // Fifty to a page, newest first; the pager sits under the list.
     const page = look.pageRowsBy(&a.activity_page, rows.items.len, per_page);
     defer look.pagerBy(c, "activity-pages", &a.activity_page, page, rows.items.len, per_page);
@@ -103,7 +120,8 @@ pub fn view(a: *App, c: *ui.Context) void {
     {
         const r = ui.div(c).row().wFull().px(16).py(8).gap(12).bg(x.well.alpha(0.6));
         defer r.end();
-        for (cols) |col| {
+        const active_cols: []const look.Col = if (adv) &cols else &cols_simple;
+        for (active_cols) |col| {
             const cell = look.cellBox(c, col);
             defer cell.end();
             ui.text(c, col.name, .{ .size = 12, .weight = .medium, .color = x.text2 });
@@ -120,7 +138,7 @@ pub fn view(a: *App, c: *ui.Context) void {
 }
 
 fn row(a: *App, c: *ui.Context, r: types.Activity) void {
-    _ = a;
+    const adv = a.advanced();
     const fa = c.alloc();
     const x = look.x(c);
     const failed = std.mem.eql(u8, r.result, "failed");
@@ -140,18 +158,24 @@ fn row(a: *App, c: *ui.Context, r: types.Activity) void {
         const cell = look.cellBox(c, cols[1]);
         defer cell.end();
         ui.text(c, r.what, .{ .size = 13, .weight = .medium });
-        ui.text(c, c.print("{s} on {s}{s}{s}", .{ r.who, r.site, if (r.tx != null) " Ref. " else "", if (r.tx) |tx| fmt.short(fa, tx) else "" }), .{ .size = 11.5, .color = x.text3 });
+        if (adv) {
+            ui.text(c, c.print("{s} on {s}{s}{s}", .{ r.who, r.site, if (r.tx != null) " Ref. " else "", if (r.tx) |tx| fmt.short(fa, tx) else "" }), .{ .size = 11.5, .color = x.text3 });
+        } else {
+            ui.text(c, c.print("{s} on {s}", .{ r.who, r.site }), .{ .size = 11.5, .color = x.text3 });
+        }
         if (r.note) |n| ui.text(c, n, .{ .size = 11.5, .color = x.text2 });
     }
-    {
-        const cell = look.cellBox(c, cols[2]);
-        defer cell.end();
-        ui.text(c, kindWord(r.kind), .{ .size = 12.5, .color = x.text2 });
-    }
-    {
-        const cell = look.cellBox(c, cols[3]);
-        defer cell.end();
-        if (r.unb) |u| look.figure(c, c.print("{s} {s}", .{ fmt.signed(fa, u), unitOf(r.kind) }), false) else look.figure(c, "None", true);
+    if (adv) {
+        {
+            const cell = look.cellBox(c, cols[2]);
+            defer cell.end();
+            ui.text(c, kindWord(r.kind), .{ .size = 12.5, .color = x.text2 });
+        }
+        {
+            const cell = look.cellBox(c, cols[3]);
+            defer cell.end();
+            if (r.unb) |u| look.figure(c, c.print("{s} {s}", .{ fmt.signed(fa, u), unitOf(r.kind) }), false) else look.figure(c, "None", true);
+        }
     }
     {
         const cell = look.cellBox(c, cols[4]);

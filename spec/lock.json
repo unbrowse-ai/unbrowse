@@ -1,0 +1,94 @@
+{
+  "version": 1,
+  "specs": {
+    "spec/app/activation.md": {
+      "@document": [
+        "3ca3eb532d85"
+      ],
+      "## Story: A caller supplies inputs to a parameterized read": [
+        "e3b0c44298fc"
+      ],
+      "Story: A caller supplies inputs to a parameterized read / Send only after binding at least one supplied name": [
+        "e3b0c44298fc",
+        "467e8459d1a5"
+      ]
+    },
+    "spec/app/clef.md": {
+      "@document": [
+        "20ca598c8467"
+      ],
+      "## Domain": [
+        "e3b0c44298fc"
+      ],
+      "Domain / Each request starts without a charge": [
+        "e3b0c44298fc",
+        "ae2dca0335d8"
+      ],
+      "## Story: Request a decision": [
+        "e3b0c44298fc"
+      ],
+      "Story: Request a decision / Validation and rate limits determine admission": [
+        "e3b0c44298fc",
+        "5c781b96b8c5",
+        "8a3e63c35a67"
+      ]
+    },
+    "spec/app/localRelease.md": {
+      "@document": [
+        "ee80f50f1cc5"
+      ],
+      "## Domain": [
+        "e3b0c44298fc"
+      ],
+      "Domain / Release evidence": [
+        "e3b0c44298fc",
+        "f2367d22e4e2"
+      ],
+      "## Story: Publish a hosted candidate": [
+        "e3b0c44298fc"
+      ],
+      "Story: Publish a hosted candidate / Check availability and notarization before uploading": [
+        "e3b0c44298fc",
+        "8b245b23a1ee",
+        "83f4a0b706d3"
+      ],
+      "Story: Publish a hosted candidate / Compare hosted bytes with local checksums": [
+        "e3b0c44298fc",
+        "9bb7f7925785",
+        "83f4a0b706d3"
+      ],
+      "Story: Publish a hosted candidate / Require an unused version and checked downloads": [
+        "e3b0c44298fc",
+        "80762822de81",
+        "83f4a0b706d3"
+      ]
+    },
+    "spec/app/signup.md": {
+      "@document": [
+        "1083224164d4"
+      ],
+      "## Domain": [
+        "e3b0c44298fc"
+      ],
+      "Domain / A local agent can request a link": [
+        "e3b0c44298fc",
+        "5773ad221055"
+      ],
+      "## Story: Link an account": [
+        "e3b0c44298fc"
+      ],
+      "Story: Link an account / Starting signup never approves it": [
+        "e3b0c44298fc",
+        "4a68407310ac",
+        "832cbe572910"
+      ],
+      "Story: Link an account / Only a verified link can finish signup": [
+        "e3b0c44298fc",
+        "603bb8ed03f8",
+        "832cbe572910"
+      ]
+    }
+  },
+  "contracts": {},
+  "unproved": {}
+}

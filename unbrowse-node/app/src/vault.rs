@@ -70,12 +70,113 @@ pub fn list() -> Vec<Login> {
     store::read_json(&path(), &unbrowse_files::VAULT)
 }
 
+/// Path holding owner-configured email/account aliases (`alias@old` -> `primary@new`), zero secrets.
+pub fn aliases_path() -> PathBuf {
+    store::home().join("vault.aliases.json")
+}
+
+/// Reads owner-configured lowercase account aliases (`from -> to`).
+pub fn aliases() -> BTreeMap<String, String> {
+    std::fs::read_to_string(aliases_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<BTreeMap<String, String>>(&s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+        .collect()
+}
+
+/// Stores or removes an email/account alias (`from -> Some(to)` sets; `None` removes).
+pub fn set_alias(from: &str, to: Option<&str>) -> Result<BTreeMap<String, String>, String> {
+    let key = from.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return Err("alias source cannot be empty".into());
+    }
+    let mut map = aliases();
+    match to.map(str::trim) {
+        Some(target) if !target.is_empty() => {
+            map.insert(key, target.to_string());
+        }
+        Some(_) => return Err("alias target cannot be empty".into()),
+        None => {
+            map.remove(&key);
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&map).map_err(|e| e.to_string())?;
+    unbrowse_files::private::write(&aliases_path(), &bytes).map_err(|e| e.to_string())?;
+    Ok(map)
+}
+
+/// Resolves `(site, account)` against stored logins using:
+/// 1. Exact `(site, account)` (preserving legacy exact precedence).
+/// 2. Owner-configured account alias + case-insensitive account match on exact `site`.
+/// 3. Unambiguous eTLD+1 (`site_of`) fallback when exactly one login matches the normalized account.
+pub fn resolve_login(logins: &[Login], site: &str, account: &str, alias_map: &BTreeMap<String, String>, require_code: bool) -> Option<Login> {
+    let pool = || logins.iter().filter(|l| !require_code || l.code);
+    if let Some(exact) = pool().find(|l| l.site == site && l.account == account) {
+        return Some(exact.clone());
+    }
+    let lower_acct = account.trim().to_ascii_lowercase();
+    let target_acct = alias_map.get(&lower_acct).map(|s| s.to_ascii_lowercase()).unwrap_or(lower_acct);
+    let lower_site = site.trim().to_ascii_lowercase();
+    let exact_site: Vec<&Login> = pool()
+        .filter(|l| l.site.to_ascii_lowercase() == lower_site && l.account.to_ascii_lowercase() == target_acct)
+        .collect();
+    if exact_site.len() == 1 {
+        return Some(exact_site[0].clone());
+    }
+    let want_root = unbrowse_learn::identity::site_of(&lower_site);
+    if want_root.is_empty() {
+        return None;
+    }
+    let by_root: Vec<&Login> = pool()
+        .filter(|l| unbrowse_learn::identity::site_of(&l.site) == want_root && l.account.to_ascii_lowercase() == target_acct)
+        .collect();
+    (by_root.len() == 1).then(|| by_root[0].clone())
+}
+
+/// Vault logins applicable to `site` (exact host match first, else matching registrable domain `site_of`).
+pub fn candidate_logins_for_site(site: &str) -> Vec<Login> {
+    let kept = list();
+    let mut all: Vec<Login> = kept.iter().filter(|l| l.kind != "retired").cloned().collect();
+    for s in crate::keychain_logins::listed() {
+        if retired_for(&kept, &s.server, &s.account) {
+            continue;
+        }
+        if !all.iter().any(|l| l.site.eq_ignore_ascii_case(&s.server) && l.account == s.account) {
+            all.push(Login {
+                site: s.server,
+                account: s.account,
+                kind: "keychain".into(),
+                counter: 0,
+                created: 0,
+                code: false,
+                derivation: 0,
+            });
+        }
+    }
+    let lower = site.trim().to_ascii_lowercase();
+    let exact: Vec<Login> = all.iter().filter(|l| l.site.to_ascii_lowercase() == lower).cloned().collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    let root = unbrowse_learn::identity::site_of(&lower);
+    if root.is_empty() {
+        return Vec::new();
+    }
+    all.into_iter().filter(|l| unbrowse_learn::identity::site_of(&l.site) == root).collect()
+}
+
 /// Which secret: a login's password, the key its one-time codes are made from, or a payment card.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Slot {
     Password,
+    Archive,
     Code,
     Card,
+    /// Reusable owner profile fields (mobile numbers, registration emails, full name, company) under named profiles.
+    Profile,
     /// A site's sign-in as the node sends it with no browser (`setups::natively`): the requests the walk that signed in
     /// with this login made, the account they name and the page's own words with them. Bound to its login, opened only
     /// by the node's own call path, never listed, shown or shared.
@@ -90,8 +191,10 @@ impl Slot {
     fn label(self) -> &'static str {
         match self {
             Slot::Password => "password",
+            Slot::Archive => "archive",
             Slot::Code => "code",
             Slot::Card => "card",
+            Slot::Profile => "profile",
             Slot::SignIn => "sign-in",
             Slot::Session => "session",
             Slot::Sent => "sent",
@@ -270,9 +373,12 @@ pub fn add(keep: &Keep, site: &str, account: &str, kind: &str, password: Option<
         return Err("enter the account name".into());
     }
     let _held = store::hold_file(&path())?;
-    let mut all = list();
+    let mut all: Vec<Login> = store::read_json_strict(&path(), &unbrowse_files::VAULT)?;
     if all.iter().any(|l| l.site == site && l.account == account) {
         return Err(format!("{account} on {site} is already in the vault"));
+    }
+    if retired_for(&all, &site, &account) {
+        return Err("update the retired account on its original site first".into());
     }
     match kind {
         "stored" => {
@@ -301,6 +407,106 @@ pub fn add(keep: &Keep, site: &str, account: &str, kind: &str, password: Option<
     Ok(login)
 }
 
+/// Only the explicit owner update may reactivate a retired login. Sync also uses ordinary add.
+pub fn replace_retired(keep: &Keep, site: &str, account: &str, password: &str) -> Result<(), String> {
+    reactivate(keep, site, account, Some(password))
+}
+
+pub fn restore_archived(keep: &Keep, site: &str, account: &str) -> Result<(), String> {
+    reactivate(keep, site, account, None)
+}
+
+fn reactivate(keep: &Keep, site: &str, account: &str, replacement: Option<&str>) -> Result<(), String> {
+    reactivate_with(keep, site, account, replacement, |all| store::write_json(&path(), &unbrowse_files::VAULT, all))
+}
+
+fn reactivate_with(
+    keep: &Keep, site: &str, account: &str, replacement: Option<&str>,
+    save_index: impl FnOnce(&Vec<Login>) -> Result<(), String>,
+) -> Result<(), String> {
+    let _held = store::hold_file(&path())?;
+    let mut all: Vec<Login> = store::read_json_strict(&path(), &unbrowse_files::VAULT)?;
+    let existing = all.iter_mut().find(|l| l.site == site && l.account == account && l.kind == "retired")
+        .ok_or("no matching retired account")?;
+    // Complete both changes under one lock even if retirement was interrupted after blocking the entry.
+    let name = sealed_name(Slot::Password, site, account);
+    let _secrets = store::hold_file(&keep.file)?;
+    let mut data: BTreeMap<String, String> = store::read_json_strict(&keep.file, &unbrowse_files::VAULT_SEALED)?;
+    let archived;
+    let password = match replacement {
+        Some("") => return Err("enter a replacement password".into()),
+        Some(value) => value,
+        None => {
+            archived = keep.find_in(Slot::Archive, site, account, &data)?.ok_or("no archived password")?;
+            archived.as_str()
+        }
+    };
+    let sealed = keep.sealer.seal(sealed_about(&name).as_bytes(), password.as_bytes()).map_err(|e| e.to_string())?;
+    data.remove(&sealed_name(Slot::SignIn, site, account));
+    data.insert(name, base64::engine::general_purpose::STANDARD.encode(sealed));
+    store::write_json(&keep.file, &unbrowse_files::VAULT_SEALED, &data)?;
+    existing.kind = "stored".into();
+    existing.created = store::now().max(existing.created.saturating_add(1));
+    // Keep the archived copy available for a retry until the active index commits.
+    save_index(&all)?;
+    if data.remove(&sealed_name(Slot::Archive, site, account)).is_some() {
+        store::write_json(&keep.file, &unbrowse_files::VAULT_SEALED, &data)
+            .map_err(|_| "login activated but the archived copy could not be cleared".to_string())?;
+    }
+    Ok(())
+}
+
+/// Retirement keeps the account as a tombstone so imports and Keychain fallback cannot refill it.
+pub fn retired_for(all: &[Login], site: &str, account: &str) -> bool {
+    all.iter().any(|l| l.kind == "retired" && l.account.eq_ignore_ascii_case(account)
+        && unbrowse_learn::identity::same_site(&l.site, site))
+}
+
+// Bind confirmation to the randomized sealed record. Two writes in the same second still differ.
+fn revision_of(sealed: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(sealed.as_bytes()))
+}
+
+pub fn revision(keep: &Keep, site: &str, account: &str) -> Result<String, String> {
+    let data: BTreeMap<String, String> = store::read_json_strict(&keep.file, &unbrowse_files::VAULT_SEALED)?;
+    data.get(&sealed_name(Slot::Password, site, account)).map(|s| revision_of(s)).ok_or_else(|| "no saved password".into())
+}
+
+/// Only the exact stored record can be retired. An interrupted removal stays blocked until retried.
+pub fn retire_confirmed(keep: &Keep, site: &str, account: &str, version: &str) -> Result<(), String> {
+    let _index = store::hold_file(&path())?;
+    let mut entries: Vec<Login> = store::read_json_strict(&path(), &unbrowse_files::VAULT)?;
+    let login = entries.iter_mut().find(|l| l.site == site && l.account == account).ok_or("no exact login")?;
+    if !matches!(login.kind.as_str(), "stored" | "retired") {
+        return Err("the stored login changed or is not a saved password".into());
+    }
+    let _secrets = store::hold_file(&keep.file)?;
+    let mut data: BTreeMap<String, String> = store::read_json_strict(&keep.file, &unbrowse_files::VAULT_SEALED)?;
+    let name = sealed_name(Slot::Password, site, account);
+    if data.get(&name).is_some_and(|s| revision_of(s) != version) {
+        return Err("the password changed since confirmation".into());
+    }
+    if let Some(password) = keep.find_in(Slot::Password, site, account, &data)? {
+        let archive = sealed_name(Slot::Archive, site, account);
+        let sealed = keep.sealer.seal(sealed_about(&archive).as_bytes(), password.as_bytes()).map_err(|e| e.to_string())?;
+        data.insert(archive, base64::engine::general_purpose::STANDARD.encode(sealed));
+    }
+    let removed = data.remove(&name).is_some();
+    if login.kind != "retired" {
+        if !removed {
+            return Err("no password in this vault".into());
+        }
+        login.kind = "retired".into();
+        store::write_json(&path(), &unbrowse_files::VAULT, &entries)?;
+    }
+    let recorded = data.remove(&sealed_name(Slot::SignIn, site, account)).is_some();
+    if removed || recorded {
+        store::write_json(&keep.file, &unbrowse_files::VAULT_SEALED, &data)?;
+    }
+    Ok(())
+}
+
 pub fn remove(keep: &Keep, site: &str, account: &str) -> Result<(), String> {
     let _held = store::hold_file(&path())?;
     let mut all = list();
@@ -312,6 +518,7 @@ pub fn remove(keep: &Keep, site: &str, account: &str) -> Result<(), String> {
     // The index first: a write that fails leaves the login listed and whole, and a secret left over opens nothing.
     store::write_json(&path(), &unbrowse_files::VAULT, &all)?;
     keep.delete(Slot::Password, site, account);
+    keep.delete(Slot::Archive, site, account);
     keep.delete(Slot::Code, site, account);
     keep.delete(Slot::SignIn, site, account);
     Ok(())
@@ -323,7 +530,8 @@ pub fn remove(keep: &Keep, site: &str, account: &str) -> Result<(), String> {
 /// the password it is opened only where the node sends it itself (`setups::natively`): no agent tool lists, reads or
 /// shares it. Only a login the vault holds keeps one, and removing the login removes it.
 pub fn keep_sign_in(keep: &Keep, r: &Ref, request: &str) -> Result<(), String> {
-    if r.new || r.code || !list().iter().any(|l| l.site == r.site && l.account == r.account) {
+    let _index = store::hold_file(&path())?;
+    if r.new || r.code || !list().iter().any(|l| l.site == r.site && l.account == r.account && l.kind != "retired") {
         return Err(format!("{} isn't a login the vault holds, so it keeps no sign-in for it", r.name()));
     }
     keep.put(Slot::SignIn, &r.site, &r.account, request)
@@ -331,7 +539,7 @@ pub fn keep_sign_in(keep: &Keep, r: &Ref, request: &str) -> Result<(), String> {
 
 /// The sign-in kept for the login `r` names ([`keep_sign_in`]), `None` when there is none.
 pub fn sign_in(keep: &Keep, r: &Ref) -> Result<Option<Zeroizing<String>>, String> {
-    if !list().iter().any(|l| l.site == r.site && l.account == r.account) {
+    if !list().iter().any(|l| l.site == r.site && l.account == r.account && l.kind != "retired") {
         return Ok(None);
     }
     keep.find(Slot::SignIn, &r.site, &r.account)
@@ -371,6 +579,9 @@ pub fn set_code(keep: &Keep, site: &str, account: &str, key: &str, who: &str) ->
 /// The password, for the owner who asked to see it. Never sent to an agent.
 pub fn reveal(keep: &Keep, keys: &dyn KeyStore, site: &str, account: &str) -> Result<Zeroizing<String>, String> {
     let l = list().into_iter().find(|l| l.site == site && l.account == account).ok_or("no such login")?;
+    if l.kind == "retired" {
+        return Err("this password is retired".into());
+    }
     if l.kind == "derived" {
         let root = RootKey::load(keys).map_err(|e| e.to_string())?;
         return Ok(derived(&root, &l.site, &l.account, l.counter, l.derivation));
@@ -763,9 +974,330 @@ impl CardRef {
     }
 }
 
-/// Whether `s` names anything in the vault: a login, its one-time code or a card field.
+/// Whether `s` names anything in the vault: a login, its one-time code, a card field or a profile field.
 pub fn is_ref(s: &str) -> bool {
-    Ref::parse(s).is_some() || CardRef::parse(s).is_some()
+    Ref::parse(s).is_some() || CardRef::parse(s).is_some() || ProfileRef::parse(s).is_some()
+}
+
+/// Default profile name when callers omit a profile (e.g. `vault:profile:phone` -> `vault:profile:default:phone`).
+pub const DEFAULT_PROFILE: &str = "default";
+
+/// A saved owner profile field in the vault index (`vault.profile.json`): holds no raw value, only its profile name,
+/// field key, display label and a masked hint. The value itself is sealed in [`Keep`] under [`Slot::Profile`].
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ProfileInfo {
+    pub profile: String,
+    pub field: String,
+    pub label: String,
+    pub hint: String,
+    pub updated: u64,
+}
+
+/// A profile field as agents name it: `vault:profile:<profile>:<field>` (e.g. `vault:profile:work:email`),
+/// or shorthand `vault:profile:<field>` for the `default` profile.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProfileRef {
+    pub profile: String,
+    pub field: String,
+}
+
+fn clean_profile_segment(s: &str, what: &str) -> Result<String, String> {
+    let v = s.trim().to_ascii_lowercase();
+    if v.is_empty() || v.len() > 40 || !v.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_') {
+        return Err(format!("name the {what} with letters, digits, dashes or underscores (1-40 chars)"));
+    }
+    Ok(v)
+}
+
+impl ProfileRef {
+    pub fn parse(s: &str) -> Option<ProfileRef> {
+        let rest = s.trim().strip_prefix("vault:profile:")?;
+        let (profile, field) = match rest.split_once(':') {
+            Some((p, f)) => (clean_profile_segment(p, "profile").ok()?, clean_profile_segment(f, "field").ok()?),
+            None => (DEFAULT_PROFILE.to_string(), clean_profile_segment(rest, "field").ok()?),
+        };
+        Some(ProfileRef { profile, field })
+    }
+
+    pub fn name(&self) -> String {
+        format!("vault:profile:{}:{}", self.profile, self.field)
+    }
+
+    fn missing(&self) -> String {
+        format!("no profile field {}.{} is in the vault: the owner adds it in Access or via vault_profile_set", self.profile, self.field)
+    }
+}
+
+fn profile_path() -> PathBuf {
+    store::home().join("vault.profile.json")
+}
+
+/// Lists all saved profile entries across all profiles (masked hints only, never raw values).
+pub fn profiles() -> Vec<ProfileInfo> {
+    std::fs::read_to_string(profile_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<ProfileInfo>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_profiles(all: &[ProfileInfo]) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(all).map_err(|e| e.to_string())?;
+    unbrowse_files::private::write(&profile_path(), &bytes).map_err(|e| e.to_string())
+}
+
+/// Produces a non-reversible masked hint for display in the index and UI (never stores raw phone/email/PII).
+pub fn mask_profile_hint(field: &str, value: &str) -> String {
+    let trimmed = value.trim();
+    if let Some((local, domain)) = trimmed.split_once('@') {
+        let first = local.chars().next().map(|c| c.to_string()).unwrap_or_default();
+        return format!("{first}***@{domain}");
+    }
+    let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+    if field.contains("phone") || field.contains("mobile") || digits.len() >= 7 {
+        let tail: String = digits.chars().rev().take(4).collect::<String>().chars().rev().collect();
+        if !tail.is_empty() {
+            return format!("***{tail}");
+        }
+    }
+    let first = trimmed.chars().next().map(|c| c.to_string()).unwrap_or_default();
+    if first.is_empty() { "***".into() } else { format!("{first}***") }
+}
+
+fn default_profile_label(field: &str) -> String {
+    match field {
+        "email" => "Email".into(),
+        "work_email" => "Work Email".into(),
+        "phone" | "mobile" => "Mobile Number".into(),
+        "name" | "full_name" => "Full Name".into(),
+        "company" => "Company".into(),
+        other => other.replace(['_', '-'], " "),
+    }
+}
+
+/// Seals a reusable owner profile field under `(profile, field)` and updates the masked index.
+pub fn set_profile(keep: &Keep, profile: Option<&str>, field: &str, value: &str, label: Option<&str>, who: &str) -> Result<ProfileInfo, String> {
+    let profile = match profile.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => clean_profile_segment(p, "profile")?,
+        None => DEFAULT_PROFILE.to_string(),
+    };
+    let field = clean_profile_segment(field, "field")?;
+    let val = value.trim();
+    if val.is_empty() {
+        return Err("profile value cannot be empty".into());
+    }
+    keep.put(Slot::Profile, &profile, &field, val)?;
+    let info = ProfileInfo {
+        profile: profile.clone(),
+        field: field.clone(),
+        label: label.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| default_profile_label(&field)),
+        hint: mask_profile_hint(&field, val),
+        updated: store::now(),
+    };
+    let mut all = profiles();
+    all.retain(|e| !(e.profile == profile && e.field == field));
+    all.push(info.clone());
+    all.sort_by(|a, b| a.profile.cmp(&b.profile).then_with(|| a.field.cmp(&b.field)));
+    save_profiles(&all)?;
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: who.into(),
+        site: String::new(),
+        what: format!("Saved profile field {profile}.{field} ({})", info.hint),
+        kind: "vault".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
+    Ok(info)
+}
+
+/// Removes a saved profile field from both the index and the sealed vault.
+pub fn remove_profile(keep: &Keep, profile: Option<&str>, field: &str, who: &str) -> Result<(), String> {
+    let profile = match profile.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => clean_profile_segment(p, "profile")?,
+        None => DEFAULT_PROFILE.to_string(),
+    };
+    let field = clean_profile_segment(field, "field")?;
+    let mut all = profiles();
+    let before = all.len();
+    all.retain(|e| !(e.profile == profile && e.field == field));
+    if all.len() == before {
+        return Err("no such profile field".into());
+    }
+    save_profiles(&all)?;
+    keep.delete(Slot::Profile, &profile, &field);
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: who.into(),
+        site: String::new(),
+        what: format!("Removed profile field {profile}.{field}"),
+        kind: "vault".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
+    Ok(())
+}
+
+/// Reads the sealed value for a `vault:profile:<profile>:<field>` reference so the node can type it directly into a page.
+pub fn profile_value(keep: &Keep, r: &ProfileRef) -> Result<Zeroizing<String>, String> {
+    if !profiles().iter().any(|e| e.profile == r.profile && e.field == r.field) {
+        return Err(r.missing());
+    }
+    keep.get(Slot::Profile, &r.profile, &r.field)
+        .map_err(|e| format!("profile field {}.{} didn't read from the vault: {e}", r.profile, r.field))
+}
+
+/// A remembered OAuth/SSO binding (`vault.sso.json`): maps a site (e.g. `tiktok.com`) to the Google account
+/// (`email`) and profile slug whose cookies should be handed into that site's browser so "Continue with Google"
+/// completes without re-signing in. Holds no secrets or cookie bytes.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SsoBinding {
+    pub site: String,
+    pub provider: String,
+    pub email: String,
+    pub profile: String,
+    pub updated: u64,
+}
+
+/// Deterministic safe slug for a Google profile or email (e.g. `lewis@unbrowse.ai` -> `lewis-unbrowse-ai`).
+pub fn google_profile_slug(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        DEFAULT_PROFILE.to_string()
+    } else if out.len() > 64 {
+        out[..64].trim_end_matches('-').to_string()
+    } else {
+        out
+    }
+}
+
+fn sso_path() -> PathBuf {
+    store::home().join("vault.sso.json")
+}
+
+/// Lists all remembered site -> OAuth/SSO bindings.
+pub fn sso_bindings() -> Vec<SsoBinding> {
+    std::fs::read_to_string(sso_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<SsoBinding>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_sso_bindings(all: &[SsoBinding]) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(all).map_err(|e| e.to_string())?;
+    unbrowse_files::private::write(&sso_path(), &bytes).map_err(|e| e.to_string())
+}
+
+fn clean_sso_site(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let host = match url::Url::parse(trimmed) {
+        Ok(u) if u.host_str().is_some() => u.host_str().unwrap_or_default().to_string(),
+        _ => trimmed.to_string(),
+    }
+    .to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host).trim_matches('.').to_string();
+    if host.is_empty() || host.contains('/') || host.contains(' ') || !host.contains('.') {
+        return Err(format!("invalid site for SSO binding: {raw}"));
+    }
+    Ok(host)
+}
+
+/// Looks up the remembered SSO binding for `site` (exact host first, then registrable site match).
+pub fn sso_for(site: &str) -> Option<SsoBinding> {
+    let Ok(clean) = clean_sso_site(site) else { return None };
+    let root = unbrowse_learn::identity::site_of(&clean);
+    let all = sso_bindings();
+    all.iter()
+        .find(|b| b.site == clean)
+        .or_else(|| all.iter().find(|b| unbrowse_learn::identity::site_of(&b.site) == root))
+        .cloned()
+}
+
+/// Saves or updates a site -> Google/SSO binding in `vault.sso.json`.
+pub fn set_sso(site: &str, provider: Option<&str>, email: &str, profile: Option<&str>, who: &str) -> Result<SsoBinding, String> {
+    let clean_site = clean_sso_site(site)?;
+    let clean_email = email.trim().to_ascii_lowercase();
+    if clean_email.is_empty() || !clean_email.contains('@') {
+        return Err("provide a valid Google account email for the SSO binding".into());
+    }
+    let prov = provider
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "google".into());
+    let prof = profile
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(google_profile_slug)
+        .unwrap_or_else(|| google_profile_slug(&clean_email));
+    let binding = SsoBinding {
+        site: clean_site.clone(),
+        provider: prov.clone(),
+        email: clean_email.clone(),
+        profile: prof,
+        updated: store::now(),
+    };
+    let mut all = sso_bindings();
+    all.retain(|b| b.site != clean_site);
+    all.push(binding.clone());
+    all.sort_by(|a, b| a.site.cmp(&b.site));
+    save_sso_bindings(&all)?;
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: who.into(),
+        site: clean_site,
+        what: format!("Remembered {prov} sign-in ({clean_email})"),
+        kind: "vault".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
+    Ok(binding)
+}
+
+/// Removes a remembered SSO binding for `site`.
+pub fn remove_sso(site: &str, who: &str) -> Result<(), String> {
+    let clean_site = clean_sso_site(site)?;
+    let mut all = sso_bindings();
+    let before = all.len();
+    all.retain(|b| b.site != clean_site);
+    if all.len() == before {
+        return Err(format!("no SSO binding saved for {clean_site}"));
+    }
+    save_sso_bindings(&all)?;
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: who.into(),
+        site: clean_site,
+        what: "Removed remembered SSO sign-in".into(),
+        kind: "vault".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
+    Ok(())
 }
 
 /// What a checkout that asks for a card's security code is told when the vault has none to give: by default it keeps
@@ -894,22 +1426,28 @@ pub fn secret_for(keep: &Keep, keys: &dyn KeyStore, r: &Ref) -> Result<Zeroizing
     if r.session {
         return Err(format!("{} is a session the site issued, not a login password", r.name()));
     }
+    let logins = list();
+    let alias_map = aliases();
     if r.code {
-        let l = list().into_iter().find(|l| l.site == r.site && l.account == r.account && l.code);
-        l.ok_or(format!("{} has no one-time code key in the vault: the owner adds it in the Unbrowse app (Vault)", r.name()))?;
-        let key = keep.get(Slot::Code, &r.site, &r.account)?;
+        let l = resolve_login(&logins, &r.site, &r.account, &alias_map, true)
+            .ok_or(format!("{} has no one-time code key in the vault: the owner adds it in the Unbrowse app (Vault)", r.name()))?;
+        let key = keep.get(Slot::Code, &l.site, &l.account)?;
         let key = unbrowse_core::CodeKey::parse(&key).ok_or("the kept one-time code key no longer reads")?;
         return Ok(Zeroizing::new(key.now().to_string()));
     }
-    if let Some(l) = list().into_iter().find(|l| l.site == r.site && l.account == r.account) {
+    if let Some(l) = resolve_login(&logins, &r.site, &r.account, &alias_map, false) {
+        if l.kind == "retired" {
+            return Err("outdated password removed, save a replacement first".into());
+        }
         // A stored login whose secret the vault no longer holds (one an older build kept in the system's keystore) is
         // given its password back from the login keychain when the keychain has it.
-        if l.kind != "derived" && keep.find(Slot::Password, &r.site, &r.account)?.is_none() {
-            if let Some(password) = from_login_keychain(keep, r, true)? {
+        if l.kind != "derived" && keep.find(Slot::Password, &l.site, &l.account)?.is_none() {
+            let matched_ref = Ref { site: l.site.clone(), account: l.account.clone(), new: false, code: false, session: false };
+            if let Some(password) = from_login_keychain(keep, &matched_ref, true)? {
                 return Ok(password);
             }
         }
-        return reveal(keep, keys, &r.site, &r.account);
+        return reveal(keep, keys, &l.site, &l.account);
     }
     if !r.new {
         return from_login_keychain(keep, r, false)?.ok_or_else(|| missing(r));
@@ -925,6 +1463,9 @@ pub fn secret_for(keep: &Keep, keys: &dyn KeyStore, r: &Ref) -> Result<Zeroizing
 /// `None` when the keychain lists no such login. Its callers have already held the login to its own site
 /// (`Ref::fits_page` for a page, `fill_inputs`' checks for a route).
 fn from_login_keychain(keep: &Keep, r: &Ref, listed: bool) -> Result<Option<Zeroizing<String>>, String> {
+    if retired_for(&list(), &r.site, &r.account) {
+        return Err("automatic recovery is disabled for a retired password".into());
+    }
     let Some(saved) = crate::keychain_logins::find(&r.site, &r.account) else { return Ok(None) };
     let Some(password) = crate::keychain_logins::password(&saved)? else { return Ok(None) };
     if password.is_empty() {
@@ -933,6 +1474,12 @@ fn from_login_keychain(keep: &Keep, r: &Ref, listed: bool) -> Result<Option<Zero
     if !listed {
         add(keep, &r.site, &r.account, "stored", Some(&password), "Login keychain")?;
         return Ok(Some(password));
+    }
+    let _held = store::hold_file(&path())?;
+    let entries: Vec<Login> = store::read_json_strict(&path(), &unbrowse_files::VAULT)?;
+    if !entries.iter().any(|l| l.kind == "stored" && l.site == r.site && l.account == r.account)
+        || keep.find(Slot::Password, &r.site, &r.account)?.is_some() {
+        return Err("login changed during recovery".into());
     }
     keep.put(Slot::Password, &r.site, &r.account, &password)?;
     store::log_activity(&Activity {
@@ -995,6 +1542,9 @@ fn sharing_passwords(keys: &dyn KeyStore, logins: Vec<Login>) -> Result<Vec<unbr
     let root = RootKey::load(keys).map_err(|e| e.to_string())?;
     let mut passwords = Vec::with_capacity(logins.len());
     for login in logins {
+        if let Some(pw) = keep.find_in(Slot::Archive, &login.site, &login.account, &sealed)? {
+            passwords.push(unbrowse_learn::trace::Written::secret(&pw));
+        }
         let password = if login.kind == "derived" {
             Some(derived(&root, &login.site, &login.account, login.counter, login.derivation))
         } else {
@@ -2024,6 +2574,10 @@ pub fn import(keep: &Keep, text: &str, who: &str, apps: Apps) -> Result<Imported
     let mut all = list();
     let mut done = Imported::default();
     for l in logins {
+        if retired_for(&all, &l.site, &l.account) {
+            done.known += 1;
+            continue;
+        }
         if let Some(had) = all.iter().find(|k| k.site == l.site && k.account == l.account) {
             // A stored login whose password the vault can't read (one an older build kept in the system's keystore,
             // which `vault.unlock-once` never reads) isn't in the vault in any way that fills a page: the export's
@@ -2599,6 +3153,46 @@ mod tests {
             .collect();
         let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({ "steps": steps, "provisional": false })).unwrap();
         store::Route::from_graph("r".into(), "sign in".into(), "https://example.com/".into(), graph).unwrap()
+    }
+
+    #[test]
+    fn retired_blocks_keychain_and_survives_stale_confirmation() {
+        let keys = with_login();
+        let keep = sealed_apart(&keys);
+        let l = add(&keep, "old.example", "me", "stored", Some("old"), "You").unwrap();
+        let r = Ref::parse("vault:old.example:me").unwrap();
+        keep_sign_in(&keep, &r, "synthetic").unwrap();
+        let version = revision(&keep, &l.site, &l.account).unwrap();
+        assert!(retire_confirmed(&keep, "example.com", "me", &version).is_err());
+        assert!(retire_confirmed(&keep, &l.site, "other", &version).is_err());
+        retire_confirmed(&keep, &l.site, &l.account, &version).unwrap();
+        assert!(sign_in(&keep, &r).unwrap().is_none());
+        assert!(keep.find(Slot::SignIn, &l.site, &l.account).unwrap().is_none());
+        crate::keychain_logins::keep_in_test(&[("old.example", "me", Some("old"))]);
+        assert!(secret_for(&keep, &keys, &r).is_err());
+        assert!(take_from_login_keychain(&keep, &l.site, &l.account).is_err());
+        assert!(candidate_logins_for_site(&l.site).is_empty());
+        assert!(reveal(&keep, &keys, &l.site, &l.account).is_err());
+        assert!(crate::keychain_logins::find(&l.site, &l.account).is_some());
+        crate::keychain_logins::keep_in_test(&[]);
+        assert!(add(&keep, &l.site, &l.account, "stored", Some("old"), "You").is_err());
+        assert!(keep_sign_in(&keep, &r, "stale").is_err());
+        assert!(keep.find(Slot::Password, &l.site, &l.account).unwrap().is_none());
+        let failed = reactivate_with(&keep, &l.site, &l.account, None, |_| Err("index failure".into()));
+        assert_eq!(failed.unwrap_err(), "index failure");
+        assert!(secret_for(&keep, &keys, &r).is_err());
+        assert!(keep.find(Slot::Archive, &l.site, &l.account).unwrap().is_some());
+        restore_archived(&keep, &l.site, &l.account).unwrap();
+        assert_eq!(secret_for(&keep, &keys, &r).unwrap().as_str(), "old");
+        let next = revision(&keep, &l.site, &l.account).unwrap();
+        assert_ne!(version, next);
+        retire_confirmed(&keep, &l.site, &l.account, &next).unwrap();
+        // Simulate an interrupted sealed-file write.
+        keep.put(Slot::SignIn, &l.site, &l.account, "stale").unwrap();
+        replace_retired(&keep, &l.site, &l.account, "updated").unwrap();
+        assert!(sign_in(&keep, &r).unwrap().is_none());
+        assert!(retire_confirmed(&keep, &l.site, &l.account, &version).is_err());
+        assert_eq!(secret_for(&keep, &keys, &r).unwrap().as_str(), "updated");
     }
 
     fn with_login() -> unbrowse_core::MemoryStore {
@@ -3608,5 +4202,76 @@ mod tests {
         assert!(r.fits_page("https://shop.example/login") && r.fits_page("https://www.shop.example/login"));
         assert!(!r.fits_page("http://shop.example/login"));
         assert!(!r.fits_page("https://shop.example.evil.example/login") && !r.fits_page("about:blank") && !r.fits_page(""));
+    }
+
+    #[test]
+    fn resolve_login_normalises_case_alias_and_unambiguous_site() {
+        let _home = store::scratch_home("vault-aliases");
+        let saved = set_alias("Alias@Foundry.Example", Some("primary@site.example")).unwrap();
+        assert_eq!(saved.get("alias@foundry.example").map(String::as_str), Some("primary@site.example"));
+        let logins = vec![
+            Login { site: "site.example".into(), account: "primary@site.example".into(), kind: "stored".into(), counter: 0, created: 1, code: true, derivation: 1 },
+            Login { site: "a.multi.example".into(), account: "me@multi.example".into(), kind: "stored".into(), counter: 0, created: 1, code: false, derivation: 1 },
+            Login { site: "b.multi.example".into(), account: "me@multi.example".into(), kind: "stored".into(), counter: 0, created: 1, code: false, derivation: 1 },
+        ];
+        // Case-insensitive + alias + unambiguous eTLD+1 subdomain fallback all resolve cleanly.
+        let hit = resolve_login(&logins, "dashboard.site.example", "ALIAS@FOUNDRY.EXAMPLE", &aliases(), true).unwrap();
+        assert_eq!((hit.site.as_str(), hit.account.as_str()), ("site.example", "primary@site.example"));
+        // Ambiguous subdomain fallback refuses to guess.
+        assert!(resolve_login(&logins, "c.multi.example", "me@multi.example", &saved, false).is_none());
+        // Exact subdomain still matches even when sibling exists.
+        let exact = resolve_login(&logins, "a.multi.example", "ME@MULTI.EXAMPLE", &saved, false).unwrap();
+        assert_eq!(exact.site, "a.multi.example");
+        // Removing alias clears it.
+        assert!(set_alias("alias@foundry.example", None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn profile_entries_seal_values_and_expose_only_masked_hints_and_refs() {
+        let _home = store::scratch_home("vault-profile");
+        let keys = with_login();
+        let keep = Keep::sealed(&keys, &store::home()).unwrap();
+
+        let p1 = set_profile(&keep, Some("personal"), "phone", "+65 8000 1234", Some("SG Mobile"), "You").unwrap();
+        assert_eq!((p1.profile.as_str(), p1.field.as_str(), p1.hint.as_str()), ("personal", "phone", "***1234"));
+        let p2 = set_profile(&keep, None, "email", "alice@example.com", None, "You").unwrap();
+        assert_eq!((p2.profile.as_str(), p2.field.as_str(), p2.hint.as_str()), ("default", "email", "a***@example.com"));
+
+        // Index on disk never contains raw PII values.
+        let disk = std::fs::read_to_string(profile_path()).unwrap();
+        assert!(!disk.contains("8000 1234") && !disk.contains("alice@example.com"), "index must not store raw values: {disk}");
+
+        // Parsing both explicit and default-shorthand refs.
+        let r1 = ProfileRef::parse("vault:profile:personal:phone").unwrap();
+        let r2 = ProfileRef::parse("vault:profile:email").unwrap();
+        assert!(is_ref("vault:profile:personal:phone") && is_ref("vault:profile:email"));
+        assert_eq!(r2.name(), "vault:profile:default:email");
+        assert_eq!(profile_value(&keep, &r1).unwrap().as_str(), "+65 8000 1234");
+        assert_eq!(profile_value(&keep, &r2).unwrap().as_str(), "alice@example.com");
+
+        // Removing clears both index and sealed value.
+        remove_profile(&keep, Some("personal"), "phone", "You").unwrap();
+        assert!(profile_value(&keep, &r1).is_err());
+        assert_eq!(profiles().len(), 1);
+    }
+
+    #[test]
+    fn sso_bindings_roundtrip_and_match_subdomains() {
+        let _home = store::scratch_home("vault-sso-bindings");
+        let b = set_sso("https://www.tiktok.com/login", None, "Lewis@Unbrowse.AI", None, "You").unwrap();
+        assert_eq!(b.site, "tiktok.com");
+        assert_eq!(b.provider, "google");
+        assert_eq!(b.email, "lewis@unbrowse.ai");
+        assert_eq!(b.profile, "lewis-unbrowse-ai");
+
+        // Subdomain resolves to the site's binding.
+        let hit = sso_for("ads.tiktok.com").expect("subdomain matches root binding");
+        assert_eq!(hit.email, "lewis@unbrowse.ai");
+        assert_eq!(sso_bindings().len(), 1);
+
+        // Removing clears it.
+        remove_sso("tiktok.com", "You").unwrap();
+        assert!(sso_for("ads.tiktok.com").is_none());
+        assert!(sso_bindings().is_empty());
     }
 }

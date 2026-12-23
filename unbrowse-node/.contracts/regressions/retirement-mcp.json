@@ -1,0 +1,19 @@
+{
+  "claim": "MCP skips retired records even after restarting",
+  "test": [
+    "sh",
+    ".contracts/regressions/retired_mcp.sh"
+  ],
+  "inputs": [
+    "app/src/api.rs",
+    "app/src/vault.rs",
+    ".contracts/regressions/retired_mcp.py"
+  ],
+  "role": "agentic",
+  "against": "33a3e0e9",
+  "qualified": {
+    "at": "2026-12-12T08:39:29.564488+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

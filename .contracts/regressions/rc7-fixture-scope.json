@@ -1,0 +1,16 @@
+{
+  "claim": "Browser fixtures belong to test modules and shipping sources pass the host rule",
+  "test": [
+    "python3",
+    "-I",
+    "scripts/rules/test_source_rules.py"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/browse.rs"
+  ],
+  "qualified": {
+    "at": "2026-12-12T12:41:28.265456+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

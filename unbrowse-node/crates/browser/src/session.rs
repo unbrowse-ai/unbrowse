@@ -571,11 +571,11 @@ mod tests {
     #[test]
     fn a_walk_starts_with_the_session_where_the_site_set_it() {
         let host = SeedCookie { name: "JSESSIONID".into(), value: "a1".into(), domain: None, ..Default::default() };
-        let site = SeedCookie { name: "pref".into(), value: "b2".into(), domain: Some(".site.example".into()), path: Some("/app".into()), http_only: Some(false) };
+        let site = SeedCookie { name: "pref".into(), value: "b2".into(), domain: Some(".site.example".into()), path: Some("/app".into()), http_only: Some(false), ..Default::default() };
         assert_eq!(
             seed_params(&[host, site], "https://bank.site.example/overview.htm"),
             serde_json::json!({ "cookies": [
-                { "name": "JSESSIONID", "value": "a1", "url": "https://bank.site.example/overview.htm", "path": "/", "httpOnly": true, "secure": true },
+                { "name": "JSESSIONID", "value": "a1", "url": "https://bank.site.example/", "path": "/", "httpOnly": true, "secure": true },
                 { "name": "pref", "value": "b2", "domain": ".site.example", "path": "/app", "httpOnly": false, "secure": true },
             ] })
         );
@@ -596,6 +596,27 @@ mod tests {
         for c in plain["cookies"].as_array().unwrap() {
             assert_ne!(c["secure"], true, "{c}");
         }
+    }
+
+    #[test]
+    fn seed_params_includes_expires_when_present() {
+        let persisted = SeedCookie { name: "sid".into(), value: "v1".into(), expires: Some(1_900_000_000.0), ..Default::default() };
+        let session = SeedCookie { name: "tmp".into(), value: "v2".into(), expires: None, ..Default::default() };
+        let invalid = SeedCookie { name: "bad".into(), value: "v3".into(), expires: Some(f64::NAN), ..Default::default() };
+        let params = seed_params(&[persisted, session, invalid], "https://site.example/");
+        let cookies = params["cookies"].as_array().unwrap();
+        assert_eq!(cookies[0]["expires"], serde_json::json!(1_900_000_000.0));
+        assert!(cookies[1].get("expires").is_none());
+        assert!(cookies[2].get("expires").is_none());
+    }
+
+    #[test]
+    fn seed_params_strips_path_query_and_fragment_for_host_only_cookies() {
+        let osid = SeedCookie { name: "__Secure-OSID".into(), value: "tok".into(), path: Some("/".into()), ..Default::default() };
+        let params = seed_params(&[osid], "https://mail.google.com/mail/u/0/#inbox");
+        let cookies = params["cookies"].as_array().unwrap();
+        assert_eq!(cookies[0]["url"], serde_json::json!("https://mail.google.com/"), "Storage.setCookies rejects #fragment/subpath on host-only url");
+        assert_eq!(cookies[0]["secure"], serde_json::json!(true));
     }
 
     /// Every refusal loses one thing it could be about: first the memory, then
@@ -1277,6 +1298,7 @@ pub struct SeedCookie {
     pub domain: Option<String>,
     pub path: Option<String>,
     pub http_only: Option<bool>,
+    pub expires: Option<f64>,
 }
 
 impl SeedCookie {
@@ -1293,19 +1315,33 @@ impl SeedCookie {
 
 /// The cookies as `Network.setCookies` takes them, for a walk of `url`.
 pub fn seed_params(cookies: &[SeedCookie], url: &str) -> serde_json::Value {
-    let secure = url::Url::parse(url).is_ok_and(|u| u.scheme() == "https");
+    let parsed = url::Url::parse(url).ok();
+    let secure = parsed.as_ref().is_some_and(|u| u.scheme() == "https");
+    // Chrome's Storage.setCookies rejects host-only cookies whose `url` carries a #fragment or subpath
+    // (e.g. `https://mail.google.com/mail/u/0/#inbox`), silently dropping host-only auth cookies like
+    // OSID and __Secure-OSID. Always normalize host-only `url` to origin-only (`scheme://host[:port]/`).
+    let origin_url = parsed
+        .as_ref()
+        .and_then(|u| u.host_str().map(|h| match u.port() {
+            Some(port) => format!("{}://{h}:{port}/", u.scheme()),
+            None => format!("{}://{h}/", u.scheme()),
+        }))
+        .unwrap_or_else(|| url.to_string());
     let list: Vec<serde_json::Value> = cookies
         .iter()
         .map(|c| {
             let http_only = !c.shown_to_script();
             let mut seeded = match &c.domain {
                 Some(domain) => serde_json::json!({ "name": c.name, "value": c.value, "domain": domain, "path": c.path(), "httpOnly": http_only }),
-                None => serde_json::json!({ "name": c.name, "value": c.value, "url": url, "path": c.path(), "httpOnly": http_only }),
+                None => serde_json::json!({ "name": c.name, "value": c.value, "url": origin_url, "path": c.path(), "httpOnly": http_only }),
             };
             // A walk of a secure page sends its cookies only over https, and never sets one without Secure in place of
             // a Secure one of the same name (audit 1118 M9).
             if secure {
                 seeded["secure"] = serde_json::json!(true);
+            }
+            if let Some(expires) = c.expires.filter(|e| e.is_finite() && *e > 0.0) {
+                seeded["expires"] = serde_json::json!(expires);
             }
             seeded
         })
@@ -1414,6 +1450,9 @@ const ASKS: u8 = 4;
 /// its own script and reloads when it passes, and a real browser (headed, with an accepted profile) often needs
 /// 15–20 s. Waiting the settle window instead harvests the challenge.
 const DOOR_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
+/// Maximum time to wait for a single CDP capture read (response body, script source, or child frame tree)
+/// so a terminated worker or unresponsive ad iframe never stalls the walk for the full 30s CDP command timeout.
+const CAPTURE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 const PAGE_STATE: &str = r#"(() => {
   if (document.querySelector('#main-frame-error')) return 'loading';
@@ -2910,7 +2949,7 @@ async fn walk_tab(
                             let info = v.pointer("/params/targetInfo").cloned().unwrap_or_default();
                             let kind = info.get("type").and_then(|t| t.as_str()).unwrap_or_default().to_string();
                             let navigates = matches!(kind.as_str(), "iframe" | "page");
-                            let enabled = if navigates { client.send_command("Page.enable", Some(serde_json::json!({})), Some(child)).await.map(|_| ()).map_err(|e| e.to_string()) } else { Ok(()) };
+                            let enabled = if navigates { match tokio::time::timeout(CAPTURE_READ_TIMEOUT, client.send_command("Page.enable", Some(serde_json::json!({})), Some(child))).await { Ok(Ok(_)) => Ok(()), Ok(Err(e)) => Err(e.to_string()), Err(_) => Err("timed out".to_string()) } } else { Ok(()) };
                             if let Some(log) = log.as_mut() {
                                 log.write(serde_json::json!({ "type": "target", "t": now_secs(), "session": child, "kind": kind, "url": info.get("url").cloned().unwrap_or_default() }));
                                 addresses_written += 1;
@@ -2920,7 +2959,7 @@ async fn walk_tab(
                                     // Where its frames already are once its moves are recorded: a frame that navigated
                                     // between attaching and being asked is at an address no event will report.
                                     Ok(()) if navigates => {
-                                        if let Ok(tree) = client.send_command("Page.getFrameTree", Some(serde_json::json!({})), Some(child)).await {
+                                        if let Ok(Ok(tree)) = tokio::time::timeout(CAPTURE_READ_TIMEOUT, client.send_command("Page.getFrameTree", Some(serde_json::json!({})), Some(child))).await {
                                             for (url, frame) in frames_of_tree(tree.get("frameTree").unwrap_or(&tree)) {
                                                 log.write(serde_json::json!({ "type": "address", "t": now_secs(), "url": url, "session": child, "frame": frame }));
                                                 addresses_written += 1;
@@ -3652,10 +3691,13 @@ async fn script_line(
     use base64::Engine;
     let script_id = params.get("scriptId").and_then(|s| s.as_str())?;
     let wasm = params.get("scriptLanguage").and_then(|l| l.as_str()) == Some("WebAssembly");
-    let got = client
-        .send_command("Debugger.getScriptSource", Some(serde_json::json!({ "scriptId": script_id })), Some(session_id))
-        .await
-        .ok();
+    let got = tokio::time::timeout(
+        CAPTURE_READ_TIMEOUT,
+        client.send_command("Debugger.getScriptSource", Some(serde_json::json!({ "scriptId": script_id })), Some(session_id)),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok);
     let mut line = serde_json::json!({
         "type": "script",
         "t": now_secs(),
@@ -3669,11 +3711,14 @@ async fn script_line(
         let encoded = match got.as_ref().and_then(|g| g.get("bytecode")).and_then(|b| b.as_str()) {
             Some(b) => Some(b.to_string()),
             // An older Chrome hands a module's bytes over by their own command.
-            None => client
-                .send_command("Debugger.getWasmBytecode", Some(serde_json::json!({ "scriptId": script_id })), Some(session_id))
-                .await
-                .ok()
-                .and_then(|g| g.get("bytecode").and_then(|b| b.as_str()).map(String::from)),
+            None => tokio::time::timeout(
+                CAPTURE_READ_TIMEOUT,
+                client.send_command("Debugger.getWasmBytecode", Some(serde_json::json!({ "scriptId": script_id })), Some(session_id)),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|g| g.get("bytecode").and_then(|b| b.as_str()).map(String::from)),
         };
         encoded.and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
     } else {
@@ -3791,7 +3836,7 @@ const BYTES_BODY_CAP: usize = 4_000_000;
 /// `KeptBodies` cuts it. The walk passes the browser no buffer limit (`Network.enable`'s `maxResourceBufferSize`), so a
 /// single answer the browser already holds bounds this read, and the node does not.
 async fn response_body(client: &crate::cdp::client::CdpClient, session_id: &str, request_id: &str, keep_bytes: bool) -> Body {
-    let Some(b) = client.send_command("Network.getResponseBody", Some(serde_json::json!({ "requestId": request_id })), Some(session_id)).await.ok() else { return Body::default() };
+    let Some(b) = tokio::time::timeout(CAPTURE_READ_TIMEOUT, client.send_command("Network.getResponseBody", Some(serde_json::json!({ "requestId": request_id })), Some(session_id))).await.ok().and_then(Result::ok) else { return Body::default() };
     let raw = b.get("body").and_then(|x| x.as_str()).unwrap_or_default();
     let encoded = b.get("base64Encoded").and_then(|x| x.as_bool()).unwrap_or(false);
     if let Some(text) = body_text(raw, encoded) {

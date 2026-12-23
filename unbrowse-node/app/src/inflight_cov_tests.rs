@@ -40,12 +40,16 @@ async fn a_receipt_that_cannot_be_proven_leaves_the_write_waiting_and_tells_the_
     let _home = store::scratch_home("sending-cov-unprovable");
     keep(sending("deposit")).unwrap();
     for round in 0..2 {
-        // Its receipt; the final block; its receipt again (still there); the chain id; and no latest block to prove by.
-        let (url, taken) = rpc::tests::scripted_rpc(vec![ok(&receipt(B256::ZERO)), block(""), ok(&receipt(B256::ZERO)), ok("\"0x7b\""), ok("null")]).await;
+        // Its receipt; the chain's finalized block (the receipt's own, so finality is proven at the head and the receipt
+        // is not fetched again); the chain id; and the latest block, whose header doesn't rehash: the receipt can't be
+        // proven against it, so the write waits and the owner is told. Each round names a chain of this test's own, so
+        // the header check runs fresh instead of reading a verdict another test cached for the chain.
+        let chain = format!("\"0x{:x}\"", 10009 + round);
+        let (url, taken) = rpc::tests::scripted_rpc(vec![ok(&receipt(B256::ZERO)), block(""), ok(&chain), block("")]).await;
         let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", url.port().unwrap().to_string())]);
         let settled = settle(&rpc::ProviderBuilder::new().connect_http(url), "deposit").await;
         assert!(matches!(settled, Ok(Settled::Waiting(_))), "round {round}: {settled:?}");
-        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 5, "round {round}");
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 4, "round {round}");
         assert!(of("deposit").unwrap().unwrap().told, "the record says the owner was told");
     }
     assert_eq!(told_count("the deposit"), 1, "told once, not on every pass");
@@ -60,11 +64,15 @@ async fn another_transaction_at_the_nonce_that_cannot_be_proven_does_not_free_th
     let _home = store::scratch_home("sending-cov-other-unprovable");
     let other = B256::repeat_byte(9);
     keep(Sending { others: vec![other], raw: Bytes::from(vec![1, 2, 3]), ..sending("deposit") }).unwrap();
-    let (url, taken) = rpc::tests::scripted_rpc(vec![ok("null"), ok(&receipt(other)), block(""), ok(&receipt(other)), ok("\"0x7b\""), ok("null"), ok("\"0x7\""), ok(&format!("\"{:#x}\"", B256::ZERO))]).await;
+    // No receipt for the write; the other transaction's receipt; the chain's finalized block (its own, so its finality
+    // is proven at the head); the chain id and the latest block, whose header doesn't rehash, so its inclusion can't
+    // be proven and it frees nothing; the nonce, still the write's; and the kept bytes sent again. A chain of this
+    // test's own, so the header check runs fresh instead of reading a verdict another test cached for the chain.
+    let (url, taken) = rpc::tests::scripted_rpc(vec![ok("null"), ok(&receipt(other)), block(""), ok("\"0x271b\""), block(""), ok("\"0x7\""), ok(&format!("\"{:#x}\"", B256::ZERO))]).await;
     let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", url.port().unwrap().to_string())]);
     let settled = settle(&rpc::ProviderBuilder::new().connect_http(url), "deposit").await;
     assert!(matches!(settled, Ok(Settled::Waiting(_))), "{settled:?}");
-    assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 8, "the nonce was read and the kept bytes sent again");
+    assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 7, "the nonce was read and the kept bytes sent again");
     assert_eq!(all().unwrap().len(), 1, "the record stays");
 }
 

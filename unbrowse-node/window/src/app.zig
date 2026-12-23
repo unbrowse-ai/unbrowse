@@ -70,6 +70,10 @@ pub const App = struct {
     hands: hands_mod.Sender,
     /// The owner gave a page back that they signed in on: the screen offers to keep the login in the vault.
     hands_offer: Text = .{},
+    /// Immediate OTP input field for `wait_otp` / 2FA asks on the Browser screen; wiped right after injection.
+    hands_otp: ui.TextBuffer = .{},
+    hands_otp_ask: Text = .{},
+    hands_otp_focus: bool = false,
     toaster: kit.Toaster,
 
     dialog: Dialog = .none,
@@ -329,12 +333,45 @@ pub const App = struct {
 
     /// Gives `site`'s page back: `done` says the owner did what was asked.
     pub fn giveBack(a: *App, site: []const u8, done_it: bool) void {
+        a.giveBackAsk(site, null, done_it);
+    }
+
+    /// Gives `site`'s page back for an optional `ask` id (needed for `payment_approver = sdk`).
+    pub fn giveBackAsk(a: *App, site: []const u8, ask_id: ?[]const u8, done_it: bool) void {
         const held = if (a.store.get(.hands)) |h| for (h.browsers) |b| {
             if (std.mem.eql(u8, b.site, site)) break b.held;
         } else false else false;
-        a.hands.send("hands_give_back", .{ .site = site, .done = done_it });
+        if (ask_id) |id| {
+            a.hands.sendFront("hands_give_back", .{ .site = site, .done = done_it, .ask = id });
+        } else {
+            a.hands.sendFront("hands_give_back", .{ .site = site, .done = done_it });
+        }
         // A page the owner worked on and finished: keeping its login in the vault lets agents sign in themselves.
         if (done_it and held) a.hands_offer.set(site) else a.hands_offer.len = 0;
+        std.crypto.secureZero(u8, &a.hands_otp.buf);
+        a.hands_otp.clear();
+        a.hands_otp_ask.len = 0;
+        a.hands_otp_focus = false;
+    }
+
+    /// Clears any prior OTP input and arms auto-focus when a new OTP ask arrives.
+    pub fn prepareOtpInput(a: *App, ask_id: []const u8) void {
+        if (ask_id.len == 0 or std.mem.eql(u8, a.hands_otp_ask.get(), ask_id)) return;
+        std.crypto.secureZero(u8, &a.hands_otp.buf);
+        a.hands_otp.clear();
+        a.hands_otp_ask.set(ask_id);
+        a.hands_otp_focus = true;
+    }
+
+    /// Immediately injects the typed OTP code into `site`'s waiting ask and wipes the local input buffer.
+    pub fn injectOtp(a: *App, site: []const u8, ask_id: []const u8, submit: bool) void {
+        const code = std.mem.trim(u8, a.hands_otp.text(), " \t\r\n");
+        if (code.len == 0) return;
+        a.hands.sendFront("hands_answer", .{ .site = site, .ask = ask_id, .text = code, .submit = submit, .via = "window" });
+        std.crypto.secureZero(u8, &a.hands_otp.buf);
+        a.hands_otp.clear();
+        a.hands_otp_ask.len = 0;
+        a.hands_otp_focus = false;
     }
 
     /// The Browser screen's newest picture, fetched while it is open.
@@ -460,6 +497,8 @@ pub const App = struct {
         a.wipeRemoteKey();
         a.hideReveal();
         a.hidePhrase();
+        std.crypto.secureZero(u8, &a.hands_otp.buf);
+        a.hands_otp.clear();
     }
 
     pub fn hidePhrase(a: *App) void {
@@ -543,10 +582,22 @@ pub const App = struct {
             if (is(ev.kind, "ask")) {
                 const why = if (ev.ask) |k| k.why else "";
                 const who = if (ev.ask) |k| k.agent else "An agent";
+                const is_otp = if (ev.ask) |k| k.otp != null else false;
+                if (ev.ask) |k| if (k.otp != null) a.prepareOtpInput(k.id);
                 // The note stays as long as the ask waits (`expires_at`), never under ten seconds: an owner who looks
                 // away for a moment still finds the agent waiting on them, on any screen, the first-run one included.
-                a.toaster.push(.{ .status = .info, .title = std.fmt.allocPrint(scratch, "{s} needs you on {s}", .{ who, ev.site }) catch "An agent needs you", .message = why, .duration = askNoteSeconds(ev.ask, a.now) });
-                if (a.screen == .hands) a.watch(ev.site) else a.choose(ev.site);
+                const title = if (is_otp)
+                    std.fmt.allocPrint(scratch, "{s} needs an OTP on {s}", .{ who, ev.site }) catch "An agent needs an OTP"
+                else
+                    std.fmt.allocPrint(scratch, "{s} needs you on {s}", .{ who, ev.site }) catch "An agent needs you";
+                a.toaster.push(.{ .status = .info, .title = title, .message = why, .duration = askNoteSeconds(ev.ask, a.now) });
+                if (is_otp) {
+                    a.show(ev.site);
+                } else if (a.screen == .hands) {
+                    a.watch(ev.site);
+                } else {
+                    a.choose(ev.site);
+                }
                 a.forward();
             } else if (is(ev.kind, "lapsed") or is(ev.kind, "held")) {
                 // The ask is over (no one answered, or the owner took the page): its note goes.
@@ -1001,21 +1052,35 @@ pub const App = struct {
         if (a.new_node.? and s.advanced == null) a.saveSetting("advanced", .{ .bool = false });
     }
 
-    /// Whether the window shows its advanced screens: the owner's choice in Settings; never chosen, as on a node from
-    /// before the choice, it does.
+    /// Whether the window shows its advanced screens: off by default (Access-like Simple UI),
+    /// toggled on from the collapsed Advanced disclosure in Settings.
     pub fn advanced(a: *App) bool {
-        const s = a.store.get(.settings) orelse return true;
-        return s.advanced orelse true;
+        const s = a.store.get(.settings) orelse return false;
+        return s.advanced orelse false;
     }
 
-    /// Whether the sidebar lists screen `s`. The basic screens are the ones a newcomer comes back to: Agents (the apps
-    /// and the web address), Money, the Vault (logins and the sites connected) and Settings; the Browser comes and goes
-    /// with what it holds, an agent waiting on the owner or a page the owner has. With the advanced screens on, all of
-    /// them. Every screen still opens by its shortcut.
+    /// Display label for screen `s`: clean everyday labels in Simple mode, full power-user labels in Advanced mode.
+    pub fn screenLabel(a: *App, s: Screen) []const u8 {
+        if (!a.advanced()) {
+            return switch (s) {
+                .access => "AI Apps",
+                .vault => "Passwords",
+                .activity => "Activity",
+                .settings => "Settings",
+                .hands => "Browser",
+                else => screen_labels[@intFromEnum(s)],
+            };
+        }
+        return screen_labels[@intFromEnum(s)];
+    }
+
+    /// Whether the sidebar lists screen `s`. Simple mode mirrors Access's clean 4-tab layout
+    /// (AI Apps, Passwords, Activity, Settings; plus Browser only when waiting/holding).
+    /// With Advanced mode on, all 10 power-user screens are listed.
     pub fn listed(a: *App, s: Screen) bool {
         if (a.advanced()) return true;
         return switch (s) {
-            .access, .wallet, .vault, .settings => true,
+            .access, .vault, .activity, .settings => true,
             .hands => a.asks().len > 0 or a.holding() != null or a.screen == .hands,
             else => a.screen == s,
         };
@@ -1088,19 +1153,6 @@ pub const App = struct {
             .login => a.store.actWith(.link_start, "link_start", "link_start", .{ .mode = "login" }),
             .none => a.store.act(.link_start, "link_start", "link_start", "{}"),
         }
-    }
-
-    /// Past the first-run sign-up / login step with nothing linked: the window as it is for any node with no wallet of
-    /// the owner's.
-    pub fn skipSignIn(a: *App) void {
-        a.onboard_dir = 1;
-        a.sign_in_due = false;
-        a.sign_in_mode = .none;
-        a.sign_in_opened = false;
-        a.wipe(&a.sign_in_page);
-        a.err.len = 0;
-        a.screen = .access;
-        a.refresh();
     }
 
     /// Saves one setting (`Store.patchSettings`).

@@ -7183,10 +7183,10 @@ async fn e2e_snapshot_cursor_interactive() {
     .await;
     assert_success(&resp);
 
-    // snapshot -i: interactive tree
+    // snapshot -i -C: interactive AX tree with cursor-interactive elements
     let start = std::time::Instant::now();
     let resp = execute_command(
-        &json!({ "id": "3", "action": "snapshot", "interactive": true }),
+        &json!({ "id": "3", "action": "snapshot", "interactive": true, "cursor": true }),
         &mut state,
     )
     .await;

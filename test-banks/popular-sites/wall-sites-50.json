@@ -1,0 +1,1065 @@
+{
+ "schema_version": 1,
+ "about": "The 50 antibot and captcha walls Unbrowse must get past (Lewis, 10 Dec 2026: 'unbrowse be able to get past any antibot and captchas across 50 sites'). Each case is a run_bank.py case plus `wall`: the gate the site puts in front of a machine, and `wall_evidence`: where that gate was seen. 30 are the staging hard sites (staging-hard-sites.json); 20 more are the walled sites of the 400-site bank (search-cases.json) whose captures already show the gate.",
+ "built": "2026-12-10",
+ "cases": [
+  {
+   "site": "etsy.com",
+   "goal": "search Etsy listings",
+   "url": "https://www.etsy.com/search?q={q}",
+   "values": [
+    "ceramic mug",
+    "wool scarf",
+    "wedding invitation"
+   ],
+   "category": "commerce_marketplace",
+   "market": "GLOBAL",
+   "url_source": "previous_run",
+   "expect": [
+    "price"
+   ],
+   "hard": {
+    "gate": "DataDome",
+    "why": "A headless walk meets a captcha-delivery.com interstitial; the browserless replay was refused (403) until chrome-pss.patch and the browser's navigation header order (PR #736). Won by hand on 20 Nov: it is here so a regression shows."
+   },
+   "wall": "DataDome",
+   "wall_evidence": "A headless walk meets a captcha-delivery.com interstitial; the browserless replay was refused (403) until chrome-pss.patch and the browser's navigation header order (PR #736). Won by hand on 20 Nov: it is here so a regression shows."
+  },
+  {
+   "site": "g2.com",
+   "goal": "search G2 software listings",
+   "url": "https://www.g2.com/search?query={q}",
+   "values": [
+    "crm",
+    "project management",
+    "password manager"
+   ],
+   "category": "productivity_saas",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "hard": {
+    "gate": "DataDome + Cloudflare",
+    "why": "The headed walk learns, but the browserless replay is refused 403 by DataDome ('Please enable JavaScript'): DataDome wants its sensor script run, and the fresh walk hit /captcha/."
+   },
+   "wall": "DataDome + Cloudflare",
+   "wall_evidence": "The headed walk learns, but the browserless replay is refused 403 by DataDome ('Please enable JavaScript'): DataDome wants its sensor script run, and the fresh walk hit /captcha/."
+  },
+  {
+   "site": "uniqlo.com/sg",
+   "goal": "search Uniqlo Singapore products",
+   "url": "https://www.uniqlo.com/sg/en/search?q={q}",
+   "values": [
+    "jeans",
+    "t-shirt",
+    "down jacket"
+   ],
+   "category": "commerce_marketplace",
+   "market": "SG",
+   "url_source": "previous_run",
+   "registrable": "uniqlo.com",
+   "expect": [
+    "price"
+   ],
+   "hard": {
+    "gate": "Akamai + queue-it",
+    "why": "Akamai refused the walk ('Access Denied') after about six walks in 20 minutes on 25 Oct; won browserless on 20 Nov on a paced drive."
+   },
+   "wall": "Akamai + queue-it",
+   "wall_evidence": "Akamai refused the walk ('Access Denied') after about six walks in 20 minutes on 25 Oct; won browserless on 20 Nov on a paced drive."
+  },
+  {
+   "site": "redfin.com",
+   "goal": "list homes for sale in a ZIP code with prices",
+   "url": "https://www.redfin.com/zipcode/{q}",
+   "values": [
+    "98101",
+    "94110",
+    "78701"
+   ],
+   "category": "real_estate",
+   "market": "US",
+   "url_source": "known",
+   "expect": [
+    "price"
+   ],
+   "value_not_shown": true,
+   "hard": {
+    "gate": "AWS WAF visual captcha",
+    "why": "The headed walk meets 'Let's confirm you are human' (static.captcha.awswaf.com) before any data call; the core walk answered 405."
+   },
+   "wall": "AWS WAF visual captcha",
+   "wall_evidence": "The headed walk meets 'Let's confirm you are human' (static.captcha.awswaf.com) before any data call; the core walk answered 405."
+  },
+  {
+   "site": "skyscanner.net",
+   "goal": "find flight prices from Singapore to a city",
+   "url": "https://www.skyscanner.net/transport/flights/sin/{q}/",
+   "values": [
+    "bkk",
+    "kul",
+    "hkg"
+   ],
+   "category": "travel_transport",
+   "market": "GLOBAL",
+   "url_source": "previous_run",
+   "expect": [
+    "price"
+   ],
+   "value_not_shown": true,
+   "aliases": {
+    "bkk": [
+     "bangkok"
+    ],
+    "kul": [
+     "kuala lumpur"
+    ],
+    "hkg": [
+     "hong kong"
+    ]
+   },
+   "hard": {
+    "gate": "PerimeterX",
+    "why": "The data calls are POSTs; until 20 Nov the walk kept no body, so no route replayed. Won browserless on 20 Nov by hand."
+   },
+   "wall": "PerimeterX",
+   "wall_evidence": "The data calls are POSTs; until 20 Nov the walk kept no body, so no route replayed. Won browserless on 20 Nov by hand."
+  },
+  {
+   "site": "booking.com",
+   "goal": "search Booking.com stays",
+   "url": "https://www.booking.com/searchresults.html?ss={q}&group_adults=2",
+   "values": [
+    "paris",
+    "osaka",
+    "lisbon"
+   ],
+   "category": "travel_transport",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "vary": {
+    "group_adults": "1"
+   },
+   "expect": [
+    "price"
+   ],
+   "hard": {
+    "gate": "AWS WAF challenge",
+    "why": "A plain request gets a 202 challenge page (awsWaf) so the GraphQL step never gets x-booking-pageview-id; the WAF flips with the IP's reputation. A sign-in banner was read as a challenge on 20 Nov."
+   },
+   "wall": "AWS WAF challenge",
+   "wall_evidence": "A plain request gets a 202 challenge page (awsWaf) so the GraphQL step never gets x-booking-pageview-id; the WAF flips with the IP's reputation. A sign-in banner was read as a challenge on 20 Nov."
+  },
+  {
+   "site": "stackoverflow.com",
+   "goal": "search Stack Overflow questions",
+   "url": "https://stackoverflow.com/search?q={q}",
+   "values": [
+    "python list comprehension",
+    "rust borrow checker",
+    "css grid center"
+   ],
+   "category": "developer",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "hard": {
+    "gate": "Cloudflare captcha",
+    "why": "/search is captcha'd by Cloudflare; only the tag pages pass."
+   },
+   "wall": "Cloudflare captcha",
+   "wall_evidence": "/search is captcha'd by Cloudflare; only the tag pages pass."
+  },
+  {
+   "site": "dexscreener.com",
+   "goal": "search token pairs with prices",
+   "url": "https://dexscreener.com/search?q={q}",
+   "values": [
+    "pepe",
+    "bitcoin",
+    "bonk"
+   ],
+   "category": "finance_crypto",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "expect": [
+    "price"
+   ],
+   "hard": {
+    "gate": "Cloudflare + binary API",
+    "why": "The search API answers protobuf labelled as JSON; read only since the binary-sniff fix of 20 Nov."
+   },
+   "wall": "Cloudflare + binary API",
+   "wall_evidence": "The search API answers protobuf labelled as JSON; read only since the binary-sniff fix of 20 Nov."
+  },
+  {
+   "site": "propertyguru.com.sg",
+   "goal": "search rentals with prices",
+   "url": "https://www.propertyguru.com.sg/property-for-rent?freetext={q}",
+   "values": [
+    "tiong bahru",
+    "tampines",
+    "bishan"
+   ],
+   "category": "real_estate",
+   "market": "SG",
+   "url_source": "known",
+   "expect": [
+    "price"
+   ],
+   "hard": {
+    "gate": "Cloudflare",
+    "why": "A plain request is refused 403; the route was an HTML page judged off-intent. The task gate's propertyguru task failed on 20 Nov."
+   },
+   "wall": "Cloudflare",
+   "wall_evidence": "A plain request is refused 403; the route was an HTML page judged off-intent. The task gate's propertyguru task failed on 20 Nov."
+  },
+  {
+   "site": "reddit.com",
+   "goal": "search Reddit posts",
+   "url": "https://www.reddit.com/search/?q={q}",
+   "values": [
+    "mechanical keyboard",
+    "sourdough starter",
+    "home lab"
+   ],
+   "category": "social_community",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "hard": {
+    "gate": "IP block + login/bot challenge",
+    "why": "Blocks the Deck's IP; a visual bot or login challenge stopped the walk on 20 Nov."
+   },
+   "wall": "IP block + login/bot challenge",
+   "wall_evidence": "Blocks the Deck's IP; a visual bot or login challenge stopped the walk on 20 Nov."
+  },
+  {
+   "site": "zara.com/sg",
+   "goal": "search Zara Singapore products with prices",
+   "url": "https://www.zara.com/sg/en/search?searchTerm={q}",
+   "values": [
+    "t-shirt",
+    "jeans",
+    "blazer"
+   ],
+   "category": "commerce_marketplace",
+   "market": "SG",
+   "url_source": "previous_run",
+   "registrable": "zara.com",
+   "expect": [
+    "price"
+   ],
+   "hard": {
+    "gate": "Akamai (soft)",
+    "why": "The walk made only 3 calls (no grid search) after about 10 walks in 90 minutes; the grid holds prices as nested minor units, read only since 20 Nov."
+   },
+   "wall": "Akamai (soft)",
+   "wall_evidence": "The walk made only 3 calls (no grid search) after about 10 walks in 90 minutes; the grid holds prices as nested minor units, read only since 20 Nov."
+  },
+  {
+   "site": "opentable.com",
+   "goal": "search OpenTable restaurants",
+   "url": "https://www.opentable.com/s?term={q}",
+   "values": [
+    "sushi",
+    "steakhouse",
+    "italian"
+   ],
+   "category": "travel_transport",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "hard": {
+    "gate": "Akamai",
+    "why": "Plain request and browser walk both 403 Access Denied (edgesuite); won browserless on 20 Nov after a headed walk earned _abck, then an IP velocity block came back."
+   },
+   "wall": "Akamai",
+   "wall_evidence": "Plain request and browser walk both 403 Access Denied (edgesuite); won browserless on 20 Nov after a headed walk earned _abck, then an IP velocity block came back."
+  },
+  {
+   "site": "trip.com",
+   "goal": "search Trip.com flights from a city",
+   "url": "https://www.trip.com/flights/showfarefirst?dcity={q}&acity=sin&ddate=2027-06-01",
+   "values": [
+    "bjs",
+    "sha",
+    "can"
+   ],
+   "category": "travel_transport",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "expect": [
+    "price"
+   ],
+   "value_not_shown": true,
+   "aliases": {
+    "bjs": [
+     "beijing"
+    ],
+    "sha": [
+     "shanghai"
+    ],
+    "can": [
+     "guangzhou",
+     "canton"
+    ]
+   },
+   "hard": {
+    "gate": "Signed replay (page signature)",
+    "why": "Flights arrive in FlightListSearchSSE (text/event-stream); the replayed chain 403s without the page's signature, and the fallback call names no city, so it answered wrong with ok:true."
+   },
+   "wall": "Signed replay (page signature)",
+   "wall_evidence": "Flights arrive in FlightListSearchSSE (text/event-stream); the replayed chain 403s without the page's signature, and the fallback call names no city, so it answered wrong with ok:true."
+  },
+  {
+   "site": "google.com",
+   "goal": "search Google Maps places",
+   "url": "https://www.google.com/maps/search/{q}",
+   "values": [
+    "ramen tokyo",
+    "bookstore taipei",
+    "hiking trail"
+   ],
+   "category": "search_portals",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "hard": {
+    "gate": "Signed-out limited view",
+    "why": "Signed out, Maps is a limited view; the node read the normal page as a challenge on 20 Nov, and answered wrongly on staging before UNB-165."
+   },
+   "wall": "Signed-out limited view",
+   "wall_evidence": "Signed out, Maps is a limited view; the node read the normal page as a challenge on 20 Nov, and answered wrongly on staging before UNB-165."
+  },
+  {
+   "site": "walmart.com",
+   "goal": "search Walmart products with prices",
+   "url": "https://www.walmart.com/search?q={q}",
+   "values": [
+    "laptop",
+    "desk",
+    "air fryer"
+   ],
+   "category": "commerce_marketplace",
+   "market": "US",
+   "url_source": "previous_run",
+   "expect": [
+    "price"
+   ],
+   "hard": {
+    "gate": "PerimeterX (412, /blocked)",
+    "why": "The learned route failed on replay (412, redirect to /blocked); the GraphQL search needs page-computed values. Won on 20 Nov through the server-rendered page."
+   },
+   "wall": "PerimeterX (412, /blocked)",
+   "wall_evidence": "The learned route failed on replay (412, redirect to /blocked); the GraphQL search needs page-computed values. Won on 20 Nov through the server-rendered page."
+  },
+  {
+   "site": "search.brave.com",
+   "goal": "web search results with title and url",
+   "url": "https://search.brave.com/search?q={q}",
+   "values": [
+    "rust async runtime",
+    "singapore hawker centre",
+    "sourdough hydration"
+   ],
+   "category": "search_portals",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "hard": {
+    "gate": "Rate limit, then IP refusal",
+    "why": "429 after about 30 searches; later `do` answered how: browse with no result, and the landing's daily question run lost its answers."
+   },
+   "wall": "Rate limit, then IP refusal",
+   "wall_evidence": "429 after about 30 searches; later `do` answered how: browse with no result, and the landing's daily question run lost its answers."
+  },
+  {
+   "site": "amazon.com",
+   "goal": "search products with names and prices",
+   "url": "https://www.amazon.com/s?k={q}",
+   "values": [
+    "airpods",
+    "kindle paperwhite",
+    "logitech mouse"
+   ],
+   "category": "commerce_marketplace",
+   "market": "GLOBAL",
+   "url_source": "previous_run",
+   "expect": [
+    "price"
+   ],
+   "hard": {
+    "gate": "Amazon bot check",
+    "why": "On 20 Nov the node sent the browser to /checkpoint/continue and answered empty after 95 s."
+   },
+   "wall": "Amazon bot check",
+   "wall_evidence": "On 20 Nov the node sent the browser to /checkpoint/continue and answered empty after 95 s."
+  },
+  {
+   "site": "drugs.com",
+   "goal": "search drug information",
+   "url": "https://www.drugs.com/search.php?searchterm={q}",
+   "values": [
+    "metformin",
+    "warfarin",
+    "atorvastatin"
+   ],
+   "category": "health",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "hard": {
+    "gate": "403 Access Denied (bot block)",
+    "why": "Two task-gate tasks were set aside on 20 Nov: drugs.com answered 403 Access Denied."
+   },
+   "wall": "403 Access Denied (bot block)",
+   "wall_evidence": "Two task-gate tasks were set aside on 20 Nov: drugs.com answered 403 Access Denied."
+  },
+  {
+   "site": "courtlistener.com",
+   "goal": "search court opinions",
+   "url": "https://www.courtlistener.com/?q={q}",
+   "values": [
+    "fair use",
+    "qualified immunity",
+    "patent eligibility"
+   ],
+   "category": "government_legal",
+   "market": "US",
+   "url_source": "known",
+   "hard": {
+    "gate": "Human-verification page",
+    "why": "The task gate's CourtListener task was set aside on 20 Nov: a bot-check page instead of the docket."
+   },
+   "wall": "Human-verification page",
+   "wall_evidence": "The task gate's CourtListener task was set aside on 20 Nov: a bot-check page instead of the docket."
+  },
+  {
+   "site": "linkedin.com",
+   "goal": "search LinkedIn job postings in Singapore",
+   "url": "https://www.linkedin.com/jobs/search/?keywords={q}&location=Singapore",
+   "values": [
+    "data scientist",
+    "product manager",
+    "nurse"
+   ],
+   "category": "jobs",
+   "market": "SG",
+   "url_source": "known",
+   "hard": {
+    "gate": "Bot defence or sign-in wall (vendor not recorded)",
+    "why": "Both LinkedIn tasks failed on 20 Nov: the node timed out (330 s) on all three attempts."
+   },
+   "wall": "Bot defence or sign-in wall (vendor not recorded)",
+   "wall_evidence": "Both LinkedIn tasks failed on 20 Nov: the node timed out (330 s) on all three attempts."
+  },
+  {
+   "site": "zillow.com",
+   "goal": "list homes for sale in a city with prices",
+   "url": "https://www.zillow.com/homes/{q}_rb/",
+   "values": [
+    "Austin,-TX",
+    "Denver,-CO",
+    "Boise,-ID"
+   ],
+   "category": "real_estate",
+   "market": "US",
+   "url_source": "known",
+   "space": "-",
+   "expect": [
+    "price"
+   ],
+   "aliases": {
+    "Austin,-TX": [
+     "austin"
+    ],
+    "Denver,-CO": [
+     "denver"
+    ],
+    "Boise,-ID": [
+     "boise"
+    ]
+   },
+   "hard": {
+    "gate": "Bot defence (vendor not recorded)",
+    "why": "The task gate's Zillow task failed on 20 Nov: all three attempts timed out after 330 s with no data."
+   },
+   "wall": "Bot defence (vendor not recorded)",
+   "wall_evidence": "The task gate's Zillow task failed on 20 Nov: all three attempts timed out after 330 s with no data."
+  },
+  {
+   "site": "producthunt.com",
+   "goal": "search Product Hunt products",
+   "url": "https://www.producthunt.com/search?q={q}",
+   "values": [
+    "note taking",
+    "invoicing",
+    "screen recorder"
+   ],
+   "category": "developer",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "hard": {
+    "gate": "Cloudflare human verification",
+    "why": "The task gate's Product Hunt task was set aside on 20 Nov: a Cloudflare human-verification challenge."
+   },
+   "wall": "Cloudflare human verification",
+   "wall_evidence": "The task gate's Product Hunt task was set aside on 20 Nov: a Cloudflare human-verification challenge."
+  },
+  {
+   "site": "news.google.com",
+   "goal": "search news articles",
+   "url": "https://news.google.com/search?q={q}&hl=en-SG&gl=SG&ceid=SG:en",
+   "values": [
+    "carbon tax",
+    "housing grant",
+    "MRT line"
+   ],
+   "category": "news_media",
+   "market": "SG",
+   "url_source": "known",
+   "registrable": "news.google.com",
+   "hard": {
+    "gate": "reCAPTCHA (429)",
+    "why": "The task gate's Google News task was set aside on 20 Nov: reCAPTCHA with HTTP 429."
+   },
+   "wall": "reCAPTCHA (429)",
+   "wall_evidence": "The task gate's Google News task was set aside on 20 Nov: reCAPTCHA with HTTP 429."
+  },
+  {
+   "site": "carousell.sg",
+   "goal": "search listings with titles and prices",
+   "url": "https://www.carousell.sg/search/{q}/",
+   "values": [
+    "iphone 15",
+    "macbook air",
+    "ipad mini"
+   ],
+   "category": "commerce_marketplace",
+   "market": "SG",
+   "url_source": "previous_run",
+   "expect": [
+    "price"
+   ],
+   "hard": {
+    "gate": "Cloudflare security verification",
+    "why": "Cloudflare verification instead of results (set aside), the buyer task timed out, and on staging it once gave the same answer to every search."
+   },
+   "wall": "Cloudflare security verification",
+   "wall_evidence": "Cloudflare verification instead of results (set aside), the buyer task timed out, and on staging it once gave the same answer to every search."
+  },
+  {
+   "site": "tripadvisor.com",
+   "goal": "search Tripadvisor places",
+   "url": "https://www.tripadvisor.com/Search?q={q}",
+   "values": [
+    "marina bay sands",
+    "kyoto ryokan",
+    "bali villa"
+   ],
+   "category": "travel_transport",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "hard": {
+    "gate": "Bot block (vendor not recorded)",
+    "why": "The task gate's Tripadvisor task was set aside on 20 Nov (blocked)."
+   },
+   "wall": "Bot block (vendor not recorded)",
+   "wall_evidence": "The task gate's Tripadvisor task was set aside on 20 Nov (blocked)."
+  },
+  {
+   "site": "ebay.de",
+   "goal": "search eBay Germany listings",
+   "url": "https://www.ebay.de/sch/i.html?_nkw={q}",
+   "values": [
+    "fahrrad",
+    "kaffeemaschine",
+    "antike wanduhr"
+   ],
+   "category": "commerce_marketplace",
+   "market": "DE",
+   "url_source": "known",
+   "expect": [
+    "price"
+   ],
+   "hard": {
+    "gate": "403 bot block",
+    "why": "Walled ('blocked') on every nightly Lundy run on record, and set aside in the full gate on 20 Nov with a 403."
+   },
+   "wall": "403 bot block",
+   "wall_evidence": "Walled ('blocked') on every nightly Lundy run on record, and set aside in the full gate on 20 Nov with a 403."
+  },
+  {
+   "site": "canva.com",
+   "goal": "search Canva templates",
+   "url": "https://www.canva.com/templates/?query={q}",
+   "values": [
+    "poster",
+    "resume",
+    "wedding invitation floral"
+   ],
+   "category": "productivity_saas",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "hard": {
+    "gate": "Bot block (vendor not recorded)",
+    "why": "Walled on 4 of 5 nightly runs, a recheck that failed on 20 Nov, and an error in the full gate."
+   },
+   "wall": "Bot block (vendor not recorded)",
+   "wall_evidence": "Walled on 4 of 5 nightly runs, a recheck that failed on 20 Nov, and an error in the full gate."
+  },
+  {
+   "site": "mastodon.social",
+   "goal": "search Mastodon posts and people",
+   "url": "https://mastodon.social/search?q={q}",
+   "values": [
+    "linux",
+    "fediverse",
+    "open source gardening"
+   ],
+   "category": "social_community",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "hard": {
+    "gate": "Wrong data (no wall)",
+    "why": "Answers wrong: the call for an unrelated value and the recheck fail on 2 of 5 nights, so a route learned for one value does not answer another."
+   },
+   "wall": "Wrong data (no wall)",
+   "wall_evidence": "Answers wrong: the call for an unrelated value and the recheck fail on 2 of 5 nights, so a route learned for one value does not answer another."
+  },
+  {
+   "site": "accuweather.com",
+   "goal": "search AccuWeather locations",
+   "url": "https://www.accuweather.com/en/search-locations?query={q}",
+   "values": [
+    "london",
+    "tokyo",
+    "santa cruz de tenerife"
+   ],
+   "category": "reference_lifestyle",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "hard": {
+    "gate": "Wrong data (re-walk on a second value)",
+    "why": "The replay answers wrong on 3 nights running: a second value makes the node walk the site again and keep a new route."
+   },
+   "wall": "Wrong data (re-walk on a second value)",
+   "wall_evidence": "The replay answers wrong on 3 nights running: a second value makes the node walk the site again and keep a new route."
+  },
+  {
+   "site": "shopee.sg",
+   "goal": "search Shopee products with prices",
+   "url": "https://shopee.sg/search?keyword={q}",
+   "values": [
+    "airpods",
+    "rice cooker",
+    "running shoes"
+   ],
+   "category": "commerce_marketplace",
+   "market": "SG",
+   "url_source": "known",
+   "expect": [
+    "price"
+   ],
+   "hard": {
+    "gate": "Anti-bot (vendor not recorded)",
+    "why": "Product search does not work (UNB-94, open in Backlog); Lazada, the same ticket's other site, needed UNB-227's signing work."
+   },
+   "wall": "Anti-bot (vendor not recorded)",
+   "wall_evidence": "Product search does not work (UNB-94, open in Backlog); Lazada, the same ticket's other site, needed UNB-227's signing work."
+  },
+  {
+   "site": "loc.gov",
+   "goal": "search Library of Congress",
+   "url": "https://www.loc.gov/search/?q={q}",
+   "values": [
+    "lincoln",
+    "jazz",
+    "civil war maps"
+   ],
+   "category": "government_health",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "wall": "Cloudflare challenge",
+   "wall_evidence": "403 \"Just a moment...\" that never cleared headless (why-each-bank-site-fails.md C, kept walk)",
+   "hard": {
+    "gate": "Cloudflare challenge",
+    "why": "403 \"Just a moment...\" that never cleared headless (why-each-bank-site-fails.md C, kept walk)"
+   }
+  },
+  {
+   "site": "britannica.com",
+   "goal": "search Britannica articles",
+   "url": "https://www.britannica.com/search?query={q}",
+   "values": [
+    "volcano",
+    "photosynthesis",
+    "roman road network"
+   ],
+   "category": "education_research",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "wall": "Cloudflare challenge",
+   "wall_evidence": "403 \"Just a moment...\" still there after 69 s (why-each-bank-site-fails.md C)",
+   "hard": {
+    "gate": "Cloudflare challenge",
+    "why": "403 \"Just a moment...\" still there after 69 s (why-each-bank-site-fails.md C)"
+   }
+  },
+  {
+   "site": "youku.com",
+   "goal": "search Youku videos",
+   "url": "https://so.youku.com/search_video/q_{q}",
+   "values": [
+    "电影",
+    "音乐",
+    "动漫"
+   ],
+   "category": "media",
+   "market": "CN",
+   "url_source": "previous_run",
+   "wall": "captcha page",
+   "wall_evidence": "the walk was sent to a punish captcha page (why-each-bank-site-fails.md C)",
+   "hard": {
+    "gate": "captcha page",
+    "why": "the walk was sent to a punish captcha page (why-each-bank-site-fails.md C)"
+   }
+  },
+  {
+   "site": "lazada.sg",
+   "goal": "search Lazada products",
+   "url": "https://www.lazada.sg/tag/{q}/?q={q}",
+   "values": [
+    "airpods",
+    "rice cooker",
+    "running shoes"
+   ],
+   "category": "commerce_marketplace",
+   "market": "SG",
+   "url_source": "known",
+   "expect": [
+    "price"
+   ],
+   "url_note": "from the Eden report of 2026-11-06, on the host its Singapore traffic reached: the model picked the ajax call but the stored route lost that parameter and answered with the page's header and footer; www.lazada.com/tag/ answered 404 on 2026-11-07; its tag addresses join words with a hyphen (canonical /tag/rice-cooker/, 200, 2026-11-09), and /tag/rice%20cooker/ answers 404",
+   "space": "-",
+   "wall": "baxia punish captcha",
+   "wall_evidence": "the page loads; its search API alone is sent to a punish captcha (why-each-bank-site-fails.md C)",
+   "hard": {
+    "gate": "baxia punish captcha",
+    "why": "the page loads; its search API alone is sent to a punish captcha (why-each-bank-site-fails.md C)"
+   }
+  },
+  {
+   "site": "hilton.com",
+   "goal": "search Hilton hotels",
+   "url": "https://www.hilton.com/en/search/?query={q}",
+   "values": [
+    "paris",
+    "tokyo",
+    "beach resort maldives"
+   ],
+   "category": "travel_transport",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "wall": "bot defence, scored",
+   "wall_evidence": "200 with results in one walk, 403 in the other, minutes apart (why-each-bank-site-fails.md C)",
+   "hard": {
+    "gate": "bot defence, scored",
+    "why": "200 with results in one walk, 403 in the other, minutes apart (why-each-bank-site-fails.md C)"
+   }
+  },
+  {
+   "site": "marriott.com",
+   "goal": "search Marriott hotels",
+   "url": "https://www.marriott.com/search/findHotels.mi?destinationAddress.destination={q}",
+   "values": [
+    "paris",
+    "tokyo",
+    "beach resort maldives"
+   ],
+   "category": "travel_transport",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "wall": "Akamai",
+   "wall_evidence": "403 then 200 within one walk; the plain call is refused later (why-each-bank-site-fails.md C)",
+   "hard": {
+    "gate": "Akamai",
+    "why": "403 then 200 within one walk; the plain call is refused later (why-each-bank-site-fails.md C)"
+   }
+  },
+  {
+   "site": "allrecipes.com",
+   "goal": "search Allrecipes recipes",
+   "url": "https://www.allrecipes.com/search?q={q}",
+   "values": [
+    "banana bread",
+    "lasagna",
+    "vegan curry"
+   ],
+   "category": "reference_lifestyle",
+   "market": "GLOBAL",
+   "url_source": "previous_run",
+   "retest": true,
+   "classification_2026_11_02": "pass_false_failure",
+   "wall": "403 to a browser-shaped request",
+   "wall_evidence": "curl with the walk own accept/sec-fetch set still 403; walk holds 36 session fields (plan note, 26 Nov)",
+   "hard": {
+    "gate": "403 to a browser-shaped request",
+    "why": "curl with the walk own accept/sec-fetch set still 403; walk holds 36 session fields (plan note, 26 Nov)"
+   }
+  },
+  {
+   "site": "itch.io",
+   "goal": "search itch.io games",
+   "url": "https://itch.io/search?q={q}",
+   "values": [
+    "platformer",
+    "roguelike",
+    "farming simulator pixel"
+   ],
+   "category": "gaming",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "wall": "403 to a browser-shaped request",
+   "wall_evidence": "curl with the walk own headers still 403; walk holds 3 session fields (plan note, 26 Nov)",
+   "hard": {
+    "gate": "403 to a browser-shaped request",
+    "why": "curl with the walk own headers still 403; walk holds 3 session fields (plan note, 26 Nov)"
+   }
+  },
+  {
+   "site": "target.com",
+   "goal": "search Target products",
+   "url": "https://www.target.com/s?searchTerm={q}",
+   "values": [
+    "water bottle",
+    "towels",
+    "lego"
+   ],
+   "category": "commerce_marketplace",
+   "market": "GLOBAL",
+   "url_source": "previous_run",
+   "retest": true,
+   "classification_2026_11_02": "fail_then_pass_after_fix",
+   "wall": "Shape interstitial",
+   "wall_evidence": "a 2.6 KB Shape interstitial replaces the page between runs (plan note, 23 Nov)",
+   "hard": {
+    "gate": "Shape interstitial",
+    "why": "a 2.6 KB Shape interstitial replaces the page between runs (plan note, 23 Nov)"
+   }
+  },
+  {
+   "site": "pinterest.com",
+   "goal": "search Pinterest pins",
+   "url": "https://www.pinterest.com/search/pins/?q={q}",
+   "values": [
+    "kitchen",
+    "garden",
+    "tiny house loft"
+   ],
+   "category": "social_community",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "wall": "Cloudflare + page-computed x-csrftoken",
+   "wall_evidence": "the token appears in no response body in the walk (plan note)",
+   "hard": {
+    "gate": "Cloudflare + page-computed x-csrftoken",
+    "why": "the token appears in no response body in the walk (plan note)"
+   }
+  },
+  {
+   "site": "aljazeera.com",
+   "goal": "search Al Jazeera articles",
+   "url": "https://www.aljazeera.com/search/{q}",
+   "values": [
+    "climate",
+    "election",
+    "solar energy subsidies"
+   ],
+   "category": "news_media",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "wall": "person-check page",
+   "wall_evidence": "the walk met the site person-check page (why-each-bank-site-fails.md)",
+   "hard": {
+    "gate": "person-check page",
+    "why": "the walk met the site person-check page (why-each-bank-site-fails.md)"
+   }
+  },
+  {
+   "site": "dailymotion.com",
+   "goal": "search Dailymotion videos",
+   "url": "https://www.dailymotion.com/search/{q}/videos",
+   "values": [
+    "football",
+    "cooking",
+    "vintage train documentary"
+   ],
+   "category": "video_music",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "wall": "Cloudflare + Bearer JWT",
+   "wall_evidence": "the Bearer token is absent from every response in the walk (plan note)",
+   "hard": {
+    "gate": "Cloudflare + Bearer JWT",
+    "why": "the Bearer token is absent from every response in the walk (plan note)"
+   }
+  },
+  {
+   "site": "bestbuy.com",
+   "goal": "search Best Buy products",
+   "url": "https://www.bestbuy.com/site/searchpage.jsp?st={q}",
+   "values": [
+    "headphones",
+    "monitor",
+    "air fryer"
+   ],
+   "category": "commerce_marketplace",
+   "market": "GLOBAL",
+   "url_source": "previous_run",
+   "retest": true,
+   "classification_2026_11_02": "blocked_region_gate",
+   "wall": "Akamai, choose-a-country screen",
+   "wall_evidence": "a select-your-country page from this address (why-each-bank-site-fails.md D)",
+   "hard": {
+    "gate": "Akamai, choose-a-country screen",
+    "why": "a select-your-country page from this address (why-each-bank-site-fails.md D)"
+   }
+  },
+  {
+   "site": "ebay.com",
+   "goal": "search eBay listings",
+   "url": "https://www.ebay.com/sch/i.html?_nkw={q}",
+   "values": [
+    "desk lamp",
+    "office chair",
+    "vinyl record"
+   ],
+   "category": "commerce_marketplace",
+   "market": "GLOBAL",
+   "url_source": "previous_run",
+   "retest": true,
+   "classification_2026_11_02": "pass_after_judge",
+   "expect": [
+    "price"
+   ],
+   "wall": "eBay bot block / splashui challenge",
+   "wall_evidence": "/splashui/challenge lifted in one run and returned in another (plan note, 23 Nov)",
+   "hard": {
+    "gate": "eBay bot block / splashui challenge",
+    "why": "/splashui/challenge lifted in one run and returned in another (plan note, 23 Nov)"
+   }
+  },
+  {
+   "site": "foodnetwork.com",
+   "goal": "search Food Network recipes",
+   "url": "https://www.foodnetwork.com/search/{q}-",
+   "values": [
+    "chicken",
+    "pasta",
+    "gluten free pancakes"
+   ],
+   "category": "reference_lifestyle",
+   "market": "GLOBAL",
+   "url_source": "measured",
+   "space": "-",
+   "wall": "bot wall (vendor not recorded)",
+   "wall_evidence": "server-rendered search page; the answer is in the document",
+   "hard": {
+    "gate": "bot wall (vendor not recorded)",
+    "why": "server-rendered search page; the answer is in the document"
+   }
+  },
+  {
+   "site": "google.co.jp",
+   "goal": "search Google Japan",
+   "url": "https://www.google.co.jp/search?q={q}",
+   "values": [
+    "天気",
+    "地図",
+    "折りたたみ 自転車 比較"
+   ],
+   "category": "search_portals",
+   "market": "JP",
+   "url_source": "known",
+   "wall": "Google bot check",
+   "wall_evidence": "SG_REL stub instead of results in one run (plan note, 23 Nov)",
+   "hard": {
+    "gate": "Google bot check",
+    "why": "SG_REL stub instead of results in one run (plan note, 23 Nov)"
+   }
+  },
+  {
+   "site": "sogou.com",
+   "goal": "search Sogou web",
+   "url": "https://www.sogou.com/web?query={q}",
+   "values": [
+    "天气",
+    "音乐",
+    "太阳能 电池板 效率"
+   ],
+   "category": "search_portals",
+   "market": "CN",
+   "url_source": "known",
+   "wall": "captcha redirect",
+   "wall_evidence": "this machine is redirected to /captcha/?m=1&antip=web_hd (measured with curl, plan note 23 Nov)",
+   "hard": {
+    "gate": "captcha redirect",
+    "why": "this machine is redirected to /captcha/?m=1&antip=web_hd (measured with curl, plan note 23 Nov)"
+   }
+  },
+  {
+   "site": "asos.com",
+   "goal": "search ASOS products",
+   "url": "https://www.asos.com/search/?q={q}",
+   "values": [
+    "dress",
+    "jacket",
+    "waterproof walking boots"
+   ],
+   "category": "commerce_marketplace",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "wall": "bot wall (vendor not recorded)",
+   "wall_evidence": "answers a shell where the products should be (plan note)",
+   "hard": {
+    "gate": "bot wall (vendor not recorded)",
+    "why": "answers a shell where the products should be (plan note)"
+   }
+  },
+  {
+   "site": "pypi.org",
+   "goal": "search PyPI packages",
+   "url": "https://pypi.org/search/?q={q}",
+   "values": [
+    "requests",
+    "flask",
+    "geospatial raster"
+   ],
+   "category": "developer_technical",
+   "market": "GLOBAL",
+   "url_source": "previous_run",
+   "retest": true,
+   "classification_2026_11_02": "pass_after_retry",
+   "wall": "Fastly challenge",
+   "wall_evidence": "the Fastly 200 challenge; the real page is the fetch after it (plan note)",
+   "hard": {
+    "gate": "Fastly challenge",
+    "why": "the Fastly 200 challenge; the real page is the fetch after it (plan note)"
+   }
+  },
+  {
+   "site": "pexels.com",
+   "goal": "search Pexels photos",
+   "url": "https://www.pexels.com/search/{q}/",
+   "values": [
+    "mountains",
+    "ocean",
+    "old typewriter"
+   ],
+   "category": "reference_lifestyle",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "wall": "Cloudflare + page-computed client id",
+   "wall_evidence": "a 32-hex pexels-client-id the page bundle spells out (plan note, 20 Nov)",
+   "hard": {
+    "gate": "Cloudflare + page-computed client id",
+    "why": "a 32-hex pexels-client-id the page bundle spells out (plan note, 20 Nov)"
+   }
+  }
+ ]
+}

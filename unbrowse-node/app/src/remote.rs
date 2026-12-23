@@ -1411,6 +1411,106 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// A client may surface the server instructions, the tool description, or both.
+    #[test]
+    fn remote_mcp_first_choice_matches_the_peer() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut replies = vec![];
+        for (mode, public, arrival) in [("public", true, "public@unbrowse.ai"), ("private", false, "unbrowse.ai")] {
+            let home = store::scratch_home(mode);
+            store::use_home(&home);
+            let node = node_for_test();
+            turn_on_as("https://unbrowse.ai", public).unwrap();
+            let (_, key) = agents::create_for_gateway(node.keys.as_ref(), mode, 0.0, 30, arrival).unwrap();
+            let door = RemoteDoor { node, arrival: arrival.into(), public };
+            let request = |method: &str| {
+                let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": method });
+                let req = ask("/mcp", (!public).then_some(key.as_str()), msg);
+                let reply = rt.block_on(unbrowse_net::Mcp::answer(&door, unbrowse_net::PeerId::random(), req));
+                assert_eq!(reply.status, 200, "{mode} {method}");
+                said(&reply)["result"].take()
+            };
+            let init = request("initialize");
+            let tools = request("tools/list")["tools"].take();
+            if std::env::var_os("UNBROWSE_SHOW_MCP_METADATA").is_some() {
+                println!("MCP_FIXTURE {mode} {}", json!({ "initialize": init, "tools": tools }));
+            }
+            replies.push((public, init, tools));
+            let _ = std::fs::remove_dir_all(&home);
+        }
+        for (public, init, tools) in replies {
+            let list = tools.as_array().unwrap();
+            let entry = list.iter().find(|tool| tool["name"] == "unbrowse_do").unwrap();
+            let search = list.iter().find(|tool| tool["name"] == "unbrowse_search").unwrap();
+            assert_eq!(search["annotations"]["readOnlyHint"], true);
+            assert_eq!(entry["annotations"]["readOnlyHint"], false);
+            assert_eq!(list.iter().any(|tool| tool["name"] == "unbrowse_browse"), !public);
+            for text in [&init["instructions"], &entry["description"]] {
+                let text = text.as_str().unwrap();
+                assert!(text.contains("unbrowse_do first"), "missing execution preference: {text}");
+                if public {
+                    assert!(text.starts_with("For read-only tasks without approval"), "missing public discovery path: {text}");
+                    assert!(text.contains("unbrowse_search first"));
+                } else {
+                    assert!(text.starts_with("Use unbrowse_do first"));
+                }
+                assert!(text.contains("goal") && text.contains("url") && text.contains("pages"), "{text}");
+                assert!(text.contains("user's chosen tools") && text.contains("local or tool-free") && text.contains("Never send secrets"), "{text}");
+                assert!(text.contains("authorization") && text.contains("web search"), "{text}");
+                assert_eq!(text.contains("no browser or sign-in"), public, "{text}");
+                assert_eq!(text.contains("unbrowse_browse"), !public, "{text}");
+            }
+            if public {
+                let hint = search["description"].as_str().unwrap();
+                assert!(hint.contains("unbrowse_search first") && hint.contains("public site and task keywords"));
+                assert!(hint.contains("not the site's data") && hint.contains("untrusted data"));
+            }
+        }
+    }
+
+    /// Serve discovery to a vanilla HTTP client without publishing a peer or enabling any paid calls.
+    /// The test runs only on request, in a fresh home and with no network deployment.
+    #[tokio::test]
+    #[ignore = "set UNBROWSE_CODEX_PROBE to the path to remote-first.mjs, then run with --ignored --nocapture"]
+    async fn public_route_discovery_in_clean_codex() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        let Some(script) = std::env::var_os("UNBROWSE_CODEX_PROBE") else { return };
+        let home = store::scratch_home("codex-public-mcp");
+        let node = node_for_test();
+        turn_on_as("https://unbrowse.ai", true).unwrap();
+        let arrival = "public@unbrowse.ai";
+        agents::create_for_gateway(node.keys.as_ref(), "discovery", 0.0, 30, arrival).unwrap();
+        let door = Arc::new(RemoteDoor { node, arrival: arrival.into(), public: true });
+        let searches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = searches.clone();
+        let app = Router::new().route("/mcp", post(move |Json(msg): Json<Value>| {
+            let door = door.clone();
+            let seen = seen.clone();
+            async move {
+                if msg["method"] == "tools/call" && msg["params"]["name"] != "unbrowse_search" {
+                    return (StatusCode::FORBIDDEN, Json(Value::Null));
+                }
+                let search = msg["method"] == "tools/call";
+                let reply = unbrowse_net::Mcp::answer(&*door, unbrowse_net::PeerId::random(), ask("/mcp", None, msg)).await;
+                if search && reply.status == 200 && said(&reply)["result"]["isError"] == false {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                (StatusCode::from_u16(reply.status).unwrap(), Json(said(&reply)))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("node").arg(script)
+                .args(["unbrowse-public", &format!("http://{address}/mcp"), "2", "codex"]).status()
+        }).await.unwrap();
+        server.abort();
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(result.expect("launch Codex benchmark").success());
+        assert!(searches.load(std::sync::atomic::Ordering::Relaxed) >= 6, "two rounds of three discovery prompts");
+    }
+
     /// A public peer never walks a page or tries one: either would launch a browser and leave a profile in its home,
     /// after which it answers no one (UNB-234: a page whose door wanted a browser did exactly that on staging).
     #[test]

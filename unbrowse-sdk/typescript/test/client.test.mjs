@@ -568,6 +568,11 @@ test("opening a link shows what it names and calls nothing", async () => {
   assert.equal(p.next, "Nothing was called or paid.");
 });
 
+test("logins site", async () => {
+  await node().logins("example.com");
+  assert.equal(last().url, "/v1/logins?site=example.com");
+});
+
 test("logins are references only", async () => {
   assert.deepEqual(await node().logins(), [{ ref: "vault:example.com:me", site: "example.com" }]);
 });

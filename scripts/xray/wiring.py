@@ -1375,10 +1375,13 @@ class Reader:
                               'picked': c.get('index') == picked, 'held': G.hush(why, w) if why else '', 'holds': [k for k in ('shapes', 'covered', 'answers') if facts.get(k) == 'true']})
             sorts = {}
             for x in l['seen']: sorts[x.get('sort') or '?'] = sorts.get(x.get('sort') or '?', 0) + 1
-            outcome = 'kept a route' if l['saved'] else ('kept no route' if l['failed'] else 'kept no route (nothing logged after it)')
-            if not l['candidates']: outcome += ', with no candidate at all'
-            cap = self.capture(l['walk'])
-            early = cap.early() if cap else ('no capture of this walk was found (%s)' % (self.captures or 'no capture folder') if not l['saved'] or not l['candidates'] else None)
+            if l['failed'] == G.PLAIN_UNCHANGED:
+                outcome, early = 'plain read set aside before a browser walk', None
+            else:
+                outcome = 'kept a route' if l['saved'] else ('kept no route' if l['failed'] else 'kept no route (nothing logged after it)')
+                if not l['candidates']: outcome += ', with no candidate at all'
+                cap = self.capture(l['walk'])
+                early = cap.early() if cap else ('no capture of this walk was found (%s)' % (self.captures or 'no capture folder') if not l['saved'] or not l['candidates'] else None)
             fs = G.findings(l)
             out.append({'walk': l.get('walk'), 'goal': l.get('goal'), 'site': l.get('site'), 'page': G.hush(l.get('page') or '', w), 'outcome': outcome, 'kept': bool(l['saved']),
                         'route': (l['saved'] or {}).get('route'), 'failed': G.hush(l['failed'], w) if l['failed'] else None, 'seen': len(l['seen']), 'sorts': sorts, 'candidates': cands,

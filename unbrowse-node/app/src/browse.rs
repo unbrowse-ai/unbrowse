@@ -27,7 +27,7 @@ const COMMANDS: &[&str] = &[
 /// it (`-d` is a snapshot's depth, and a download's path to a wait), and the browser takes any other flag, anywhere in
 /// the command, as one that launches the browser some other way.
 const FLAGS: &[(&str, &[&str])] = &[
-    ("snapshot", &["-i", "--interactive", "-c", "--compact", "-d", "--depth", "-s", "--selector", "--full", "-u", "--urls"]),
+    ("snapshot", &["-i", "--interactive", "-c", "--compact", "-d", "--depth", "-s", "--selector", "--full", "-u", "--urls", "--fast", "--ax"]),
     ("scroll", &["-s", "--selector"]),
     ("screenshot", &["--full", "--annotate"]),
     ("wait", &["--text", "--url", "--load", "--fn", "--timeout"]),
@@ -71,9 +71,24 @@ struct Held {
 /// site's last one. Kept in memory only: a node that restarts finds the browsers' tabs by name again ([`sweep`]).
 static TABS: Mutex<Vec<Held>> = Mutex::new(Vec::new());
 
-/// How long a session's tab may sit unused before the node closes it: a client that went away without closing its
-/// tab (an MCP session, an SDK client) leaves no page open for good.
+/// How long a session's tab may sit unused before the node closes it by default: a client that went away without
+/// closing its tab (an MCP session, an SDK client) leaves no page open for good.
 pub(crate) const TAB_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+const TAB_IDLE_MIN_SECS: u64 = 60;
+const TAB_IDLE_MAX_SECS: u64 = 24 * 60 * 60;
+
+fn parse_tab_idle(raw: Option<&str>) -> std::time::Duration {
+    match raw.and_then(|s| s.trim().parse::<u64>().ok()) {
+        Some(secs) if secs > 0 => std::time::Duration::from_secs(secs.clamp(TAB_IDLE_MIN_SECS, TAB_IDLE_MAX_SECS)),
+        _ => TAB_IDLE,
+    }
+}
+
+/// Active tab idle limit: reads `UNBROWSE_TAB_IDLE_SECS` (clamped `60..=86400`), defaulting to [`TAB_IDLE`] (30 min).
+pub(crate) fn tab_idle() -> std::time::Duration {
+    parse_tab_idle(std::env::var("UNBROWSE_TAB_IDLE_SECS").ok().as_deref())
+}
 
 /// The most sessions' tabs one site's browser holds. A new session past it takes the place of the one that has gone
 /// longest without acting.
@@ -118,8 +133,9 @@ pub fn front_tab(site: &str) -> Option<String> {
 fn to_close(open: &[(String, std::time::Duration)], tab: Option<&str>, asked: Option<&str>) -> Vec<String> {
     let mut stay: Vec<&(String, std::time::Duration)> = open.iter().filter(|(t, _)| Some(t.as_str()) != tab).collect();
     let mut close: Vec<String> = Vec::new();
+    let limit = tab_idle();
     stay.retain(|(t, idle)| {
-        let idle_out = *idle >= TAB_IDLE && Some(t.as_str()) != asked;
+        let idle_out = *idle >= limit && Some(t.as_str()) != asked;
         if idle_out {
             close.push(t.clone());
         }
@@ -205,7 +221,7 @@ fn sweep(site: &str, tab: Option<&str>) {
     }
     for t in going {
         if run(site, None, &["tab", "close", t.as_str()]).is_ok_and(|o| o.status.success()) {
-            let idled = open.iter().any(|(l, idle)| *l == t && *idle >= TAB_IDLE);
+            let idled = open.iter().any(|(l, idle)| *l == t && *idle >= tab_idle());
             tab_taken(site, &t, if idled { Gone::Idled } else { Gone::Room });
         }
     }
@@ -228,7 +244,7 @@ impl Gone {
     /// What the session hears, after "your tab in <site>'s browser was closed".
     fn why(self, site: &str) -> String {
         match self {
-            Gone::Idled => format!("it went {} minutes without a command", TAB_IDLE.as_secs() / 60),
+            Gone::Idled => format!("it went {} minutes without a command", (tab_idle().as_secs() / 60).max(1)),
             Gone::Room => format!("it was the one unused longest when {site}'s browser, which holds {TABS_PER_SITE}, needed room for another session"),
             Gone::ByHand => "it was closed outside the node, by hand in the browser's window or by the page itself".to_string(),
             Gone::Stopped => format!("{site}'s browser stopped (it crashed, or its window was closed)"),
@@ -315,8 +331,11 @@ fn clear_browser_state(site: &str, clear_goals: bool) {
 
 /// `site`'s browser has gone, by a close or by itself: what the node noted of it goes the same way each time.
 fn browser_gone(site: &str) {
+    forget_cdp_url(&door(site));
     closed(&sockets(), site);
     clear_browser_state(site, true);
+    mark_seeded(site);
+    crate::learn::compact_log_after_close(site);
 }
 
 /// Looks over every site's tabs for ones gone idle, with no command needed to ask: a page handed to an agent that never
@@ -413,6 +432,200 @@ pub fn heal_done(site: &str) {
 /// The sites whose browser agents have opened since the node started, oldest first: the ones the owner can take
 /// over from the window.
 static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Sites whose running browser could not be seeded with the node's kept jar session on launch: `refresh_jar` merges
+/// new browser cookies into the jar instead of dropping unseeded pre-existing cookies.
+static UNSEEDED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub(crate) fn is_seeded(site: &str) -> bool {
+    let key = site_of(site);
+    !UNSEEDED.locked().iter().any(|s| s == &key)
+}
+
+pub(crate) fn mark_seeded(site: &str) {
+    let key = site_of(site);
+    UNSEEDED.locked().retain(|s| s != &key);
+}
+
+pub(crate) fn mark_unseeded(site: &str) {
+    let key = site_of(site);
+    let mut guard = UNSEEDED.locked();
+    if !guard.iter().any(|s| s == &key) {
+        guard.push(key);
+    }
+}
+
+/// Collects kept jar cookies across `url`'s host, `site`, and every learned route host on `site` (matching what
+/// `refresh_jar` refreshes on `site`), prioritizing `url`'s host on `(name, scope, path)` ties and filling missing
+/// expiries with `fallback_exp` so Chrome keeps session cookies across exits.
+fn seed_cookies_for_site(site: &str, url: &url::Url, fallback_exp: f64) -> Vec<serde_json::Value> {
+    let Some(host) = url.host_str().filter(|h| !h.is_empty()) else { return Vec::new() };
+    let root_site = site_of(site);
+    let mut extras = std::collections::BTreeSet::new();
+    if !root_site.is_empty() && root_site != host {
+        extras.insert(root_site.clone());
+    }
+    if !root_site.is_empty() {
+        for r in store::load_routes() {
+            if r.site != host && site_of(&r.site) == root_site {
+                extras.insert(r.site);
+            }
+        }
+    }
+    let mut list = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for h in std::iter::once(host.to_string()).chain(extras) {
+        let mut cookies = crate::learn::kept_session(&h);
+        if cookies.is_empty() {
+            continue;
+        }
+        for c in &mut cookies {
+            if c.expires.is_none() {
+                c.expires = Some(fallback_exp);
+            }
+        }
+        let target_url = if h == host { url.as_str().to_string() } else { format!("{}://{h}/", url.scheme()) };
+        let payload = agent_browser_core::session::seed_params(&cookies, &target_url);
+        if let Some(arr) = payload.get("cookies").and_then(|v| v.as_array()) {
+            for item in arr {
+                let key = (
+                    item.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                    item.get("domain").or_else(|| item.get("url")).and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                    item.get("path").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                );
+                if seen.insert(key) {
+                    list.push(item.clone());
+                }
+            }
+        }
+    }
+    // Hand the site's bound (or default) Google OAuth profile cookies into the site's browser
+    // so "Continue with Google" completes without forcing the owner to re-sign in to Google.
+    let google_cookies = if let Some(binding) = crate::vault::sso_for(host).or_else(|| crate::vault::sso_for(site)) {
+        if binding.provider == "google" {
+            let bound = crate::import::google_profile_cookies(&binding.profile);
+            if !bound.is_empty() {
+                bound
+            } else {
+                crate::import::google_profile_cookies(&binding.email)
+            }
+        } else {
+            Vec::new()
+        }
+    } else if let Some((_, default_cookies)) = crate::import::default_google_profile_cookies() {
+        default_cookies
+    } else {
+        Vec::new()
+    };
+    for mut gc in google_cookies {
+        if gc.expires.is_none() {
+            gc.expires = Some(fallback_exp);
+        }
+        let item = gc.to_cdp();
+        let key = (
+            item.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            item.get("domain").or_else(|| item.get("url")).and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            item.get("path").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        );
+        if seen.insert(key) {
+            list.push(item);
+        }
+    }
+    list
+}
+
+/// Tracks `(site, host) -> jar_mtime` last seeded into a running site browser, so opening a sibling subdomain
+/// (e.g. `mail.google.com` after `calendar.google.com`) or re-opening after `--auto-sync` / `when_signed_out`
+/// refreshes the jar on disk pushes the fresh cookies into the running browser before navigating.
+static SEEDED_HOSTS: Mutex<Option<std::collections::HashMap<(String, String), Option<std::time::SystemTime>>>> = Mutex::new(None);
+
+fn jar_mtime_for(host: &str) -> Option<std::time::SystemTime> {
+    std::fs::metadata(store::jar_path(host)).and_then(|m| m.modified()).ok()
+}
+
+/// Whether a running site browser needs `host`'s jar cookies seeded before opening `host`
+/// (either `host` hasn't been seeded yet in this browser instance, or its jar on disk was updated).
+fn needs_host_seed(site: &str, host: &str, jar_mtime: Option<std::time::SystemTime>) -> bool {
+    let key = (site_of(site), host.to_ascii_lowercase());
+    let guard = SEEDED_HOSTS.locked();
+    match guard.as_ref().and_then(|m| m.get(&key)) {
+        None => true,
+        Some(prev) => match (prev, jar_mtime) {
+            (Some(p), Some(cur)) => cur > *p,
+            (None, Some(_)) => true,
+            _ => false,
+        },
+    }
+}
+
+/// Records that `host`'s jar cookies (at `jar_mtime`) were seeded into `site`'s running browser.
+fn record_host_seeded(site: &str, host: &str, jar_mtime: Option<std::time::SystemTime>) {
+    let key = (site_of(site), host.to_ascii_lowercase());
+    SEEDED_HOSTS.locked().get_or_insert_with(std::collections::HashMap::new).insert(key, jar_mtime);
+}
+
+/// Seeds kept jar cookies into an already-running site browser before navigating to `url`.
+fn seed_running_browser(site: &str, url: &url::Url) {
+    let Some(host) = url.host_str().filter(|h| !h.is_empty()) else { return };
+    let mtime = jar_mtime_for(host);
+    if !needs_host_seed(site, host, mtime) {
+        return;
+    }
+    let fallback_exp = store::now() as f64 + crate::import::SESSION_KEPT;
+    let list = seed_cookies_for_site(site, url, fallback_exp);
+    if list.is_empty() {
+        record_host_seeded(site, host, mtime);
+        return;
+    }
+    let seeded = cdp_of(site)
+        .ok_or_else(|| "browser DevTools address unavailable".to_string())
+        .and_then(|ws| {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+            rt.block_on(crate::import::set_cookies(&ws, &list))
+        });
+    match seeded {
+        Ok(()) => {
+            mark_seeded(site);
+            record_host_seeded(site, host, mtime);
+        }
+        Err(why) => {
+            mark_unseeded(site);
+            eprintln!("   [browse] {site}: could not seed kept session into running browser ({why}); preserving existing jar cookies");
+        }
+    }
+}
+
+/// Seeds the node's kept jar cookies (`R1.37`) into a freshly started site browser before navigating to `url`,
+/// giving session cookies `import::SESSION_KEPT` expiry so Chrome keeps them across exits. On failure, marks
+/// `site` unseeded so `refresh_jar` preserves existing jar cookies instead of wiping them.
+fn seed_browser_before_open(site: &str, tab: &str, url: &url::Url) {
+    let fallback_exp = store::now() as f64 + crate::import::SESSION_KEPT;
+    let list = seed_cookies_for_site(site, url, fallback_exp);
+    if list.is_empty() {
+        mark_seeded(site);
+        return;
+    }
+    let seeded = run(site, Some(tab), &["open", "about:blank"]).and_then(|o| {
+        if !o.status.success() {
+            return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
+        }
+        let ws = cdp_of(site).ok_or_else(|| "browser DevTools address unavailable".to_string())?;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+        rt.block_on(crate::import::set_cookies(&ws, &list))
+    });
+    match seeded {
+        Ok(()) => {
+            mark_seeded(site);
+            if let Some(host) = url.host_str().filter(|h| !h.is_empty()) {
+                record_host_seeded(site, host, jar_mtime_for(host));
+            }
+        }
+        Err(why) => {
+            mark_unseeded(site);
+            eprintln!("   [browse] {site}: could not seed kept session before open ({why}); preserving existing jar cookies");
+        }
+    }
+}
 
 /// What each session said it is doing on each site, (site, session, goal), the newest last: what the node names the
 /// routes it learns there.
@@ -601,7 +814,18 @@ pub(crate) enum Scope<'a> {
 /// holds the last run left that couldn't be read (`restore_holds`) count as a script in every browser that lived through
 /// it, and so does a page a scripted tab opened (a popup, which no tab names). Otherwise a tab counts when a script ran in it since it opened,
 /// and a page when a scripted tab of the site is that page, or is one whose page the node can't name.
+fn clear_stale_opened_by_script(site: &str, is_running: bool, unnamed: impl FnOnce() -> Option<usize>) {
+    if is_running
+        && SCRIPTED.locked().iter().any(|(a, t)| a == site && t == OPENED_BY_A_SCRIPT)
+        && unnamed() == Some(0)
+    {
+        SCRIPTED.locked().retain(|(a, t)| !(a == site && t == OPENED_BY_A_SCRIPT));
+        save_holds();
+    }
+}
+
 pub(crate) fn script_may_have_run(site: &str, scope: Scope) -> bool {
+    clear_stale_opened_by_script(site, running(site), || unnamed_pages(site));
     let marks: Vec<String> = SCRIPTED.locked().iter().filter(|(a, _)| a == site).map(|(_, t)| t.clone()).collect();
     may_have_run(in_doubt(site), &marks, scope, |tab| target_of(site, tab))
 }
@@ -1560,6 +1784,30 @@ fn flag_refused(verb: &str, flag: &str, flags: &[&str]) -> String {
 /// `"snapshot -i"`), they are calls of their own, said one by one, never folded into the first command's words, which
 /// would type them into the page (the gate's `u6:customs-broker-1`, 24 Nov 2026: the search box read "lithium-ion
 /// battery press Enter snapshot").
+/// Normalize a single run-together browse command (`["open https://a.example"]` -> `["open", "https://a.example"]`)
+/// instead of rejecting it with 400 `bad_request`. Multiple distinct commands jammed into one call are still refused
+/// with a clear message telling the caller to send them one per call.
+pub fn normalize_run_together(args: &[String]) -> Result<Vec<String>, String> {
+    let [one, rest @ ..] = args else { return Ok(args.to_vec()) };
+    let Some((verb, _)) = one.trim().split_once(char::is_whitespace) else {
+        return Ok(args.to_vec());
+    };
+    if !COMMANDS.contains(&verb) {
+        return Ok(args.to_vec());
+    }
+    let is_command = |item: &String| item.split_whitespace().next().is_some_and(|w| COMMANDS.contains(&w));
+    if rest.iter().any(is_command) {
+        let calls: Vec<String> = args.iter().map(|c| serde_json::to_string(&as_words(c)).unwrap_or_default()).collect();
+        return Err(format!(
+            "one command a call: do is the words of one command, so send {} as {} calls of unbrowse_browse, in that order",
+            calls.join(", then "),
+            calls.len()
+        ));
+    }
+    Ok(as_words(one).into_iter().chain(rest.iter().cloned()).collect())
+}
+
+#[cfg(test)]
 pub fn words_run_together(args: &[String]) -> Option<String> {
     let [one, rest @ ..] = args else { return None };
     let (verb, _) = one.trim().split_once(char::is_whitespace)?;
@@ -1737,6 +1985,15 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
         // Tabs gone idle close, and a new one finds room, before this one acts.
         if session != HEAL && !owners {
             sweep(&site, Some(&tab));
+        }
+        if let Some(u) = &opened {
+            if matches!(u.scheme(), "http" | "https") {
+                if !running(&site) {
+                    seed_browser_before_open(&site, &tab, u);
+                } else {
+                    seed_running_browser(&site, u);
+                }
+            }
         }
         let out = Said::of(run(&site, Some(&tab), &script_timeout_first(args))?);
         if out.ok {
@@ -2028,6 +2285,42 @@ fn try_frame_sites<T>(
     Err(last_err)
 }
 
+// Restrict evidence to a new login document on the very same HTTPS origin as the submission.
+fn login_origin(page: &str, site: &str) -> Option<url::Origin> {
+    let url = url::Url::parse(page).ok()?;
+    let host = url.host_str()?;
+    if url.scheme() != "https" || url.port().is_some()
+        || host.trim_start_matches("www.") != site.trim_start_matches("www.") {
+        return None;
+    }
+    let login = url.path().split('/').any(|part| matches!(part.to_ascii_lowercase().as_str(),
+        "login" | "login.php" | "signin" | "sign-in" | "log-in" | "authenticate" | "auth" | "session" | "sessions"));
+    login.then(|| url.origin())
+}
+
+fn first_party_password_notice(site: &str, page: &str, response: &str, snapshot: &str) -> bool {
+    let Some(origin) = login_origin(page, site) else { return false };
+    if Some(origin) != login_origin(response, site)
+        || !snapshot.lines().any(|s| s.trim().starts_with(r#"- textbox "Password""#)) {
+        return false;
+    }
+    let mut old = false;
+    let mut changed = false;
+    for line in snapshot.lines().map(str::trim) {
+        let Some(message) = line.strip_prefix(r#"- StaticText ""#)
+            .or_else(|| line.strip_prefix(r#"- alert ""#)).and_then(|s| s.strip_suffix('"')) else { continue };
+        let normalized = message.trim().trim_end_matches(['.', '!']).to_ascii_lowercase();
+        match normalized.as_str() {
+            "your password has expired" | "your password is expired" | "your password has expired and must be changed"
+            | "you entered an old password" | "you've entered an old password" | "this password is outdated"
+            | "your password is no longer valid" => old = true,
+            _ => {}
+        }
+        changed |= message.starts_with("Your password was changed ");
+    }
+    old && (!matches!(site, "facebook.com" | "www.facebook.com") || changed)
+}
+
 /// Fills a login from the vault into `target`, for `who`. The node types the password itself, and only into a field
 /// whose page and own frame are on the login's site: a page elsewhere (a lookalike, a redirect) or another site's
 /// frame inside the right page gets nothing. The password goes to
@@ -2042,7 +2335,7 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
     let r = vault_fill(args).ok_or("fill <target> vault:<site>:<account>")?;
     let (site, _) = site_for(args, site, session)?;
     let tab = tab_of(session);
-    if let Some(why) = crate::hands::busy(&site) {
+    if let Some(why) = crate::hands::busy_for(&site, Some(&tab)) {
         return Err(why);
     }
     excluded(&settings, &site)?;
@@ -2071,6 +2364,12 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
         ));
     }
     let keep = crate::vault_keep(Ok(keys))?;
+    let attempted = if whole && !r.new && !r.code && login_origin(&page, &r.site).is_some() {
+        crate::vault::list().into_iter().find(|l| l.site == r.site && l.account == r.account && l.kind == "stored")
+            .and_then(|l| crate::vault::revision(&keep, &l.site, &l.account).ok().map(|id| (l, id)))
+    } else {
+        None
+    };
     let password = crate::vault::secret_for(&keep, keys, &r)?;
     // The page's address is on the login's site (or an approved official twin), and the browser checks the field's own
     // frame too: a frame from another site inside a page of the right one gets nothing, while a twin page embedding a
@@ -2127,6 +2426,28 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
             },
         )
     });
+    let retired = if let (Some((login, revision)), Some(before), Ok(result)) = (attempted, held_doc.as_ref(), &sent) {
+        let submitted = result["submitted"] == true && result["checking"] != true
+            && result["beside"]["username"].as_str().is_some_and(|v| !v.is_empty() && v != "none");
+        let confirmed = || -> Option<bool> {
+            let after = document_of(&site, &tab, &turn)?;
+            let url = read_page(&turn).ok()?;
+            if before == &after || login_origin(&url, &login.site) != login_origin(&page, &login.site) {
+                return None;
+            }
+            let output = run_held(&site, Some(&tab), &["snapshot"], &turn, "checking for an outdated password notice").ok()?;
+            Some(output.status.success() && first_party_password_notice(&login.site, &page, &url, &String::from_utf8_lossy(&output.stdout))
+                && document_of(&site, &tab, &turn)? == after && read_page(&turn).ok()? == url)
+        };
+        if submitted && confirmed() == Some(true) {
+            crate::vault::retire_confirmed(&keep, &login.site, &login.account, &revision)?;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     drop(turn);
     store::log_activity(&Activity {
         at: store::now(),
@@ -2140,6 +2461,9 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
         tx: None,
         note: sent.as_ref().err().map(|e| e.chars().take(200).collect()),
     });
+    if retired {
+        return Err("The site reported an outdated password. Babysittr archived it and will skip it until you replace or restore it.".into());
+    }
     let sent = sent?;
     // A login the node makes is kept once the site accepts the sign-up, never once its password is typed: a sign-up
     // stopped at a check, or refused, leaves no login with no account behind it (`sign_ups_accepted`). Until then the
@@ -2367,7 +2691,7 @@ pub(crate) fn page_policy(site: &str, session: &str, args: &[String]) -> Result<
     }
     // The owner has the page: it is theirs to change until they give it back. An agent still reads it (B04, Lewis, 18
     // Nov 2026): a read changes nothing the owner sees, and the holds below still keep a secret out of what it reads.
-    if let Some(why) = crate::hands::busy(site) {
+    if let Some(why) = crate::hands::busy_for(site, Some(&tab)) {
         if !only_reads(args) {
             return Err(why);
         }
@@ -2559,6 +2883,57 @@ pub fn card_fill(args: &[String]) -> Option<crate::vault::CardRef> {
     (args.len() == 3 && args[0] == "fill").then(|| crate::vault::CardRef::parse(&args[2])).flatten()
 }
 
+/// The saved owner profile field a command fills, if it is `fill <target> vault:profile:…`.
+pub fn profile_fill(args: &[String]) -> Option<crate::vault::ProfileRef> {
+    (args.len() == 3 && args[0] == "fill").then(|| crate::vault::ProfileRef::parse(&args[2])).flatten()
+}
+
+/// Fills a saved owner profile field (`vault:profile:<profile>:<field>` or `vault:profile:<field>`) directly over
+/// the browser's own socket so the raw phone/email/name stays out of agent transcripts and walk records.
+pub fn fill_profile(args: &[String], site: Option<&str>, who: &str, session: &str, keys: &dyn unbrowse_core::KeyStore) -> Result<String, String> {
+    let settings = store::load_settings();
+    if settings.paused {
+        return Err(crate::outcome::PAUSED.into());
+    }
+    let r = profile_fill(args).ok_or("fill <target> vault:profile:<profile>:<field>")?;
+    let (site, _) = site_for(args, site, session)?;
+    let tab = tab_of(session);
+    if let Some(why) = crate::hands::busy_for(&site, Some(&tab)) {
+        return Err(why);
+    }
+    excluded(&settings, &site)?;
+    no_secret_after_a_script(&site, &tab)?;
+    if site_holds_a_card(&site) {
+        return Err(CARD_IS_THE_OWNERS.into());
+    }
+    if let Some(why) = crate::payhold::waiting() {
+        return Err(why);
+    }
+    let target = &args[1];
+    let gate = gate(&format!("site:{site}"));
+    let turn = take_turn(&gate, &site, format!("the node filling {}", r.name()))?;
+    let out = run_held(&site, Some(&tab), &["get", "url"], &turn, "reading the page's address")?;
+    let page = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let host = url::Url::parse(&page)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .ok_or("open a page before filling a profile field")?;
+    let keep = crate::vault_keep(Ok(keys))?;
+    let value = crate::vault::profile_value(&keep, &r)?;
+    let cmd = serde_json::json!({
+        "id": format!("vault-{}", store::now()),
+        "action": "fill",
+        "selector": target,
+        "value": value.as_str(),
+        "as": r.name(),
+        "site": host,
+        "tab": tab,
+    });
+    let _ = send_now(&site, cmd, std::time::Duration::from_secs(60))?;
+    let _ = who;
+    Ok(format!("Filled {target} with {}", r.name()))
+}
+
 /// The owner's yes to paying with one card on one checkout page, and what they were shown there: the page as the
 /// browser measured it (`checkout::measure`, over its own protocol, never by script in the page) once the tab was
 /// locked and before they were asked, and again after they answered. Every fill of the card's fields measures the page
@@ -2699,7 +3074,7 @@ pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, 
     let r = card_fill(args).ok_or("fill <target> vault:card:<label>:<field>")?;
     let (site, _) = site_for(args, site, session)?;
     let tab = tab_of(session);
-    if let Some(why) = crate::hands::busy(&site) {
+    if let Some(why) = crate::hands::busy_for(&site, Some(&tab)) {
         return Err(why);
     }
     excluded(&settings, &site)?;
@@ -3450,9 +3825,122 @@ pub(crate) fn session_cookies() -> Result<Vec<String>, String> {
     session_cookies_with_sites().map(|xs| xs.into_iter().map(|(_, v)| v).collect())
 }
 
+#[cfg(test)]
+pub(crate) fn session_cookies_for(sites: &[&str]) -> Result<Vec<String>, String> {
+    let owned: Vec<String> = sites.iter().map(|s| (*s).to_string()).collect();
+    session_cookies_for_sites(Some(&owned)).map(|xs| xs.into_iter().map(|(_, v)| v).collect())
+}
+
+/// Last known DevTools WebSocket address for each browser daemon socket, used strictly as a fallback when a busy
+/// daemon socket fails `cdp_url` with transient `WouldBlock` (`os error 35`) so live `Storage.getCookies` masking
+/// stays both available and fail-closed. Keyed by `(door_path, door_identity)` so a recreated socket (restarted
+/// daemon or fresh test door at the same path) never reuses an earlier daemon's WebSocket endpoint.
+static CDP_URL_CACHE: Mutex<Vec<(PathBuf, Option<(u64, u64)>, String)>> = Mutex::new(Vec::new());
+
+fn door_identity(door: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(door).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        Some((meta.len(), modified))
+    }
+}
+
+fn is_transient_busy(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("resource temporarily unavailable")
+        || lower.contains("os error 35")
+        || lower.contains("os error 11")
+        || lower.contains("wouldblock")
+        || lower.contains("timed out")
+}
+
+fn remember_cdp_url(door: &Path, ws: &str) {
+    let id = door_identity(door);
+    let mut cache = CDP_URL_CACHE.locked();
+    cache.retain(|(p, _, _)| p != door);
+    cache.push((door.to_path_buf(), id, ws.to_string()));
+}
+
+fn forget_cdp_url(door: &Path) {
+    CDP_URL_CACHE.locked().retain(|(p, _, _)| p != door);
+}
+
+fn cached_cdp_url(door: &Path) -> Option<String> {
+    let id = door_identity(door);
+    CDP_URL_CACHE
+        .locked()
+        .iter()
+        .find(|(p, cached_id, _)| p == door && *cached_id == id)
+        .map(|(_, _, ws)| ws.clone())
+}
+
+fn resolve_cdp_url_with(
+    door: &Path,
+    asked: Result<serde_json::Value, String>,
+) -> Result<Option<String>, String> {
+    match asked {
+        Err(e) if e == NOT_LAUNCHED => {
+            forget_cdp_url(door);
+            Ok(None)
+        }
+        Err(e) if is_transient_busy(&e) => match cached_cdp_url(door) {
+            Some(ws) => Ok(Some(ws)),
+            None => Err(e),
+        },
+        Err(e) => Err(e),
+        Ok(data) => {
+            let ws = data
+                .get("cdpUrl")
+                .and_then(|u| u.as_str())
+                .filter(|u| u.starts_with("ws"))
+                .ok_or_else(|| "no DevTools address".to_string())?
+                .to_string();
+            remember_cdp_url(door, &ws);
+            Ok(Some(ws))
+        }
+    }
+}
+
 /// Every `(domain, value)` cookie pair held by the node's running site browsers (`Storage.getCookies`), asked at
 /// once within [`ASK_WAIT`] so `session_held` binds each masked cookie to its issuing site (`credential.reference`).
 pub(crate) fn session_cookies_with_sites() -> Result<Vec<(String, String)>, String> {
+    session_cookies_for_sites(None)
+}
+
+/// Every `(domain, value)` cookie pair held by the running site browsers named in `sites` (or every running browser
+/// when `sites` is `None`), asked at once within [`ASK_WAIT`] (`credential.reference`).
+///
+/// Each site runs in its own isolated browser profile and daemon socket, so scoping live CDP cookie reads to the
+/// site(s) a call touched keeps one hung browser from deadlocking unrelated sites or lifecycle commands (`close`),
+/// while still failing closed whenever the target site's own browser cannot be read.
+pub(crate) fn session_cookies_for_sites(sites: Option<&[String]>) -> Result<Vec<(String, String)>, String> {
+    let scoped: Option<std::collections::HashSet<PathBuf>> = match sites {
+        None => None,
+        Some([]) => return Ok(Vec::new()),
+        Some(targets) => {
+            let set: std::collections::HashSet<PathBuf> = targets
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| door(&site_of(s)))
+                .collect();
+            if set.is_empty() {
+                return Ok(Vec::new());
+            }
+            Some(set)
+        }
+    };
     // No browser folder is no browser running; one that is there and can't be read may hold running browsers whose
     // sessions can't be hidden.
     let dir = match std::fs::read_dir(sockets()) {
@@ -3464,7 +3952,11 @@ pub(crate) fn session_cookies_with_sites() -> Result<Vec<(String, String)>, Stri
     let doors: Vec<PathBuf> = entries
         .into_iter()
         .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some(if cfg!(windows) { "port" } else { "sock" }) && answers(p))
+        .filter(|p| {
+            p.extension().and_then(|x| x.to_str()) == Some(if cfg!(windows) { "port" } else { "sock" })
+                && scoped.as_ref().is_none_or(|only| only.contains(p))
+                && answers(p)
+        })
         .collect();
     if doors.is_empty() {
         return Ok(Vec::new());
@@ -3476,22 +3968,7 @@ pub(crate) fn session_cookies_with_sites() -> Result<Vec<(String, String)>, Stri
     for door in doors {
         let tx = tx.clone();
         std::thread::spawn(move || {
-            let read = match send_at(&door, serde_json::json!({ "id": format!("cdp-{}", store::now()), "action": "cdp_url" }), ASK_WAIT) {
-                // A browser's daemon whose browser never started, or went (a cancelled ask can leave one, core #643),
-                // holds no session to keep out: it is passed over, where it used to fail every answer.
-                Err(e) if e == NOT_LAUNCHED => Ok(Vec::new()),
-                read => read.and_then(|data| {
-                    let ws = data.get("cdpUrl").and_then(|u| u.as_str()).filter(|u| u.starts_with("ws")).ok_or_else(|| "no DevTools address".to_string())?.to_string();
-                    // A daemon whose browser is gone (it crashed or was killed, and its daemon lived on) gives a
-                    // DevTools address on this machine that nothing listens at: no browser holds a session there, so
-                    // it is passed over too. Left to fail, one dead site browser failed every agent's every answer
-                    // until someone closed it (audit 1118 N2). A browser that listens but can't be read still fails.
-                    if gone_at(&ws) {
-                        return Ok(Vec::new());
-                    }
-                    cookie_entries_at(&ws)
-                }),
-            };
+            let read = read_door_cookies(&door, ASK_WAIT);
             let _ = tx.send(read);
         });
     }
@@ -3506,6 +3983,47 @@ pub(crate) fn session_cookies_with_sites() -> Result<Vec<(String, String)>, Stri
         }
     }
     Ok(out)
+}
+
+/// Reads live cookies for one browser daemon socket within `wait`.
+///
+/// Tries a previously cached DevTools WebSocket first so a busy daemon socket does not block live `Storage.getCookies`
+/// masking behind a running page command until the outer deadline expires; falls back to asking the daemon for a fresh
+/// `cdp_url` if no cached address exists or the cached endpoint no longer answers.
+fn read_door_cookies(door: &Path, wait: std::time::Duration) -> Result<Vec<(String, String)>, String> {
+    let started = std::time::Instant::now();
+    if let Some(ws) = cached_cdp_url(door) {
+        if gone_at(&ws) {
+            forget_cdp_url(door);
+        } else {
+            match cookie_entries_at_within(&ws, wait) {
+                Ok(values) => return Ok(values),
+                Err(_) => forget_cdp_url(door),
+            }
+        }
+    }
+    let left = wait.saturating_sub(started.elapsed());
+    if left.is_zero() {
+        return Err(format!("it didn't answer within {} s", wait.as_secs()));
+    }
+    let asked = send_at(door, serde_json::json!({ "id": format!("cdp-{}", store::now()), "action": "cdp_url" }), left);
+    match resolve_cdp_url_with(door, asked) {
+        Ok(None) => Ok(Vec::new()),
+        Ok(Some(ws)) => {
+            // A daemon whose browser is gone (it crashed or was killed, and its daemon lived on) gives a
+            // DevTools address on this machine that nothing listens at: no browser holds a session there, so
+            // it is passed over too. Left to fail, one dead site browser failed every agent's every answer
+            // until someone closed it (audit 1118 N2). A browser that listens but can't be read still fails.
+            if gone_at(&ws) {
+                forget_cdp_url(door);
+                Ok(Vec::new())
+            } else {
+                let left = wait.saturating_sub(started.elapsed());
+                cookie_entries_at_within(&ws, left)
+            }
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// What a browser's daemon says when it has no browser (`unbrowse-browser`'s `native/actions.rs`).
@@ -3526,15 +4044,23 @@ fn gone_at(ws: &str) -> bool {
     ip.is_loopback() && std::net::TcpStream::connect_timeout(&(ip, port).into(), std::time::Duration::from_secs(2)).is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
 }
 
-/// The `(domain, value)` pair of every cookie the browser at `ws` holds (`Storage.getCookies`).
-fn cookie_entries_at(ws: &str) -> Result<Vec<(String, String)>, String> {
+/// The `(domain, value)` pair of every cookie the browser at `ws` holds (`Storage.getCookies`), bounding both the
+/// WebSocket handshake and the CDP command within `wait` so a stalled endpoint never leaks a blocked worker thread.
+fn cookie_entries_at_within(ws: &str, wait: std::time::Duration) -> Result<Vec<(String, String)>, String> {
+    if wait.is_zero() {
+        return Err("it didn't answer".to_string());
+    }
     let ws = ws.to_string();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
         rt.block_on(async {
-            let cdp = agent_browser_core::cdp::client::CdpClient::connect(&ws).await.map_err(|e| e.to_string())?;
-            let said = tokio::time::timeout(ASK_WAIT, cdp.send_command("Storage.getCookies", None, None)).await.map_err(|_| "it didn't answer".to_string())??;
-            cookie_entries_of(&said)
+            tokio::time::timeout(wait, async {
+                let cdp = agent_browser_core::cdp::client::CdpClient::connect(&ws).await.map_err(|e| e.to_string())?;
+                let said = cdp.send_command("Storage.getCookies", None, None).await.map_err(|e| e.to_string())?;
+                cookie_entries_of(&said)
+            })
+            .await
+            .map_err(|_| "it didn't answer".to_string())?
         })
     })
     .join()
@@ -3565,7 +4091,9 @@ pub fn cdp_of(site: &str) -> Option<String> {
         return None;
     }
     let data = send_now(&site, serde_json::json!({ "id": format!("cdp-{}", store::now()), "action": "cdp_url" }), ASK_WAIT).ok()?;
-    data.get("cdpUrl").and_then(|u| u.as_str()).filter(|u| u.starts_with("ws")).map(String::from)
+    let ws = data.get("cdpUrl").and_then(|u| u.as_str()).filter(|u| u.starts_with("ws")).map(String::from)?;
+    remember_cdp_url(&door(&site), &ws);
+    Some(ws)
 }
 
 /// The profile the node's browser for a site is running in, when one is running: a profile is open in one browser at
@@ -3598,6 +4126,21 @@ pub fn page_url(site: &str, tab: Option<&str>) -> Option<String> {
         }
     };
     url.starts_with("http").then_some(url)
+}
+
+/// Focuses `target` (a snapshot ref such as `@e5` or a CSS selector) in `tab` of `site`'s running browser so the
+/// owner's OTP injection lands in that exact input field. Never starts a browser and never returns field contents.
+pub fn focus_for_owner(site: &str, tab: Option<&str>, target: &str) -> Result<(), String> {
+    if !running(site) {
+        return Err(format!("{site}'s browser isn't running"));
+    }
+    let out = run(site, tab, &["focus", target])?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if err.is_empty() { format!("couldn't focus {target}") } else { err })
+    }
 }
 
 /// What `tab` of `site`'s browser shows: the page's address, and its readable text (the body's) with the state of its
@@ -3902,18 +4445,46 @@ pub fn waits_on_its_own_code(doc: &unbrowse_learn::trace::Exchange) -> bool {
     doc.status != 0 && unbrowse_learn::page::a_door(doc.status, body, &doc.url) && !unbrowse_learn::challenge::shows_a_widget(body, &doc.url)
 }
 
+/// Whether the tab shows a page its own script drew in place over a door's document (`waits_on_its_own_code`): the
+/// rendered page (`rendered`, the tab's body as the browser holds it now) links where the served document never did,
+/// and shows no check's widget. A door that only waits on its own code moves on to another document; it never draws the
+/// site's links where it stands, so such a page is the page: not waited on, and not a check.
+pub fn drew_its_page(doc: &unbrowse_learn::trace::Exchange, rendered: &str) -> bool {
+    if !waits_on_its_own_code(doc) || unbrowse_learn::challenge::shows_a_widget(rendered, &doc.url) {
+        return false;
+    }
+    let links = |html: &str| -> std::collections::HashSet<String> {
+        let page = unbrowse_learn::page::read(html, &doc.url);
+        page["links"].as_array().map(|l| l.iter().filter_map(|x| x["url"].as_str().map(String::from)).collect()).unwrap_or_default()
+    };
+    let served = links(doc.response_body.as_deref().unwrap_or_default());
+    links(rendered).iter().any(|to| !served.contains(to))
+}
+
+/// The tab's body as the browser holds it now, its script's drawing included. Asked only of a door
+/// (`waits_on_its_own_code`): whether it drew its page in place (`drew_its_page`).
+pub fn rendered_body(site: &str, tab: &str) -> Option<String> {
+    let out = run(site, Some(tab), &["get", "html", "body"]).ok().filter(|o| o.status.success())?;
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// Where a step that navigated landed, read (`read`: what the tab shows, and the document it landed on) until it is a
 /// page: looked at again every `SETTLE_LOOK` while no document is in the step's lines (at most `LANDED_FIRST_WAIT`), and
-/// while the document is a page that only waits on its own code (at most `DOOR_PASSES_WITHIN`). What it read last, and
-/// how many times it paused. The pauses are the caller's (`pause`), so a test counts them.
-pub fn landed_settled<T>(mut read: impl FnMut() -> (T, Option<unbrowse_learn::trace::Exchange>), mut pause: impl FnMut(std::time::Duration)) -> (T, Option<unbrowse_learn::trace::Exchange>, u32) {
+/// while the document is a page that only waits on its own code (at most `DOOR_PASSES_WITHIN`) and hasn't drawn its
+/// page in place (`drawn`, as `drew_its_page` reads it). What it read last, and how many times it paused. The pauses are the caller's (`pause`), so a test counts them.
+pub fn landed_settled<T>(
+    mut read: impl FnMut() -> (T, Option<unbrowse_learn::trace::Exchange>),
+    drawn: impl Fn(&T, &unbrowse_learn::trace::Exchange) -> bool,
+    mut pause: impl FnMut(std::time::Duration),
+) -> (T, Option<unbrowse_learn::trace::Exchange>, u32) {
     let mut looks = 0u32;
     loop {
         let (tab, doc) = read();
         let waited = SETTLE_LOOK * looks;
         let again = match &doc {
             None => waited < LANDED_FIRST_WAIT,
-            Some(d) => waits_on_its_own_code(d) && waited < DOOR_PASSES_WITHIN,
+            // A door that drew its page in place never moves on: it is the page, read now.
+            Some(d) => waits_on_its_own_code(d) && !drawn(&tab, d) && waited < DOOR_PASSES_WITHIN,
         };
         if !again {
             return (tab, doc, looks);
@@ -3944,6 +4515,27 @@ pub fn last_site(session: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn outdated_notice_requires_a_first_party_explicit_rejection() {
+        let notice = r#"- StaticText "You've entered an old password"
+- StaticText "Your password was changed "
+- textbox "Password" [ref=e1]"#;
+        let fb = "https://www.facebook.com/login/";
+        assert!(first_party_password_notice("facebook.com", fb, fb, notice));
+        for site in ["portal.example", "shop.test"] {
+            let page = format!("https://{site}/account/sign-in");
+            let expired = r#"- alert "Your password has expired."
+- textbox "Password" [ref=e1]"#;
+            assert!(first_party_password_notice(site, &page, &page, expired));
+            for wrong in ["https://portal.example/feed", "https://portal.example.evil/login", "http://portal.example/login", "https://www.portal.example/login"] {
+                assert!(!first_party_password_notice(site, &page, wrong, expired));
+            }
+            for wrong in ["incorrect password", "try again", "verification required", "your password will expire soon", "If your password has expired"] {
+                assert!(!first_party_password_notice(site, &page, &page, &expired.replace("Your password has expired", wrong)));
+            }
+        }
+    }
+
     /// A door that refuses a client with no window is opened once in one. The decision is one reader (`refused_a_client`)
     /// and the flag it sets is what the launch reads (`windowed`), so a page the site answered is never retried and a
     /// retry never becomes a loop.
@@ -4271,6 +4863,67 @@ mod tests {
         assert!(read.unwrap_err().contains("can't keep it out of this answer"));
         assert!(took < ASK_WAIT + ASK_WAIT / 2, "asked at once: {took:?}");
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// Scoping live browser cookie reads to the site(s) a call touched keeps a hung browser on an unrelated site from
+    /// blocking other sites or zero-browser lifecycle actions (`close`), while calls targeting the hung site itself
+    /// still fail closed.
+    #[cfg(unix)]
+    #[test]
+    fn scoped_session_cookies_ignores_unrelated_hung_browser_and_fails_closed_on_target() {
+        use std::io::{BufRead, BufReader, Write};
+        let home = short_home("scoped");
+        std::fs::create_dir_all(sockets()).unwrap();
+
+        // Silent hung daemon on hung.example (accepts connections and never answers).
+        let hung = std::os::unix::net::UnixListener::bind(door("hung.example")).unwrap();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for s in hung.incoming().flatten() {
+                held.push(s);
+            }
+        });
+
+        // Responsive daemon with no browser launched on ok.example.
+        let ok_l = std::os::unix::net::UnixListener::bind(door("ok.example")).unwrap();
+        std::thread::spawn(move || {
+            for mut s in ok_l.incoming().flatten() {
+                let mut line = String::new();
+                if BufReader::new(&s).read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let _ = s.write_all(format!("{}\n", serde_json::json!({ "id": "cdp", "success": false, "error": NOT_LAUNCHED })).as_bytes());
+            }
+        });
+
+        let started = std::time::Instant::now();
+        assert_eq!(session_cookies_for(&[]), Ok(Vec::new()), "empty scope skips all live browser sockets");
+        assert_eq!(session_cookies_for(&["ok.example"]), Ok(Vec::new()), "unrelated hung browser never blocks ok.example");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "scoped reads must not wait for hung.example");
+
+        // Targeting the hung site itself still fails closed.
+        let err = session_cookies_for(&["sub.hung.example"]).unwrap_err();
+        assert!(err.contains("can't keep it out of this answer"), "{err}");
+
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// A DevTools endpoint that accepts TCP and stalls the WebSocket handshake must time out within `wait` instead of
+    /// hanging the worker thread indefinitely.
+    #[test]
+    fn cookie_entries_at_within_bounds_stalled_ws_connect() {
+        let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = live.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for s in live.incoming().flatten() {
+                held.push(s);
+            }
+        });
+        let started = std::time::Instant::now();
+        let err = cookie_entries_at_within(&format!("ws://127.0.0.1:{port}/devtools/browser/stalled"), std::time::Duration::from_millis(250)).unwrap_err();
+        assert!(err.contains("didn't answer"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "connect timeout must bound handshake");
     }
 
     /// core #643: a browser's daemon that answers at its door but has no browser ("Browser not launched", as one a
@@ -5722,6 +6375,20 @@ mod tests {
         assert!(!script_may_have_run(site, Scope::Page("T-front")));
     }
 
+    #[test]
+    fn stale_opened_by_script_clears_when_running_browser_has_no_unnamed_pages() {
+        let site = "stale-popup-clear.example";
+        SCRIPTED.locked().retain(|(a, _)| a != site);
+        SCRIPTED.locked().push((site.to_string(), OPENED_BY_A_SCRIPT.to_string()));
+        clear_stale_opened_by_script(site, true, || Some(1));
+        assert!(SCRIPTED.locked().iter().any(|(a, t)| a == site && t == OPENED_BY_A_SCRIPT), "still blocked while popup is open");
+        clear_stale_opened_by_script(site, true, || None);
+        assert!(SCRIPTED.locked().iter().any(|(a, t)| a == site && t == OPENED_BY_A_SCRIPT), "fails closed when popup count unknown");
+        clear_stale_opened_by_script(site, true, || Some(0));
+        assert!(!SCRIPTED.locked().iter().any(|(a, t)| a == site && t == OPENED_BY_A_SCRIPT), "clears once running browser has zero unnamed pages");
+        assert!(!script_may_have_run(site, Scope::Tab("fresh-tab")));
+    }
+
     /// A fill the browser was asked to check counts only when the browser says it checked the field.
     #[test]
     fn a_secret_fill_counts_only_when_the_browser_checked_its_field() {
@@ -5774,7 +6441,7 @@ mod tests {
         let err = site_for(&args(&["open", "https://example.com", "--executable-path", "/bin/sh"]), None, "").unwrap_err();
         assert!(err.contains("UNBROWSE_BROWSER") && err.ends_with("open takes no flags: send it without --executable-path"), "{err}");
         let err = site_for(&args(&["snapshot", "--profile", "x"]), Some("a.example"), "").unwrap_err();
-        assert!(err.ends_with("snapshot takes -i, --interactive, -c, --compact, -d, --depth, -s, --selector, --full, -u, --urls"), "{err}");
+        assert!(err.ends_with("snapshot takes -i, --interactive, -c, --compact, -d, --depth, -s, --selector, --full, -u, --urls, --fast, --ax"), "{err}");
         // A link's address, which `get attr <ref> href` already reads one at a time: a list of events or results whose
         // links the agent must hand on (ticketmaster.com's search, gate bank) needs them all at once.
         assert!(site_for(&args(&["snapshot", "-i", "--urls"]), Some("a.example"), "").is_ok(), "a snapshot may name its links' addresses");
@@ -6228,6 +6895,86 @@ mod order_tests {
         FILLED.locked().retain(|(s, ..)| s != site);
         PLACES.locked().retain(|p| p.site != site);
         assert!(!said.contains("4242 4242"), "{said}");
+    }
+
+    #[test]
+    fn tab_idle_respects_env_and_bounds() {
+        assert_eq!(parse_tab_idle(None), TAB_IDLE);
+        assert_eq!(parse_tab_idle(Some("")), TAB_IDLE);
+        assert_eq!(parse_tab_idle(Some("0")), TAB_IDLE);
+        assert_eq!(parse_tab_idle(Some("bogus")), TAB_IDLE);
+        assert_eq!(parse_tab_idle(Some("10")), std::time::Duration::from_secs(TAB_IDLE_MIN_SECS));
+        assert_eq!(parse_tab_idle(Some("7200")), std::time::Duration::from_secs(7200));
+        assert_eq!(parse_tab_idle(Some("999999")), std::time::Duration::from_secs(TAB_IDLE_MAX_SECS));
+    }
+
+    #[test]
+    fn cached_cdp_url_falls_back_only_on_transient_busy() {
+        let door = PathBuf::from("/tmp/unbrowse-test-cdp-cache.sock");
+        forget_cdp_url(&door);
+        assert!(resolve_cdp_url_with(&door, Err("Resource temporarily unavailable (os error 35)".into())).is_err());
+        let ws = "ws://127.0.0.1:41234/devtools/browser/abc";
+        assert_eq!(resolve_cdp_url_with(&door, Ok(serde_json::json!({ "cdpUrl": ws }))).unwrap().as_deref(), Some(ws));
+        assert_eq!(
+            resolve_cdp_url_with(&door, Err("the node's browser didn't answer: Resource temporarily unavailable (os error 35)".into())).unwrap().as_deref(),
+            Some(ws),
+        );
+        assert!(resolve_cdp_url_with(&door, Err("permission denied".into())).is_err());
+        assert_eq!(resolve_cdp_url_with(&door, Err(NOT_LAUNCHED.into())).unwrap(), None);
+        assert!(cached_cdp_url(&door).is_none());
+
+        // Regression (#803): a recreated socket file at the same path gets a new inode and never reuses the old ws URL.
+        let dir = std::env::temp_dir().join(format!("unbrowse-cdp-recreate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("fake.sock");
+        std::fs::write(&sock, b"1").unwrap();
+        assert_eq!(resolve_cdp_url_with(&sock, Ok(serde_json::json!({ "cdpUrl": ws }))).unwrap().as_deref(), Some(ws));
+        assert_eq!(cached_cdp_url(&sock).as_deref(), Some(ws));
+        let _hold = std::fs::File::open(&sock).unwrap();
+        std::fs::remove_file(&sock).unwrap();
+        assert!(cached_cdp_url(&sock).is_none());
+        std::fs::write(&sock, b"2").unwrap();
+        assert!(cached_cdp_url(&sock).is_none(), "recreated door must invalidate cached cdpUrl");
+        drop(_hold);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seed_cookies_for_site_includes_apex_and_dedups_host_first() {
+        let _home = store::scratch_home("seed-cookies-site");
+        std::fs::create_dir_all(store::jars_dir()).unwrap();
+        let www = std::collections::BTreeMap::from([("shared".to_string(), "from-www".to_string())]);
+        let apex = std::collections::BTreeMap::from([
+            ("shared".to_string(), "from-apex".to_string()),
+            ("auth".to_string(), "apex-tok".to_string()),
+        ]);
+        store::write_json(&store::jar_path("www.seed.example"), &unbrowse_files::JAR, &www).unwrap();
+        store::write_json(&store::jar_path("seed.example"), &unbrowse_files::JAR, &apex).unwrap();
+        let scope = std::collections::BTreeMap::from([("shared".to_string(), ".seed.example".to_string())]);
+        store::write_json(&store::jar_scope_path("www.seed.example"), &unbrowse_files::JAR, &scope).unwrap();
+        store::write_json(&store::jar_scope_path("seed.example"), &unbrowse_files::JAR, &scope).unwrap();
+        let url = url::Url::parse("https://www.seed.example/home").unwrap();
+        let out = seed_cookies_for_site("seed.example", &url, 1_960_000_000.0);
+        let shared: Vec<_> = out.iter().filter(|c| c["name"] == "shared").collect();
+        assert_eq!(shared.len(), 1, "duplicate domain cookie deduped: {out:?}");
+        assert_eq!(shared[0]["value"], "from-www", "opened host takes precedence");
+        assert_eq!(shared[0]["expires"], 1_960_000_000.0, "session cookie gets fallback expiry");
+        let auth = out.iter().find(|c| c["name"] == "auth").expect("apex cookie seeded");
+        assert_eq!(auth["value"], "apex-tok");
+        assert_eq!(auth["url"], "https://seed.example/");
+    }
+
+    #[test]
+    fn running_browser_needs_seed_for_new_subdomain_or_fresher_jar() {
+        let t1 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let t2 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_120);
+        let site = "running-seed.example";
+        assert!(needs_host_seed(site, "mail.running-seed.example", Some(t1)), "first open of subdomain needs seed");
+        record_host_seeded(site, "mail.running-seed.example", Some(t1));
+        assert!(!needs_host_seed(site, "mail.running-seed.example", Some(t1)), "already seeded at t1");
+        assert!(needs_host_seed(site, "mail.running-seed.example", Some(t2)), "fresher jar after auto-sync/import needs re-seed");
+        assert!(needs_host_seed(site, "drive.running-seed.example", Some(t1)), "sibling subdomain on same site browser needs seed");
     }
 }
 

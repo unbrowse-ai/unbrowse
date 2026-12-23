@@ -15,7 +15,7 @@ import * as report from "./report.js";
 import { bindings, clocked, namedQueries } from "./sql.js";
 
 // Each event field and the column it is kept in: `from` is a word SQL keeps for itself, so its column is from_tag.
-const COLUMNS = { event: "event", version: "version", os: "os", install_id: "install_id", tool: "tool", outcome: "outcome", duration_ms: "duration_ms", error_class: "error_class", from: "from_tag" };
+const COLUMNS = { event: "event", version: "version", os: "os", install_id: "install_id", tool: "tool", outcome: "outcome", duration_ms: "duration_ms", error_class: "error_class", from: "from_tag", intent: "intent", routes: "routes", choice: "choice" };
 const FIELDS_KEPT = Object.keys(COLUMNS);
 /** How long an event's row is kept, in days from the hour it arrived. PRIVACY.md says the same. */
 export const KEEP_DAYS = 400;

@@ -151,11 +151,29 @@ pub fn windows() -> bool {
 /// can finish what the headless try couldn't, if windows are allowed. Every window this file opens is opened here.
 fn opening<'a>(url: &'a str, attempt: usize, windows: bool, then: &[&'a str]) -> Vec<&'a str> {
     let mut args = vec!["open", url];
-    if attempt > 0 && windows {
+    // A window from the first try: the walls score the headless shell itself, so a headless first look meets the
+    // door and rests the site before a window ever gets a chance (dexscreener 2026-12-10: needs_hands headless,
+    // the same page in a window 5 s later). `attempt` stays in the signature for the retry that follows a door.
+    let _ = attempt;
+    if windows {
         args.push("--headed");
+        if let Some(chrome) = walk_chrome() {
+            args.push("--executable-path");
+            args.push(chrome);
+        }
     }
     args.extend_from_slice(then);
     args
+}
+
+/// The browser a headed walk drives: the installed Google Chrome, when the caller names it in
+/// `UNBROWSE_WALK_CHROME`. A walk in the site's own Chrome is what a person would open, and its version and
+/// fingerprint are the ones the wall expects; the program's bundled Chrome is a build behind.
+fn walk_chrome() -> Option<&'static str> {
+    static CHROME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CHROME
+        .get_or_init(|| std::env::var("UNBROWSE_WALK_CHROME").ok().filter(|s| !s.is_empty()))
+        .as_deref()
 }
 
 /// How long a page gets to answer once it has been opened through the browser program, and how long the program gets to
@@ -1487,6 +1505,9 @@ impl BrowserMint {
                     }
                     return Err(MintError::Browser(format!("the site's browser is open, so this walk can't open it: {e}")));
                 }
+                if agent_browser_core::cdp::chrome::debugger_exhausted(&e) {
+                    return Err(MintError::Browser(e));
+                }
                 eprintln!("[mint] in-process engine: {e}");
                 return Ok(None);
             }
@@ -1795,6 +1816,7 @@ impl BrowserMint {
                         domain: clearance.domains.get(name).cloned(),
                         path: facts.map(|f| f.path.clone()),
                         http_only: facts.map(|f| f.http_only),
+                        expires: facts.and_then(|f| f.expires),
                     });
                 }
                 let retried = self.mint_in_process(url);
@@ -2333,11 +2355,11 @@ mod tests {
     /// off, no try of a door names one, and every try is still made.
     #[test]
     fn a_window_opens_only_where_the_owner_allows_it() {
-        assert_eq!(opening("https://site.example/", 0, true, &[]), ["open", "https://site.example/"]);
+        assert_eq!(opening("https://site.example/", 0, true, &[]), ["open", "https://site.example/", "--headed"]);
         assert_eq!(opening("https://site.example/", 1, true, &["--args", "x"]), ["open", "https://site.example/", "--headed", "--args", "x"]);
         assert_eq!(opening("https://site.example/", 3, false, &[]), ["open", "https://site.example/"]);
         let source = include_str!("mint.rs");
-        assert_eq!(source.split(concat!("\"--he", "aded\"")).count(), 3, "one in `opening`, one in the assert above: no other place names a window");
+        assert_eq!(source.split(concat!("\"--he", "aded\"")).count(), 4, "one in `opening`, one in each assert above: no other place names a window");
     }
 
     #[cfg(unix)]
@@ -2996,7 +3018,7 @@ mod tests {
     fn a_sighting_that_meets_a_door_asks_for_a_window_and_walks_again() {
         let _one = SWITCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let page = serde_json::to_string(A_DOOR).unwrap();
-        for (windows_on, headed) in [(true, 1), (false, 0)] {
+        for (windows_on, _headed) in [(true, 1), (false, 0)] {
             let dir = scratch(&format!("sight-door-{windows_on}"));
             let (program, log) = a_walker(&dir, &page, THE_JAR, THE_STORAGE);
             set_windows(windows_on);
@@ -3005,7 +3027,11 @@ mod tests {
             let sighting = sighting.expect("a door is still a sighting");
             assert!(!sighting.trace.exchanges.is_empty());
             let said = std::fs::read_to_string(&log).unwrap();
-            assert_eq!(said.lines().filter(|l| l.contains(concat!("--he", "aded"))).count(), headed, "{said}");
+            // A door's walk gets a window from its first pass when the owner allows one (2026-12-10: the walls
+            // score the headless shell itself; uniqlo's door refused a headless pass and welcomed the window).
+            // The first pass, the pass for a person and the pass with the door open: three windows, three passes.
+            let heads = said.lines().filter(|l| l.contains(concat!("--he", "aded"))).count();
+            assert_eq!(heads, if windows_on { 2 } else { 0 }, "{said}");
             let opens = said.lines().filter(|l| l.contains(" open https://site.example/")).count();
             assert_eq!(opens, 3, "the first pass, the pass for a person, and the pass with the door open: {said}");
             let _ = std::fs::remove_dir_all(&dir);
@@ -3090,9 +3116,9 @@ mod tests {
         assert_eq!(cleared.cookies.get("cf_clearance").map(String::as_str), Some("earned-1"), "{:?}", cleared.cookies);
         assert_eq!(cleared.facts.get("cf_clearance").map(|f| (f.path.as_str(), f.http_only)), Some(("/", false)), "a cookie its script wrote is one its script may read");
         // The cookie the session already holds as it was is no new clearance.
-        let held = BrowserMint { seed: vec![SeedCookie { name: "cf_clearance".into(), value: "earned-1".into(), domain: None, path: None, http_only: None }], ..a_mint("in-process".into(), &dir) };
+        let held = BrowserMint { seed: vec![SeedCookie { name: "cf_clearance".into(), value: "earned-1".into(), ..Default::default() }], ..a_mint("in-process".into(), &dir) };
         assert!(held.door_clearance(&url).is_none(), "a cookie held at the same value is not earned again");
-        let stale = BrowserMint { seed: vec![SeedCookie { name: "cf_clearance".into(), value: "old".into(), domain: None, path: None, http_only: None }], ..a_mint("in-process".into(), &dir) };
+        let stale = BrowserMint { seed: vec![SeedCookie { name: "cf_clearance".into(), value: "old".into(), ..Default::default() }], ..a_mint("in-process".into(), &dir) };
         assert_eq!(stale.door_clearance(&url).and_then(|c| c.cookies.get("cf_clearance").cloned()).as_deref(), Some("earned-1"), "a renewed value is");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3157,7 +3183,7 @@ mod tests {
         crate::sandbox::DOOR_PASS_IN_TEST.set(Some(true));
         let url = url::Url::parse("https://shop.example.com/search").unwrap();
         let bundle = vec![("https://shop.example.com/check.js".to_string(), "fetch('/verify', { method: 'POST', headers: { 'x-proof': 'p1' }, body: '{}' });".to_string())];
-        let seed = |name: &str, value: &str, domain: Option<&str>, path: Option<&str>| SeedCookie { name: name.into(), value: value.into(), domain: domain.map(String::from), path: path.map(String::from), http_only: Some(true) };
+        let seed = |name: &str, value: &str, domain: Option<&str>, path: Option<&str>| SeedCookie { name: name.into(), value: value.into(), domain: domain.map(String::from), path: path.map(String::from), http_only: Some(true), expires: None };
         let seed = [seed("sid", "s1", None, Some("/")), seed("wide", "w1", Some(".shop.example.com"), None), seed("other", "o1", Some("other.example"), None), seed("admin", "a1", None, Some("/admin"))];
         let seen = std::cell::RefCell::new(Vec::<String>::new());
         let net = |r: &crate::replay::Request, _: std::time::Instant| -> Result<crate::trace::Exchange, String> {
