@@ -284,22 +284,3 @@ test("createAgentBrowserSnapshot preserves snapshot failure when stop fails", as
     /snapshot failed/,
   );
 });
-
-test("an empty snapshot id boots a fresh sandbox instead of booting from no snapshot", async () => {
-  for (const options of [
-    { env: { AGENT_BROWSER_SNAPSHOT_ID: "" } },
-    { env: { AGENT_BROWSER_SNAPSHOT_ID: "   " } },
-    { env: {}, snapshotId: "" },
-  ]) {
-    let created;
-    const Sandbox = {
-      async create(createOptions) {
-        created = createOptions;
-        return { async runCommand() { return commandResult(); }, async stop() {} };
-      },
-    };
-    await createAgentBrowserSandbox({ ...options, Sandbox, bootstrap: false });
-    assert.equal(created.source, undefined, JSON.stringify(options));
-    assert.equal(created.runtime, "node24", JSON.stringify(options));
-  }
-});

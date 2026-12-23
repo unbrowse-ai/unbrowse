@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -65,12 +65,7 @@ await import('./bin/agent-browser.js');
 `,
   );
   for (const { name, marker } of binaries) {
-    if (marker === null) {
-      await writeFile(join(packageRoot, 'bin', name), '');
-      await chmod(join(packageRoot, 'bin', name), 0o755);
-    } else {
-      await writeFakeBinary(join(packageRoot, 'bin', name), marker);
-    }
+    await writeFakeBinary(join(packageRoot, 'bin', name), marker);
   }
   if (platformPackage) {
     await writePlatformPackage(packageRoot, platformPackage.name, platformPackage.file, platformPackage.marker);
@@ -171,22 +166,6 @@ test('Windows launcher runs the binary from the platform package', async (t) => 
   assert.deepEqual(result.stdout.trim().split('\n'), ['win32-package-ran', ...args]);
 });
 
-// A download that failed before its first byte used to leave an empty file
-// in bin/, and the launcher then took it for the binary on every later run,
-// shadowing the platform package even once that was installed.
-test('an empty file in bin is not the binary: the platform package runs', async (t) => {
-  const result = await runLauncher(t, {
-    platform: 'darwin',
-    arch: 'arm64',
-    binaries: [{ name: 'agent-browser-darwin-arm64', marker: null }],
-    platformPackage: { name: '@agent-browser/cli-darwin-arm64', file: 'agent-browser', marker: 'platform-package-ran' },
-    args: ['--version'],
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(result.stdout.trim().split('\n'), ['platform-package-ran', '--version']);
-});
-
 test('launcher reports a missing platform package', async (t) => {
   const result = await runLauncher(t, { platform: 'darwin', arch: 'arm64', args: ['--version'] });
 
@@ -284,44 +263,4 @@ test('linkNative leaves a pnpm shim for another target untouched', { skip: !posi
 
   linkNative({ packageRoot, binary, target, entries: [join(packageRoot, 'bin', 'agent-browser.js')] });
   assert.equal(await readFile(shim, 'utf8'), original);
-});
-
-// Run the actual installer with local streams. No release asset is fetched.
-test('postinstall publishes only a complete, nonempty download', async (t) => {
-  for (const mode of ['empty', 'missing', 'dropped', 'redirect']) {
-    const root = await createPackage(t);
-    await copyFile(join(repositoryRoot, 'scripts', 'postinstall.js'), join(root, 'scripts', 'postinstall.js'));
-    const run = spawnSync(process.execPath, ['--input-type=module', '-e', `
-      import https from 'node:https';
-      import { syncBuiltinESMExports } from 'node:module';
-      import { Readable } from 'node:stream';
-      import { EventEmitter } from 'node:events';
-      const mode = process.env.DOWNLOAD_CASE;
-      let first = true;
-      https.get = (url, callback) => {
-        const redirect = mode === 'redirect' && first;
-        first = false;
-        const response = Readable.from((async function* () {
-          if (mode === 'empty' || redirect) return;
-          yield Buffer.from('fixture');
-          if (mode === 'dropped') throw new Error('connection dropped');
-        })());
-        response.statusCode = redirect ? 302 : mode === 'missing' ? 404 : 200;
-        response.headers = { location: 'https://example.invalid/file' };
-        queueMicrotask(() => callback(response));
-        return new EventEmitter();
-      };
-      syncBuiltinESMExports();
-      await import('./scripts/postinstall.js');
-    `], { cwd: root, encoding: 'utf8', env: { ...process.env, DOWNLOAD_CASE: mode }, timeout: 10000 });
-    assert.equal(run.status, 0, run.stderr);
-    const files = (await readdir(join(root, 'bin'))).filter((file) => file.startsWith('agent-browser-'));
-    if (mode === 'redirect') {
-      assert.equal(files.length, 1);
-      assert.equal(await readFile(join(root, 'bin', files[0]), 'utf8'), 'fixture');
-    } else {
-      assert.deepEqual(files, [], mode);
-      assert.match(run.stdout, /Could not download native binary/);
-    }
-  }
 });

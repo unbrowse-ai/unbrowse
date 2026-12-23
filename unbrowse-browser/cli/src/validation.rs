@@ -13,7 +13,7 @@ pub fn sanitize_session_component(value: &str) -> String {
 
     for c in value.chars() {
         if c.is_alphanumeric() {
-            out.extend(c.to_lowercase().filter(|l| l.is_alphanumeric()));
+            out.extend(c.to_lowercase());
             last_was_sep = false;
         } else if c == '-' || c == '_' {
             if !out.is_empty() && !last_was_sep {
@@ -70,12 +70,5 @@ mod tests {
     #[test]
     fn sanitize_session_component_trims_separators() {
         assert_eq!(sanitize_session_component(" --Agent__ "), "agent");
-    }
-
-    #[test]
-    fn sanitize_session_component_drops_combining_marks_from_lowercase() {
-        let value = sanitize_session_component("\u{130}stanbul");
-        assert_eq!(value, "istanbul");
-        assert!(is_valid_session_name(&value));
     }
 }

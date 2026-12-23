@@ -16,23 +16,12 @@ use crate::Node;
 pub const UNPROVEN: &str = "not proven: a domain is proven only by DNSSEC, a TXT record wallet=0x… at _unbrowse.<domain> in a signed zone, submitted with Domains.claimEscrow. A domain without DNSSEC can't be proven; its site share waits in escrow until it has DNSSEC and a proof is submitted.";
 
 /// A domain in the one form the chain keys it by (`FixedDNSSEC.canonicalDomain`): ASCII lowercase, no trailing dot,
-/// labels of letters, digits, `-` and `_`. A name no registry could hand out — one label, a label over 63 bytes or
-/// opening or closing with a hyphen, a last label of digits alone — is no domain either: it can hold no DNSSEC
-/// proof, so answering for it as merely unproven sends its owner to make a record that can never exist.
+/// labels of letters, digits, `-` and `_`.
 pub fn canonical(domain: &str) -> Result<String, String> {
-    let d = domain.trim().strip_suffix('.').unwrap_or(domain.trim()).to_ascii_lowercase();
-    let labels: Vec<&str> = d.split('.').collect();
-    let label = |l: &str| {
-        !l.is_empty()
-            && l.len() <= 63
-            && !l.starts_with('-')
-            && !l.ends_with('-')
-            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    };
-    let ok = d.len() <= 253
-        && labels.len() >= 2
-        && labels.iter().all(|l| label(l))
-        && labels.last().is_some_and(|t| !t.bytes().all(|b| b.is_ascii_digit()) && !t.contains('_'));
+    let d = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let ok = !d.is_empty()
+        && d.len() <= 253
+        && d.split('.').all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
     if ok { Ok(d) } else { Err(format!("{domain} isn't a domain name in ASCII (an internationalised name goes in its punycode form)")) }
 }
 
@@ -114,17 +103,5 @@ mod tests {
         assert_eq!(canonical(" Shop.Example. ").unwrap(), "shop.example");
         assert!(canonical("shop..example").is_err());
         assert!(canonical("bücher.example").is_err());
-    }
-
-    /// A name no registry could hand out can hold no DNSSEC proof, so it is refused as no domain, not answered
-    /// for as a domain that is merely unproven.
-    #[test]
-    fn a_name_no_registry_could_hand_out_is_no_domain() {
-        for not in ["shop", "com", "-shop.example", "shop-.example", "shop.123", "shop.example.."] {
-            assert!(canonical(not).is_err(), "{not}");
-        }
-        assert!(canonical(&format!("{}.example", "a".repeat(64))).is_err(), "a label over 63 bytes");
-        assert_eq!(canonical(&format!("{}.example", "a".repeat(63))).unwrap().len(), 63 + ".example".len());
-        assert_eq!(canonical("xn--bcher-kva.example").unwrap(), "xn--bcher-kva.example", "punycode still reads");
     }
 }

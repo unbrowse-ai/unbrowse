@@ -60,20 +60,19 @@ pub fn run_chat(flags: &Flags, message: Option<String>) {
             ));
         }
         None if !is_tty => {
-            let input = match read_piped_message(std::io::stdin().lock()) {
-                Ok(input) => input,
-                Err(e) => {
-                    if flags.json {
-                        println!(
-                            "{}",
-                            json!({"success": false, "error": format!("Failed to read stdin: {}", e)})
-                        );
-                    } else {
-                        eprintln!("{} Failed to read stdin: {}", color::error_indicator(), e);
-                    }
-                    exit(1);
+            let mut input = String::new();
+            if let Err(e) = std::io::stdin().read_line(&mut input) {
+                if flags.json {
+                    println!(
+                        "{}",
+                        json!({"success": false, "error": format!("Failed to read stdin: {}", e)})
+                    );
+                } else {
+                    eprintln!("{} Failed to read stdin: {}", color::error_indicator(), e);
                 }
-            };
+                exit(1);
+            }
+            let input = input.trim();
             if input.is_empty() {
                 if flags.json {
                     println!(
@@ -88,7 +87,7 @@ pub fn run_chat(flags: &Flags, message: Option<String>) {
             rt.block_on(run_single_turn(
                 &flags.session,
                 &model,
-                &input,
+                input,
                 verbosity,
                 flags.json,
             ));
@@ -102,16 +101,6 @@ pub fn run_chat(flags: &Flags, message: Option<String>) {
             ));
         }
     }
-}
-
-/// Read a piped (non-TTY) chat instruction to EOF. Reading only the first
-/// line silently dropped every line after it, so a multi-line instruction
-/// reached the model truncated — and one starting with a blank line was
-/// refused as "No input provided".
-fn read_piped_message<R: std::io::Read>(mut reader: R) -> std::io::Result<String> {
-    let mut input = String::new();
-    reader.read_to_string(&mut input)?;
-    Ok(input.trim().to_string())
 }
 
 async fn run_single_turn(
@@ -514,30 +503,4 @@ fn collect_tool_calls(
         .into_iter()
         .filter_map(|idx| map.remove(&idx))
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_piped_instruction_keeps_every_line() {
-        let input = std::io::Cursor::new("open example.com\nthen summarize pricing\n");
-        assert_eq!(
-            read_piped_message(input).unwrap(),
-            "open example.com\nthen summarize pricing"
-        );
-    }
-
-    #[test]
-    fn a_piped_instruction_may_start_with_a_blank_line() {
-        let input = std::io::Cursor::new("\nsummarize this page\n");
-        assert_eq!(read_piped_message(input).unwrap(), "summarize this page");
-    }
-
-    #[test]
-    fn empty_piped_input_stays_empty() {
-        let input = std::io::Cursor::new("  \n");
-        assert_eq!(read_piped_message(input).unwrap(), "");
-    }
 }

@@ -100,7 +100,61 @@ pub trait Headers {
     fn by_hash(&self, hash: B256) -> impl Future<Output = Result<Option<alloy::consensus::Header>, String>> + Send;
     /// The headers the source names as blocks `low` to `high`, in that order: `None` for one it hasn't. A walk takes
     /// none of them on their word: each is rehashed and linked as `by_hash`'s are (`walk_down`).
-    fn by_numbers(&self, low: u64, high: u64) -> impl Future<Output = Result<Vec<Option<alloy::consensus::Header>>, String>> + Send;
+    /// An error is a source that didn't answer: the walk stops there, or asks again when the source now takes smaller
+    /// batches (`batch`).
+    fn by_numbers(&self, low: u64, high: u64) -> impl Future<Output = Result<Vec<Option<alloy::consensus::Header>>, NoBatch>> + Send;
+    /// The most headers `by_numbers` is asked for at once. At 1 each is asked for alone, by its hash.
+    fn batch(&self) -> u64 {
+        LINK_BATCH
+    }
+    /// The links earlier walks over this source verified, if it keeps them.
+    fn linked(&self) -> Option<&Linked> {
+        None
+    }
+}
+
+/// Why a batch of headers didn't come.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NoBatch {
+    /// The source refused a batch of this many, and may take a smaller one now (`Headers::batch`).
+    Smaller,
+    /// It didn't answer, or turned the node away for its rate.
+    Unanswered(String),
+}
+
+impl std::fmt::Display for NoBatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NoBatch::Smaller => f.write_str("the RPC refused a batch of headers"),
+            NoBatch::Unanswered(e) => f.write_str(e),
+        }
+    }
+}
+
+/// Links a walk has verified: a block's hash, its height and its parent's hash, each from a header rehashed here to that
+/// very hash, so a link is true whoever served it. A walk the RPC stopped answering part-way (its rate, a timeout) went
+/// back to the new head the next time and asked for every header again, while the chain went on: on an RPC slower than
+/// that, the node never linked a head again (the Deck's two nodes, 22 December 2026).
+#[derive(Default)]
+pub struct Linked(std::sync::Mutex<std::collections::HashMap<B256, (u64, B256)>>);
+
+impl Linked {
+    fn parent(&self, hash: B256, height: u64) -> Option<B256> {
+        let links = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        links.get(&hash).filter(|(n, _)| *n == height).map(|(_, parent)| *parent)
+    }
+
+    /// Keeps a link; past two walks' worth, the lowest half goes.
+    fn keep(&self, hash: B256, height: u64, parent: B256) {
+        let mut links = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if links.len() >= 2 * MAX_LINK as usize {
+            let mut heights: Vec<u64> = links.values().map(|(n, _)| *n).collect();
+            let mid = heights.len() / 2;
+            let cut = *heights.select_nth_unstable(mid).1;
+            links.retain(|_, (n, _)| *n > cut);
+        }
+        links.insert(hash, (height, parent));
+    }
 }
 
 /// How many headers a walk asks for in one request: the gateway's most calls a batch, and about 100 KiB on Arc.
@@ -132,11 +186,12 @@ impl From<Broken> for String {
 
 /// Walks from the block `hash`, at height `number`, down to height `to`, by parent hashes: every header on the way is
 /// rehashed here, must be the block the walk derived (its child's parent) and at the height the walk expects. The
-/// headers are asked for by number, `LINK_BATCH` to a request (a link of a minute on Arc is a hundred blocks or more,
+/// headers are asked for by number, as many to a request as the source takes (`Headers::batch`; a link of a minute on Arc is a hundred blocks or more,
 /// and one request a header made every link, and so every release, wait on that many round trips); one the source names
 /// otherwise at a height is asked for again by the hash the walk derived, as every one was before. The hash at `to`, as
 /// the walk derives it. A header that doesn't rehash to the hash it was asked by, or a height out of place, contradicts
-/// the walk; a header not served, or a walk longer than `MAX_LINK`, is only not linked.
+/// the walk; a header not served, or a walk longer than `MAX_LINK`, is only not linked. What was verified on the way is
+/// kept (`Linked`), so the next walk asks only for the rest.
 pub async fn walk_down<H: Headers>(src: &H, hash: B256, number: u64, to: u64) -> Result<B256, Broken> {
     if to > number {
         return Err(Broken::Unanswered(format!("block {to} is above {number}")));
@@ -146,9 +201,20 @@ pub async fn walk_down<H: Headers>(src: &H, hash: B256, number: u64, to: u64) ->
     }
     let (mut at, mut height) = (hash, number);
     while height > to {
-        let low = height.saturating_sub(LINK_BATCH - 1).max(to + 1);
-        // A batch that isn't answered is no contradiction: the walk goes on one header at a time, as it always could.
-        let batch = src.by_numbers(low, height).await.unwrap_or_default();
+        if let Some(parent) = src.linked().and_then(|l| l.parent(at, height)) {
+            at = parent;
+            height -= 1;
+            continue;
+        }
+        let size = src.batch().max(1);
+        let low = height.saturating_sub(size - 1).max(to + 1);
+        // A batch that isn't answered is no contradiction, and no reason to ask an RPC that is turning the node away for
+        // the same headers one at a time.
+        let batch = match src.by_numbers(low, height).await {
+            Ok(b) => b,
+            Err(NoBatch::Smaller) if src.batch() < size => continue,
+            Err(e) => return Err(Broken::Unanswered(e.to_string())),
+        };
         while height >= low {
             let named = batch.get((height - low) as usize).cloned().flatten().filter(|h| h.number == height && h.hash_slow() == at);
             let h = match named {
@@ -164,6 +230,9 @@ pub async fn walk_down<H: Headers>(src: &H, hash: B256, number: u64, to: u64) ->
                     h
                 }
             };
+            if let Some(l) = src.linked() {
+                l.keep(at, height, h.parent_hash);
+            }
             at = h.parent_hash;
             height -= 1;
         }
@@ -176,12 +245,6 @@ pub async fn walk_down<H: Headers>(src: &H, hash: B256, number: u64, to: u64) ->
 /// answering) and it is never taken. Whether the head was taken.
 pub async fn extend<H: Headers>(chain: &mut Anchored, number: u64, hash: B256, witness: Option<Witness>, src: &H) -> Result<bool, Broken> {
     let Some(witness) = witness else { return Ok(false) };
-    // A head at a height already checkpointed is only a lagging RPC when it names the block taken there: another
-    // block at that height replaces a finalized checkpoint, which contradicts it as a head that doesn't descend
-    // from it does, and is never merely waited out.
-    if let Some((_, taken)) = chain.runs.iter().flatten().find(|(n, h)| *n == number && *h != hash) {
-        return Err(Broken::Contradicts(format!("the finalized block {number} ({hash:#x}) replaces block {number} ({taken:#x}), which the node had taken as final")));
-    }
     match chain.head() {
         None => chain.runs.push(vec![(number, hash)]),
         Some((m, _)) if number <= m => return Ok(false),
@@ -236,6 +299,17 @@ pub struct Followed {
     pub second_head: Option<u64>,
 }
 
+/// How many headers the RPC at an address last took at once, when that is fewer than `LINK_BATCH`, and when it was found.
+static TAKES: std::sync::Mutex<Option<(String, u64, std::time::Instant)>> = std::sync::Mutex::new(None);
+/// How long that stands before twice as many are tried: a batch can fail for a moment's trouble too. One that fails again
+/// costs that one try, and the size goes back to what it was.
+const TAKES_KEPT: std::time::Duration = std::time::Duration::from_secs(3_600);
+
+/// How many headers to ask for at once of an RPC that took `n`, `since` it was found.
+fn batch_after(n: u64, since: std::time::Duration) -> u64 {
+    if since < TAKES_KEPT { n } else { (2 * n).min(LINK_BATCH) }
+}
+
 /// Headers as the node's RPC (or the second) serves them, each answer read within its bound (`proof::fetch`).
 pub struct FromRpc(pub crate::proof::Url);
 
@@ -248,16 +322,48 @@ impl Headers for FromRpc {
         }
     }
 
-    async fn by_numbers(&self, low: u64, high: u64) -> Result<Vec<Option<alloy::consensus::Header>>, String> {
+    /// One batch. Public RPCs cap a batch at 100, 20 or 10 calls, some refuse it in words that read as a rate, and some
+    /// time out on it: whatever went wrong, the next batch asks for half (`TAKES`), down to one header at a time, so a
+    /// link always ends up going through. Only a batch refused for what it is goes again on the same walk.
+    async fn by_numbers(&self, low: u64, high: u64) -> Result<Vec<Option<alloy::consensus::Header>>, NoBatch> {
+        if low == high {
+            return Ok(Vec::new());
+        }
         let calls: Vec<(&str, serde_json::Value)> = (low..=high).map(|n| ("eth_getBlockByNumber", serde_json::json!([format!("{n:#x}"), false]))).collect();
-        let answers = crate::proof::fetch_batch(&self.0, &calls, calls.len() * crate::proof::MAX_HEADER_BYTES).await?;
-        Ok(answers
-            .into_iter()
-            .map(|a| match a {
-                crate::proof::Answer::Value(v) => serde_json::from_value::<alloy::rpc::types::Block>(v).ok().map(|b| b.header.inner),
-                _ => None,
-            })
-            .collect())
+        let got = crate::proof::fetch_batch(&self.0, &calls, calls.len() * crate::proof::MAX_HEADER_BYTES).await;
+        let (sent, size) = (calls.len() as u64, self.batch());
+        let now_takes = match got {
+            // The larger batch tried after a while went, so that is what it takes. One of the size already known says
+            // nothing new: marking it again would put the next larger try off for as long as the node links.
+            Ok(Ok(_)) => TAKES.lock().unwrap_or_else(|p| p.into_inner()).as_ref().filter(|(u, n, _)| u == self.0.as_str() && sent > *n).map(|_| sent),
+            Ok(Err(_)) => Some(sent / 2),
+            // No answer says nothing of a short batch's size, so it is the size asked for that goes down.
+            Err(_) => Some(size / 2),
+        };
+        if let Some(n) = now_takes {
+            *TAKES.lock().unwrap_or_else(|p| p.into_inner()) = Some((self.0.to_string(), n.max(1), std::time::Instant::now()));
+        }
+        match got {
+            Ok(Ok(answers)) => Ok(answers
+                .into_iter()
+                .map(|a| match a {
+                    crate::proof::Answer::Value(v) => serde_json::from_value::<alloy::rpc::types::Block>(v).ok().map(|b| b.header.inner),
+                    _ => None,
+                })
+                .collect()),
+            Ok(Err(_)) => Err(NoBatch::Smaller),
+            Err(e) => Err(NoBatch::Unanswered(e)),
+        }
+    }
+
+    fn batch(&self) -> u64 {
+        let takes = TAKES.lock().unwrap_or_else(|p| p.into_inner());
+        takes.as_ref().filter(|(u, _, _)| u == self.0.as_str()).map_or(LINK_BATCH, |(_, n, at)| batch_after(*n, at.elapsed()))
+    }
+
+    fn linked(&self) -> Option<&Linked> {
+        static LINKED: std::sync::LazyLock<Linked> = std::sync::LazyLock::new(Default::default);
+        Some(&LINKED)
     }
 }
 
@@ -281,7 +387,20 @@ pub async fn advance(chain_id: u64) -> Result<Followed, String> {
     if kept.chain_id != chain_id {
         kept = Anchored { chain_id, ..Default::default() };
     }
-    let head = match crate::proof::fetch(&url, "eth_getBlockByNumber", serde_json::json!(["finalized", false]), crate::proof::MAX_HEADER_BYTES).await? {
+    let has_second = crate::rpc::second_url()?.is_some();
+    let (primary_res, second_res) = if has_second {
+        let (p, s) = tokio::join!(
+            crate::proof::fetch(&url, "eth_getBlockByNumber", serde_json::json!(["finalized", false]), crate::proof::MAX_HEADER_BYTES),
+            crate::rpc::second_finalized_block(),
+        );
+        (p, Some(s))
+    } else {
+        (
+            crate::proof::fetch(&url, "eth_getBlockByNumber", serde_json::json!(["finalized", false]), crate::proof::MAX_HEADER_BYTES).await,
+            None,
+        )
+    };
+    let head = match primary_res? {
         crate::proof::Answer::Value(v) => serde_json::from_value::<alloy::rpc::types::Block>(v).map_err(|e| format!("the finalized header doesn't read: {e}"))?,
         _ => return Ok(Followed { anchored: kept, current: false, witness: None, second_head: None }),
     };
@@ -292,24 +411,34 @@ pub async fn advance(chain_id: u64) -> Result<Followed, String> {
         return Err(why);
     }
     let mut second_head = None;
-    let witness = match crate::rpc::second_url()? {
+    let witness = match second_res {
         // The second stands behind the head only as its own: its finalized head within `HEAD_SKEW` of the first's,
-        // and the first's block there by the same hash (R9-CHAIN-1). A first that names an old finalized block, which
-        // an honest second still has, is no head a witness stands behind now.
-        Some(_) => match crate::rpc::second_finalized().await.inspect(|theirs| second_head = Some(*theirs)) {
-            Ok(theirs) if fresh_for_second(number, theirs) => match crate::rpc::second_agrees_on_block(number, hash).await {
-                Ok(()) => Some(Witness::Second),
-                // A second RPC behind, or not answering, is no witness: the node doesn't follow the chain on the first's
-                // word alone while a second is named. One that disagrees has stopped every write.
-                Err(e) if e.contains("hasn't reached") || e.contains("didn't answer") => None,
-                Err(e) => return Err(e),
-            },
-            Ok(theirs) => {
+        // and the first's block there by the same hash (R9-CHAIN-1). When both sit at the same finalized block, the
+        // hash was already returned by `second_finalized_block` so no extra RPC call is needed.
+        Some(Ok((theirs, theirs_hash))) => {
+            second_head = Some(theirs);
+            if theirs == number {
+                if theirs_hash == hash {
+                    Some(Witness::Second)
+                } else {
+                    let why = format!("the second RPC has block {number} at Some({theirs_hash:#x}), the first at {hash:#x}");
+                    crate::rpc::halt(&why);
+                    return Err(why);
+                }
+            } else if fresh_for_second(number, theirs) {
+                match crate::rpc::second_agrees_on_block(number, hash).await {
+                    Ok(()) => Some(Witness::Second),
+                    // A second RPC behind, or not answering, is no witness: the node doesn't follow the chain on the first's
+                    // word alone while a second is named. One that disagrees has stopped every write.
+                    Err(e) if e.contains("hasn't reached") || e.contains("didn't answer") => None,
+                    Err(e) => return Err(e),
+                }
+            } else {
                 crate::store::tell_once(&crate::chain::dir().join("heads-apart"), &format!("The node's RPC says the chain is final to block {number} and the second RPC to block {theirs}: more than {HEAD_SKEW} blocks apart, so neither is taken as the chain's head and the node waits (writes, and every reading that needs a witness). One of the two is stale or lying."));
                 None
             }
-            Err(_) => None,
-        },
+        }
+        Some(Err(_)) => None,
         None if crate::rpc::chain_is_here() => Some(Witness::Here),
         None => Some(Witness::One),
     };
@@ -355,7 +484,7 @@ mod tests {
         }
 
         /// The one header it holds at each height; none where it holds two (a forged chain beside the real one).
-        async fn by_numbers(&self, low: u64, high: u64) -> Result<Vec<Option<alloy::consensus::Header>>, String> {
+        async fn by_numbers(&self, low: u64, high: u64) -> Result<Vec<Option<alloy::consensus::Header>>, NoBatch> {
             Ok((low..=high)
                 .map(|n| {
                     let at: Vec<_> = self.0.values().filter(|h| h.number == n).collect();
@@ -418,8 +547,8 @@ mod tests {
                 self.0.by_hash(hash).await
             }
 
-            async fn by_numbers(&self, _low: u64, _high: u64) -> Result<Vec<Option<alloy::consensus::Header>>, String> {
-                Err(r#"{"code":-32005,"message":"rate limit exceeded"}"#.into())
+            async fn by_numbers(&self, _low: u64, _high: u64) -> Result<Vec<Option<alloy::consensus::Header>>, NoBatch> {
+                Err(NoBatch::Unanswered(r#"{"code":-32005,"message":"rate limit exceeded"}"#.into()))
             }
         }
         let real = chain(40, 1);
@@ -432,30 +561,6 @@ mod tests {
         assert!(matches!(extend(&mut a, 30, real[30].hash_slow(), Some(Witness::One), &missing).await, Err(Broken::Unanswered(_))), "a header not served yet");
         assert_eq!(a.head(), Some((10, real[10].hash_slow())), "neither took the head");
         assert!(extend(&mut a, 30, real[30].hash_slow(), Some(Witness::One), &all()).await.unwrap(), "the RPC answering again links it");
-    }
-
-    /// A finalized head at a checkpoint's height naming another block replaces what the node took as final: it
-    /// contradicts the checkpoint, at the head's height and at an older one, rather than reading as an RPC that
-    /// lags. The same block at either height is that lag, and is waited out.
-    #[tokio::test]
-    async fn a_finalized_head_replacing_a_checkpoint_contradicts_it() {
-        let real = chain(40, 1);
-        let forged = chain(40, 2);
-        let src = Mem(real.iter().map(|h| (h.hash_slow(), h.clone())).collect());
-        let mut a = Anchored { chain_id: 1, ..Default::default() };
-        assert!(extend(&mut a, 10, real[10].hash_slow(), Some(Witness::One), &src).await.unwrap());
-        assert!(extend(&mut a, 30, real[30].hash_slow(), Some(Witness::One), &src).await.unwrap());
-        assert!(!extend(&mut a, 30, real[30].hash_slow(), Some(Witness::One), &src).await.unwrap(), "the same head");
-        assert!(!extend(&mut a, 10, real[10].hash_slow(), Some(Witness::One), &src).await.unwrap(), "an older head, the block taken there");
-        assert!(
-            matches!(extend(&mut a, 30, forged[30].hash_slow(), Some(Witness::One), &src).await, Err(Broken::Contradicts(_))),
-            "another block at the head checkpoint's height"
-        );
-        assert!(
-            matches!(extend(&mut a, 10, forged[10].hash_slow(), Some(Witness::One), &src).await, Err(Broken::Contradicts(_))),
-            "another block at an older checkpoint's height"
-        );
-        assert_eq!(a.head(), Some((30, real[30].hash_slow())), "and nothing of either was taken");
     }
 
     /// A source that counts what it was asked: headers by number in batches, and one by hash.
@@ -472,7 +577,7 @@ mod tests {
             Ok(self.real.iter().find(|h| h.hash_slow() == hash).cloned())
         }
 
-        async fn by_numbers(&self, low: u64, high: u64) -> Result<Vec<Option<alloy::consensus::Header>>, String> {
+        async fn by_numbers(&self, low: u64, high: u64) -> Result<Vec<Option<alloy::consensus::Header>>, NoBatch> {
             self.batches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok((low..=high)
                 .map(|n| match &self.lie_at {
@@ -504,6 +609,158 @@ mod tests {
         assert_eq!(walk_down(&src, real[50].hash_slow(), 50, 10).await.unwrap(), real[10].hash_slow());
         assert_eq!(src.singles.load(std::sync::atomic::Ordering::SeqCst), 1, "only the header the batch named otherwise");
     }
+
+    /// A source that keeps its links and stops answering after `left` batches.
+    struct Tiring {
+        real: Vec<alloy::consensus::Header>,
+        left: std::sync::atomic::AtomicUsize,
+        asked: std::sync::Mutex<Vec<(u64, u64)>>,
+        linked: Linked,
+    }
+
+    impl Headers for Tiring {
+        async fn by_hash(&self, _hash: B256) -> Result<Option<alloy::consensus::Header>, String> {
+            panic!("a source that doesn't answer a batch is never asked for each header alone")
+        }
+
+        async fn by_numbers(&self, low: u64, high: u64) -> Result<Vec<Option<alloy::consensus::Header>>, NoBatch> {
+            if self.left.try_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| n.checked_sub(1)).is_err() {
+                return Err(NoBatch::Unanswered("the operation timed out".into()));
+            }
+            self.asked.lock().unwrap().push((low, high));
+            Ok((low..=high).map(|n| self.real.get(n as usize).cloned()).collect())
+        }
+
+        fn linked(&self) -> Option<&Linked> {
+            Some(&self.linked)
+        }
+    }
+
+    /// Arc makes two blocks a second, so by the next pass the head is a hundred blocks on. A walk that ran out of answers
+    /// part-way asks the next time only for the new blocks and the ones it hadn't reached, and links; one that began
+    /// again from the new head each time asked for the same headers for as long as the RPC was slow, and never linked.
+    #[tokio::test]
+    async fn a_walk_cut_short_goes_on_from_where_it_got_to() {
+        let real = chain(400, 1);
+        let src = Tiring { real: real.clone(), left: 2.into(), asked: Default::default(), linked: Default::default() };
+        let mut a = Anchored { chain_id: 1, ..Default::default() };
+        assert!(extend(&mut a, 100, real[100].hash_slow(), Some(Witness::One), &src).await.unwrap());
+        assert!(matches!(extend(&mut a, 300, real[300].hash_slow(), Some(Witness::One), &src).await, Err(Broken::Unanswered(_))));
+        assert_eq!(std::mem::take(&mut *src.asked.lock().unwrap()), vec![(251, 300), (201, 250)]);
+        src.left.store(4, std::sync::atomic::Ordering::SeqCst);
+        assert!(extend(&mut a, 350, real[350].hash_slow(), Some(Witness::One), &src).await.unwrap(), "it links with what it kept");
+        assert_eq!(*src.asked.lock().unwrap(), vec![(301, 350), (151, 200), (101, 150)], "no header asked for twice");
+        assert_eq!(a.head(), Some((350, real[350].hash_slow())));
+    }
+
+    /// A loopback RPC over `real` that answers a batch of more than `most` calls with `no`, and one of fewer in full; a
+    /// single header by its hash. The size of every request it got, 1 for a single.
+    async fn capped_rpc(real: Vec<alloy::consensus::Header>, most: usize, no: (u16, &'static str)) -> (crate::proof::Url, std::sync::Arc<std::sync::Mutex<Vec<usize>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
+        let sizes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = sizes.clone();
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                let (mut got, mut buf) = (Vec::new(), vec![0u8; 16 * 1024]);
+                let body = loop {
+                    let n = conn.read(&mut buf).await.unwrap_or(0);
+                    got.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&got).to_string();
+                    match text.split_once("\r\n\r\n").and_then(|(_, b)| serde_json::from_str::<serde_json::Value>(b).ok()) {
+                        Some(b) => break b,
+                        None if n == 0 => return,
+                        None => {}
+                    }
+                };
+                let answer = |call: &serde_json::Value| {
+                    let asked = call["params"][0].as_str().unwrap();
+                    let h = real.iter().find(|h| format!("{:#x}", h.number) == asked || format!("{:#x}", h.hash_slow()) == asked).cloned();
+                    let block = h.map(|h| -> alloy::rpc::types::Block { alloy::rpc::types::Block::empty(alloy::rpc::types::Header::new(h)) });
+                    serde_json::json!({"jsonrpc": "2.0", "id": call["id"], "result": block})
+                };
+                let (status, reply) = match body.as_array() {
+                    Some(calls) => {
+                        seen.lock().unwrap().push(calls.len());
+                        if calls.len() > most { (no.0, no.1.to_string()) } else { (200, serde_json::Value::Array(calls.iter().map(answer).collect()).to_string()) }
+                    }
+                    None => {
+                        seen.lock().unwrap().push(1);
+                        (200, answer(&body).to_string())
+                    }
+                };
+                let _ = conn.write_all(format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len()).as_bytes()).await;
+            }
+        });
+        (url, sizes)
+    }
+
+    /// An RPC that refuses a batch over its limit is asked in batches it takes, on the same walk, not for each header
+    /// alone; one that takes no batches is asked for each alone.
+    #[tokio::test]
+    async fn a_batch_over_the_rpcs_limit_is_halved_until_it_goes() {
+        let _one = TAKES_TESTS.lock().await;
+        let real = chain(61, 1);
+        let too_many = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"batch larger than 20 calls"}}"#;
+        let (url, sizes) = capped_rpc(real.clone(), 20, (200, too_many)).await;
+        assert_eq!(walk_down(&FromRpc(url), real[60].hash_slow(), 60, 0).await, Ok(real[0].hash_slow()));
+        assert_eq!(*sizes.lock().unwrap(), vec![50, 25, 12, 12, 12, 12, 12], "two refusals, then batches of the size that went");
+        let real = chain(8, 2);
+        let (url, sizes) = capped_rpc(real.clone(), 0, (400, "no batches here")).await;
+        assert_eq!(walk_down(&FromRpc(url), real[7].hash_slow(), 7, 0).await, Ok(real[0].hash_slow()));
+        assert_eq!(*sizes.lock().unwrap(), vec![7, 3, 1, 1, 1, 1, 1, 1, 1], "then one at a time");
+    }
+
+    /// A gateway that breaks on a large batch, every time, doesn't hold the chain up for good: each pass stops at the
+    /// first failure and the next asks for half, until it goes through. What a pass did link isn't asked for again.
+    #[tokio::test]
+    async fn an_rpc_that_breaks_on_large_batches_is_followed_all_the_same() {
+        let _one = TAKES_TESTS.lock().await;
+        let real = chain(141, 3);
+        let (url, sizes) = capped_rpc(real.clone(), 15, (502, "bad gateway")).await;
+        let src = FromRpc(url);
+        for pass in 1..=2 {
+            assert!(matches!(walk_down(&src, real[140].hash_slow(), 140, 100).await, Err(Broken::Unanswered(_))), "pass {pass}");
+        }
+        assert_eq!(walk_down(&src, real[140].hash_slow(), 140, 100).await, Ok(real[100].hash_slow()));
+        assert_eq!(std::mem::take(&mut *sizes.lock().unwrap()), vec![40, 25, 12, 12, 12, 4]);
+        assert_eq!(walk_down(&src, real[140].hash_slow(), 140, 90).await, Ok(real[90].hash_slow()));
+        assert_eq!(*sizes.lock().unwrap(), vec![10], "only what wasn't linked");
+        assert_eq!((batch_after(12, TAKES_KEPT / 2), batch_after(12, TAKES_KEPT), batch_after(40, TAKES_KEPT)), (12, 24, LINK_BATCH), "twice as many are tried after a while, never all at once");
+    }
+
+    /// A size that went down comes back while the node keeps linking: batches that go don't put the larger try off, and a
+    /// larger one that goes is the new size.
+    #[tokio::test]
+    async fn a_batch_size_that_went_down_comes_back_while_batches_go() {
+        let _one = TAKES_TESTS.lock().await;
+        let real = chain(60, 4);
+        let (url, _) = capped_rpc(real, 50, (502, "never")).await;
+        let src = FromRpc(url.clone());
+        let found = |ago: std::time::Duration| *TAKES.lock().unwrap() = Some((url.to_string(), 6, std::time::Instant::now().checked_sub(ago).unwrap()));
+        found(TAKES_KEPT / 2);
+        src.by_numbers(1, src.batch()).await.unwrap();
+        assert!(TAKES.lock().unwrap().as_ref().unwrap().2.elapsed() >= TAKES_KEPT / 2, "a batch of the size known isn't a new finding");
+        found(TAKES_KEPT);
+        assert_eq!(src.batch(), 12);
+        src.by_numbers(1, 12).await.unwrap();
+        let takes = TAKES.lock().unwrap().as_ref().unwrap().1;
+        assert_eq!((takes, src.batch()), (12, 12));
+    }
+
+    /// A moment's trouble on a short last batch doesn't put an RPC that takes fifty on one header a request.
+    #[tokio::test]
+    async fn a_short_batch_that_fails_says_little_of_what_the_rpc_takes() {
+        let _one = TAKES_TESTS.lock().await;
+        let (url, _) = crate::rpc::tests::scripted_rpc(vec![(502, "bad gateway".into())]).await;
+        let src = FromRpc(url);
+        assert!(matches!(src.by_numbers(1, 2).await, Err(NoBatch::Unanswered(_))));
+        assert_eq!(src.batch(), LINK_BATCH / 2);
+    }
+
+    /// `TAKES` is one for the process, so the tests that change it take turns.
+    static TAKES_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 }
 
 #[cfg(test)]

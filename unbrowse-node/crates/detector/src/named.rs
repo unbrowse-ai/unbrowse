@@ -19,7 +19,7 @@ pub const BEARER: Format = Format {
     name: "bearer-credential",
     family: "session",
     // The `Bearer` scheme, its space (or `%20`, `+`), and a token of 20 or more token68 characters.
-    regex: r"(?-u)(?i:bearer)(?:[ +]|%20)+(?P<t>(?P<r>[A-Za-z0-9._~+/=\-]{20,}))",
+    regex: r"(?-u)(?i:bearer)(?:[ +]|%20)+(?P<t>(?P<r>[A-Za-z0-9._~+/=\-]{20,4096}))",
     min_millibits: 3300,
     mixed: true,
     keep: None,
@@ -47,6 +47,7 @@ pub const VALUE_MILLIBITS: u32 = 3300;
 /// placeholder, not an address.
 pub fn random_value(v: &[u8], min: usize) -> bool {
     v.len() >= min
+        && v.len() <= 4096
         && !v.iter().any(|b| b.is_ascii_whitespace() || *b == b'"')
         && !v.windows(3).any(|w| w == b"://")
         && random::mixed(v)
@@ -123,11 +124,14 @@ fn walk(v: &serde_json::Value, depth: usize, out: &mut Vec<(String, String)>) {
 
 /// Every name and value the bytes hold, in the order they are read.
 pub fn pairs(text: &[u8]) -> Vec<(String, String)> {
+    static PAIR_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let mut out = Vec::new();
     match serde_json::from_slice::<serde_json::Value>(text) {
         Ok(v) => walk(&v, 0, &mut out),
         Err(_) => {
-            let re = Regex::new(r#"(?-u)["']?(?P<n>[A-Za-z0-9_.\-]{1,64})["']?[ \t]*[:=][ \t]*["']?(?P<v>[^ \t\r\n"'&,}]{1,4096})"#).expect("compiles");
+            let re = PAIR_RE.get_or_init(|| {
+                Regex::new(r#"(?-u)["']?(?P<n>[A-Za-z0-9_.\-]{1,64})["']?[ \t]*[:=][ \t]*["']?(?P<v>[^ \t\r\n"'&,}]{1,4096})"#).expect("compiles")
+            });
             for c in re.captures_iter(text) {
                 let n = String::from_utf8_lossy(&c["n"]).into_owned();
                 let v = String::from_utf8_lossy(&c["v"]).into_owned();
@@ -155,4 +159,21 @@ pub fn find_named(k: u32, text: &[u8], pairs: &[(String, String)]) -> Option<usi
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairs_reuses_compiled_regex() {
+        let sample = b"authorization: Bearer abcdef1234567890abcdef token=xyz9876543210abcdef12345";
+        let got = pairs(sample);
+        assert!(got.iter().any(|(k, v)| k == "token" && v == "xyz9876543210abcdef12345"));
+        let start = std::time::Instant::now();
+        for _ in 0..500 {
+            let _ = pairs(sample);
+        }
+        assert!(start.elapsed() < std::time::Duration::from_millis(500), "pairs() took {:?} for 500 calls (regex not cached?)", start.elapsed());
+    }
 }

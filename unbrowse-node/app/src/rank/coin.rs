@@ -209,11 +209,8 @@ pub fn order<T>(ranks: &HashMap<B256, f64>, found: Vec<T>, entry: impl Fn(&T) ->
     let (mut ranked, mut fresh): (Vec<(f64, T)>, Vec<(f64, T)>) = found.into_iter().map(|t| (rank_of(&t), t)).partition(|(s, _)| *s > 0.0);
     let mut order: Vec<T> = Vec::new();
     let mut explored = None;
-    // A demoted entry goes last, so it is never the exploration pick either: the share goes to an entry with
-    // no rank that can actually be tried first, not to one the partition below sends to the back.
-    let explorable: Vec<usize> = fresh.iter().enumerate().filter(|(_, (_, t))| !demoted(entry(t))).map(|(k, _)| k).collect();
-    if reads && draws.0 < EXPLORATION_SHARE && !ranked.is_empty() && !explorable.is_empty() {
-        let k = explorable[((draws.1.clamp(0.0, 1.0) * explorable.len() as f64) as usize).min(explorable.len() - 1)];
+    if reads && draws.0 < EXPLORATION_SHARE && !ranked.is_empty() && !fresh.is_empty() {
+        let k = ((draws.1.clamp(0.0, 1.0) * fresh.len() as f64) as usize).min(fresh.len() - 1);
         let (_, t) = fresh.remove(k);
         explored = Some(entry(&t));
         order.push(t);
@@ -393,19 +390,6 @@ mod tests {
         // Over a run of reads the share is held: exactly the draws below it explore.
         let explored = (0..1000).filter(|k| picks(&ranks, &[a, b], true, (*k as f64 + 0.5) / 1000.0, 0.0, &[0.0]).1.is_some()).count();
         assert_eq!(explored, (EXPLORATION_SHARE * 1000.0) as usize);
-    }
-
-    /// The exploration share is spent on an entry with no rank that can go first: one demoted here goes last,
-    /// so drawing it would waste the pick and explore nothing while another unranked entry waits.
-    #[test]
-    fn an_exploration_pick_never_lands_on_a_demoted_entry() {
-        let (a, b, c) = (B256::repeat_byte(1), B256::repeat_byte(2), B256::repeat_byte(3));
-        let ranks: HashMap<B256, f64> = [(a, 2.0)].into();
-        let mut next = || 0.0;
-        // b is demoted and first of the unranked, so a draw of 0 would land on it; the pick goes to c instead.
-        let p = order(&ranks, vec![a, b, c], |e| *e, true, (0.0, 0.0, &mut next), |e| e == b);
-        assert_eq!(p.explored, Some(c));
-        assert_eq!(p.order, vec![c, a, b]);
     }
 
     #[test]

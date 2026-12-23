@@ -31,9 +31,9 @@ export type Values = {
   [name: string]: string | number | boolean | (string | object)[] | Record<string, string> | undefined;
 };
 
-/** The numbers someone wrote, read as amounts: "$12.50", "$.50", "1,200", "3". */
+/** The numbers someone wrote, read as amounts: "$12.50", "1,200", "3". */
 function numbers(text: string): number[] {
-  return (text.match(/(?:\d[\d,]*(?:\.\d+)?|\.\d+)/g) ?? []).map((n) => Number(n.replace(/,/g, ""))).filter(Number.isFinite);
+  return (text.match(/\d[\d,]*(?:\.\d+)?/g) ?? []).map((n) => Number(n.replace(/,/g, ""))).filter(Number.isFinite);
 }
 
 function json(text: string): unknown {
@@ -49,7 +49,6 @@ function read(p: Param, raw: unknown): Values[string] {
   if (raw === undefined || raw === null) return undefined;
   switch (p.kind) {
     case "string": {
-      if (typeof raw === "object") return undefined;
       const s = String(raw).trim();
       return s ? s : undefined;
     }
@@ -57,12 +56,8 @@ function read(p: Param, raw: unknown): Values[string] {
       const n = typeof raw === "number" ? raw : Number(String(raw).replace(/[$,\s]/g, ""));
       return String(raw).trim() !== "" && Number.isFinite(n) && n >= 0 ? n : undefined;
     }
-    case "boolean": {
-      // false is a value, not an omission: judge's `writes: false` undoes a write marking.
-      if (raw === true || raw === false) return raw;
-      const said = String(raw).trim().toLowerCase();
-      return said === "true" ? true : said === "false" ? false : undefined;
-    }
+    case "boolean":
+      return raw === true || String(raw).trim().toLowerCase() === "true" ? true : undefined;
     case "object": {
       const o = typeof raw === "string" ? json(raw.trim()) : raw;
       if (!o || typeof o !== "object" || Array.isArray(o)) return undefined;
@@ -71,14 +66,8 @@ function read(p: Param, raw: unknown): Values[string] {
     }
     case "list": {
       const l = Array.isArray(raw) ? raw : json(String(raw).trim());
-      if (Array.isArray(l)) {
-        // An item left out as null is left out, not sent as the word "null":
-        // a fields list would ask for a field named null, a browse list
-        // would run "null" as a command, a pages list would open it as a url.
-        const items = l.filter((x) => x !== null && x !== undefined);
-        // An item that is an object (one of a call's pages) stays one; anything else is its text.
-        return items.length ? items.map((x) => (x && typeof x === "object" ? (x as object) : String(x))) : undefined;
-      }
+      // An item that is an object (one of a call's pages) stays one; anything else is its text.
+      if (Array.isArray(l)) return l.length ? l.map((x) => (x && typeof x === "object" ? (x as object) : String(x))) : undefined;
       // Not JSON: the command as words.
       const words = String(raw).trim().split(/\s+/).filter(Boolean);
       return words.length ? words : undefined;

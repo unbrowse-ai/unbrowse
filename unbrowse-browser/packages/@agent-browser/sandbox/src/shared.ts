@@ -141,25 +141,6 @@ function parseJson<TJson>(value: string): TJson | null {
   try {
     return JSON.parse(value) as TJson;
   } catch {
-    // Try only lines that can start an object or array. Keep the original
-    // suffix for pretty-printed JSON without rebuilding it for every warning.
-    let start = 0;
-    while (start < value.length) {
-      const end = value.indexOf("\n", start);
-      const line = value.slice(start, end < 0 ? undefined : end).trimStart();
-      if (line.startsWith("{") || line.startsWith("[")) {
-        const offset = (end < 0 ? value.length : end) - line.length;
-        if (offset > 0) {
-          try {
-            return JSON.parse(value.slice(offset)) as TJson;
-          } catch {
-            // A log prefix such as [warn] can also start with a bracket.
-          }
-        }
-      }
-      if (end < 0) break;
-      start = end + 1;
-    }
     return null;
   }
 }

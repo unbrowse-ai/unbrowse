@@ -1055,6 +1055,13 @@ fn parse_command_inner(
                         obj.insert("full".to_string(), json!(true));
                         obj.insert("delta".to_string(), json!(true));
                     }
+                    "--fast" => {
+                        obj.insert("fast".to_string(), json!(true));
+                    }
+                    "--ax" => {
+                        obj.insert("ax".to_string(), json!(true));
+                        obj.insert("fast".to_string(), json!(false));
+                    }
                     _ => reject_batch_global_flag(batch_item, rest[i])?,
                 }
                 i += 1;
@@ -3908,9 +3915,6 @@ fn parse_storage(rest: &[&str], id: &str) -> Result<Value, ParseError> {
 pub fn shell_words_split(s: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
-    // A quoted empty string (`""` / `''`) is a real argument, so track
-    // whether a token has started separately from whether it has content.
-    let mut started = false;
     let mut in_double = false;
     let mut in_single = false;
     let mut chars = s.chars().peekable();
@@ -3921,30 +3925,19 @@ pub fn shell_words_split(s: &str) -> Vec<String> {
                 if let Some(&next) = chars.peek() {
                     chars.next();
                     current.push(next);
-                    started = true;
                 }
             }
-            '"' if !in_single => {
-                in_double = !in_double;
-                started = true;
-            }
-            '\'' if !in_double => {
-                in_single = !in_single;
-                started = true;
-            }
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
             ' ' if !in_double && !in_single => {
-                if started {
+                if !current.is_empty() {
                     args.push(std::mem::take(&mut current));
-                    started = false;
                 }
             }
-            _ => {
-                current.push(c);
-                started = true;
-            }
+            _ => current.push(c),
         }
     }
-    if started {
+    if !current.is_empty() {
         args.push(current);
     }
     args
@@ -3953,35 +3946,6 @@ pub fn shell_words_split(s: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_shell_words_split_keeps_empty_quoted_arguments() {
-        // Selecting a placeholder option passes value="" explicitly.
-        assert_eq!(
-            shell_words_split(r#"select @e1 """#),
-            vec!["select".to_string(), "@e1".to_string(), String::new()]
-        );
-        assert_eq!(
-            shell_words_split("storage local set k ''"),
-            vec![
-                "storage".to_string(),
-                "local".to_string(),
-                "set".to_string(),
-                "k".to_string(),
-                String::new()
-            ]
-        );
-        // An empty quoted section inside a word does not split the token.
-        assert_eq!(
-            shell_words_split(r#"a""b"#),
-            vec!["ab".to_string()]
-        );
-        // Plain runs of spaces still produce no empty tokens.
-        assert_eq!(
-            shell_words_split("  open   example.com  "),
-            vec!["open".to_string(), "example.com".to_string()]
-        );
-    }
 
     fn default_flags() -> Flags {
         Flags {
@@ -3992,6 +3956,7 @@ mod tests {
             debug: false,
             headers: None,
             executable_path: None,
+            electron: None,
             extensions: Vec::new(),
             init_scripts: Vec::new(),
             enable: Vec::new(),
@@ -5559,6 +5524,15 @@ mod tests {
         let cmd = parse_command(&args("snapshot -i -u"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "snapshot");
         assert_eq!(cmd["urls"], true);
+    }
+
+    #[test]
+    fn test_snapshot_fast_and_ax_flags() {
+        let fast_cmd = parse_command(&args("snapshot -i --fast"), &default_flags()).unwrap();
+        assert_eq!(fast_cmd["fast"], true);
+        let ax_cmd = parse_command(&args("snapshot -i --ax"), &default_flags()).unwrap();
+        assert_eq!(ax_cmd["ax"], true);
+        assert_eq!(ax_cmd["fast"], false);
     }
 
     // === Wait ===

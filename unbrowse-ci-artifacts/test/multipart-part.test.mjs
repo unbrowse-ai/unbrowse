@@ -46,13 +46,16 @@ test("a multipart part number that is not a whole number is refused, not resumed
   const realFetch = globalThis.fetch;
   globalThis.fetch = async () => ({ ok: true, json: async () => ({ keys: [jwk] }) });
   try {
-    for (const bad of ["abc", "1.5", "0", "-1", "Infinity", ""]) {
+    for (const bad of ["abc", "1.5", "0", "-1", "10001", "Infinity", ""]) {
       assert.equal((await ask(bad)).status, 400, `partNumber=${bad}`);
     }
     assert.deepEqual(resumed, []);
     const ok = await ask("1");
     assert.equal(ok.status, 200);
     assert.deepEqual(await ok.json(), { partNumber: 1, etag: "etag-1" });
+    const maxOk = await ask("10000");
+    assert.equal(maxOk.status, 200);
+    assert.deepEqual(await maxOk.json(), { partNumber: 10000, etag: "etag-1" });
   } finally {
     globalThis.fetch = realFetch;
   }

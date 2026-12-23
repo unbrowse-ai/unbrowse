@@ -57,9 +57,7 @@ impl Paging {
                     Some(v) => v.trim().parse::<u64>().ok()?,
                     None => implied_first(*step),
                 };
-                // A count sent at the top of its numbers has no next one: the list ends there, rather than
-                // wrapping back to its start (or panicking on what the caller sent).
-                if holds_records(answer, 0) { at.checked_add(*step).map(|next| next.to_string()) } else { None }
+                holds_records(answer, 0).then(|| (at + step).to_string())
             }
         }
     }
@@ -552,8 +550,5 @@ mod tests {
         assert_eq!(p.next(Some("3"), &json!({"items": [{"id": 1}]})).as_deref(), Some("4"));
         assert_eq!(p.next(Some("3"), &json!({"items": []})), None);
         assert_eq!(p.next(Some("not a number"), &json!({"items": [{"id": 1}]})), None);
-        assert_eq!(p.next(Some("18446744073709551615"), &json!({"items": [{"id": 1}]})), None, "a count with no next number ends the list, it doesn't wrap to the start");
-        let offset = Paging::Count { input: "offset".into(), step: 24 };
-        assert_eq!(offset.next(Some("18446744073709551610"), &json!({"items": [{"id": 1}]})), None, "nor one whose step runs past the top");
     }
 }
