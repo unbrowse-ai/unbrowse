@@ -75,13 +75,19 @@ fn starting_a_link_names_this_node_and_signing_no_listings_asks_for_none() {
     assert_eq!(run(&rt, &node, "unlink", json!({})).unwrap(), json!({}));
 }
 
-/// A bounty stays open for some days above zero: none, a negative number or a number that isn't one is refused
-/// before anything is sent.
+/// A bounty stays open for some days above zero, at least a second and no longer than a deadline can name: none, a
+/// negative number, a number that isn't one or one out of range is refused before anything is sent.
 #[test]
 fn a_bounty_open_for_no_days_is_refused_before_anything_is_posted() {
     let home = store::scratch_home("cov-bounty-days");
     let (rt, node) = scratch_node(&home);
-    for days in [json!(0), json!(-3.5)] {
+    for days in [
+        json!(0),
+        json!(-3.5),
+        json!(0.000001),
+        json!(1e-9),
+        json!(1_000_000_000_000_000.0),
+    ] {
         let said = run(&rt, &node, "bounty_post", json!({ "site": "shop.example", "amount": 1.0, "days": days })).expect_err("days");
         assert!(said.starts_with("days: "), "{said}");
     }
