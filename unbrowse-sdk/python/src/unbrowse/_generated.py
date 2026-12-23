@@ -134,6 +134,54 @@ class AnswerField(_AnswerFieldRequired, total=False):
     example: str
 
 
+class _AutoLoginHintRequired(TypedDict):
+    ref: str
+    account: str
+    has_code: bool
+    note: str
+
+
+class AutoLoginHint(_AutoLoginHintRequired, total=False):
+    code_ref: str
+
+
+class _AutoLoginResultRequired(TypedDict):
+    on: bool
+    sealed: bool
+    flag: bool
+
+
+class AutoLoginResult(_AutoLoginResultRequired, total=False):
+    since: int
+
+
+class AutoRegisterHint(TypedDict):
+    ref: str
+    email: str
+    note: str
+
+
+class _AutoRegisterResultRequired(TypedDict):
+    on: bool
+    sealed: bool
+    flag: bool
+
+
+class AutoRegisterResult(_AutoRegisterResultRequired, total=False):
+    email: str
+    since: int
+
+
+class _AutoSyncResultRequired(TypedDict):
+    on: bool
+    sealed: bool
+    flag: bool
+
+
+class AutoSyncResult(_AutoSyncResultRequired, total=False):
+    since: int
+
+
 class BoardRow(TypedDict):
     contributor: str
     entries: int
@@ -206,7 +254,7 @@ class BrowseArgs(_BrowseArgsRequired, total=False):
     session: str
     """One tab each; MCP uses your client's. Name one to keep pages apart (over HTTP, from other agents on your key). The SDKs send one per client."""
     wait_ms: int
-    """ask_owner: ms before still_working; 45000 unsaid."""
+    """ask_owner/wait_otp: ms before still_working; 45000 unsaid."""
 
 
 class _BrowseReplyRequired(TypedDict):
@@ -226,6 +274,9 @@ class BrowseReply(_BrowseReplyRequired, total=False):
     outcome_from: str
     next: Next
     ask: str
+    auto_login: AutoLoginHint
+    candidate_logins: List[str]
+    auto_register: AutoRegisterHint
 
 
 class BrowserFound(TypedDict):
@@ -385,6 +436,15 @@ class ChallengeReply(_ChallengeReplyRequired, total=False):
     ask: str
 
 
+class CheckoutHold(TypedDict):
+    site: str
+    hosts: List[str]
+    since: int
+    remind_at: int
+    warnings: List[str]
+    more: int
+
+
 class CheckoutHoldsResultItem(TypedDict):
     site: str
     hosts: List[str]
@@ -424,6 +484,12 @@ class Coins(TypedDict):
     coin_stakes: str
     coin_fetch: str
     coin_bounties: str
+
+
+class Confirmation(TypedDict):
+    id: str
+    question: str
+    seconds_left: int
 
 
 class ConfirmationsResultItem(TypedDict):
@@ -675,6 +741,15 @@ class GasShort(TypedDict):
     chain_id: int
 
 
+class GoogleProfile(TypedDict):
+    profile: str
+    email: str
+    browser: str
+    subdir: str
+    cookies: int
+    updated: int
+
+
 class Hands(TypedDict):
     browsers: List[HandsBrowser]
     asks: List[HandsAsk]
@@ -699,11 +774,21 @@ class _HandsAskRequired(TypedDict):
 class HandsAsk(_HandsAskRequired, total=False):
     pay: HandsAskPay
     login: HandsAskLogin
+    otp: HandsAskOtp
 
 
 class HandsAskLogin(TypedDict):
     site: str
     account: str
+
+
+class _HandsAskOtpRequired(TypedDict):
+    submit: bool
+
+
+class HandsAskOtp(_HandsAskOtpRequired, total=False):
+    target: str
+    field: str
 
 
 class _HandsAskPayRequired(TypedDict):
@@ -994,9 +1079,17 @@ _LoginRequired = TypedDict('_LoginRequired', {'ref': 'str', 'site': 'str'})
 Login = TypedDict('Login', {'code': 'str', 'from': 'str'}, total=False)  # and _LoginRequired's
 
 
+class LoginsArgs(TypedDict, total=False):
+    site: str
+    """Site host or URL, including its subdomains."""
+
+
 class LoginsResult(TypedDict):
     logins: List[Login]
     cards: List[Card]
+    profile: List[ProfileField]
+    sso: List[SsoBinding]
+    google_profiles: List[GoogleProfile]
     sign_up: str
 
 
@@ -1217,6 +1310,16 @@ class PaymentRefused(TypedDict):
     why: str
 
 
+class _PendingApprovalsRequired(TypedDict):
+    hands: List[HandsAsk]
+    checkout_holds: List[CheckoutHold]
+    confirmations: List[Confirmation]
+
+
+class PendingApprovals(_PendingApprovalsRequired, total=False):
+    checkout_holds_error: Optional[str]
+
+
 class Pricing(TypedDict):
     auto: bool
     floor: float
@@ -1224,6 +1327,14 @@ class Pricing(TypedDict):
     epoch: int
     block: int
     lines: int
+
+
+class ProfileField(TypedDict):
+    ref: str
+    profile: str
+    field: str
+    label: str
+    hint: str
 
 
 class Remote(TypedDict):
@@ -1487,6 +1598,7 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     keep_card_codes: bool
     accept_bearer: bool
     listing_budget_usdc_per_day: Optional[float]
+    telemetry: bool
 
 
 class SearchArgs(TypedDict, total=False):
@@ -1548,6 +1660,7 @@ class _SettingsRequired(TypedDict):
     keep_card_codes: bool
     accept_bearer: bool
     listing_budget_usdc_per_day: Optional[float]
+    telemetry: bool
 
 
 class Settings(_SettingsRequired, total=False):
@@ -1555,7 +1668,7 @@ class Settings(_SettingsRequired, total=False):
     check_rpc: Optional[str]
 
 
-class Setup(TypedDict):
+class _SetupRequired(TypedDict):
     steps: List[SetupStep]
     left: List[str]
     did: str
@@ -1564,14 +1677,24 @@ class Setup(TypedDict):
     person: Optional[ForPerson]
 
 
+class Setup(_SetupRequired, total=False):
+    account: Literal["signed_out", "pending", "linked", "failed", "unavailable"]
+    hosted_rpc: bool
+
+
 class SetupArgs(TypedDict, total=False):
-    do: Literal["accept_terms", "sign_in", "connect_apps", "tools", "web", "connect_site"]
+    do: Literal["accept_terms", "sign_in", "sign_up", "connect_apps", "tools", "web", "connect_site"]
     host: str
 
 
-class SetupStatus(TypedDict):
+class _SetupStatusRequired(TypedDict):
     steps: List[SetupStep]
     left: List[str]
+
+
+class SetupStatus(_SetupStatusRequired, total=False):
+    account: Literal["signed_out", "pending", "linked", "failed", "unavailable"]
+    hosted_rpc: bool
 
 
 class SetupStep(TypedDict):
@@ -1679,6 +1802,14 @@ class Split(TypedDict):
     burn: int
 
 
+class SsoBinding(TypedDict):
+    site: str
+    provider: str
+    email: str
+    profile: str
+    updated: int
+
+
 class TermsText(TypedDict):
     version: str
     terms: str
@@ -1740,6 +1871,14 @@ class VaultLogin(TypedDict):
     created: int
     code: bool
     derivation: int
+
+
+class VaultProfile(TypedDict):
+    profile: str
+    field: str
+    label: str
+    hint: str
+    updated: int
 
 
 class _WalkArgsRequired(TypedDict):
@@ -1905,7 +2044,7 @@ PRIMITIVES: Dict[str, Dict[str, Any]] = {
     "unbrowse_browse": {"tool": "unbrowse_browse", "method": "POST", "path": "/v1/browse", "renamed": [], "args": ["do", "goal", "session", "site", "wait_ms"], "required": ["do"], "sdk": ["browser", "browse"], "cli": "browse"},
     "unbrowse_challenge": {"tool": "unbrowse_challenge", "method": "POST", "path": "/v1/challenge", "renamed": [], "args": ["action", "key", "ms", "quick", "session", "site", "steps", "text", "to_x", "to_y", "url", "x", "y"], "required": ["action"], "sdk": ["challenge"], "cli": "challenge"},
     "unbrowse_observe": {"tool": "unbrowse_observe", "method": "POST", "path": "/v1/observe", "renamed": [], "args": ["goal", "session", "site"], "required": [], "sdk": ["observe"], "cli": "observe"},
-    "unbrowse_logins": {"tool": "unbrowse_logins", "method": "GET", "path": "/v1/logins", "renamed": [], "args": [], "required": [], "sdk": ["logins", "cards"], "cli": "logins"},
+    "unbrowse_logins": {"tool": "unbrowse_logins", "method": "GET", "path": "/v1/logins", "renamed": [], "args": ["site"], "required": [], "sdk": ["logins", "cards"], "cli": "logins"},
     "unbrowse_open": {"tool": "unbrowse_open", "method": "GET", "path": "/v1/open", "renamed": [{"http": "q", "tool": "link"}], "args": ["link"], "required": ["link"], "sdk": ["open"], "cli": "open"},
     "unbrowse_call": {"tool": "unbrowse_call", "method": "POST", "path": "/v1/routes/{id}/call", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["browser", "fields", "inputs", "route_id"], "required": ["route_id"], "sdk": ["call"], "cli": "call"},
     "unbrowse_inspect": {"tool": "unbrowse_inspect", "method": "GET", "path": "/v1/routes/{id}/inspect", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["route_id"], "required": ["route_id"], "sdk": ["inspect"], "cli": "inspect"},
@@ -1974,7 +2113,7 @@ class OwnerCommands:
         """The MCP clients this machine has (Claude Code, Claude Desktop, Cursor, Codex, VS Code, Gemini CLI, opencode and the others Unbrowse connects): whether each is found and connected to this node, its config file, and when it last reached this node (`heard`, unix seconds, by the name it gives at MCP initialize)."""
         return self.command("agent_clients")
 
-    def agent_connect(self, clients: List[Literal["claude_code", "claude_desktop", "cursor", "codex", "vscode", "windsurf", "devin", "gemini_cli", "antigravity", "qwen_code", "copilot_cli", "factory_droid", "kiro", "warp", "amp", "opencode", "kilo_code", "augment", "junie", "cline", "roo_code", "lm_studio", "hermes", "openclaw", "elizaos"]]) -> AgentConnectResult:
+    def agent_connect(self, clients: List[Literal["claude_code", "claude_desktop", "cursor", "codex", "vscode", "vscode_insiders", "windsurf", "devin", "gemini_cli", "gemini_desktop", "antigravity", "grok", "goose", "zed", "trae", "fiveire", "amazon_q", "qwen_code", "copilot_cli", "factory_droid", "kiro", "warp", "amp", "opencode", "kilo_code", "augment", "junie", "cline", "cline_cli", "roo_code", "kimi_code", "mastracode", "mcporter", "pi", "fx", "lm_studio", "hermes", "openclaw", "elizaos"]]) -> AgentConnectResult:
         """Connects the named MCP clients to this node as its first agent: each gets `unb mcp --agent first` in its own config, checked to answer first, its file kept as it was beside it, and no token in it."""
         return self.command("agent_connect", {"clients": clients})
 
@@ -2001,6 +2140,18 @@ class OwnerCommands:
     def agents_spend(self) -> List[AgentSpend]:
         """What each agent key has spent this epoch, against its cap."""
         return self.command("agents_spend")
+
+    def auto_login(self, on: Optional[bool] = None) -> AutoLoginResult:
+        """Opt-in vault auto-login (`--auto-login`): off by default. `on` seals or removes `owner.auto-login`; null reads status."""
+        return self.command("auto_login", _args({}, on=on))
+
+    def auto_register(self, email: Optional[str] = None) -> AutoRegisterResult:
+        """Opt-in account auto-registration (`--auto-register <email>`): off by default. `email` seals an address, empty string removes `owner.auto-register`, null reads status."""
+        return self.command("auto_register", _args({}, email=email))
+
+    def auto_sync(self, on: Optional[bool] = None) -> AutoSyncResult:
+        """Opt-in browser cookie auto-sync (`--auto-sync`): off by default. `on` seals or removes `owner.auto-sync`; null reads status."""
+        return self.command("auto_sync", _args({}, on=on))
 
     def board(self) -> List[BoardRow]:
         """The contributors' leaderboard, from the chain's own logs."""
@@ -2182,12 +2333,16 @@ class OwnerCommands:
         """What the node's own key needs in USDC on Arc, which is also its gas: what it lacks for a write, what its identity registration needs once, and its deposit against the floor it keeps."""
         return self.command("funding")
 
+    def google_profiles(self) -> List[GoogleProfile]:
+        """Lists imported Google browser profiles available for Continue with Google across sites (non-secret metadata only)."""
+        return self.command("google_profiles")
+
     def hands(self) -> Hands:
         """The sites' browsers the owner can take over, the agents' asks waiting on them, and the site being watched."""
         return self.command("hands")
 
     def hands_answer(self, site: str, ask: str, text: str, submit: Optional[bool] = None, via: Optional[str] = None) -> HandsAnswerResult:
-        """Answers an agent's ask with what the owner sent from another device (`remote_answers` on): `text`, a two-step code, is typed into the page's code field as the owner's own typing, said as [typed by the owner] in anything the browser returns to an agent and kept out of the walk record, then Enter is pressed (`submit` false skips it) and the page is given back with done. `ask` names the ask (`hands` lists them); one that no longer waits, or is a card payment, is refused and nothing is typed. The code is never logged or answered."""
+        """Answers an agent's ask by immediately injecting a one-time code (`text`) into the target OTP field (or the page's detected code field) as the owner's own typing, said as [typed by the owner] in anything the browser returns to an agent and kept out of the walk record, then presses Enter (`submit` false skips it; omitted uses the ask's default) and gives the page back with done. Works directly from the local Unbrowse window or for an explicit `wait_otp` ask; remote devices (`via` other than `window`) require `remote_answers` on. `ask` names the ask (`hands` lists them); one that no longer waits, or is a card payment, is refused and nothing is typed. The code is never logged or answered."""
         return self.command("hands_answer", _args({"site": site, "ask": ask, "text": text}, submit=submit, via=via))
 
     def hands_give_back(self, site: str, done: Optional[bool] = None, ask: Optional[str] = None, via: Optional[str] = None) -> HandsGiveBackResult:
@@ -2209,6 +2364,10 @@ class OwnerCommands:
     def identity(self) -> Identity:
         """This node's own address, the key that signs its writes and pays their gas, and whether this run made it."""
         return self.command("identity")
+
+    def import_google_profiles(self) -> List[GoogleProfile]:
+        """Copies signed-in Google auth cookies from all local Chromium browser profiles (Default, Profile 1..N) into isolated per-profile jars and re-seeds bound sites so Continue with Google works without re-signing in."""
+        return self.command("import_google_profiles")
 
     def import_session(self, host: str) -> ImportSessionResult:
         """Takes a site's cookies from the owner's browsers on this machine (the Chromium browsers first, then Firefox and Safari, the first that holds the site's session kept whole) into the node's session for it, answering how many it kept."""
@@ -2289,6 +2448,10 @@ class OwnerCommands:
     def payment_approver(self, approver: Optional[Literal["dialog", "sdk"]] = None) -> PaymentApprover:
         """Who approves a card payment an agent waits on: `dialog` (the default: the owner's yes in the node's dialog, or by passphrase) or `sdk` (`hands_give_back` naming the ask approves it with no dialog, for an owner who answers on another device, such as the daemon hub's Telegram bot). Card payments only: the recovery phrase, vault passwords, spend caps and wallets still wait on the dialog. Turning `sdk` on asks the owner first, in the dialog; `dialog` asks nothing. `approver` sets it; null only reads it."""
         return self.command("payment_approver", _args({}, approver=approver))
+
+    def pending_approvals(self) -> PendingApprovals:
+        """Every action currently waiting on the owner across browser hand-offs, card checkout holds, and headless confirmations."""
+        return self.command("pending_approvals")
 
     def remote_answers(self, on: Optional[bool] = None, via: Optional[str] = None) -> RemoteAnswersResult:
         """Whether an agent's ask for the owner (a sign-in, a two-step code) may be answered from another device through the owner SDK, such as the daemon hub's Telegram bot: off by default. With it on, an ask reaches the owner while such a device keeps calling this command with `via` (within 30 s), though no window is open on the machine, and `hands_answer` types the code they send into the page. Turning it on asks the owner first, in the node's dialog; off asks nothing. `on` sets it; null only reads it. `via` names the device that is there ("Telegram")."""
@@ -2422,6 +2585,18 @@ class OwnerCommands:
         """The logins in the vault, never a password."""
         return self.command("vault_list")
 
+    def vault_profile(self) -> List[VaultProfile]:
+        """The owner's saved profile fields across all named profiles (mobile numbers, registration emails, full name, company): profile, field, label, masked hint and updated timestamp. Never raw values."""
+        return self.command("vault_profile")
+
+    def vault_profile_remove(self, field: str, profile: Optional[str] = None) -> None:
+        """Removes a saved owner profile field from the vault."""
+        return self.command("vault_profile_remove", _args({"field": field}, profile=profile))
+
+    def vault_profile_set(self, field: str, value: str, profile: Optional[str] = None, label: Optional[str] = None) -> VaultProfile:
+        """Saves or updates a reusable owner profile field under a named profile (defaults to `default`), sealed in the vault and exposed to agents only as `vault:profile:<profile>:<field>`."""
+        return self.command("vault_profile_set", _args({"field": field, "value": value}, profile=profile, label=label))
+
     def vault_remove(self, site: str, account: str) -> None:
         """Removes a login from the vault."""
         return self.command("vault_remove", {"site": site, "account": account})
@@ -2433,6 +2608,18 @@ class OwnerCommands:
     def vault_rotate(self, site: str, account: str) -> VaultLogin:
         """Moves a derived login on to its next password; the old one is gone."""
         return self.command("vault_rotate", {"site": site, "account": account})
+
+    def vault_sso(self) -> List[SsoBinding]:
+        """Lists remembered site -> Google/SSO sign-in bindings."""
+        return self.command("vault_sso")
+
+    def vault_sso_remove(self, site: str) -> None:
+        """Removes a remembered site -> Google/SSO sign-in binding."""
+        return self.command("vault_sso_remove", {"site": site})
+
+    def vault_sso_set(self, site: str, email: str, provider: Optional[str] = None, profile: Optional[str] = None) -> SsoBinding:
+        """Binds a site to a Google/SSO account profile and immediately seeds that Google profile's cookies into the site's browser profile."""
+        return self.command("vault_sso_set", _args({"site": site, "email": email}, provider=provider, profile=profile))
 
     def wallet(self) -> Wallet:
         """The owner's wallet on the chain: what it holds, the deposit, earnings and what is ready to take, and the node's fee and how it is split."""

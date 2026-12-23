@@ -2,30 +2,10 @@
 and drive the node's browser by hand when a page needs it. ``UnbrowseOwner`` runs the node as its owner; ``wire`` holds
 the node's records as they cross the wire, generated from its agent-api.json."""
 
-from . import _generated as wire
-from ._generated import OwnerCommands
-from .browser import Browser
-from .client import (
-    DEFAULT_NODE,
-    AuthenticationError,
-    BadRequestError,
-    BrowserMissingError,
-    ConflictError,
-    NodeConnectionError,
-    NodeTimeoutError,
-    NodeUnavailableError,
-    NotFoundError,
-    PaymentRequiredError,
-    PermissionDeniedError,
-    UnbrowseError,
-    UnbrowseNode,
-    UnprocessableEntityError,
-)
+from typing import TYPE_CHECKING
 
-# The familiar name: ``Unbrowse()`` reads UNBROWSE_AGENT_TOKEN and UNBROWSE_NODE, as ``OpenAI()`` reads its key.
-Unbrowse = UnbrowseNode
-from .models import AnswerField, AnswerFields, BrowseReply, CallNetwork, CallResult, Capabilities, Card, Cut, DoResult, JudgeResult, LearnedRoute, LinkPreview, Login, NetworkEntry, NetworkOffers, NetworkSkipped, OfferedEntry, PageAnswer, PagesResult, PaymentRefused, ReportResult, Reputation, Retry, Route, RouteFailure, RouteInput, RouteInputOption, RouteStep, SkippedEntry, Truncated, Whoami, WrongPage
-from .owner import UnbrowseOwner
+if TYPE_CHECKING:
+    from ._api import *
 
 __version__ = "0.1.0"
 
@@ -82,3 +62,17 @@ __all__ = [
     "Login",
     "Card",
 ]
+
+
+def __getattr__(name: str):
+    # Python imports this package before unbrowse.cli, even when it only launches a binary.
+    if name not in __all__:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from . import _api
+
+    globals().update({key: getattr(_api, key) for key in __all__})
+    return globals()[name]
+
+
+def __dir__():
+    return sorted(set(globals()).union(__all__))
