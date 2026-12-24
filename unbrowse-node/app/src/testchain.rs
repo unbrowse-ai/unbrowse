@@ -281,26 +281,41 @@ pub async fn lying_rpc(real: reqwest::Url, behind: Arc<std::sync::atomic::Atomic
                 let fin = ask(serde_json::json!({"jsonrpc": "2.0", "id": 0, "method": "eth_getBlockByNumber", "params": ["finalized", false]})).await;
                 let fin = u64::from_str_radix(fin["result"]["number"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
                 let stale = format!("{:#x}", fin.saturating_sub(behind.load(std::sync::atomic::Ordering::SeqCst)));
-                let mut req: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                let logs = req["method"] == "eth_getLogs";
-                let reply = if req["method"] == "eth_blockNumber" {
-                    serde_json::json!({"jsonrpc": "2.0", "id": req["id"].clone(), "result": stale})
-                } else {
-                    if let Some(params) = req["params"].as_array_mut() {
-                        for v in params.iter_mut() {
-                            if matches!(v.as_str(), Some("latest" | "safe" | "finalized" | "pending")) {
-                                *v = serde_json::Value::String(stale.clone());
+                // Apply the same test fault to each RPC in a batch, retaining each request ID.
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let batch = body.is_array();
+                let requests = match body {
+                    serde_json::Value::Array(items) => items,
+                    one => vec![one],
+                };
+                let mut replies = Vec::with_capacity(requests.len());
+                for mut req in requests {
+                    let logs = req["method"] == "eth_getLogs";
+                    let reply = if req["method"] == "eth_blockNumber" {
+                        serde_json::json!({"jsonrpc": "2.0", "id": req["id"].clone(), "result": stale})
+                    } else {
+                        if let Some(params) = req["params"].as_array_mut() {
+                            for v in params.iter_mut() {
+                                if matches!(v.as_str(), Some("latest" | "safe" | "finalized" | "pending")) {
+                                    *v = serde_json::Value::String(stale.clone());
+                                }
                             }
                         }
+                        ask(req).await
+                    };
+                    let mut reply = reply;
+                    let forged = forge.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    if let (true, Some(f), Some(found)) = (logs, forged, reply["result"].as_array_mut()) {
+                        found.push(f);
                     }
-                    ask(req).await
-                };
-                let mut reply = reply;
-                let forged = forge.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                if let (true, Some(f), Some(found)) = (logs, forged, reply["result"].as_array_mut()) {
-                    found.push(f);
+                    replies.push(reply);
                 }
-                let out = reply.to_string();
+                let out = if batch {
+                    serde_json::Value::Array(replies)
+                } else {
+                    replies.pop().unwrap()
+                }
+                .to_string();
                 let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", out.len());
                 let _ = conn.write_all(head.as_bytes()).await;
                 let _ = conn.write_all(out.as_bytes()).await;
