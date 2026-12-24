@@ -200,6 +200,8 @@ jobs:
     runs-on: ${{ fromJSON(needs.place.outputs.bank) }}
     timeout-minutes: 300
     strategy:
+      # Bound provider reservations across shards as well as within each shard.
+      max-parallel: 3
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(needs.place.outputs.shards) }}
@@ -474,7 +476,11 @@ jobs:
               guard="$RUNNER_TEMP/$nodes$round/guard.log"
               if [ -d "$folder/warm" ]; then
                 if [ "$scope" = slice ]; then before=$(chrome_count "$guard"); fi
-                for f in "$folder"/warm/*.args; do one "$f" & done
+                for f in "$folder"/warm/*.args; do
+                  [ -f "$f" ] || continue
+                  # One top1k client per round, at most four rounds per shard.
+                  if [ "$scope" = top1k ]; then one "$f"; else one "$f" & fi
+                done
                 wait
                 if [ "$scope" = slice ]; then record_launches "$before" "$folder/warm/chrome-launches.txt"; fi
               fi
@@ -640,7 +646,11 @@ jobs:
               guard="$RUNNER_TEMP/$nodes$round/guard.log"
               if [ -d "$folder/warm" ]; then
                 if [ "$scope" = slice ]; then before=$(chrome_count "$guard"); fi
-                for f in "$folder"/warm/*.args; do one "$f" & done
+                for f in "$folder"/warm/*.args; do
+                  [ -f "$f" ] || continue
+                  # One top1k client per round, at most four rounds per shard.
+                  if [ "$scope" = top1k ]; then one "$f"; else one "$f" & fi
+                done
                 wait
                 if [ "$scope" = slice ]; then record_launches "$before" "$folder/warm/chrome-launches.txt"; fi
               fi
