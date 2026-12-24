@@ -498,7 +498,7 @@ jobs:
       - name: Start the node
         env:
           AGENT_BROWSER_FILE_ROOT: ${{ github.workspace }}/qa-shots
-        run: mkdir -p qa-shots && sh .github/qa/start-node.sh unbrowse-node/target/debug/unbrowse-node "$GITHUB_WORKSPACE/unbrowse-node/target/debug/unb" "$RUNNER_TEMP/unbrowse"
+        run: mkdir -p qa-shots && sh .github/qa/start-node.sh unbrowse-node/target/debug/unbrowse-node "$GITHUB_WORKSPACE/unbrowse-node/target/debug/unb" "$RUNNER_TEMP/unbrowse" advanced
 
       # The owner's surfaces for the agent: the terminal and the window (qa_tools.py). What they run is copied to the
       # temp folder first, where the agent can't Write: the programs, the window, the npm package and the tool itself,
