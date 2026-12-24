@@ -237,7 +237,6 @@ pub(crate) const LOGS_OVER_CAP: &str = "the RPC's logs are more than the node re
 /// `MAX_LOGS_PER_WINDOW` (R11-CHAIN-2): an answer over either is never kept; the window is halved and each half asked
 /// again, down to `MIN_LOG_SPAN` blocks, past which the read gives up with `LOGS_OVER_CAP`. A window refused because the
 /// RPC hasn't caught up with the head is asked again after a backoff.
-#[cfg(test)]
 pub(crate) async fn window_logs(url: &crate::proof::Url, filter: &alloy::rpc::types::Filter, start: u64, end: u64) -> Result<Vec<alloy::rpc::types::Log>, String> {
     window_read(url, filter, start, end).await.map(|(logs, _)| logs)
 }

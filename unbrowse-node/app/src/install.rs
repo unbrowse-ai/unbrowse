@@ -227,7 +227,7 @@ pub fn strip_instruction_block(existing: &str) -> Option<String> {
     let after = existing[*end + INSTRUCTION_END.len()..].trim_start_matches('\n');
     let out = match (before.is_empty(), after.is_empty()) {
         (true, true) => String::new(),
-        (true, false) => after.to_owned(),
+        (true, false) => format!("{after}"),
         (false, true) => format!("{before}\n"),
         (false, false) => format!("{before}\n\n{after}"),
     };

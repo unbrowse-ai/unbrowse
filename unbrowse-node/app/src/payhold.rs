@@ -433,7 +433,6 @@ pub fn release(site: &str) -> Result<usize, String> {
 }
 
 /// [`release`], said in the activity log as the owner's: the checkout `how` they called it (finished or dismissed).
-#[cfg(test)]
 pub fn release_by(site: &str, how: &str) -> Result<usize, String> {
     release_and_emit(site, Some(how), |_| {})
 }

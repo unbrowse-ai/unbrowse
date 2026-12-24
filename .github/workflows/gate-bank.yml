@@ -300,7 +300,7 @@ jobs:
           echo "UNBROWSE_BROWSER=$browser" >> "$GITHUB_ENV"
       # On its own (a release branch, nightly, by hand) or on a different OS than the caller's Linux build (slice on lewis-mbp), build locally.
       - if: ${{ !inputs.build_digest || runner.os != 'Linux' }}
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.99.1
       - if: ${{ !inputs.build_digest || runner.os != 'Linux' }}

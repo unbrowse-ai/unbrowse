@@ -797,7 +797,9 @@ async fn chain_http_connect(url: &url::Url, addrs: &[SocketAddr]) -> Option<TcpS
         None
     };
     for addr in addrs {
-        let mut server = connect_upstream(url, port).await?;
+        let Some(mut server) = connect_upstream(url, port).await else {
+            return None;
+        };
         let authority = match addr {
             SocketAddr::V4(v4) => format!("{}:{}", v4.ip(), v4.port()),
             SocketAddr::V6(v6) => format!("[{}]:{}", v6.ip(), v6.port()),
