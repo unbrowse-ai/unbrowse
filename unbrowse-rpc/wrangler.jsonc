@@ -23,6 +23,7 @@
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Members"] }],
   // Each member node's calls, per minute: well above a node's steady pace, low enough that one key can't run up the bill.
   "ratelimits": [{ "name": "PER_NODE", "namespace_id": "5042", "simple": { "limit": 600, "period": 60 } }],
-  // Invocation logs would record each request's URL, a node's pass among it: kept off, and the worker logs nothing.
+  // Invocation logs would record each request's URL, a node's pass among it: kept off. The worker's one line of its own
+  // (src/worker.js `spendLine`) names methods and counts, and only a live tail sees it.
   "observability": { "enabled": false }
 }

@@ -20,7 +20,7 @@ const hooks = registerHooks({
     return nextResolve(specifier, context);
   },
 });
-const { default: worker, Members, resetRpcCache } = await import("../src/worker.js");
+const { default: worker, Members, resetRpcCache, spendLine } = await import("../src/worker.js");
 hooks.deregister();
 
 const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
@@ -826,4 +826,68 @@ test("relay skips Members.gas on rejected RPC methods", async () => {
   const j = await r.json();
   assert.equal(j.error.code, -32601);
   assert.equal(gasCalls, 0, "refused method must never trigger Members.gas");
+});
+
+test("a block header is bought once for every node, whatever region each is in", async () => {
+  const origFetch = globalThis.fetch;
+  let bought = [];
+  let served = (n) => ({ number: n, hash: `0xhash${n}`, transactions: [] });
+  globalThis.fetch = async (_url, init) => {
+    const calls = JSON.parse(init.body);
+    bought.push(...calls.map((c) => c.params[0]));
+    await new Promise((r) => setTimeout(r, 5));
+    return Response.json(calls.map((c) => ({ jsonrpc: "2.0", id: c.id, result: served(c.params[0]) })));
+  };
+  try {
+    const env = makeEnv();
+    const store = makeMembersDO({ RPC_URL_ARC_MAINNET: env.RPC_URL_ARC_MAINNET });
+    let up = true;
+    env.MEMBERS = {
+      idFromName: (name) => name,
+      get: (name) =>
+        name === "members"
+          ? { has: async () => true }
+          : { headers: async (network, numbers) => { assert.equal(name, `headers:${network}`); if (!up) throw new Error("gone"); return store.headers(network, numbers); } },
+    };
+    // A fresh cache a call: each node's region has none of the others' answers.
+    const ask = async (numbers) => {
+      resetRpcCache({ edgeCache: null });
+      const body = numbers.map((n, i) => ({ jsonrpc: "2.0", id: 100 + i, method: "eth_getBlockByNumber", params: [n, false] }));
+      const r = await worker.fetch(
+        new Request(`https://rpc.unbrowse.ai/arc-mainnet/${makeSigner().signPass("arc-mainnet")}`, { method: "POST", body: JSON.stringify(body) }),
+        env,
+        { waitUntil() {} },
+      );
+      const answers = await r.json();
+      assert.deepEqual(answers.map((a) => a.id), numbers.map((_, i) => 100 + i));
+      return answers.map((a) => a.result);
+    };
+    const first = await ask(["0x1", "0x2", "0x3"]);
+    assert.deepEqual(first.map((h) => h.hash), ["0xhash0x1", "0xhash0x2", "0xhash0x3"]);
+    assert.deepEqual(await ask(["0x2", "0x3", "0x4"]), ["0x2", "0x3", "0x4"].map(served));
+    assert.deepEqual(bought, ["0x1", "0x2", "0x3", "0x4"], "only the block no node had read is bought");
+
+    // Two nodes at the same moment share one purchase.
+    bought = [];
+    const [a, b] = await Promise.all([store.headers("arc-mainnet", ["0x9"]), store.headers("arc-mainnet", ["0x9"])]);
+    assert.deepEqual(a, b);
+    assert.deepEqual(bought, ["0x9"]);
+
+    // A block the provider hasn't is never kept, and a store that fails costs the node nothing but the sharing.
+    served = () => null;
+    assert.deepEqual(await store.headers("arc-mainnet", ["0xa"]), [null]);
+    served = (n) => ({ number: n, hash: "0xlater" });
+    assert.equal((await store.headers("arc-mainnet", ["0xa"]))[0].hash, "0xlater");
+    up = false;
+    assert.equal((await ask(["0xb"]))[0].hash, "0xlater");
+  } finally {
+    globalThis.fetch = origFetch;
+    resetRpcCache();
+  }
+});
+
+test("what a request costs the provider is said by method, and never by node", () => {
+  assert.equal(spendLine([{ method: "eth_getBlockByNumber" }, { method: "eth_getBlockByNumber" }]), 'spend {"eth_getBlockByNumber":2}');
+  const call = { method: "eth_call", params: [{ from: "0xnode", to: "0x8004a169aaaa", data: "0x70a08231ffff" }, "latest"] };
+  assert.equal(spendLine(call), 'spend {"eth_call:0x8004a169:0x70a08231":1}');
 });

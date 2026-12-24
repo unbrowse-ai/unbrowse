@@ -28,6 +28,8 @@ import { answer } from "./exit.js";
 const MAX_NODES_PER_USER = 10;
 /** How long a Worker keeps Privy's published keys before reading them again (a membership: gate.js `cachedMember`). */
 const JWKS_TTL_MS = 10 * 60 * 1000;
+/** The headers `Members.headers` keeps, about 2 KiB each: over an hour of Arc's blocks. */
+const MAX_KEPT_HEADERS = 10_000;
 /** How long Members.gas remembers a node already held >= LOW_WEI so Worker isolate recycles do not re-poll upstream eth_getBalance. */
 const FUNDED_CHECK_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 
@@ -191,6 +193,50 @@ export class Members extends DurableObject {
     });
   }
 
+  /** The headers of blocks `numbers` (hex) on `network`, in that order, `null` for one not served: each bought from the
+   *  provider once for every node. A node following the chain reads every block's header, and the edge cache is one a
+   *  region, so eight nodes in eight regions bought each header eight times: 84% of what the provider billed (24 December
+   *  2026). Asked of the object named `headers:<network>`, never of the member list. A header is only what the RPC says:
+   *  a node rehashes each and asks again by hash for one that isn't on its chain, so one kept here can't mislead it. */
+  async headers(network, numbers) {
+    this.kept ??= new Map();
+    this.coming ??= new Map();
+    const missing = [...new Set(numbers)].filter((n) => !this.kept.has(n) && !this.coming.has(n));
+    if (missing.length) {
+      const bought = this.buyHeaders(network, missing);
+      for (const n of missing) this.coming.set(n, bought);
+    }
+    const waits = new Set(numbers.map((n) => this.coming.get(n)).filter(Boolean));
+    const fresh = Object.assign({}, ...(await Promise.all(waits)));
+    return numbers.map((n) => this.kept.get(n) ?? fresh[n] ?? null);
+  }
+
+  /** Buys `numbers`' headers in one batch and keeps those served, the longest kept going first. What didn't come is
+   *  absent, never an error: the caller asks for it as it would have. */
+  async buyHeaders(network, numbers) {
+    const got = {};
+    try {
+      const calls = numbers.map((n, id) => ({ jsonrpc: "2.0", id, method: "eth_getBlockByNumber", params: [n, false] }));
+      const r = await postUpstream(upstreamUrl(network, this.env), calls, { retry429: true });
+      const answers = r.ok ? await r.json() : [];
+      for (const a of Array.isArray(answers) ? answers : []) {
+        const n = numbers[a?.id];
+        if (n === undefined || a.error || a.result?.number !== n) continue;
+        got[n] = a.result;
+        this.kept.set(n, a.result);
+      }
+      for (const n of this.kept.keys()) {
+        if (this.kept.size <= MAX_KEPT_HEADERS) break;
+        this.kept.delete(n);
+      }
+    } catch {
+      // Unreachable, or an answer that doesn't read: nothing came.
+    } finally {
+      for (const n of numbers) this.coming.delete(n);
+    }
+    return got;
+  }
+
   /** Whether `node` is a member. */
   async has(node) {
     return this.sql.exec("SELECT 1 FROM members WHERE node = ?", node).toArray().length > 0;
@@ -295,9 +341,22 @@ async function readCapped(request, limit) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/** What a request costs the provider, for a live tail (nothing is stored: wrangler.jsonc keeps observability off): each
+ *  method and how many of it, an `eth_call` with the contract function it asks. Never a node, a pass or an account. */
+export function spendLine(payload) {
+  const n = new Map();
+  for (const c of Array.isArray(payload) ? payload : [payload]) {
+    const tx = c?.method === "eth_call" ? c.params?.[0] : null;
+    const name = tx ? `eth_call:${String(tx.to).slice(0, 10)}:${String(tx.data ?? tx.input).slice(0, 10)}` : String(c?.method);
+    n.set(name, (n.get(name) || 0) + 1);
+  }
+  return `spend ${JSON.stringify(Object.fromEntries(n))}`;
+}
+
 /** Posts a JSON-RPC payload to `upstream`. For read-only requests without a stale fallback, absorbs brief HTTP 429
  *  bursts with bounded jittered retries (preventing node-side 10x retry storms and 50x `by_hash` batch fallbacks). */
 async function postUpstream(upstream, payload, { retry429 = false } = {}) {
+  console.log(spendLine(payload));
   const attempts = retry429 ? 3 : 1;
   let last = null;
   for (let i = 0; i < attempts; i++) {
@@ -485,6 +544,23 @@ async function relay(request, env, ctx, network, pass) {
       meta[i] = { call: c, policy, key, shouldBypass, hasStale: false };
     }),
   );
+
+  // Block headers no cache here has come from the one store every node shares; what it hasn't is asked for below.
+  const wanted = calls.flatMap((c, i) => (meta[i] && c.method === "eth_getBlockByNumber" && /^0x[0-9a-f]+$/.test(c.params?.[0]) && c.params[1] === false ? [i] : []));
+  if (wanted.length) {
+    const shared = env.MEMBERS.get(env.MEMBERS.idFromName(`headers:${network}`));
+    const headers = await Promise.resolve().then(() => shared.headers(network, wanted.map((i) => calls[i].params[0]))).catch(() => []);
+    await Promise.all(
+      wanted.map(async (i, k) => {
+        if (!headers[k]) return;
+        out[i] = { jsonrpc: "2.0", id: calls[i].id ?? null, result: headers[k] };
+        rpcCache.noteHead(network, calls[i].method, headers[k]);
+        await rpcCache.set(meta[i].key, network, headers[k], meta[i].policy, ctx, cacheOrigin);
+        meta[i] = undefined;
+        hitCount++;
+      }),
+    );
+  }
 
   // Deduplicate identical cacheable misses within the same batch; preserve caller IDs unless duplicated/missing.
   const forward = [];
