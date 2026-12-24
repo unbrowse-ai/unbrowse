@@ -695,6 +695,7 @@ mod tests {
     /// `"Public callers"` key presence.
     #[test]
     fn public_peer_health_enforces_mainnet_and_local_key() {
+        let _one = testchain::one_at_a_time_blocking();
         let _home = store::scratch_home("health-public-peer-guard");
         testchain::keep_local();
         chain::pick("arc-testnet").unwrap();
