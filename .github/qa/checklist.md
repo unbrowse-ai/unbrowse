@@ -116,7 +116,7 @@ is `blocked` too, with the tool's own words. Anything else that doesn't work is 
     `auto`; nothing learned and no page opened.
     Journeys: browser-never.
 16. **many pages in one ask.** `unbrowse_do` with goal `search Hacker News stories` and `pages`
-    `["https://hn.algolia.com/?q=python", "https://hn.algolia.com/?q=go", "https://hn.algolia.com/?q=java"]`: `how` is
+    `[{"url":"https://hn.algolia.com/?q=python"}, {"url":"https://hn.algolia.com/?q=go"}, {"url":"https://hn.algolia.com/?q=java"}]`: `how` is
     `pages`, with each page's `how` (`called`), its data, in the order asked, and a reply you could read whole.
     Journeys: many-pages-one-ask.
 17. **a version number reads as itself.** `unbrowse_do` with goal `latest version of serde` and url
