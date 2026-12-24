@@ -332,6 +332,8 @@ jobs:
           # The historical build takes a bearer MCP adapter. Other tagged nodes use this bench's signed MCP client.
           if [ -n "${NODE_REF:-}" ] && [ "${HISTORICAL_BEARER_MCP:-0}" != 1 ]; then
             git worktree add --detach "$RUNNER_TEMP/bench" HEAD
+            # The current MCP client has its own Cargo path dependencies, separate from the tagged node.
+            (cd "$RUNNER_TEMP/bench/unbrowse-node" && sh scripts/apply-tls-patch.sh)
             cargo build --locked --manifest-path "$RUNNER_TEMP/bench/unbrowse-node/Cargo.toml" --bin unb
             cp "$RUNNER_TEMP/bench/unbrowse-node/target/debug/unb" "$RUNNER_TEMP/unb-bench"
             echo "UNB_MCP=$RUNNER_TEMP/unb-bench" >> "$GITHUB_ENV"
