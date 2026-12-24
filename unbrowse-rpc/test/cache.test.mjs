@@ -731,3 +731,99 @@ test("brief upstream HTTP 429 on read-only batch is absorbed by retry, while eth
     globalThis.fetch = origFetch;
   }
 });
+
+test("eth_getBlockByNumber(finalized, false) cross-populates the numbered block header cache", async () => {
+  resetRpcCache();
+  const blockHex = "0x12345";
+  const blockObj = { number: blockHex, hash: "0x" + "ab".repeat(32), transactions: [] };
+  let upstreamCalls = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    upstreamCalls++;
+    const body = JSON.parse(init.body);
+    return Response.json({ jsonrpc: "2.0", id: body.id, result: blockObj });
+  };
+  try {
+    const signer = makeSigner();
+    const env = makeEnv();
+    const pass = signer.signPass("arc-mainnet");
+    const r1 = await worker.fetch(
+      new Request(`https://rpc.unbrowse.ai/arc-mainnet/${pass}`, {
+        method: "POST",
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_getBlockByNumber", params: ["finalized", false] }),
+      }),
+      env,
+      { waitUntil() {} },
+    );
+    assert.equal(r1.status, 200);
+    assert.equal(r1.headers.get("x-rpc-cache"), "miss");
+    assert.equal(upstreamCalls, 1);
+
+    const r2 = await worker.fetch(
+      new Request(`https://rpc.unbrowse.ai/arc-mainnet/${pass}`, {
+        method: "POST",
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "eth_getBlockByNumber", params: [blockHex, false] }),
+      }),
+      env,
+      { waitUntil() {} },
+    );
+    assert.equal(r2.status, 200);
+    assert.equal(r2.headers.get("x-rpc-cache"), "hit");
+    assert.equal(upstreamCalls, 1, "numbered finalized header must serve from cache without upstream call");
+    const j2 = await r2.json();
+    assert.equal(j2.id, 2);
+    assert.equal(j2.result.hash, blockObj.hash);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Members.gas persists funded-node check cooldown so cold isolates do not re-poll eth_getBalance", async () => {
+  let balanceCalls = 0;
+  const origFetch = globalThis.fetch;
+  const gasKey = makeSigner().priv;
+  globalThis.fetch = async () => {
+    balanceCalls++;
+    return Response.json({ jsonrpc: "2.0", id: 1, result: "0xde0b6b3a7640000" }); // 1 ETH >= LOW_WEI
+  };
+  try {
+    const m = makeMembersDO({ GAS_KEY: gasKey });
+    const node = "0x" + "33".repeat(20);
+    await m.gas(node, "arc-mainnet", 5042002, "https://upstream.example/");
+    await m.gas(node, "arc-mainnet", 5042002, "https://upstream.example/");
+    assert.equal(balanceCalls, 1, "second cold-isolate gas check for funded node must hit drip_checked instead of upstream");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("relay skips Members.gas on rejected RPC methods", async () => {
+  resetRpcCache();
+  let gasCalls = 0;
+  const signer = makeSigner();
+  const env = makeEnv({
+    GAS_KEY: makeSigner().priv,
+    MEMBERS: {
+      idFromName: () => "members",
+      get: () => ({
+        has: async () => true,
+        gas: async () => {
+          gasCalls++;
+          return { why: "ok" };
+        },
+      }),
+    },
+  });
+  const pass = signer.signPass("arc-mainnet");
+  const r = await worker.fetch(
+    new Request(`https://rpc.unbrowse.ai/arc-mainnet/${pass}`, {
+      method: "POST",
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "debug_traceTransaction", params: [] }),
+    }),
+    env,
+    { waitUntil(p) { p?.catch?.(() => {}); } },
+  );
+  const j = await r.json();
+  assert.equal(j.error.code, -32601);
+  assert.equal(gasCalls, 0, "refused method must never trigger Members.gas");
+});

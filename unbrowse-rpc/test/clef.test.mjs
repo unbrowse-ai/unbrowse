@@ -34,23 +34,32 @@ test("A member reaches the Clef model it names: clef is @cf/cloudflare/clef, cle
   const { model: _asked, ...asked } = input;
   let member = false;
   let limited = false;
+  let rateKey = null;
   const env = {
     MEMBERS: {
       idFromName: (name) => name,
       get: () => ({ has: async (node) => member && node === account.address.toLowerCase() }),
     },
-    PER_NODE: { limit: async () => ({ success: !limited }) },
+    PER_NODE: { limit: async ({ key }) => ((rateKey = key), { success: !limited }) },
     AI: { run: async (...args) => (calls.push(args), reply) },
   };
-  const ask = (proof, body, method = "POST") => worker.fetch(
-    new Request(`https://rpc.example/clef/${proof}/v1/systemone`, { method, body }), env,
+  const ask = (proof, body, method = "POST", headers = {}) => worker.fetch(
+    new Request(`https://rpc.example/clef/${proof}/v1/systemone`, { method, body, headers }), env,
   );
 
   assert.equal((await ask("invalid", JSON.stringify(input))).status, 401, "the Clef path must validate its signed pass");
   assert.equal((await ask(await passFor("arc-mainnet"), JSON.stringify(input))).status, 401);
   assert.equal((await ask(pass, JSON.stringify(input), "PUT")).status, 405);
-  assert.equal((await ask(pass, JSON.stringify(input))).status, 403);
   assert.deepEqual(calls, []);
+
+  // Regression test (UpRock 2026-12-19): a node that signed a local clef pass without signing in on unbrowse.ai
+  // must still get free Clef under the IP bucket instead of HTTP 403.
+  const nonMemberRes = await ask(pass, JSON.stringify(input), "POST", { "cf-connecting-ip": "203.0.113.9" });
+  assert.equal(nonMemberRes.status, 200, "a valid non-member pass must fall back to free Clef, not 403");
+  assert.equal(rateKey, "free:203.0.113.9", "non-member pass falls back to the IP rate-limit bucket");
+  assert.deepEqual(await nonMemberRes.json(), reply);
+  assert.deepEqual(calls, [["@cf/cloudflare/clef", { ...asked, model: "clef" }]]);
+  calls.length = 0;
 
   // A separate node avoids the production negative membership cache.
   const signedIn = privateKeyToAccount(generatePrivateKey());

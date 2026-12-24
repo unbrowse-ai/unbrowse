@@ -63,6 +63,18 @@ check(
   `a captcha task is answered in the solver's own shape, refused for a non-member (${create.status} ${createBody.errorCode ?? JSON.stringify(createBody).slice(0, 60)})`
 );
 
+// Clef is free for everyone: both public /clef/v1/systemone and /clef/<non-member-pass>/v1/systemone must answer 200
+// (nodes without unbrowse.ai sign-in still hold a locally signed pass).
+const clefProbe = {
+  model: "clef",
+  state: { goal: "pick" },
+  questions: { x: { type: "choice", instructions: "pick a or b", criteria: { a: "option a", b: "option b" } } },
+};
+const clefFree = await post("/clef/v1/systemone", clefProbe);
+check(clefFree.status === 200, `public Clef decision is free without sign-in (${clefFree.status})`);
+const clefNonMember = await post(`/clef/${pass("clef")}/v1/systemone`, clefProbe);
+check(clefNonMember.status === 200, `non-member pass on Clef falls back to free instead of 403 (${clefNonMember.status})`);
+
 if (fails.length) {
   console.log(`${fails.length} check(s) failed`);
   process.exit(1);

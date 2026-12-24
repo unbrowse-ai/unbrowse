@@ -28,6 +28,8 @@ import { answer } from "./exit.js";
 const MAX_NODES_PER_USER = 10;
 /** How long a Worker keeps Privy's published keys before reading them again (a membership: gate.js `cachedMember`). */
 const JWKS_TTL_MS = 10 * 60 * 1000;
+/** How long Members.gas remembers a node already held >= LOW_WEI so Worker isolate recycles do not re-poll upstream eth_getBalance. */
+const FUNDED_CHECK_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 
 const json = (body, status = 200, headers = {}) => Response.json(body, { status, headers: { "cache-control": "no-store", ...headers } });
 const rpcError = (id, code, message, status = 200) => json({ jsonrpc: "2.0", id: id ?? null, error: { code, message } }, status);
@@ -41,6 +43,7 @@ export class Members extends DurableObject {
     this.sql.exec("CREATE INDEX IF NOT EXISTS members_user ON members (user)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS drips (node TEXT NOT NULL, network TEXT NOT NULL, tx TEXT, wei TEXT NOT NULL, day INTEGER NOT NULL, PRIMARY KEY (node, network))");
     this.sql.exec("CREATE TABLE IF NOT EXISTS drip_hold (network TEXT PRIMARY KEY, until_ms INTEGER NOT NULL, why TEXT NOT NULL)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS drip_checked (node TEXT NOT NULL, network TEXT NOT NULL, until_ms INTEGER NOT NULL, PRIMARY KEY (node, network))");
     this.sql.exec("CREATE TABLE IF NOT EXISTS tasks (slot INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT, node TEXT NOT NULL, user TEXT NOT NULL, day INTEGER NOT NULL)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS tasks_day ON tasks (day, user)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS x402_nonces (network TEXT NOT NULL, payer TEXT NOT NULL, nonce TEXT NOT NULL, amount TEXT NOT NULL, status TEXT NOT NULL, tx TEXT, at INTEGER NOT NULL, PRIMARY KEY (network, payer, nonce))");
@@ -128,6 +131,8 @@ export class Members extends DurableObject {
       const today = day(nowMs);
       const sentBefore = this.sql.exec("SELECT 1 FROM drips WHERE node = ? AND network = ?", node, network).toArray().length > 0;
       if (sentBefore) return { why: withheld({ sentBefore: true, spentToday: 0n, balance: 0n }) };
+      const checked = this.sql.exec("SELECT until_ms FROM drip_checked WHERE node = ? AND network = ?", node, network).toArray()[0];
+      if (checked && Number(checked.until_ms) > nowMs) return { why: withheld({ sentBefore: false, spentToday: 0n, balance: LOW_WEI }) };
       const spentToday = this.sql
         .exec("SELECT wei FROM drips WHERE network = ? AND day = ?", network, today)
         .toArray()
@@ -152,7 +157,15 @@ export class Members extends DurableObject {
         return body.result;
       };
       const balance = BigInt(await rpc("eth_getBalance", [node, "latest"]));
-      if (balance >= LOW_WEI) return { why: withheld({ sentBefore: false, spentToday, balance }) };
+      if (balance >= LOW_WEI) {
+        this.sql.exec(
+          "INSERT INTO drip_checked (node, network, until_ms) VALUES (?, ?, ?) ON CONFLICT(node, network) DO UPDATE SET until_ms = excluded.until_ms",
+          node,
+          network,
+          Date.now() + FUNDED_CHECK_COOLDOWN_MS,
+        );
+        return { why: withheld({ sentBefore: false, spentToday, balance }) };
+      }
       const fee = await feeCap(rpc);
       const cost = dripCost(fee);
       const why = withheld({ sentBefore, spentToday, balance, cost });
@@ -306,6 +319,21 @@ async function postUpstream(upstream, payload, { retry429 = false } = {}) {
   return last;
 }
 
+/** Cross-populates the immutable numbered block header cache when `eth_getBlockByNumber("finalized"|"safe"|"latest", false)` returns a header. */
+async function crossCacheBlockHeader(network, call, result, ctx, cacheOrigin) {
+  if (!call || call.method !== "eth_getBlockByNumber" || !Array.isArray(call.params) || call.params.length < 2) return;
+  const tag = typeof call.params[0] === "string" ? call.params[0].toLowerCase() : "";
+  if (tag !== "finalized" && tag !== "safe" && tag !== "latest") return;
+  if (call.params[1] !== false) return;
+  if (!result || typeof result !== "object" || typeof result.number !== "string" || !/^0x[0-9a-fA-F]+$/.test(result.number)) return;
+  const numCall = { method: "eth_getBlockByNumber", params: [result.number.toLowerCase(), false] };
+  const numKey = cacheKey(network, numCall);
+  const numPolicy = tag === "finalized"
+    ? { ttlMs: 3_600_000, staleMs: 86_400_000, mutable: false, cacheableResult: (r) => r != null && typeof r === "object", ttlMsForResult: () => 3_600_000 }
+    : cachePolicy(numCall, rpcCache.knownHead(network));
+  if (numPolicy) await rpcCache.set(numKey, network, result, numPolicy, ctx, cacheOrigin);
+}
+
 async function relay(request, env, ctx, network, pass) {
   const net = NETWORKS[network];
   if (!net) return rpcError(null, -32601, `no network ${network}: arc-mainnet or arc-testnet`, 404);
@@ -315,11 +343,6 @@ async function relay(request, env, ctx, network, pass) {
   if (!(await isMember(env, p.node))) return rpcError(null, -32001, "this node isn't a member: its owner signs in with Privy on unbrowse.ai first", 403);
   const upstream = upstreamUrl(network, env);
   if (!upstream) return rpcError(null, -32603, `no upstream configured for ${network}`, 503);
-  // Its gas, once a network, beside the call rather than before it: the call never waits on a send.
-  if (env.GAS_KEY && !gassed.has(`${p.node}/${network}`)) {
-    gassed.add(`${p.node}/${network}`);
-    ctx.waitUntil(members(env).gas(p.node, network, net.chainId, upstream).catch(() => gassed.delete(`${p.node}/${network}`)));
-  }
   // One unit before the body is read, so a request that never parses still costs one; the batch's other calls after.
   if (env.PER_NODE && !(await withinRate(env.PER_NODE, p.node, [null]))) return rpcError(null, -32005, "rate limit exceeded", 429);
   const read = await readRpcBody(request);
@@ -335,6 +358,11 @@ async function relay(request, env, ctx, network, pass) {
   for (const c of calls) {
     const why = refusal(c);
     if (why) return rpcError(c && c.id, -32601, why);
+  }
+  // Its gas, once a network, only for valid accepted calls and beside the call rather than before it.
+  if (env.GAS_KEY && !gassed.has(`${p.node}/${network}`)) {
+    gassed.add(`${p.node}/${network}`);
+    ctx.waitUntil(members(env).gas(p.node, network, net.chainId, upstream).catch(() => gassed.delete(`${p.node}/${network}`)));
   }
   const cacheOrigin = new URL(request.url).origin;
   const hasWrite = calls.some((c) => c.method === "eth_sendRawTransaction");
@@ -394,6 +422,7 @@ async function relay(request, env, ctx, network, pass) {
           if (parsed && !parsed.error && Object.prototype.hasOwnProperty.call(parsed, "result")) {
             rpcCache.noteHead(network, body.method, parsed.result);
             await rpcCache.set(key, network, parsed.result, policy, ctx, cacheOrigin);
+            await crossCacheBlockHeader(network, body, parsed.result, ctx, cacheOrigin);
             return { ok: true, status: up.status, parsed };
           }
           return { ok: true, status: up.status, parsed, raw: text };
@@ -524,6 +553,7 @@ async function relay(request, env, ctx, network, pass) {
       rpcCache.noteHead(network, g.meta.call.method, ans.result);
       if (g.meta.policy && g.meta.key) {
         await rpcCache.set(g.meta.key, network, ans.result, g.meta.policy, ctx, cacheOrigin);
+        await crossCacheBlockHeader(network, g.meta.call, ans.result, ctx, cacheOrigin);
       }
     }
     for (const idx of g.indices) {
@@ -706,8 +736,7 @@ async function decide(request, env, pass) {
   if (pass !== undefined) {
     const proof = readPass(CLEF_SCOPE, pass, Math.floor(Date.now() / 1000));
     if (!proof.node) return json({ error: `not a member's pass: ${proof.why}` }, 401);
-    if (!(await isMember(env, proof.node))) return json({ error: "the node is not a member" }, 403);
-    caller = proof.node;
+    if (await isMember(env, proof.node)) caller = proof.node;
   }
   if (env.PER_NODE && !(await withinRate(env.PER_NODE, caller, [null]))) {
     return json({ error: "rate limit exceeded" }, 429);
