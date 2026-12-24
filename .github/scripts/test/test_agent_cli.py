@@ -520,6 +520,24 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertIn("orca/orcacyber-zero-1.5", routed["models"])
             self.assertNotIn("sk-orca-test", (d / "config.json").read_text(), "the config holds the key itself")
 
+    def test_surplus_requires_its_own_key_and_isolates_mcp(self):
+        with tempfile.TemporaryDirectory() as directory:
+            d = pathlib.Path(directory)
+            fake(d, "opencode", f'cp "$OPENCODE_CONFIG" "{d / "config.json"}"\n'
+                 'test "$SURPLUS_API_KEY" = fixture && test -z "$OPENAI_API_KEY" || exit 1\n'
+                 "printf '%s\\n' '{\"type\":\"text\",\"part\":{\"text\":\"ok\"}}'\n")
+            env = self.env(d, AGENT_AUTH="surplus", AGENT_CLI="claude", OPENAI_API_KEY="wrong", SURPLUS_API_KEY="")
+            self.assertEqual(run(env, ["--check-surplus"], cwd=d).returncode, 2)
+            env["SURPLUS_API_KEY"] = "fixture"
+            mcp = d / "mcp.json"
+            mcp.write_text(json.dumps({"mcpServers": {"node": {"command": "unb"}}}))
+            result = run(env, ["-p", "x", "--model", "other/model", "--output-format", "json", "--mcp-config", str(mcp)], cwd=d)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["agent_cli"]["model"], "surplus/gpt-6.3-astra")
+            config = (d / "config.json").read_text()
+            self.assertNotIn("fixture", config)
+            self.assertEqual(json.loads(config)["mcp"]["servers"]["node"]["command"], ["/usr/bin/env", "-u", "SURPLUS_API_KEY", "unb"])
+
     def test_chatgpt_uses_only_a_current_plan_oauth_access_grant(self):
         def token(**overrides):
             now = int(time.time())

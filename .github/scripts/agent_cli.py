@@ -74,6 +74,7 @@ BILLED_TOKENS_DEFAULT = 2_000_000
 # 2026 QA ran on a flash model nobody had chosen for it).
 DEFAULT_MODEL = "opencode-go/deepseek-v4-pro"
 SUBSCRIPTION_MODEL = "openai/gpt-6.2-sol#ultrafast-high"
+SURPLUS_MODEL = "surplus/gpt-6.3-astra"
 MODEL_KEYS = ("OPENAI_API_KEY", "OPENCODE_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
 # A gated model is not in the public registry opencode resolves a name against: OrcaRouter gives a key 229 models and the
 # world 213, and its security models (OrcaCyber Zero 1.5) are among the gated ones, so opencode says "Model unavailable"
@@ -290,6 +291,13 @@ def opencode_config(args: dict, servers: dict, model: str, discovered: list[str]
     45328727914)."""
     name_each_server_tool(args, servers, discovered=discovered)
     cfg: dict = {"update": "disable", "snapshots": False, "formatter": False}
+    if model == SURPLUS_MODEL:
+        cfg["providers"] = {"surplus": {
+            "package": "@opencode/ai/providers/openai-compatible",
+            "settings": {"baseURL": "https://api.surplusintelligence.ai/v1", "apiKey": "{env:SURPLUS_API_KEY}"},
+            "models": {"gpt-6.3-astra": {"modelID": "gpt-6.3-astra"}},
+        }}
+        cfg["agents"] = {"title": {"disabled": True}, "compaction": {"model": model}}
     if model == SUBSCRIPTION_MODEL:
         cfg["providers"] = {"openai": {"models": {"gpt-6.2-sol": {"variants": [{
             "id": "ultrafast-high",
@@ -311,6 +319,8 @@ def opencode_config(args: dict, servers: dict, model: str, discovered: list[str]
     for name, server in servers.items():
         environment = server.get("env", {})
         command = [server["command"], *server.get("args", [])]
+        if model == SURPLUS_MODEL:
+            command = ["/usr/bin/env", "-u", "SURPLUS_API_KEY", *command]
         if model == SUBSCRIPTION_MODEL and "OPENAI_API_KEY" not in environment:
             # OpenCode's local MCP launcher inherits the model process's environment.
             command = ["/usr/bin/env", "-u", "OPENAI_API_KEY", *command]
@@ -406,6 +416,8 @@ def is_claude(model: str) -> bool:
 
 def pick_model(asked: str | None, env: dict) -> tuple[str, list[str]]:
     """The model opencode runs, and a line for each way it differs from what was asked. Refuses a Claude model."""
+    if (env.get("AGENT_AUTH") or "").casefold() == "surplus":
+        return SURPLUS_MODEL, []
     if (env.get("AGENT_AUTH") or "").casefold() == "chatgpt":
         return SUBSCRIPTION_MODEL, []
     notes: list[str] = []
@@ -516,6 +528,7 @@ def run_opencode(args: dict, workspace: str, access: str | None = None) -> int:
         )
         if servers and (args["stream"] or needs_prefix_expansion):
             discovery_env = dict(env)
+            discovery_env.pop("SURPLUS_API_KEY", None)
             if model == SUBSCRIPTION_MODEL:
                 # Match opencode_config's MCP launcher, which unsets OPENAI_API_KEY unless the server sets it explicitly.
                 discovery_env.pop("OPENAI_API_KEY", None)
@@ -846,10 +859,21 @@ def main(argv: list[str]) -> int:
         announce(notes)
         print(model)
         return 0
-    use_subscription = (os.environ.get("AGENT_AUTH") or "").casefold() == "chatgpt"
-    if use_subscription:
+    auth = (os.environ.get("AGENT_AUTH") or "").casefold()
+    use_subscription = auth == "chatgpt"
+    if auth != "surplus":
+        os.environ.pop("SURPLUS_API_KEY", None)
+    if use_subscription or auth == "surplus":
         for key in MODEL_KEYS:
             os.environ.pop(key, None)
+        if auth == "surplus":
+            for key in ("OPENCODE_CHATGPT_ACCESS_TOKEN", "OPENCODE_CHATGPT_CREDENTIAL_KEY", "ORCAROUTER_API_KEY"):
+                os.environ.pop(key, None)
+            if not os.environ.get("SURPLUS_API_KEY", "").strip():
+                print("::error::agent_cli: missing SURPLUS_API_KEY", file=sys.stderr)
+                return 2
+            if argv == ["--check-surplus"]:
+                return 0
     elif (os.environ.get("AGENT_CLI") or "claude") == "claude":
         return run_claude(argv)
     if use_subscription and argv == ["--check-subscription"]:

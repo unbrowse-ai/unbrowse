@@ -68,10 +68,7 @@ on:
         type: string
         default: ""
     secrets:
-      # Callers pass the broker key and optional short-lived access token explicitly.
-      OPENCODE_CHATGPT_ACCESS_TOKEN:
-        required: false
-      OPENCODE_CHATGPT_CREDENTIAL_KEY:
+      SURPLUS_API_KEY:
         required: false
       DASHBOARD_INGEST_KEY:
         required: false
@@ -113,9 +110,9 @@ concurrency:
 
 permissions: {}
 
-# Model calls use ChatGPT subscription OAuth through agent_cli.py.
+# Model calls use Surplus through agent_cli.py.
 env:
-  AGENT_AUTH: chatgpt
+  AGENT_AUTH: surplus
   AGENT_EMPTY_WORKSPACE: "1"
 
 jobs:
@@ -366,9 +363,7 @@ jobs:
         env:
           RUNS: ${{ env.GATE }}/runs
           NODES: n
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          SURPLUS_API_KEY: ${{ secrets.SURPLUS_API_KEY }}
         run: |
           runs="$RUNS"
           nodes="$NODES"
@@ -440,9 +435,7 @@ jobs:
         env:
           RUNS: ${{ env.GATE }}/runs
           NODES: n
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          SURPLUS_API_KEY: ${{ secrets.SURPLUS_API_KEY }}
         run: |
           runs="$RUNS"
           nodes="$NODES"
@@ -497,9 +490,7 @@ jobs:
       - name: The judges
         env:
           RUNS: ${{ env.GATE }}/runs
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          SURPLUS_API_KEY: ${{ secrets.SURPLUS_API_KEY }}
         run: |
           for f in "$RUNS/judge"/*.args; do
             [ -e "$f" ] || continue
@@ -536,9 +527,7 @@ jobs:
         env:
           RUNS: ${{ env.GATE }}/again
           NODES: a
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          SURPLUS_API_KEY: ${{ secrets.SURPLUS_API_KEY }}
         run: |
           runs="$RUNS"
           nodes="$NODES"
@@ -612,9 +601,7 @@ jobs:
         env:
           RUNS: ${{ env.GATE }}/again
           NODES: a
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          SURPLUS_API_KEY: ${{ secrets.SURPLUS_API_KEY }}
         run: |
           runs="$RUNS"
           nodes="$NODES"
@@ -671,9 +658,7 @@ jobs:
         if: ${{ !cancelled() && steps.again.outputs.n > 0 }}
         env:
           RUNS: ${{ env.GATE }}/again
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          SURPLUS_API_KEY: ${{ secrets.SURPLUS_API_KEY }}
         run: |
           for f in "$RUNS/judge"/*.args; do
             [ -e "$f" ] || continue
