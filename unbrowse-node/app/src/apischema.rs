@@ -144,7 +144,7 @@ pub fn types() -> Map<String, Value> {
                     "notes": list(s()), "route_failed": r("RouteFailure"), "network_skipped": r("NetworkSkipped"), "network_offers": r("NetworkOffers"), "payment_refused": r("PaymentRefused") }), &["route", "result"], true),
                 variant("how", &["network"], json!({ "entry": r("NetworkEntry"), "result": r("CallResult"), "route_failed": r("RouteFailure"), "network_skipped": r("NetworkSkipped"), "network_offers": r("NetworkOffers"), "payment_refused": r("PaymentRefused"), "explored": yes(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "ask": s() }),
                     &["entry", "result"], true),
-                variant("how", &["browse"], json!({ "site": s(), "page": s(), "why": s(), "note": s(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "ask": s(), "route_failed": r("RouteFailure"),
+                variant("how", &["browse"], json!({ "site": s(), "page": s(), "vault_logins": list(s()), "why": s(), "note": s(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "ask": s(), "route_failed": r("RouteFailure"),
                     "network_skipped": r("NetworkSkipped"), "network_offers": r("NetworkOffers"), "payment_refused": r("PaymentRefused") }), &["site", "page", "why", "next"], true),
                 // The work goes on behind the reply: `next` collects its answer by `ask` (`asks::answer_within`).
                 variant("how", &["working"], json!({ "ask": s(), "phase": s(), "note": s(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next") }), &["ask", "phase", "outcome", "outcome_from", "next"], true),
@@ -168,7 +168,7 @@ pub fn types() -> Map<String, Value> {
         (
             "BrowseReply",
             obj(
-                json!({ "site": s(), "output": s(), "learned": list(r("LearnedRoute")), "route_for_goal": r("LearnedRoute"), "note": s(),
+                json!({ "site": s(), "output": s(), "vault_logins": list(s()), "learned": list(r("LearnedRoute")), "route_for_goal": r("LearnedRoute"), "note": s(),
                     "owner": one_of(&["done", "declined", "no_answer"]), "url": s(), "waited_s": int(), "needs_owner": yes(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "ask": s(),
                     "auto_login": r("AutoLoginHint"), "candidate_logins": list(s()), "auto_register": r("AutoRegisterHint") }),
                 &["site", "output"],

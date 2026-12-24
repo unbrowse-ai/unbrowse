@@ -827,6 +827,7 @@ fn path_word(lower: &str, word: &str) -> bool {
 
 /// Extracts the macOS LaunchServices default HTTPS handler bundle identifier from a parsed
 /// `com.apple.launchservices.secure.plist` JSON representation (`LSHandlers`).
+#[cfg(any(target_os = "macos", test))]
 pub fn default_https_bundle_id_from(plist_json: &Value) -> Option<String> {
     let handlers = plist_json.get("LSHandlers")?.as_array()?;
     handlers.iter().rev().find_map(|h| {
