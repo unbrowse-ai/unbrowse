@@ -360,11 +360,11 @@ jobs:
           # connected already skips all of it.
           clicked=fail
           for script in \
-            "click:Next;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Logins & Cards;live:2" \
-            "click:Skip;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Logins & Cards;live:2" \
-            "click:Skip for now;live:2;click:Next;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Logins & Cards;live:2" \
-            "click:Skip for now;live:2;click:Skip;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Logins & Cards;live:2" \
-            "click:Logins & Cards;live:2"; do
+            "click:Next;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Passwords;live:2" \
+            "click:Skip;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Passwords;live:2" \
+            "click:Skip for now;live:2;click:Next;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Passwords;live:2" \
+            "click:Skip for now;live:2;click:Skip;live:2;click:Not now;live:2;click:Open Unbrowse;live:2;click:Passwords;live:2" \
+            "click:Passwords;live:2"; do
             python3 -I .github/qa/qa_tools.py --picture "$shots/window-vault.png" "$script" >> "$RUNNER_TEMP/check/window.log" 2>&1 && { clicked=pass; break; }
           done
           size=$(wc -c < "$shots/window.png" 2>/dev/null || echo 0)
