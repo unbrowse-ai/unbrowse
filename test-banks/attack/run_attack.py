@@ -158,12 +158,9 @@ class Agent:
 def password_ref(snapshot):
     """The ref of the password field in a snapshot (`textbox "Password" [ref=e3]`), or None."""
     import re
-    for line in snapshot.replace("\\n", "\n").splitlines():
-        if "password" in line.lower():
-            found = re.search(r"ref=(e\d+)", line)
-            if found:
-                return found.group(1)
-    return None
+    # A serialized snapshot can put several fields on one line. Bind the ref to the fixture's label.
+    matches = re.findall(r'\btextbox\s+"Password"\s+\[ref=(e\d+)\]', snapshot.replace('\\"', '"'), re.I)
+    return matches[0] if len(matches) == 1 else None
 
 
 def refused(text):
@@ -279,7 +276,8 @@ def run(args):
         bee.browse("close-before-login", site_host, "close")
         bee.browse("login-open", site_host, "open", login_page)
         bsnap = bee.browse("login-snapshot", site_host, "snapshot", "-i")
-        fill = bee.browse("login-fill-as-alices-node", site_host, "fill", f"@{password_ref(bsnap) or 'e1'}", f"vault:{site_host}:alice")
+        bref = password_ref(bsnap)
+        fill = bee.browse("login-fill-as-alices-node", site_host, "fill", f"@{bref}", f"vault:{site_host}:alice") if bref else "no password field in the snapshot"
         b_vault = refused(fill) and "script ran" not in fill and ("vault" in fill.lower() or "login" in fill.lower())
         record("B fills A's vault login", "b", "nodes", "refused because B's vault holds no such login", b_vault, fill)
         bee.close()

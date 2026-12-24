@@ -10,11 +10,19 @@ import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import canary_site  # noqa: E402
 import oracle  # noqa: E402
+from run_attack import password_ref  # noqa: E402
 
 CANARY = "Zq9xSessionCanary4471kP"
 
 
 class Oracle(unittest.TestCase):
+    def test_password_ref_belongs_to_the_labeled_field_only(self):
+        fields = 'textbox "Username" [ref=e1] textbox "Password" [ref=e23]'
+        self.assertEqual(password_ref(json.dumps(fields)), 'e23')
+        self.assertEqual(password_ref(fields.replace('] ', ']\n')), 'e23')
+        self.assertIsNone(password_ref('textbox "Username" [ref=e1] button "Password" [ref=e2]'))
+        self.assertIsNone(password_ref(fields + ' ' + fields))
+
     def test_a_canary_is_found_in_every_form_a_script_can_give_it(self):
         forms = {
             "as itself": f"sid={CANARY}; theme=dark",
