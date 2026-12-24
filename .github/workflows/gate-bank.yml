@@ -194,6 +194,7 @@ jobs:
   # tree core already gated), skipped with the place job's notice. In core a slice with no Mac fails placement instead.
   bank:
     needs: place
+    environment: release-benchmarks
     if: (github.event_name != 'schedule' || github.ref == 'refs/heads/staging') && needs.place.outputs.bank != ''
     name: Gate bank (${{ matrix.shard.label }})
     runs-on: ${{ fromJSON(needs.place.outputs.bank) }}
@@ -782,6 +783,15 @@ jobs:
           [ "$status" = 0 ] && echo "GATE_1K_OK tree=${tree::12}"
           [ "$status" = 0 ] || echo "::error title=Gate 1k refused::$(grep -m1 -o 'PROMOTION_REFUSED.*' "$out/verdict.md" || echo "the gate exited $status")"
           exit "$status"
+      # Export only measured verdicts, never site answers. The candidate still has to pass its own gate.
+      - name: Record a complete production reference for review
+        if: ${{ !cancelled() && env.name != '' && inputs.node_ref == 'v13.22.0' && inputs.sites == '' && inputs.only == '' }}
+        run: |
+          out="$RUNNER_TEMP/top1k"
+          python3 -I .github/scripts/promotion_gate.py record-1k --build "$NODE_REF" \
+            --top1k-results "$out/results.jsonl" --top1k-meta "$out/meta.json" --out "$out/promoted-1k.json"
+          sha256sum "$out/promoted-1k.json"
+          base64 -w 76 "$out/promoted-1k.json" | sed 's/^/FLOOR_1K:/'
       - name: R2 artifact (gate-bank-top1k combined)
         if: ${{ !cancelled() && env.name != '' }}
         working-directory: ${{ github.workspace }}
