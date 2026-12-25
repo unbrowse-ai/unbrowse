@@ -380,11 +380,33 @@ impl Written {
     }
 }
 
-/// Where `part` stands whole in `value`: with no letter or digit against either end, so `dress` never matches in
-/// `address`.
+/// Whether `prefix` ends with a packed protocol field-type marker (`!<digits><1 ascii letter>`, e.g. `!1s` in Maps `pb`).
+fn packed_tag_before(prefix: &str) -> bool {
+    let mut chars = prefix.chars().rev();
+    let Some(tag) = chars.next() else { return false };
+    if !tag.is_ascii_alphabetic() {
+        return false;
+    }
+    let mut saw_digit = false;
+    for c in chars {
+        if c.is_ascii_digit() {
+            saw_digit = true;
+        } else {
+            return saw_digit && c == '!';
+        }
+    }
+    false
+}
+
+/// Where `part` stands whole in `value`: with no letter or digit against either end (or immediately after a packed
+/// protocol field-type tag like `!1s`), so `dress` never matches in `address`.
 fn stands_in(value: &str, part: &str) -> Vec<usize> {
     let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
-    value.match_indices(part).map(|(at, _)| at).filter(|&at| !word(value[..at].chars().next_back()) && !word(value[at + part.len()..].chars().next())).collect()
+    value
+        .match_indices(part)
+        .map(|(at, _)| at)
+        .filter(|&at| (!word(value[..at].chars().next_back()) || packed_tag_before(&value[..at])) && !word(value[at + part.len()..].chars().next()))
+        .collect()
 }
 
 /// `value` with each whole `part` as `now`.
@@ -5829,6 +5851,17 @@ mod held_tests {
         assert_eq!((page[0].sits.as_str(), page[0].written), ("tiny%20house", Written::Percent));
         let plus = held_in(&slot(Loc::Query("from".into()), "/s?k=tiny+house"), &asked("tiny house"));
         assert_eq!((plus[0].sits.as_str(), plus[0].written), ("tiny+house", Written::Plus));
+        // A packed protocol field (`!1s<value>!7i20`, as in Maps `pb`) still binds the caller's value.
+        let packed_pb = held_in(
+            &slot(Loc::Query("pb".into()), "!1scoffee+Orchard+Road+Singapore!7i20!10b1"),
+            &asked("coffee Orchard Road Singapore"),
+        );
+        assert_eq!(packed_pb.len(), 1, "packed protocol string field binds caller input: {packed_pb:?}");
+        assert_eq!((packed_pb[0].sits.as_str(), packed_pb[0].written), ("coffee+Orchard+Road+Singapore", Written::Plus));
+        assert_eq!(
+            swapped("!1scoffee+Orchard+Road+Singapore!7i20!10b1", &packed_pb[0].sits, &packed_pb[0].written.write("ramen Tanjong Pagar Singapore")),
+            "!1sramen+Tanjong+Pagar+Singapore!7i20!10b1"
+        );
         // A code the page's address writes small, sent in capitals, is the caller's, and goes in in capitals.
         let code = held_in(&slot(Loc::Json("/journey/0/departCode".into()), "SIN"), &asked("sin"));
         assert_eq!((code[0].sits.as_str(), code[0].written), ("SIN", Written::Upper));

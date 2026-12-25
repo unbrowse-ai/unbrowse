@@ -46,9 +46,9 @@ concurrency:
 
 permissions: {}
 
-# Model calls use ChatGPT subscription OAuth through agent_cli.py.
+# Model calls use Surplus through agent_cli.py.
 env:
-  AGENT_AUTH: chatgpt
+  AGENT_AUTH: surplus
 
 jobs:
   # Single preflight job (security test -> QA scope -> runner placement) to save 2 VM starts and 2 queue hops per PR.
@@ -134,7 +134,7 @@ jobs:
             d="$STEAM_MACHINE_CARGO_TARGET_DIR/${RUNNER_NAME}/$(echo "$w" | tr / -)"
             mkdir -p "$d" && ln -sfn "$d" "$w/target"
           done
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: 1.99.1
       # Restored, never saved: staging's runs save these, and a pull request's build reaches no other run.
@@ -228,12 +228,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check the subscription OAuth grant
+      - name: Check the Surplus credential
         env:
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
-        run: python3 -I .github/scripts/agent_cli.py --check-subscription
+          SURPLUS_API_KEY: ${{ secrets.SURPLUS_API_KEY }}
+        run: python3 -I .github/scripts/agent_cli.py --check-surplus
       # The page sandbox and scratch-node.sh need Node 25 or later (26 is the LTS).
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -274,7 +272,7 @@ jobs:
       - name: Start the node
         env:
           AGENT_BROWSER_FILE_ROOT: ${{ github.workspace }}/qa-shots
-        run: mkdir -p qa-shots && sh .github/qa/start-node.sh unbrowse-node/target/debug/unbrowse-node "$GITHUB_WORKSPACE/unbrowse-node/target/debug/unb" "$RUNNER_TEMP/unbrowse"
+        run: mkdir -p qa-shots && sh .github/qa/start-node.sh unbrowse-node/target/debug/unbrowse-node "$GITHUB_WORKSPACE/unbrowse-node/target/debug/unb" "$RUNNER_TEMP/unbrowse" "${{ matrix.shard == 4 && 'advanced' || 'default' }}"
       # The owner's surfaces for the agent: the terminal and the window (qa_tools.py), copied to the temp folder first,
       # where the agent can't Write, so nothing the agent writes in the work tree is ever run (as in qa.yml).
       - name: The terminal and the window, for the agent
@@ -330,9 +328,7 @@ jobs:
         if: matrix.choice
         continue-on-error: true
         env:
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          SURPLUS_API_KEY: ${{ secrets.SURPLUS_API_KEY }}
         run: |
           cli="$GITHUB_WORKSPACE/.github/scripts/agent_cli.py"
           out="$RUNNER_TEMP/tool-choice"
@@ -362,9 +358,7 @@ jobs:
       - name: QA
         id: claude
         env:
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          SURPLUS_API_KEY: ${{ secrets.SURPLUS_API_KEY }}
           PROMPT: 'Read .github/qa/checklist.md and do what it says. CHECKS: ${{ matrix.checks }}. VAULT_READY: ${{ env.VAULT_READY }}. SHOTS: ${{ github.workspace }}/qa-shots. WORK: ${{ github.workspace }}/qa-work. FIXTURES: ${{ env.QA_FIXTURES }}'
         run: |
           echo "execution_file=$RUNNER_TEMP/qa-execution.jsonl" >> "$GITHUB_OUTPUT"
@@ -468,12 +462,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check the subscription OAuth grant
+      - name: Check the Surplus credential
         env:
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
-        run: python3 -I .github/scripts/agent_cli.py --check-subscription
+          SURPLUS_API_KEY: ${{ secrets.SURPLUS_API_KEY }}
+        run: python3 -I .github/scripts/agent_cli.py --check-surplus
       # As in qa.yml: when a run on staging with the same skills, queries, scripts, CLI and workflows already passed,
       # its pass is kept as an empty cache entry under their hash, and the sessions are not run again here. Looked up,
       # never saved: nothing a pull request did is remembered, so a pull request that changes a skill asks the model
@@ -515,9 +507,7 @@ jobs:
         if: steps.passed.outputs.cache-hit != 'true'
         continue-on-error: true
         env:
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          SURPLUS_API_KEY: ${{ secrets.SURPLUS_API_KEY }}
         run: |
           cli="$GITHUB_WORKSPACE/.github/scripts/agent_cli.py"
           out="$RUNNER_TEMP/skill-runs"
@@ -615,9 +605,7 @@ jobs:
         run: sh test-banks/gate/start-rounds.sh "$GATE/runs" n 17810
       - name: The clients, cold
         env:
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          SURPLUS_API_KEY: ${{ secrets.SURPLUS_API_KEY }}
         run: |
           runs="$GATE/runs"
           nodes=n
@@ -684,9 +672,7 @@ jobs:
 
       - name: The clients, warm
         env:
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          SURPLUS_API_KEY: ${{ secrets.SURPLUS_API_KEY }}
         run: |
           runs="$GATE/runs"
           nodes=n
@@ -736,9 +722,7 @@ jobs:
           echo "$n answer(s) to judge"
       - name: The judges
         env:
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          SURPLUS_API_KEY: ${{ secrets.SURPLUS_API_KEY }}
         run: |
           for f in "$GATE/runs/judge"/*.args; do
             [ -e "$f" ] || continue
@@ -766,9 +750,7 @@ jobs:
       - name: The clients, cold, again
         if: ${{ !cancelled() && steps.again.outputs.n > 0 }}
         env:
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          SURPLUS_API_KEY: ${{ secrets.SURPLUS_API_KEY }}
         run: |
           runs="$GATE/again"
           nodes=a
@@ -830,9 +812,7 @@ jobs:
       - name: The clients, warm, again
         if: ${{ !cancelled() && steps.again.outputs.n > 0 }}
         env:
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          SURPLUS_API_KEY: ${{ secrets.SURPLUS_API_KEY }}
         run: |
           runs="$GATE/again"
           nodes=a
@@ -880,9 +860,7 @@ jobs:
       - name: The judges, again
         if: ${{ !cancelled() && steps.again.outputs.n > 0 }}
         env:
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          SURPLUS_API_KEY: ${{ secrets.SURPLUS_API_KEY }}
         run: |
           for f in "$GATE/again/judge"/*.args; do
             [ -e "$f" ] || continue
@@ -971,7 +949,7 @@ jobs:
           mkdir -p "$qa/shots"
           chrome=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)
           python3 -I .github/qa/collect_shots.py --verdict "$qa/qa-verdict.json" --shots "$qa/shots" --chrome "$chrome" || true
-          python3 -I .github/qa/costs.py --label "QA (OpenCode, ChatGPT subscription)" "$qa"/qa-cost-*.json > "$qa/cost.md" || true
+          python3 -I .github/qa/costs.py --label "QA (OpenCode, Surplus)" "$qa"/qa-cost-*.json > "$qa/cost.md" || true
       - id: upload
         working-directory: ${{ github.workspace }}
         env:

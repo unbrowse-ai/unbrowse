@@ -1,0 +1,18 @@
+{
+  "claim": "Activation cohorts separate no recorded tool usage from unsuccessful calls, other successful tools and first goal answers",
+  "test": [
+    "sh",
+    ".contracts/regressions/activation-cohort.sh"
+  ],
+  "inputs": [
+    "unbrowse-telemetry/queries.sql",
+    "unbrowse-telemetry/test/store.test.mjs"
+  ],
+  "role": "source",
+  "against": "11821796",
+  "qualified": {
+    "at": "2026-12-12T17:59:05.587602+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

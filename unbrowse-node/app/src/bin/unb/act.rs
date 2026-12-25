@@ -6,21 +6,21 @@
 
 use std::collections::BTreeMap;
 
-use alloy::primitives::{keccak256, Address, B256, U256};
-use alloy::signers::local::PrivateKeySigner;
-use alloy::signers::SignerSync;
 use base64::Engine;
 use serde_json::{json, Value};
 
+use crate::x402::{pick_requirement, sign_x402_requirement};
+
 pub const DEFAULT_ENDPOINT: &str = "https://rpc.unbrowse.ai/clef";
 pub const CLEF_MODEL: &str = "clef";
+pub const CLEF_FLASH_MODEL: &str = "clef-flash";
 pub const DEFAULT_MAX_STEPS: usize = 12;
 pub const MAX_STEPS_CAP: usize = 30;
-const MAX_ELEMENTS: usize = 40;
+const MAX_ELEMENTS: usize = 60;
 const MAX_SNAPSHOT_CHARS: usize = 12_000;
 const DEFAULT_NETWORK: &str = "eip155:5042";
 
-pub const USAGE: &str = "usage: unb act --goal <words> [--url <page>] [--site <site>] [--session <name>] [--max-steps <1..30>] [--endpoint <url>] [--x402] [--network eip155:5042|eip155:8453] [--input key=value ...]";
+pub const USAGE: &str = "usage: unb act --goal <words> [--url <page>] [--site <site>] [--session <name>] [--model clef|clef-flash] [--max-steps <1..30>] [--endpoint <url>] [--x402] [--network eip155:5042|eip155:8453] [--input key=value ...]";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
@@ -28,6 +28,7 @@ pub struct Options {
     pub url: Option<String>,
     pub site: Option<String>,
     pub session: Option<String>,
+    pub model: String,
     pub max_steps: usize,
     pub endpoint: String,
     pub x402: bool,
@@ -41,6 +42,7 @@ pub fn parse_args(args: &[String], default_endpoint: Option<&str>) -> Result<Opt
     let mut url = None;
     let mut site = None;
     let mut session = None;
+    let mut model = CLEF_MODEL.to_string();
     let mut max_steps = DEFAULT_MAX_STEPS;
     let mut endpoint = default_endpoint
         .map(str::trim)
@@ -63,6 +65,13 @@ pub fn parse_args(args: &[String], default_endpoint: Option<&str>) -> Result<Opt
             "--url" => url = Some(next(&mut i, "--url")?),
             "--site" => site = Some(next(&mut i, "--site")?),
             "--session" => session = Some(next(&mut i, "--session")?),
+            "--model" => {
+                let m = next(&mut i, "--model")?;
+                if m != CLEF_MODEL && m != CLEF_FLASH_MODEL {
+                    return Err(format!("--model must be {CLEF_MODEL} or {CLEF_FLASH_MODEL}, not {m}"));
+                }
+                model = m;
+            }
             "--endpoint" => endpoint = next(&mut i, "--endpoint")?.trim().trim_end_matches('/').to_string(),
             "--x402" => x402 = true,
             "--network" => {
@@ -97,7 +106,7 @@ pub fn parse_args(args: &[String], default_endpoint: Option<&str>) -> Result<Opt
     if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
         return Err(format!("--endpoint must be an http(s) URL, not {endpoint}"));
     }
-    Ok(Options { goal, url, site, session, max_steps, endpoint, x402, network, inputs })
+    Ok(Options { goal, url, site, session, model, max_steps, endpoint, x402, network, inputs })
 }
 
 /// Extracts interactive element refs (`@e<N>` or `[ref=e<N>]`) from an `unbrowse_browse snapshot -i` text block.
@@ -120,14 +129,47 @@ pub fn extract_elements(snapshot: &str) -> BTreeMap<String, String> {
             continue;
         }
         let id = format!("@e{}", &rest[..digits_len]);
-        let label: String = trimmed.chars().take(120).collect();
+        let label: String = trimmed.chars().take(180).collect();
         out.entry(id).or_insert(label);
     }
     out
 }
 
-/// Builds a bounded `/v1/systemone` payload targeting full `@cf/cloudflare/clef` (`model: "clef"`).
-/// Raw input values are never echoed to Clef: only input key names and `vault:` ref markers are sent.
+fn role_of_element_line(line: &str) -> &str {
+    let s = line.trim_start().strip_prefix("- ").unwrap_or(line.trim_start());
+    s.split_whitespace().next().unwrap_or("").trim_end_matches(':')
+}
+
+fn partition_element_targets(
+    elements: &BTreeMap<String, String>,
+) -> (BTreeMap<String, String>, BTreeMap<String, String>, BTreeMap<String, String>) {
+    let mut click = BTreeMap::new();
+    let mut type_text = BTreeMap::new();
+    let mut select = BTreeMap::new();
+    for (id, label) in elements {
+        match role_of_element_line(label) {
+            "textbox" | "searchbox" | "spinbutton" => {
+                type_text.insert(id.clone(), label.clone());
+            }
+            "combobox" => {
+                type_text.insert(id.clone(), label.clone());
+                select.insert(id.clone(), label.clone());
+                click.insert(id.clone(), label.clone());
+            }
+            "select" | "listbox" => {
+                select.insert(id.clone(), label.clone());
+            }
+            _ => {
+                click.insert(id.clone(), label.clone());
+            }
+        }
+    }
+    (click, type_text, select)
+}
+
+/// Builds a bounded `/v1/systemone` payload with speculative role-filtered target heads
+/// (`click_target`, `type_text_target`, `select_target`) alongside `action`, so operation + target
+/// are resolved in one network round trip. Raw input values are never echoed to Clef.
 pub fn build_clef_request(
     opts: &Options,
     step: usize,
@@ -148,6 +190,7 @@ pub fn build_clef_request(
             (k, label)
         })
         .collect();
+    let (click_targets, type_targets, select_targets) = partition_element_targets(elements);
     let mut questions = json!({
         "goal_reached": {
             "type": "noul",
@@ -159,6 +202,7 @@ pub fn build_clef_request(
         },
         "action": {
             "type": "choice",
+            "instructions": format!("Goal: {}. Choose the single next browser action from the current page snapshot and history.", opts.goal),
             "criteria": {
                 "CLICK": "Click one interactive element to advance toward the goal",
                 "TYPE": "Fill a text input using one of the provided input keys",
@@ -174,6 +218,7 @@ pub fn build_clef_request(
         },
         "key": {
             "type": "choice",
+            "instructions": "Choose which keyboard key to press if action is PRESS.",
             "criteria": {
                 "Enter": "Submit form or activate focused element",
                 "Tab": "Move focus to next field",
@@ -184,13 +229,42 @@ pub fn build_clef_request(
         }
     });
     if !elements.is_empty() {
-        questions["element"] = json!({ "type": "choice", "criteria": elements });
+        questions["element"] = json!({
+            "type": "choice",
+            "instructions": format!("Goal: {}. Choose the target element ref.", opts.goal),
+            "criteria": elements
+        });
+    }
+    if !click_targets.is_empty() {
+        questions["click_target"] = json!({
+            "type": "choice",
+            "instructions": format!("Goal: {}. Choose the best clickable element ref if action is CLICK. Use label, href, and ctx to disambiguate.", opts.goal),
+            "criteria": click_targets
+        });
+    }
+    if !type_targets.is_empty() {
+        questions["type_text_target"] = json!({
+            "type": "choice",
+            "instructions": format!("Goal: {}. Choose the best text input ref if action is TYPE.", opts.goal),
+            "criteria": type_targets
+        });
+    }
+    if !select_targets.is_empty() {
+        questions["select_target"] = json!({
+            "type": "choice",
+            "instructions": format!("Goal: {}. Choose the best select/dropdown ref if action is SELECT.", opts.goal),
+            "criteria": select_targets
+        });
     }
     if !safe_inputs.is_empty() {
-        questions["input_key"] = json!({ "type": "choice", "criteria": safe_inputs });
+        questions["input_key"] = json!({
+            "type": "choice",
+            "instructions": format!("Goal: {}. Choose which caller-supplied input key to fill if action is TYPE or SELECT.", opts.goal),
+            "criteria": safe_inputs
+        });
     }
     json!({
-        "model": CLEF_MODEL,
+        "model": opts.model,
         "state": {
             "goal": opts.goal,
             "step": step,
@@ -225,7 +299,12 @@ pub fn decide_browse_cmd(reply: &Value, opts: &Options, elements: &BTreeMap<Stri
     }
     let action = choice_of(reply, "action").unwrap_or("DONE");
     let first_el = || elements.keys().next().cloned();
-    let pick_el = || choice_of(reply, "element").map(str::to_string).or_else(first_el);
+    let pick_el = |head: &str| {
+        choice_of(reply, head)
+            .or_else(|| choice_of(reply, "element"))
+            .map(str::to_string)
+            .or_else(first_el)
+    };
     let pick_val = || {
         choice_of(reply, "input_key")
             .and_then(|k| opts.inputs.get(k))
@@ -234,9 +313,9 @@ pub fn decide_browse_cmd(reply: &Value, opts: &Options, elements: &BTreeMap<Stri
     };
     let cmd = match action {
         "DONE" => return Ok(None),
-        "CLICK" => vec!["click".into(), pick_el().ok_or("no_element")?],
-        "TYPE" => vec!["fill".into(), pick_el().ok_or("no_element")?, pick_val().ok_or("no_input")?],
-        "SELECT" => vec!["select".into(), pick_el().ok_or("no_element")?, pick_val().ok_or("no_input")?],
+        "CLICK" => vec!["click".into(), pick_el("click_target").ok_or("no_element")?],
+        "TYPE" => vec!["fill".into(), pick_el("type_text_target").ok_or("no_element")?, pick_val().ok_or("no_input")?],
+        "SELECT" => vec!["select".into(), pick_el("select_target").ok_or("no_element")?, pick_val().ok_or("no_input")?],
         "PRESS" => vec!["press".into(), choice_of(reply, "key").unwrap_or("Enter").into()],
         "SCROLL_UP" => vec!["scroll".into(), "up".into(), "600".into()],
         "SCROLL_DOWN" => vec!["scroll".into(), "down".into(), "600".into()],
@@ -249,106 +328,6 @@ pub fn decide_browse_cmd(reply: &Value, opts: &Options, elements: &BTreeMap<Stri
         other => return Err(format!("unsupported_action:{other}")),
     };
     Ok(Some(cmd))
-}
-
-/// Signs an exact EIP-3009 `TransferWithAuthorization` x402 payment header matching `unbrowse-rpc/src/x402.js`.
-pub fn sign_x402_requirement(req: &Value, private_key_hex: &str, now_s: u64, nonce_bytes: [u8; 32]) -> Result<String, String> {
-    let signer: PrivateKeySigner = private_key_hex
-        .trim()
-        .parse()
-        .map_err(|_| "invalid UNBROWSE_X402_KEY (expected 32-byte hex private key)".to_string())?;
-    let network = req.get("network").and_then(Value::as_str).ok_or("402 requirement missing network")?;
-    let chain_id: u64 = network
-        .strip_prefix("eip155:")
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| format!("unsupported x402 network: {network}"))?;
-    let asset_str = req.get("asset").and_then(Value::as_str).ok_or("402 requirement missing asset")?;
-    let pay_to_str = req.get("payTo").and_then(Value::as_str).ok_or("402 requirement missing payTo")?;
-    let amount_str = req
-        .get("amount")
-        .or_else(|| req.get("maxAmountRequired"))
-        .and_then(Value::as_str)
-        .ok_or("402 requirement missing amount")?;
-    let asset: Address = asset_str.parse().map_err(|_| "invalid x402 asset address".to_string())?;
-    let pay_to: Address = pay_to_str.parse().map_err(|_| "invalid x402 payTo address".to_string())?;
-    let value: U256 = amount_str.parse().map_err(|_| "invalid x402 amount".to_string())?;
-    let domain_name = req.pointer("/extra/name").and_then(Value::as_str).unwrap_or("USDC");
-    let domain_version = req.pointer("/extra/version").and_then(Value::as_str).unwrap_or("2");
-    let timeout = req.get("maxTimeoutSeconds").and_then(Value::as_u64).unwrap_or(300).clamp(30, 3600);
-    let valid_after = now_s.saturating_sub(60);
-    let valid_before = now_s + timeout;
-    let nonce = B256::from(nonce_bytes);
-    let from = signer.address();
-
-    let domain_type = keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
-    let mut domain_enc = Vec::with_capacity(5 * 32);
-    domain_enc.extend_from_slice(domain_type.as_slice());
-    domain_enc.extend_from_slice(keccak256(domain_name.as_bytes()).as_slice());
-    domain_enc.extend_from_slice(keccak256(domain_version.as_bytes()).as_slice());
-    domain_enc.extend_from_slice(&U256::from(chain_id).to_be_bytes::<32>());
-    domain_enc.extend_from_slice(&pad_addr(asset));
-    let domain_sep = keccak256(&domain_enc);
-
-    let auth_type = keccak256("TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)");
-    let mut auth_enc = Vec::with_capacity(7 * 32);
-    auth_enc.extend_from_slice(auth_type.as_slice());
-    auth_enc.extend_from_slice(&pad_addr(from));
-    auth_enc.extend_from_slice(&pad_addr(pay_to));
-    auth_enc.extend_from_slice(&value.to_be_bytes::<32>());
-    auth_enc.extend_from_slice(&U256::from(valid_after).to_be_bytes::<32>());
-    auth_enc.extend_from_slice(&U256::from(valid_before).to_be_bytes::<32>());
-    auth_enc.extend_from_slice(nonce.as_slice());
-    let struct_hash = keccak256(&auth_enc);
-
-    let mut digest_in = Vec::with_capacity(66);
-    digest_in.extend_from_slice(&[0x19, 0x01]);
-    digest_in.extend_from_slice(domain_sep.as_slice());
-    digest_in.extend_from_slice(struct_hash.as_slice());
-    let digest = keccak256(&digest_in);
-    let sig = signer.sign_hash_sync(&digest).map_err(|e| format!("x402 sign failed: {e}"))?;
-    let mut raw = sig.as_bytes();
-    if raw[64] < 27 {
-        raw[64] += 27;
-    }
-
-    let payload = json!({
-        "x402Version": 2,
-        "accepted": {
-            "scheme": "exact",
-            "network": network,
-            "asset": asset_str,
-            "amount": amount_str,
-            "payTo": pay_to_str,
-        },
-        "payload": {
-            "signature": format!("0x{}", hex::encode(raw)),
-            "authorization": {
-                "from": format!("{from:#x}"),
-                "to": pay_to_str,
-                "value": amount_str,
-                "validAfter": valid_after.to_string(),
-                "validBefore": valid_before.to_string(),
-                "nonce": format!("0x{}", hex::encode(nonce_bytes)),
-            }
-        }
-    });
-    let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
-}
-
-fn pad_addr(a: Address) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    out[12..].copy_from_slice(a.as_slice());
-    out
-}
-
-/// Picks the preferred network requirement from a 402 `accepts` array (preferring `preferred`, else first supported).
-pub fn pick_requirement<'a>(challenge: &'a Value, preferred: &str) -> Option<&'a Value> {
-    let accepts = challenge.get("accepts")?.as_array()?;
-    accepts
-        .iter()
-        .find(|r| r.get("network").and_then(Value::as_str) == Some(preferred))
-        .or_else(|| accepts.first())
 }
 
 /// Posts a System One payload using `send(payment_header) -> (status, payment_required_header, body)`,
@@ -426,8 +405,22 @@ where
         history.push(format!("open {url}"));
     }
 
+    let mut use_fast_snapshot = true;
+    let mut last_step_sig: Option<(Vec<String>, String)> = None;
+
     for step in 1..=opts.max_steps {
-        let snap_res = browse(&["snapshot".into(), "-i".into()])?;
+        let snap_res = if use_fast_snapshot {
+            match browse(&["snapshot".into(), "-i".into(), "--fast".into()]) {
+                Ok(v) => v,
+                Err(err) if err.contains("--fast") => {
+                    use_fast_snapshot = false;
+                    browse(&["snapshot".into(), "-i".into()])?
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            browse(&["snapshot".into(), "-i".into()])?
+        };
         if let Some(s) = snap_res.get("site").and_then(Value::as_str) {
             last_site = s.to_string();
         }
@@ -461,6 +454,19 @@ where
                 }));
             }
             Ok(Some(cmd)) => {
+                let sig = (cmd.clone(), snapshot.to_string());
+                if last_step_sig.as_ref() == Some(&sig) {
+                    return Ok(json!({
+                        "status": "stopped",
+                        "reason": "stuck_repeat",
+                        "site": last_site,
+                        "steps": step - 1,
+                        "paid_calls": paid_calls,
+                        "learned": learned,
+                        "history": history,
+                    }));
+                }
+                last_step_sig = Some(sig);
                 let acted = browse(&cmd)?;
                 let label = cmd.iter().map(|c| if c.starts_with("vault:") { c.clone() } else if cmd[0] == "fill" && c == cmd.last().unwrap() { "<value>".into() } else { c.clone() }).collect::<Vec<_>>().join(" ");
                 history.push(label);
@@ -778,5 +784,77 @@ pub mod tests {
         assert_eq!(decoded["payload"]["authorization"]["value"], "1000");
         assert_eq!(decoded["payload"]["authorization"]["signature"].as_str(), None);
         assert_eq!(decoded["payload"]["signature"].as_str().unwrap().len(), 132);
+    }
+
+    #[test]
+    fn speculative_multihead_and_repeat_guard() {
+        let opts = parse_args(
+            &s(&[
+                "--goal", "Search for rust",
+                "--model", "clef-flash",
+                "--input", "query=rust",
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(opts.model, "clef-flash");
+        assert!(parse_args(&s(&["--goal", "x", "--model", "unknown"]), None).is_err());
+
+        let snap = concat!(
+            "- link \"Home\" [ref=e1] href=\"/\"\n",
+            "- searchbox \"Search\" [ref=e2]\n",
+            "- select \"Sort\" [ref=e3]\n",
+        );
+        let els = extract_elements(snap);
+        let req = build_clef_request(&opts, 1, snap, &els, &[]);
+        assert_eq!(req["model"], "clef-flash");
+        assert!(req.pointer("/questions/click_target/criteria/@e1").is_some());
+        assert!(req.pointer("/questions/click_target/criteria/@e2").is_none(), "searchbox is not in click_target");
+        assert!(req.pointer("/questions/type_text_target/criteria/@e2").is_some());
+        assert!(req.pointer("/questions/type_text_target/criteria/@e1").is_none(), "link is not in type_text_target");
+        assert!(req.pointer("/questions/select_target/criteria/@e3").is_some());
+        assert!(!req.to_string().contains("\"rust\""), "raw input value must not leak");
+
+        // decide_browse_cmd prefers speculative role head over flat element head.
+        let click_reply = json!({
+            "answers": {
+                "action": { "choice": "CLICK" },
+                "click_target": { "choice": "@e1" },
+                "element": { "choice": "@e2" }
+            }
+        });
+        assert_eq!(decide_browse_cmd(&click_reply, &opts, &els).unwrap(), Some(s(&["click", "@e1"])));
+        let type_reply = json!({
+            "answers": {
+                "action": { "choice": "TYPE" },
+                "type_text_target": { "choice": "@e2" },
+                "element": { "choice": "@e1" },
+                "input_key": { "choice": "query" }
+            }
+        });
+        assert_eq!(decide_browse_cmd(&type_reply, &opts, &els).unwrap(), Some(s(&["fill", "@e2", "rust"])));
+
+        // Repeat guard stops when the same command is proposed on an unchanged snapshot;
+        // also verifies graceful fallback when --fast is unsupported by an older browser.
+        let mut saw_fallback = false;
+        let stopped = run_loop(
+            &opts,
+            |cmd| {
+                if cmd == s(&["snapshot", "-i", "--fast"]) {
+                    return Err("snapshot takes -i; --fast not supported".into());
+                }
+                if cmd == s(&["snapshot", "-i"]) {
+                    saw_fallback = true;
+                    return Ok(json!({ "site": "example.com", "output": snap }));
+                }
+                Ok(json!({ "site": "example.com", "output": "ok" }))
+            },
+            |_| Ok((click_reply.clone(), false)),
+        )
+        .unwrap();
+        assert!(saw_fallback, "must fall back to snapshot -i when --fast is unsupported");
+        assert_eq!(stopped["status"], "stopped");
+        assert_eq!(stopped["reason"], "stuck_repeat");
+        assert_eq!(stopped["steps"], 1);
     }
 }

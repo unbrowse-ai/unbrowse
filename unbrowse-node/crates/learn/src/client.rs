@@ -2333,6 +2333,10 @@ impl Runner {
     /// request was sent with changes whose session the call runs in (a sign-in as someone else, a sign-out): none of
     /// its cookies are taken, and the call ends ([`Runner::replaced`]).
     fn keep_set_cookies(&mut self, ex: &Exchange) {
+        // A 403 refusal/wall response must not overwrite or clear valid clearance/session cookies already in the jar.
+        if ex.status == 403 {
+            return;
+        }
         let Some((_, home)) = self.home.as_ref() else { return };
         if let (Some(owner), Some(sent)) = (self.owner.as_ref(), self.held()) {
             if let Some(name) = sent.replaced_by(owner, ex) {
@@ -3661,6 +3665,15 @@ impl Runner {
         // with the walk's data. A page opened for another value is the site's own document for that address; when the
         // site won't hand one over, the browser reads the page.
         let sandbox = !self.scripts.is_empty() && !self.sandbox_off.get();
+        // A page whose boot made no call for this step a moment ago makes none now: the same scripts on the same page.
+        // The step goes as the route builds it below, with no boot (`made_no_call_lately`).
+        let quiet = quiet_key(&walked_page, &key_of_step(self.steps.get(&req.exchange), req), &self.scripts, self.page_html.as_deref());
+        let known_quiet = sandbox && made_no_call_lately(quiet);
+        if known_quiet {
+            eprintln!("   [sign] the page made no call at {} {} when it was last booted: not booted again", req.method, req.url.path());
+        }
+        let sandbox = sandbox && !known_quiet;
+        let mut booted = false;
         let html = if !sandbox {
             None
         } else if for_another_value {
@@ -3718,6 +3731,8 @@ impl Runner {
             };
             let mut made_last: Option<HashMap<String, crate::sandbox::Signed>> = None;
             for (attempt, storage) in attempts.iter().enumerate() {
+                BOOTS.with(|n| n.set(n.get() + 1));
+                booted = true;
                 match crate::sandbox::sign_page(&bundle, &page, &page_cookies, storage, &html, &fingerprint, &answers, Some(&mut bridge), &targets) {
                     Some(calls) => {
                         // One boot signs every step its page makes: keep them all, keyed as the route keys a step.
@@ -3781,6 +3796,9 @@ impl Runner {
             |step| !crate::ledger::writes(step),
         );
         if goes_plainly {
+            if booted {
+                made_no_call(quiet);
+            }
             eprintln!("   [sign] the page made no call at {} {}: a plain read goes as the route builds it", req.method, req.url.path());
             return None;
         }
@@ -3896,6 +3914,61 @@ fn with_the_callers_values(page: &str, route: &Graph) -> String {
 /// How one of the page's own calls is named, to find the call a step stands for among them: its method, its path,
 /// and the values its query fixes that read as names (letters only: `operationName=SearchQuery`). A page that asks
 /// one address for two operations makes two calls, and by method and path alone the step took whichever came last.
+/// The pages whose boot made no call for a plain read, by page, step and scripts (`quiet_key`), and when: for a while
+/// the step goes as the route builds it without booting the page again. dynacoretech's search booted 57 scripts twice
+/// on every call (10 s) to find, each time, that the page makes no call for it.
+static MADE_NO_CALL: std::sync::LazyLock<std::sync::Mutex<HashMap<u64, std::time::Instant>>> = std::sync::LazyLock::new(Default::default);
+
+/// How long a boot that made no call is taken at its word: the page's scripts are the route's own and change only
+/// with it, and past this the page is booted again, should the site's answer to it have changed what it runs.
+const QUIET_FOR: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// The step a request is, as the route keeps it: its template's address where the route has the step, else the
+/// request's method and address without its query.
+fn key_of_step(step: Option<&crate::graph::Step>, req: &Request) -> String {
+    match step {
+        Some(s) => format!("{} {}", s.method, s.url),
+        None => format!("{} {}://{}{}", req.method, req.url.scheme(), req.url.host_str().unwrap_or_default(), req.url.path()),
+    }
+}
+
+/// What makes two boots the same: the walked page's address (its template), the step, and the scripts and markup the
+/// route carries.
+fn quiet_key(page: &str, step: &str, scripts: &[crate::signing::Script], html: Option<&str>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    page.hash(&mut h);
+    step.hash(&mut h);
+    for s in scripts {
+        s.url.hash(&mut h);
+        s.body.hash(&mut h);
+    }
+    html.hash(&mut h);
+    h.finish()
+}
+
+fn made_no_call_lately(key: u64) -> bool {
+    MADE_NO_CALL.lock().is_ok_and(|m| m.get(&key).is_some_and(|at| at.elapsed() < QUIET_FOR))
+}
+
+fn made_no_call(key: u64) {
+    if let Ok(mut m) = MADE_NO_CALL.lock() {
+        m.retain(|_, at| at.elapsed() < QUIET_FOR);
+        m.insert(key, std::time::Instant::now());
+    }
+}
+
+thread_local! {
+    /// How many times this thread has booted a page's scripts in the sandbox to sign a call: what a call's cost is
+    /// measured against, as the judge counts its requests (`judge::requests_made`).
+    static BOOTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The page boots this thread has run so far. The difference across a call is how many it ran.
+pub fn page_boots() -> u64 {
+    BOOTS.with(|n| n.get())
+}
+
 fn page_call_key(method: &str, address: &str, body: Option<&[u8]>) -> String {
     let Ok(u) = url::Url::parse(address) else { return format!("{} {address}", method.to_uppercase()) };
     let names_like = |v: &str| v.chars().count() >= 3 && v.chars().all(|c| c.is_alphabetic() || c == '_' || c == '.');
@@ -5992,6 +6065,33 @@ mod tests {
 
         r.keep_set_cookies(&answer("https://www.shop.example.com/signout", "cf_clearance=deleted; Max-Age=0; Domain=shop.example.com"));
         assert!(!r.jar.contains_key("cf_clearance") && !r.jar_domains.contains_key("cf_clearance"), "the cookie leaves with its reach");
+    }
+
+    /// A 403 wall/refusal response (e.g. a WAF rejecting a plain HTTP replay) must not overwrite or poison valid
+    /// clearance/session cookies already held in the jar.
+    #[test]
+    fn a_403_refusal_never_poisons_existing_jar_cookies() {
+        let mut r = runner("https://www.shop.example.com/");
+        r.jar.insert("_abck".into(), "good-clearance~0~ok".into());
+        r.jar.insert("sid".into(), "valid-session".into());
+        let wall = Exchange {
+            method: "GET".into(),
+            url: "https://www.shop.example.com/search?q=keyboard".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 403,
+            response_headers: vec![
+                ("set-cookie".into(), "_abck=poisoned~-1~bad; Domain=.shop.example.com; Path=/".into()),
+                ("set-cookie".into(), "sid=; Max-Age=0; Path=/".into()),
+            ],
+            response_body: Some("<html>Access Denied</html>".into()),
+            response_mime: "text/html".into(),
+            resource_type: None,
+            main_frame: None,
+        };
+        r.keep_set_cookies(&wall);
+        assert_eq!(r.jar.get("_abck").map(String::as_str), Some("good-clearance~0~ok"));
+        assert_eq!(r.jar.get("sid").map(String::as_str), Some("valid-session"));
     }
 
     /// A walk says everything the browser holds for the host: a cookie it no longer holds is gone from the jar, as it
@@ -8510,6 +8610,27 @@ mod client_state_tests {
         let mut r = page_runner(TWO_CALLS);
         assert!(r.sign_request(&asked("/api/elsewhere"), &HashMap::new()).is_none());
         assert!(!r.used_browser.load(std::sync::atomic::Ordering::Relaxed), "nothing to open the page in");
+    }
+
+    /// A page whose scripts, booted for a plain read, made no call for it is not booted again for that read on the
+    /// next call: the boot answered nothing, and the read went as the route builds it. dynacoretech's search booted 57
+    /// scripts twice on every call (10 s) to learn each time that the page makes no call for it.
+    #[test]
+    fn a_page_whose_boot_made_no_call_for_a_plain_read_is_not_booted_again_for_the_next_call() {
+        if !crate::sandbox::available() {
+            assert!(std::env::var_os("UNBROWSE_REQUIRE_SANDBOX").is_none(), "this check needs the signing runtime, and this machine has none");
+            return eprintln!("no signing runtime on this machine: the sandbox is skipped");
+        }
+        let quiet = "window.__a_page_that_makes_no_call_for_its_search = 1;";
+        let read = Request { method: "GET".into(), url: "https://www.shop.example/search?q=walked".parse().unwrap(), exchange: 1, headers: vec![], body: None };
+        let before = page_boots();
+        let mut first = page_runner(quiet);
+        assert!(first.sign_request(&read, &HashMap::new()).is_none(), "a plain read goes as the route builds it");
+        let booted = page_boots();
+        assert!(booted > before, "the first call booted the page");
+        let mut next = page_runner(quiet);
+        assert!(next.sign_request(&read, &HashMap::new()).is_none(), "the read still goes as the route builds it");
+        assert_eq!(page_boots(), booted, "the next call did not boot the page again");
     }
 
     /// What was once hidden from a page's script stays hidden for the same value: only a value known to be readable

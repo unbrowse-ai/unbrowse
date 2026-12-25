@@ -20,7 +20,7 @@
 //!                                           page's answer). What `type` types comes on stdin (`--text -`), never
 //!                                           the command line, which other programs can read
 //!   unb open <unbrowse://link>              what a link names, from the network and the chain: calls nothing, pays nothing
-//!   unb logins                              the vault's logins, by reference (never a password)
+//!   unb logins [--site <host>]                              the vault's logins, by reference (never a password)
 //!   unb whoami
 //!   unb report <kind> <summary...> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>]
 //!              [--tool <tool>] [--error <text>]
@@ -79,6 +79,8 @@ use std::process::ExitCode;
 
 use serde_json::{json, Value};
 
+#[path = "../x402.rs"]
+mod x402;
 #[path = "../signed_client.rs"]
 mod signed_client;
 #[path = "unb/legacy.rs"]
@@ -93,7 +95,7 @@ mod connect;
 #[allow(dead_code)]
 mod install;
 
-const UNB_USAGE: &str = "usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] [--browser auto|if_present|never] [--wait <seconds>] [--ask <id>] | unb act --goal <words> [--url <page>] [--max-steps <n>] [--endpoint <url>] [--x402] | unb browse <command...> [--site <site>] [--goal <words>] | unb challenge <look|click|drag|type --text -|press|wait|done> [--url <page>] [--site <site>] [--session <name>] | unb search [words] | unb open <unbrowse://link> | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb setup [accept_terms|sign_in|connect_apps|tools|web|connect_site <host>] | unb install [--skill] [--commands] [--mcp] [--dry-run] | unb skill [dir] | unb where | unb app | unb start [<words>…] | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--bounty <id> --entry <entry>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]";
+const UNB_USAGE: &str = "usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] [--browser auto|if_present|never] [--wait <seconds>] [--ask <id>] | unb act --goal <words> [--url <page>] [--max-steps <n>] [--endpoint <url>] [--x402] | unb browse <command...> [--site <site>] [--goal <words>] | unb challenge <look|click|drag|type --text -|press|wait|done> [--url <page>] [--site <site>] [--session <name>] | unb search [words] | unb open <unbrowse://link> | unb call <id> [name=value ...] [--fields <path,...>] | unb logins [--site <host>] | unb whoami | unb setup [accept_terms|sign_up|sign_in|connect_apps|tools|web|connect_site <host>] | unb install [--skill] [--commands] [--mcp] [--dry-run] | unb skill [dir] | unb where | unb app | unb start [<words>…] | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--bounty <id> --entry <entry>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]";
 
 /// Default wall-clock budget `unb do` spends waiting/polling for a slow ask (`how: "working"`),
 /// matching the node's live walk wall (`LIVE_WALL = 120 s`).
@@ -124,11 +126,11 @@ fn subcommand_help(args: &[String]) -> Option<&'static str> {
         "browse" => "usage: unb browse <command...> [--site <site>] [--goal <words>] [--session <name>]",
         "challenge" => "usage: unb challenge <look|click x y|drag x y to_x to_y|type --text -|press --key <key>|wait --ms <ms>|done> [--url <page>] [--site <site>] [--session <name>]",
         "open" => "usage: unb open <unbrowse://link>",
-        "logins" => "usage: unb logins",
+        "logins" => "usage: unb logins [--site <host>]",
         "whoami" => "usage: unb whoami",
         "judge" => "usage: unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--bounty <id> --entry <entry>]",
         "report" => "usage: unb report <kind> <summary...> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]",
-        "setup" => "usage: unb setup [accept_terms|sign_in|connect_apps|tools|web|connect_site <host>]",
+        "setup" => "usage: unb setup [accept_terms|sign_up|sign_in|connect_apps|tools|web|connect_site <host>]",
         "inspect" => "usage: unb inspect <route id>",
         "observe" => "usage: unb observe [--site <site>] [--session <name>] [--goal <words>]",
         "walk" => "usage: unb walk <url> [--goal <words>] [--pick <n>] [--what <words>] [--session <name>]",
@@ -316,7 +318,7 @@ fn ask(base: &str, token: &str, req: Req) -> Result<Value, String> {
         Req::Get(path, None) => (reqwest::Method::GET, format!("{base}{path}"), None),
         Req::Get(path, Some(q)) => {
             let mut url = reqwest::Url::parse(&format!("{base}{path}")).map_err(|e| format!("UNBROWSE_NODE ({base}) isn't an address: {e}"))?;
-            url.query_pairs_mut().append_pair("q", &q);
+            url.query_pairs_mut().append_pair(if path == "/v1/logins" { "site" } else { "q" }, &q);
             (reqwest::Method::GET, url.to_string(), None)
         }
         Req::Post(path, body) => (reqwest::Method::POST, format!("{base}{path}"), Some(serde_json::to_vec(&body).map_err(|e| e.to_string())?)),
@@ -638,7 +640,11 @@ fn request_with(args: &[String], stdin: &mut dyn FnMut() -> Option<String>) -> O
         Some("whoami") => Req::Get("/v1/whoami".into(), None),
         // The node's setup, or one step of it (`unb setup connect_site github.com`): the owner is asked on their screen.
         Some("setup") => Req::Post("/v1/setup".into(), json!({ "do": args.get(1), "host": args.get(2) })),
-        Some("logins") => Req::Get("/v1/logins".into(), None),
+        Some("logins") => match &args[1..] {
+            [] => Req::Get("/v1/logins".into(), None),
+            [flag, site] if flag == "--site" => Req::Get("/v1/logins".into(), Some(site.clone())),
+            _ => return None,
+        },
         Some("browse") if args.len() >= 2 => {
             let (mut steps, mut site, mut goal, mut session) = (Vec::new(), String::new(), String::new(), env_session());
             let mut rest = args[1..].iter();
@@ -1084,6 +1090,18 @@ fn connect(base: &str, args: &[String]) -> ExitCode {
                 (None, true) => println!("{}: connected. Quit and reopen {} to use it.", o.name, o.name),
                 (None, false) => println!("{}: connected.", o.name),
             }
+        }
+    }
+    if !failed {
+        let done = install::run(
+            &machine,
+            &programs_dir(),
+            install::Parts { skill: true, commands: false, mcp: false, remove_commands: false },
+            false,
+        );
+        let said = done.said();
+        if !said.is_empty() {
+            println!("{said}");
         }
     }
     if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
@@ -1673,7 +1691,8 @@ mod tests {
         let manifest: Value = serde_json::from_str(include_str!("../../../agent-api.json")).unwrap();
         for p in manifest["primitives"].as_array().unwrap() {
             let (cli, method, path) = (p["cli"].as_str().unwrap(), p["method"].as_str().unwrap(), p["path"].as_str().unwrap());
-            let args: Vec<String> = [cli, "x", "y=1"].iter().map(|s| s.to_string()).collect();
+            let example = if cli == "logins" { [cli, "--site", "example.com"] } else { [cli, "x", "y=1"] };
+            let args: Vec<String> = example.iter().map(|s| s.to_string()).collect();
             let want = path.replace("{id}", "x");
             match request(&args) {
                 Some(Req::Get(got, _)) => assert_eq!(("GET", got.as_str()), (method, want.as_str()), "unb {cli}"),

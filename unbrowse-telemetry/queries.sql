@@ -120,6 +120,28 @@ SELECT date(first_hour - ((first_hour / 86400 + 3) % 7) * 86400, 'unixepoch') AS
 FROM firsts WHERE first_hour >= (SELECT week_12 FROM clock)
 GROUP BY week ORDER BY week DESC;
 
+-- name: activation
+-- Week and platform of first observation. A silent install can still be inside its first seven days.
+WITH clock,
+ranked AS (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY install_id ORDER BY received_hour, id) AS seq
+  FROM seen WHERE who = 'real'
+),
+starts AS (
+  SELECT install_id, MIN(received_hour) AS first_hour, MAX(CASE WHEN seq = 1 THEN version END) AS version,
+         MAX(CASE WHEN seq = 1 THEN os END) AS os, SUM(event = 'node_start') AS starts,
+         MAX(event = 'tool_call') AS called, MAX(event = 'tool_call' AND outcome = 'ok') AS answered,
+         MAX(CASE WHEN event = 'tool_call' AND outcome = 'ok'
+                  AND tool IN ('unbrowse_do', 'unbrowse_call', '/v1/do', '/v1/routes/{id}/call', '/v1/remote/call/{id}') THEN 1 ELSE 0 END) AS good
+  FROM ranked GROUP BY install_id
+)
+SELECT date(first_hour - ((first_hour / 86400 + 3) % 7) * 86400, 'unixepoch') AS week, version, os,
+       COUNT(*) AS installs, SUM(NOT called) AS no_call, SUM(NOT called AND starts > 1) AS restarted_no_call,
+       SUM(NOT called AND first_hour <= (SELECT settled_by FROM clock)) AS settled_no_call,
+       SUM(called AND NOT answered) AS failed_only, SUM(answered AND NOT good) AS other_success, SUM(good) AS first_answer
+FROM starts WHERE first_hour >= (SELECT week_12 FROM clock)
+GROUP BY week, version, os ORDER BY week DESC, version, os;
+
 -- name: funnel_by_from
 -- The funnel question, split by where each install came from: its source tag (`from`, sent on node_start), or
 -- 'direct' for an install that never sent one. An install's tag is the first one it sent (a node keeps one tag). The

@@ -1,6 +1,7 @@
 // The RPC gateway on staging: its own Worker and its own member list, at rpc-staging.unbrowse.ai. Same code as wrangler.jsonc; the
-// name, the routes and the origins differ. Secrets: ALCHEMY_KEY (the same Alchemy app), GAS_KEY,
-// SOLVER_KEY (the same solver account).
+// name, the routes and the origins differ. Secrets: RPC_URL_ARC_MAINNET / RPC_URL_ARC_TESTNET (preferred full upstream URLs,
+// e.g. QuickNode), ALCHEMY_KEY (fallback), GAS_KEY, SOLVER_KEY and CAPSOLVER_API_KEY (the same solver accounts),
+// UNBROWSE_PROXY (the residential exit handed to a member node with none of its own, src/exit.js).
 {
   "$schema": "https://unpkg.com/wrangler/config-schema.json",
   "name": "unbrowse-rpc-staging",

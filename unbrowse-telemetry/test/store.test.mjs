@@ -69,7 +69,7 @@ test("a batch the store can't take is refused whole, and nothing is half kept", 
 
 test("queries.sql names its questions, and every one runs on the schema", async () => {
   const q = namedQueries(QUERIES);
-  assert.deepEqual(Object.keys(q), ["installs", "calls", "breaks", "times", "versions", "gate", "funnel", "funnel_by_from", "intents", "intents_by_week", "routes", "choices", "arms", "ours",
+  assert.deepEqual(Object.keys(q), ["installs", "calls", "breaks", "times", "versions", "gate", "funnel", "activation", "funnel_by_from", "intents", "intents_by_week", "routes", "choices", "arms", "ours",
     "days", "weeks", "cohorts", "releases", "release_errors", "tool_weeks", "error_weeks", "arm_weeks", "period", "install"]);
   const { env } = store();
   await handle(post([event(), event({ outcome: "failed", error_class: "site" })]), env);
@@ -109,6 +109,32 @@ clocked("the funnel counts each install once, at its furthest step, and leaves t
   assert.match(week, /^\d{4}-\d{2}-\d{2}$/);
   assert.equal(new Date(week + "T00:00:00Z").getUTCDay(), 1, "weeks start on Monday");
   assert.deepEqual(counts, { installs: 3, called: 2, good_call: 1, good_call_7d: 1, back_after_7d: 0 });
+});
+
+test("activation separates silence, unsuccessful calls, other successes and first answers", async () => {
+  const { env } = store();
+  const start = (id) => event({ install_id: id.repeat(32), event: "node_start", tool: undefined, duration_ms: undefined });
+  const call = (id, tool, outcome) => event({ install_id: id.repeat(32), tool, outcome });
+  const batch = [start("a"), start("a"), start("b"), start("c"), start("d"), start("f"),
+    call("b", "unbrowse_call", "failed"), call("c", "unbrowse_search", "ok"),
+    call("d", "unbrowse_do", "failed"), call("d", "unbrowse_do", "ok")];
+  assert.equal((await handle(post(batch), env, NOW_MS - 86400000 * 10)).status, 204);
+  assert.equal((await handle(post([start("e")]), env)).status, 204);
+  const response = await handle(get("activation"), env);
+  assert.equal(response.status, 200, "activation report missing");
+  const { rows } = await response.json();
+  assert.equal(rows.length, 2);
+  const [fresh, older] = rows;
+  assert.equal(fresh.no_call, 1);
+  assert.equal(fresh.settled_no_call, 0);
+  assert.equal(older.no_call, 1);
+  assert.equal(older.settled_no_call, 1);
+  assert.equal(older.failed_only, 1);
+  assert.equal(older.other_success, 1);
+  assert.equal(older.first_answer, 1);
+  assert.equal(older.installs, 4);
+  assert.equal(older.restarted_no_call, 1);
+  assert.ok(!JSON.stringify(rows).includes("a".repeat(32)));
 });
 
 test("the stats door is 404 with no token set, a wrong one or none, and never runs a caller's SQL", async () => {

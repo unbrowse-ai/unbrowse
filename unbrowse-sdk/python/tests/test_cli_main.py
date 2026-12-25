@@ -25,6 +25,7 @@ from unbrowse import cli  # noqa: E402
 
 VENDOR, OTHER = "AAAAAAAAAA", "BBBBBBBBBB"
 DARWIN = mock.patch.object(sys, "platform", "darwin")
+LINUX = mock.patch.object(sys, "platform", "linux")
 
 
 def plist(version):
@@ -102,8 +103,9 @@ class Cli(unittest.TestCase):
 
     # the team an app is signed by
 
+    @mock.patch.object(sys, "platform", "linux")
     def test_off_a_mac_no_app_has_a_team_and_codesign_is_not_asked(self):
-        with mock.patch("unbrowse.cli.subprocess.run") as run:
+        with LINUX, mock.patch("unbrowse.cli.subprocess.run") as run:
             self.assertIsNone(cli.team_of(self.app("any")))
         run.assert_not_called()
 
@@ -153,9 +155,11 @@ class Cli(unittest.TestCase):
         os.environ["UNBROWSE_APP"] = str(named)
         self.assertEqual(cli.app_bundle(), a)
 
+    @mock.patch.object(sys, "platform", "linux")
     def test_off_a_mac_no_app_runs_unless_one_is_named(self):
         self.package()
-        self.assertIsNone(cli.app_bundle())
+        with LINUX:
+            self.assertIsNone(cli.app_bundle())
 
     def test_a_named_app_that_is_not_the_packages_own_and_has_no_team_to_be_held_to_does_not_run(self):
         self.package(team=None, with_app=False)
@@ -226,9 +230,10 @@ class Cli(unittest.TestCase):
         pkg = self.package()
         with DARWIN:
             self.assertEqual(cli.bin_dir(), pkg / "Unbrowse.app" / "Contents" / "MacOS")
-        self.assertIsNone(cli.bin_dir(), "off a Mac the app is not used, and bin has nothing yet")
-        self.script(pkg / "bin" / "unbrowse-node", "exit 0\n")
-        self.assertEqual(cli.bin_dir(), pkg / "bin")
+        with LINUX:
+            self.assertIsNone(cli.bin_dir(), "off a Mac the app is not used, and bin has nothing yet")
+            self.script(pkg / "bin" / "unbrowse-node", "exit 0\n")
+            self.assertEqual(cli.bin_dir(), pkg / "bin")
 
     def test_with_no_programs_anywhere_where_says_they_are_on_the_path(self):
         self.package(with_app=False)
@@ -280,6 +285,60 @@ class Cli(unittest.TestCase):
         (to / "extra.md").unlink()
         (to / "SKILL.md").write_text("edited")
         self.assertFalse(cli.only_ours_at(to), "a file changed")
+
+    def test_an_installed_files_ancestor_folders_are_also_ours(self):
+        to = self.tmp / "nested"
+        folder = to / "examples" / "python"
+        folder.mkdir(parents=True)
+        (folder / "guide.md").write_text("as installed")
+        (to / cli.WRITTEN).write_text(json.dumps(cli._hashes(to)))
+        self.assertTrue(cli.only_ours_at(to))
+        (folder / "notes").mkdir()
+        self.assertFalse(cli.only_ours_at(to))
+
+    def test_a_folder_the_owner_added_inside_an_installed_skill_is_kept_not_deleted(self):
+        to = self.tmp / "claude" / "skills" / "unbrowse"
+        cli.install_skill(str(to))
+        (to / "notes").mkdir()
+        self.assertFalse(cli.only_ours_at(to), "a folder added")
+        _dest, kept = cli.install_skill(str(to))
+        self.assertIsNotNone(kept)
+        self.assertTrue((kept / "notes").is_dir(), "the added folder is kept with the copy it was in")
+
+    def test_a_link_in_place_of_the_record_is_not_an_installs_copy(self):
+        to = self.tmp / "skills" / "unbrowse"
+        cli.install_skill(str(to))
+        marker = to / cli.WRITTEN
+        saved = self.tmp / "saved.json"
+        marker.rename(saved)
+        marker.symlink_to(saved)
+        with mock.patch.object(Path, "read_text", side_effect=AssertionError("read through a link")):
+            self.assertFalse(cli.only_ours_at(to))
+
+    def test_a_link_added_inside_an_install_is_not_read_or_removed(self):
+        to = self.tmp / "skills" / "unbrowse"
+        cli.install_skill(str(to))
+        note = self.tmp / "note"
+        note.write_text("mine")
+        (to / "note").symlink_to(note)
+        read = Path.read_bytes
+
+        def regular_file(path):
+            self.assertFalse(path.is_symlink(), "followed the owner's link")
+            return read(path)
+
+        with mock.patch.object(Path, "read_bytes", regular_file):
+            self.assertFalse(cli.only_ours_at(to))
+        _dest, kept = cli.install_skill(str(to))
+        self.assertIsNotNone(kept)
+        self.assertTrue((kept / "note").is_symlink())
+        self.assertEqual(note.read_text(), "mine")
+
+    def test_an_empty_record_cannot_identify_an_installed_skill(self):
+        to = self.tmp / "empty"
+        to.mkdir()
+        (to / cli.WRITTEN).write_text("{}")
+        self.assertFalse(cli.only_ours_at(to))
 
     def test_a_skill_folder_with_no_record_or_a_broken_one_or_that_is_not_a_folder_is_not_ours(self):
         no_record = self.tmp / "no-record"

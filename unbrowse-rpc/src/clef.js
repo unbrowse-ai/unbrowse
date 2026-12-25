@@ -53,7 +53,7 @@ export async function readClefInput(request) {
         asked[name] = question;
       }
     }
-    return { model: body.model, workersModel: MODELS[body.model], input: { state: body.state, questions: asked }, settled };
+    return { model: body.model, workersModel: MODELS[body.model], input: { model: body.model, state: body.state, questions: asked }, settled };
   } catch {
     // Stop reading after a bad chunk or a stream error.
     await reader.cancel().catch(() => {});

@@ -409,6 +409,8 @@ pub const LISTING_SPEND: Format = fields("listing-spend", "<chain>/listing-spend
 /// What the watchtower spent of its own gas claiming each payer's lines this epoch (`app/src/watchtower.rs`).
 /// The finalized heads the node has linked itself, header by header (`app/src/anchor.rs`).
 pub const HEADER_CHAIN: Format = fields("header-chain", "<chain>/headers.json");
+/// Full windows of final blocks' logs as an RPC answered them, one a line, appended to (`app/src/chain/gas.rs`).
+pub const LOG_WINDOWS: Format = fields("log-windows", "<chain>/log-windows.jsonl (each line)");
 pub const TOWER_GAS: Format = fields("tower-gas", "<chain>/tower-gas.json");
 /// Lines this node served whose window only its one RPC says closed (or that only it reads as paid), set aside from
 /// `owed.json` and claimed or let go once a second RPC can read them (`app/src/chain/served.rs`, R5-CHAIN-1).
@@ -510,6 +512,7 @@ pub const ALL: &[&Format] = &[
     &LISTING_SHOWS,
     &TOWER_GAS,
     &HEADER_CHAIN,
+    &LOG_WINDOWS,
     &UNWITNESSED,
     &EPOCH_FLOOR,
     &BOUNTY_AUTO,

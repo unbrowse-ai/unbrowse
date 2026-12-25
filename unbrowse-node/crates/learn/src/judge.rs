@@ -216,18 +216,38 @@ pub struct TypesafeJudge {
 }
 
 impl TypesafeJudge {
+    /// Default Unbrowse RPC Clef base URL (free via Workers AI by default).
+    pub const DEFAULT_API_BASE: &'static str = "https://rpc.unbrowse.ai/clef";
+
     pub fn new(api_key: &str) -> Self {
         Self {
             api_base: std::env::var("TYPESAFE_API_BASE")
-                .unwrap_or_else(|_| "https://gateway.codegraff.com".into()),
+                .unwrap_or_else(|_| Self::DEFAULT_API_BASE.into()),
             model: std::env::var("TYPESAFE_MODEL").unwrap_or_else(|_| "clef".into()),
             api_key: Some(api_key.to_string()),
-            client: crate::tls::blocking().build().expect("a client"),
+            // A gateway that doesn't connect at once, or answers past a learn's patience, is no answer: the rule decides.
+            client: crate::tls::blocking().connect_timeout(std::time::Duration::from_secs(3)).timeout(std::time::Duration::from_secs(30)).build().expect("a client"),
+            probability_bar: 0.7,
+            confidence_bar: 0.5,
+        }
+    }
+
+    /// Decision model served directly by Unbrowse RPC (`<base>/clef/<pass>` or `<base>/clef`), no external API key needed.
+    pub fn for_rpc(api_base: &str) -> Self {
+        Self {
+            api_base: api_base.trim_end_matches('/').to_string(),
+            model: std::env::var("TYPESAFE_MODEL").unwrap_or_else(|_| "clef".into()),
+            api_key: None,
+            client: crate::tls::blocking().connect_timeout(std::time::Duration::from_secs(3)).timeout(std::time::Duration::from_secs(30)).build().expect("a client"),
             probability_bar: 0.7,
             confidence_bar: 0.5,
         }
     }
 }
+
+/// The gateways that refused the key they were asked with (401, 403), by address and key: not asked again while the
+/// node runs. The key is the same refused key on every question, so every answer would be the same refusal.
+static REFUSED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(String, Option<String>)>>> = std::sync::LazyLock::new(Default::default);
 
 #[derive(Serialize)]
 struct SystemOneRequest {
@@ -379,9 +399,20 @@ impl TypesafeJudge {
             builder = builder.bearer_auth(key);
         }
         let said = |why: String| eprintln!("judge: the decision model's answer was no answer, so the rule decides: {why}");
+        let asker = (self.api_base.clone(), self.api_key.clone());
+        if REFUSED.lock().is_ok_and(|r| r.contains(&asker)) {
+            return None;
+        }
         REQUESTS.with(|n| n.set(n.get() + 1));
         let res = match builder.send().and_then(|r| r.error_for_status()) {
             Ok(r) => r,
+            Err(e) if matches!(e.status().map(|s| s.as_u16()), Some(401 | 403)) => {
+                said(format!("{e}: the gateway refused the key, so it is not asked again while the node runs"));
+                if let Ok(mut r) = REFUSED.lock() {
+                    r.insert(asker);
+                }
+                return None;
+            }
             Err(e) => {
                 said(e.to_string());
                 return None;
@@ -689,6 +720,38 @@ connection: close
         let offered = serve(r#"{"answers":{"goal":{"type":"choice","choice":"1","probabilities":{"1":0.9},"confidence":0.8}}}"#);
         let a = judge(offered).ask(Judgment::GoalRequest { goal: "list products", candidates: &rows() }).unwrap();
         assert_eq!(a.picked, Some(1));
+    }
+
+    /// A gateway that refused the node's key (401) refuses it on the next question too: the node stops asking it for
+    /// the rest of its run, and the rule decides at once. A node whose key the gateway no longer takes asked it 8,140
+    /// times, each a round trip on a learn's path, every answer the same refusal.
+    #[test]
+    fn a_gateway_that_refused_the_key_is_not_asked_again() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = vec![0u8; 65536];
+                let _ = s.read(&mut buf);
+                let body = r#"{"error":"unauthorized"}"#;
+                let _ = write!(s, "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let judge = TypesafeJudge {
+            api_base: format!("http://{at}"),
+            model: "test".into(),
+            api_key: Some("a key the gateway refuses".into()),
+            client: crate::tls::blocking().build().unwrap(),
+            probability_bar: 0.7,
+            confidence_bar: 0.5,
+        };
+        assert!(judge.ask(Judgment::GoalRequest { goal: "list products", candidates: &rows() }).is_none());
+        assert!(judge.ask(Judgment::GoalRequest { goal: "list products", candidates: &rows() }).is_none());
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "asked once, refused, never again");
     }
 
     /// A loopback gateway that answers each request with `body`, counting the requests it was sent.

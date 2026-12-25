@@ -390,6 +390,10 @@ fn unpanicked<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> 
 /// Fetches what the browser lacks ([`install`]) on its own thread; the window hears `browser` when it starts and when
 /// it ends. A fetch already running is left to finish.
 pub fn download(node: Arc<crate::Node>) {
+    start_download(node, false);
+}
+
+fn start_download(node: Arc<crate::Node>, managed: bool) {
     {
         let mut d = DOWNLOAD.locked();
         if d.running {
@@ -399,7 +403,7 @@ pub fn download(node: Arc<crate::Node>) {
     }
     node.events.emit("browser", ());
     std::thread::spawn(move || {
-        let result = unpanicked(|| install(None));
+        let result = unpanicked(|| install_browser(None, managed));
         match &result {
             Ok(did) => did.iter().for_each(|l| eprintln!("browser: {l}")),
             Err(e) => eprintln!("browser: fetching the browser failed: {e}"),
@@ -505,6 +509,10 @@ fn runs(program: &Path) -> Result<(), String> {
 /// A program the node has already (beside it, named by `UNBROWSE_BROWSER`, or installed before) is kept unless `from`
 /// names another. Blocking: a download takes a minute or more.
 pub fn install(from: Option<&Path>) -> Result<Vec<String>, String> {
+    install_browser(from, false)
+}
+
+fn install_browser(from: Option<&Path>, managed: bool) -> Result<Vec<String>, String> {
     let mut did = Vec::new();
     match from {
         Some(f) => {
@@ -528,7 +536,7 @@ pub fn install(from: Option<&Path>) -> Result<Vec<String>, String> {
     if from.is_some() && program != addon_program() {
         did.push(format!("the node drives {} first (UNBROWSE_BROWSER, or the one beside it)", program.display()));
     }
-    match current() {
+    match current().filter(|_| !(managed && fetch_allowed() && prefer_managed())) {
         Some(c) => did.push(format!("Chromium is here already: {c}")),
         None => {
             let out = std::process::Command::new(&program).arg("install").output().map_err(|e| format!("downloading Chrome for Testing: {e}"))?;
@@ -754,6 +762,24 @@ fn step(how: Use, lacking: &[&str], fetch: bool) -> Step {
     }
 }
 
+fn browser_step(how: Use, lacking: &[&str], fetch: bool, prefer_managed: bool) -> Step {
+    if how == Use::Auto && fetch && prefer_managed {
+        Step::Fetch
+    } else {
+        step(how, lacking, fetch)
+    }
+}
+
+// An automatic Windows walk can use the bundled downloader even if the OS
+// advertises a browser. Never override an explicit choice or a cached binary.
+fn prefer_managed() -> bool {
+    cfg!(windows)
+        && !crate::remote::public_home()
+        && std::env::var_os("UNBROWSE_SYSTEM_BROWSERS").is_none()
+        && chosen().is_none()
+        && unbrowse_learn::mint::downloaded_chromium().is_none()
+}
+
 /// How long a call waits for the browser the node is fetching for it before answering `browser_missing` with
 /// `installing`: inside the 330 s the SDKs wait for an answer.
 const FETCH_WAIT: std::time::Duration = std::time::Duration::from_secs(240);
@@ -762,14 +788,16 @@ const FETCH_WAIT: std::time::Duration = std::time::Duration::from_secs(240);
 /// owner lets the node fetch it (`fetch_browser`). Blocking: run it off the async threads.
 pub fn ensure(node: &Arc<crate::Node>, need: Need, how: Use) -> Result<(), Missing> {
     apply();
-    match step(how, &lacking(need), fetch_allowed()) {
+    let fetch = fetch_allowed();
+    let managed = need == Need::Walk && prefer_managed() && crate::browse::binary().is_ok() && DOWNLOAD.locked().error.is_none();
+    match browser_step(how, &lacking(need), fetch, managed) {
         Step::Ready => return Ok(()),
         Step::Declined => return Err(Missing::declined(need)),
         Step::Missing => return Err(Missing::now(need)),
         Step::Fetch => {}
     }
     {
-        download(node.clone());
+        start_download(node.clone(), managed);
         let since = std::time::Instant::now();
         while DOWNLOAD.locked().running && since.elapsed() < FETCH_WAIT {
             std::thread::sleep(std::time::Duration::from_millis(250));
@@ -799,6 +827,7 @@ fn path_word(lower: &str, word: &str) -> bool {
 
 /// Extracts the macOS LaunchServices default HTTPS handler bundle identifier from a parsed
 /// `com.apple.launchservices.secure.plist` JSON representation (`LSHandlers`).
+#[cfg(any(target_os = "macos", test))]
 pub fn default_https_bundle_id_from(plist_json: &Value) -> Option<String> {
     let handlers = plist_json.get("LSHandlers")?.as_array()?;
     handlers.iter().rev().find_map(|h| {
@@ -930,6 +959,15 @@ pub fn missing() -> String {
 #[cfg(test)]
 mod addon_tests {
     use super::*;
+
+    #[test]
+    fn windows_managed_browser_respects_the_call_and_owner() {
+        assert_eq!(browser_step(Use::Auto, &[], true, true), Step::Fetch, "automatic Windows walk kept the system browser");
+        assert_eq!(browser_step(Use::Auto, &[], false, true), Step::Ready);
+        assert_eq!(browser_step(Use::IfPresent, &[], true, true), Step::Ready);
+        assert_eq!(browser_step(Use::Never, &[], true, true), Step::Declined);
+        assert_eq!(browser_step(Use::Auto, &[], true, false), Step::Ready);
+    }
 
     /// A call that needs the browser uses it when it's here, fetches it only when it may (auto, with the owner's
     /// leave), answers `browser_missing` otherwise, and never touches it when it said never.

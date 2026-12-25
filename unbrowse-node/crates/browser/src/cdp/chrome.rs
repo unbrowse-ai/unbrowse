@@ -1227,8 +1227,7 @@ pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
             }
             Err(e) => {
                 last_err = e;
-                // No display is the machine's answer, and the same at every attempt.
-                if last_err.starts_with(NO_DISPLAY) {
+                if terminal_launch_error(&last_err) {
                     break;
                 }
                 if attempt < max_attempts {
@@ -1319,6 +1318,19 @@ fn fallback_after(debugger: Debugger, error: &str, windows: bool) -> Option<Debu
         && debugger == Debugger::Pipe
         && (error.starts_with(PIPE_TIMEOUT) || error.starts_with(PIPE_CLOSED)))
         .then_some(Debugger::Port)
+}
+
+fn terminal_launch_error(error: &str) -> bool {
+    error.starts_with(NO_DISPLAY) || debugger_exhausted(error)
+}
+
+const PORT_TIMEOUT: &str = "Timeout waiting for Chrome to name its debugger's port";
+
+/// Both Windows launch modes have been tried. A second launcher would repeat
+/// the same failed startup on the same profile, outside the node's lifetime.
+pub fn debugger_exhausted(error: &str) -> bool {
+    (error.starts_with(PIPE_TIMEOUT) || error.starts_with(PIPE_CLOSED))
+        && error.split_once("; on a port: ").is_some_and(|(_, port)| port.starts_with(PORT_TIMEOUT))
 }
 
 /// The start of the error a launch whose browser never answered on its pipe ends with.
@@ -1567,7 +1579,7 @@ fn try_launch_chrome_on(chrome_path: &Path, options: &LaunchOptions, debugger: D
                 Ok(ws_url) => (ws_url, None),
                 Err(e) => {
                     terminate_launched_chrome(&mut child);
-                    let e = said_of_lock(&user_data_dir, e.replace(PIPE_TIMEOUT, "Timeout waiting for Chrome to name its debugger's port"));
+                    let e = said_of_lock(&user_data_dir, e.replace(PIPE_TIMEOUT, PORT_TIMEOUT));
                     cleanup_temp_dir(&temp_user_data_dir);
                     return Err(e);
                 }
@@ -3002,6 +3014,17 @@ mod reattach_tests {
         assert_eq!(args, ["--remote-debugging-port=0", "--no-first-run"]);
         let args = debugger_args(vec!["--remote-debugging-pipe".into()], Debugger::Pipe);
         assert_eq!(args, ["--remote-debugging-pipe"]);
+    }
+
+    #[test]
+    fn debugger_exhaustion_ends_the_launch() {
+        let exhausted = "Timeout waiting for Chrome's debugger to answer; on a port: Timeout waiting for Chrome to name its debugger's port";
+        assert!(terminal_launch_error(exhausted), "both debugger attempts timed out but launch will retry");
+        assert!(debugger_exhausted(exhausted));
+        assert!(debugger_exhausted(&format!("{PIPE_CLOSED}; on a port: {PORT_TIMEOUT}")));
+        assert!(!debugger_exhausted(&format!("{PIPE_TIMEOUT}; on a port: Chrome exited early")));
+        assert!(!terminal_launch_error(PIPE_TIMEOUT));
+        assert!(!terminal_launch_error("Chrome exited early"));
     }
 
     /// Regression for Steve's RC2 Windows report (4 Dec 2026, UNB-379): installed Chrome 158 on Windows that

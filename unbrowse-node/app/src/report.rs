@@ -661,8 +661,21 @@ pub fn text_for_telemetry(s: &str, max: usize) -> Option<String> {
     // A goal is often written as a question; the end's `?` is the only mark a use case may not carry (a `?` is how a
     // URL's query begins), so it is dropped rather than the whole sentence with it.
     let kept = clean(&scrub(s, &mut Counts::new()), true);
+    // A report keeps an address's shape, its host and path, because that names the page a problem is on. Telemetry keeps
+    // no address at all, only the caller's words around it: a word the scrubber left as an address is `[url]`.
+    let kept = kept.split_whitespace().map(no_address).collect::<Vec<_>>().join(" ");
     let kept = kept.trim_end_matches('?');
     (!kept.is_empty()).then(|| cap(kept, max))
+}
+
+/// One scrubbed word, its address replaced whole: what usage telemetry keeps instead of a URL, a host or a path.
+fn no_address(w: &str) -> String {
+    let (core, tail) = split_tail(w);
+    let head = core.split('/').next().unwrap_or_default();
+    if core.contains("://") || is_ipv4(core) || is_ipv6(core) || host_like(head) {
+        return format!("[url]{tail}");
+    }
+    w.to_string()
 }
 
 /// At most `max` characters, cut with an ellipsis.

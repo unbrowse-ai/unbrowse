@@ -27,7 +27,7 @@ test {
 
 const canned = .{
     .{ .node_info, "{\"name\":\"studio-mac\",\"version\":\"0.1.0\",\"api_port\":7788,\"dev\":true,\"terms_version\":\"2026-11-01\"}" },
-    .{ .settings, "{\"map_while_browsing\":true,\"hold_routes\":false,\"signed_in_calls\":false,\"paused\":false,\"api_port\":7788,\"storage_gb\":5,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"terms_accepted\":\"2026-11-01\"}" },
+    .{ .settings, "{\"map_while_browsing\":true,\"hold_routes\":false,\"signed_in_calls\":false,\"paused\":false,\"api_port\":7788,\"storage_gb\":5,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"terms_accepted\":\"2026-11-01\",\"advanced\":true}" },
     .{ .chain_status, "{\"up\":true,\"error\":null,\"rpc\":\"http://127.0.0.1:8545\",\"deployment\":null,\"payments\":\"test\"}" },
     .{ .routes, "[{\"id\":\"r1\",\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"method\":\"GET\",\"path\":\"/api/v1/crates?q={q}\",\"root\":\"crates.io\",\"inputs\":[{\"name\":\"q\",\"secret\":false,\"default\":null}],\"steps\":1,\"browser_assisted\":false,\"write\":false,\"provisional\":false,\"learned_at\":1,\"stats\":{\"calls\":7,\"passed\":7,\"last_ms\":420,\"last_at\":1,\"last_error\":null},\"listing\":null}," ++
         "{\"id\":\"r2\",\"site\":\"www.npmjs.com\",\"what\":\"search npm packages\",\"method\":\"GET\",\"path\":\"/search?q={q}\",\"root\":\"www.npmjs.com\",\"inputs\":[],\"steps\":1,\"browser_assisted\":false,\"write\":false,\"provisional\":false,\"learned_at\":1,\"stats\":{\"calls\":3,\"passed\":1,\"last_ms\":311,\"last_at\":1,\"last_error\":\"the target answered, but not in the recorded shape\"},\"listing\":null}]" },
@@ -56,36 +56,41 @@ const settings_off = "{\"map_while_browsing\":true,\"hold_routes\":false,\"signe
 
 const settings_basic = "{\"map_while_browsing\":true,\"hold_routes\":false,\"signed_in_calls\":false,\"paused\":false,\"api_port\":7788,\"storage_gb\":5,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"terms_accepted\":\"2026-11-01\",\"advanced\":false}";
 
-test "a newcomer's sidebar lists the basic screens, and the advanced ones come with the owner's switch" {
+test "a newcomer's sidebar lists the Access-like basic screens, and Advanced mode is tucked inside Settings" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
     defer a.deinit();
     load(a);
     a.store.put(.settings, settings_basic);
+    a.store.put(.money, "{\"balance\":\"12.50\",\"add_funds_url\":\"https://unbrowse.ai/topup\"}");
     a.finish_due = false;
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
     defer t.deinit();
     a.go(.access);
     t.settle(1);
-    for ([_][]const u8{ "Agents", "Money", "Logins & Cards", "Settings" }) |shown| try std.testing.expect(t.hasText(shown));
-    for ([_][]const u8{ "Node", "Live", "My routes", "Activity", "Leaderboard", "Browser" }) |hidden| try std.testing.expect(!t.hasText(hidden));
+    for ([_][]const u8{ "AI Apps", "Passwords", "Activity", "Settings" }) |shown| try std.testing.expect(t.hasText(shown));
+    for ([_][]const u8{ "Agents", "Node", "Live", "My routes", "Money", "Logins & Cards", "Leaderboard", "Browser", "More screens", "$12.50" }) |hidden| try std.testing.expect(!t.hasText(hidden));
     snap(&t, "test-sidebar-basic");
     // A screen's shortcut still opens it, and it is listed while it shows.
     a.go(.routes);
     t.settle(1);
     try std.testing.expect(t.hasText("My routes"));
-    // More screens, under the basic ones, turns the rest on; the switch in Settings is the same choice.
-    try t.clickText("More screens");
-    try std.testing.expect(std.mem.containsAtLeast(u8, a.store.lastLog(), 1, "\"advanced\":true"));
+    // Advanced mode is hidden inside Settings under the collapsed Advanced disclosure.
     a.go(.settings);
     t.settle(1);
+    try std.testing.expect(!t.hasText("Advanced mode"));
+    try t.clickText("Advanced  ›");
+    t.settle(1);
     try std.testing.expect(t.hasText("Advanced mode"));
+    snap(&t, "test-settings-basic-expanded");
+    // Turning Advanced mode on switches to the full power-user Unbrowse UI.
     a.store.put(.settings, canned[1][1]);
     t.settle(1);
-    for ([_][]const u8{ "Node", "Live", "My routes", "Activity", "Leaderboard" }) |shown| try std.testing.expect(t.hasText(shown));
+    for ([_][]const u8{ "Agents", "Node", "Live", "My routes", "Money", "Logins & Cards", "Activity", "Leaderboard" }) |shown| try std.testing.expect(t.hasText(shown));
     try std.testing.expect(!t.hasText("More screens"));
+    snap(&t, "test-sidebar-advanced");
 }
 
 test "a newcomer's home says what Unbrowse does in plain words, and keeps keys, fees and addresses for the advanced screens" {
@@ -105,10 +110,10 @@ test "a newcomer's home says what Unbrowse does in plain words, and keeps keys, 
     a.clients_known = false;
     t.settle(1);
     // Still looking: no count that the list under it contradicts.
+    try std.testing.expect(!t.containsText("0 apps found"));
     try std.testing.expect(!t.containsText("0 agents found"));
-    // No route fees, vouchers, MCP or shell for a newcomer: one line on what an answer can cost.
-    try std.testing.expect(t.containsText("Some sites charge for an answer"));
-    for ([_][]const u8{ "contributor", "voucher", "unb mcp", "Any other agent", "this node", "This node", "The node" }) |w| {
+    // No route fees, Money references, vouchers, MCP or shell for a newcomer.
+    for ([_][]const u8{ "Some sites charge", "(Money)", "contributor", "voucher", "unb mcp", "Any other agent", "this node", "This node", "The node" }) |w| {
         if (t.containsText(w)) {
             std.debug.print("a newcomer's home still says {s}\n", .{w});
             return error.TestUnexpectedResult;
@@ -128,19 +133,20 @@ test "a newcomer's home says what Unbrowse does in plain words, and keeps keys, 
     snap(&t, "test-home-basic-words");
 }
 
-test "a new node's window chooses the basic screens once, and a node from before keeps them all" {
+test "unset advanced setting defaults to Simple UI, and explicit advanced=true enables the full UI" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
     defer a.deinit();
     load(a);
-    // From before the choice: every screen, and nothing saved.
+    // Explicit advanced=true enables the full UI.
     try std.testing.expect(a.advanced());
     a.noteNewNode();
     try std.testing.expect(!std.mem.containsAtLeast(u8, a.store.lastLog(), 1, "advanced"));
-    // A new node: the basic screens, kept by the node.
+    // Unset advanced defaults to Simple UI.
     a.new_node = null;
     a.store.put(.settings, settings_new);
+    try std.testing.expect(!a.advanced());
     a.noteNewNode();
     try std.testing.expect(std.mem.containsAtLeast(u8, a.store.lastLog(), 1, "\"advanced\":false"));
 }
@@ -249,17 +255,17 @@ test "a new node's owner is offered optional sign up and log in once the terms a
     try answeredNew(a, &t, 780);
     defer t.deinit();
     try std.testing.expect(!t.hasText("The short version"));
-    try std.testing.expect(t.hasText("Sign up or log in"));
-    try std.testing.expect(t.hasText("Sign up"));
+    try std.testing.expect(t.hasText("Sign in with your email"));
+    try std.testing.expect(t.hasText("Sign up with email"));
     try std.testing.expect(t.hasText("Log in"));
-    try std.testing.expect(t.hasText("Skip for now"));
+    try std.testing.expect(!t.hasText("Skip for now"));
     // Nothing behind it yet: no sidebar, no node card.
     try std.testing.expect(!t.hasText("Online"));
     try std.testing.expect(!t.hasText("My routes"));
     snap(&t, "test-sign-in");
     // Seeing it sends nothing; Sign up opens the page in signup mode, Log in in login mode.
     try std.testing.expectEqualStrings("accept_terms {\"keep_off\":false}", a.store.lastLog());
-    try t.clickText("Sign up");
+    try t.clickText("Sign up with email");
     try std.testing.expectEqualStrings("link_start {\"mode\":\"signup\"}", a.store.lastLog());
     // The node couldn't open the browser: the page is there to copy, while the node waits on it.
     var arena = scratch();
@@ -301,32 +307,34 @@ test "a new node's owner is offered optional sign up and log in once the terms a
     try std.testing.expect(!t.hasText("Skip for now"));
 }
 
-test "skipping the first-run sign-in lands on the window with no wallet linked, and Money still links one" {
+test "first-run email sign-in cannot be skipped, and telemetry toggle is hidden in Advanced settings" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
     defer a.deinit();
     var t: ui.Tester = undefined;
-    try answeredNew(a, &t, 3200);
+    try answeredNew(a, &t, 5200);
     defer t.deinit();
-    try t.clickText("Skip for now");
-    t.settle(1);
-    // Skipping asks the node for nothing: it is as it was, on its own wallet.
-    try std.testing.expectEqualStrings("accept_terms {\"keep_off\":false}", a.store.lastLog());
+    // Email sign-in is required on first onboarding: no Skip button.
+    try std.testing.expect(t.hasText("Sign in with your email"));
     try std.testing.expect(!t.hasText("Skip for now"));
+    try std.testing.expect(a.signInDue());
+    // Completing sign-in on the webpage advances onboarding.
+    a.store.put(.link_status, "{\"owner\":\"0xfeedfacefeedfacefeedfacefeedfacefeedface\",\"waiting\":false,\"error\":null}");
+    t.settle(2);
+    try std.testing.expect(!a.signInDue());
     try std.testing.expect(t.hasText("You're set"));
     try t.clickText("Open Unbrowse");
     t.settle(1);
-    try std.testing.expect(t.hasText("Online"));
-    try std.testing.expect(t.hasText("My routes"));
-    try std.testing.expect(a.screen == .access);
-    try std.testing.expect(!a.signInDue());
-    a.go(.wallet);
-    a.money_advanced = true;
+    // Telemetry is hidden in Simple Settings and collapsed in Advanced Settings until expanded.
+    a.go(.settings);
     t.settle(1);
-    try std.testing.expect(t.hasText("None, and none is needed: your node uses its own wallet"));
-    try t.clickText("Sign in");
-    try std.testing.expectEqualStrings("link_start {}", a.store.lastLog());
+    try std.testing.expect(!t.hasText("Send usage telemetry"));
+    a.settings_advanced = true;
+    // Still hidden in Simple mode until Advanced mode is on (`canned[1][1]` has advanced=true & current terms).
+    a.store.put(.settings, canned[1][1]);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Send usage telemetry"));
 }
 
 test "only a new node is asked to sign in: newer terms, or a wallet already linked, go straight to the window" {
@@ -1835,7 +1843,7 @@ test "Add card sends the card to the node once and wipes its fields; the securit
     }
 
     // Kept codes on: the dialog asks for the code, masked, and sends it.
-    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"keep_card_codes\":true}");
+    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"keep_card_codes\":true,\"advanced\":true}");
     a.open(.add_card);
     t.settle(1);
     try std.testing.expect(t.containsText(code_hint));
@@ -2015,7 +2023,7 @@ test "the first buy starts at 0, goes up only with a number the owner gives, and
     a.init(std.testing.allocator, null, null);
     defer a.deinit();
     load(a);
-    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"coin_dev_buy_bps\":100}");
+    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"coin_dev_buy_bps\":100,\"advanced\":true}");
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2800 });
     defer t.deinit();
@@ -2040,7 +2048,7 @@ test "the first buy starts at 0, goes up only with a number the owner gives, and
     try t.clickText("Save first buy");
     try std.testing.expectEqualStrings("coin_dev_buy {\"bps\":250}", a.store.lastLog());
     // The node's answer: a larger share, and it says plainly that the node spends it by itself, for each new entry.
-    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"coin_dev_buy_bps\":250}");
+    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"coin_dev_buy_bps\":250,\"advanced\":true}");
     a.store.running_n = 0;
     t.settle(1);
     try std.testing.expect(t.containsText("a first buy of 2.5% of the UNB your wallet holds then"));
@@ -2057,7 +2065,7 @@ test "Keeping card security codes is off until the owner turns it on, and says w
     a.init(std.testing.allocator, null, null);
     defer a.deinit();
     load(a);
-    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true}");
+    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"advanced\":true}");
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2400 });
     defer t.deinit();
@@ -2070,7 +2078,7 @@ test "Keeping card security codes is off until the owner turns it on, and says w
     // Its own command, never a settings save: the node asks the owner before it goes on.
     try t.clickText("Keep the codes");
     try std.testing.expectEqualStrings("keep_card_codes {\"on\":true}", a.store.lastLog());
-    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"keep_card_codes\":true}");
+    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"keep_card_codes\":true,\"advanced\":true}");
     a.store.running_n = 0;
     t.settle(1);
     try std.testing.expect(t.hasText(@import("screens/settings.zig").codesCost));
@@ -3231,13 +3239,13 @@ test "the window stands the move, the terms, signing in and Connect in that orde
     try std.testing.expectEqual(Front.terms, shell.front(a));
     a.store.put(.settings, canned[1][1]);
     try std.testing.expectEqual(Front.connect, shell.front(a));
-    // A new node, its terms answered for the first time: signing in stands before Connect; skipped, Connect follows.
+    // A new node, its terms answered for the first time: signing in stands before Connect; once linked, Connect follows.
     a.store.put(.link_status, unlinked);
     a.store.put(.settings, settings_new);
     a.acceptTerms();
     a.store.put(.settings, canned[1][1]);
     try std.testing.expectEqual(Front.sign_in, shell.front(a));
-    a.skipSignIn();
+    a.store.put(.link_status, "{\"owner\":\"0xfeedfacefeedfacefeedfacefeedfacefeedface\",\"waiting\":false,\"error\":null}");
     try std.testing.expectEqual(Front.connect, shell.front(a));
     // An agent already connected means nothing is asked.
     putClients(a, clients_one_connected);
@@ -3392,12 +3400,13 @@ test "setting up a new node goes step by step, its stepper filling and each step
     try std.testing.expectEqualStrings("accept_terms {\"keep_off\":false}", a.store.lastLog());
     a.store.put(.settings, canned[1][1]);
     t.settle(2);
-    // Optional sign up or log in is a step of its own, with Skip for now right beside them.
-    try std.testing.expect(t.hasText("Sign up or log in"));
-    try std.testing.expect(t.hasText("Sign up"));
+    // Required email sign-in is a step of its own, with no Skip button.
+    try std.testing.expect(t.hasText("Sign in with your email"));
+    try std.testing.expect(t.hasText("Sign up with email"));
     try std.testing.expect(t.hasText("Log in"));
+    try std.testing.expect(!t.hasText("Skip for now"));
     snap(&t, "test-onboard-sign-in");
-    try t.clickText("Skip for now");
+    a.store.put(.link_status, "{\"owner\":\"0xfeedfacefeedfacefeedfacefeedfacefeedface\",\"waiting\":false,\"error\":null}");
     t.settle(2);
     try std.testing.expect(!a.signInDue());
 }
@@ -3498,20 +3507,23 @@ test "simple mode screens render cleanly without protocol jargon" {
 
     a.go(.settings);
     t.settle(1);
-    try std.testing.expect(t.hasText("Make money sharing your APIs"));
-    try std.testing.expect(t.hasText("Advanced mode"));
+    try std.testing.expect(t.hasText("Pause AI connections"));
+    try std.testing.expect(t.hasText("Advanced  ›"));
+    try std.testing.expect(!t.hasText("Advanced mode"));
+    try std.testing.expect(!t.hasText("Make money sharing your APIs"));
     try std.testing.expect(!t.hasText("Join the peer network"));
     snap(&t, "simple-settings");
 
-    a.go(.wallet);
+    a.go(.activity);
     t.settle(1);
-    try std.testing.expect(t.hasText("Balance"));
-    try std.testing.expect(!t.hasText("Already have USDC?"));
-    snap(&t, "simple-money");
+    try std.testing.expect(t.hasText("Recent activity from your connected AI apps."));
+    try std.testing.expect(!t.hasText("Export CSV"));
+    try std.testing.expect(!t.hasText("Amount"));
+    snap(&t, "simple-activity");
 
     a.go(.vault);
     t.settle(1);
-    try std.testing.expect(t.hasText("Logins & Cards"));
+    try std.testing.expect(t.hasText("Passwords"));
     try std.testing.expect(t.hasText("Signed-in sites"));
     try std.testing.expect(!t.hasText("Cookies"));
     snap(&t, "simple-vault");

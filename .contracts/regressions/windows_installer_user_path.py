@@ -91,12 +91,13 @@ class WindowsInstallerUserPathTests(unittest.TestCase):
             r'(?i)(ReadRegStr|WriteRegStr|WriteRegExpandStr).*"Environment"',
             "unbrowse.nsi must not use NSIS 1024-char string ops on HKCU\\Environment\\Path",
         )
-        stop_match = re.search(r"!macro StopUnbrowse(.*?)!macroend", nsi, re.S)
-        self.assertIsNotNone(stop_match, "StopUnbrowse macro missing")
+        self.assertNotIn("taskkill", nsi.lower())
+        stop_match = re.search(r"!macro CheckPrograms(.*?)!macroend", nsi, re.S)
+        self.assertIsNotNone(stop_match, "CheckPrograms macro missing")
         assert stop_match is not None
         stop_body = stop_match.group(1)
-        self.assertIn("unb.exe", stop_body, "StopUnbrowse must stop running unb.exe")
-        self.assertIn("unbrowse.exe", stop_body, "StopUnbrowse must stop running unbrowse.exe")
+        self.assertIn("unb.exe", stop_body, "CheckPrograms must check unb.exe")
+        self.assertIn("unbrowse.exe", stop_body, "CheckPrograms must check unbrowse.exe")
 
         install_match = re.search(r'Section "Unbrowse" SecMain(.*?)SectionEnd', nsi, re.S)
         self.assertIsNotNone(install_match, "Install section missing")

@@ -339,6 +339,14 @@ fn front(u: &url::Url) -> String {
 /// client-side redirect from `/` or `/dashboard/projects` to `/login` or `/dashboard/sign-in`, even when the raw
 /// HTML shell carries no `<input type="password">` and no return-to query parameter.
 pub fn sign_in_detour(asked: &url::Url, landed: &url::Url) -> bool {
+    let is_responder = |u: &url::Url| -> bool {
+        u.path_segments().into_iter().flatten().any(|seg| {
+            matches!(seg.to_ascii_lowercase().as_str(), "responder" | "silent" | "session-check" | "sgsync")
+        })
+    };
+    if is_responder(landed) {
+        return false;
+    }
     let is_sign_in_path = |u: &url::Url| -> bool {
         u.path_segments().into_iter().flatten().any(|seg| {
             matches!(seg.to_ascii_lowercase().as_str(), "login" | "log-in" | "signin" | "sign-in" | "authenticate")

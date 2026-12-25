@@ -66,13 +66,42 @@ pub fn learn_kept_walk(capture: &std::path::Path, url: &str, goal: &str) -> Resu
 
 /// How many walks are held for the owner to choose from: each is a whole trace, bodies and all, and nothing else lets one go.
 const WALKS_KEPT: usize = 16;
+/// Maximum total estimated bytes held across cached walks: prevents 16 large captures from pinning gigabytes of RAM.
+/// Always keeps at least the newest 1 walk so the active walk is never evicted on arrival.
+const WALKS_MAX_BYTES: usize = 128 << 20;
 
-/// Keeps `walk`, and only the newest `WALKS_KEPT`. A choice made from one let go says it has expired.
+fn walk_bytes(w: &Walk) -> usize {
+    let trace_bytes: usize = w
+        .trace
+        .exchanges
+        .iter()
+        .map(|e| {
+            e.url.as_str().len()
+                + e.request_body.as_ref().map_or(0, String::len)
+                + e.response_body.as_ref().map_or(0, String::len)
+                + e.request_headers.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
+                + e.response_headers.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
+        })
+        .sum();
+    let rec_bytes = w.recording.as_ref().map_or(0, |r| r.approx_bytes());
+    trace_bytes + rec_bytes
+}
+
+/// Keeps `walk`, and only the newest `WALKS_KEPT` within `WALKS_MAX_BYTES`. A choice made from one let go says it has expired.
 fn keep_walk(walks: &mut HashMap<String, Walk>, id: String, walk: Walk) {
+    keep_walk_capped(walks, id, walk, WALKS_KEPT, WALKS_MAX_BYTES);
+}
+
+fn keep_walk_capped(walks: &mut HashMap<String, Walk>, id: String, walk: Walk, max_kept: usize, max_bytes: usize) {
     walks.insert(id, walk);
-    while walks.len() > WALKS_KEPT {
-        let Some(oldest) = walks.iter().min_by_key(|(_, w)| w.at).map(|(id, _)| id.clone()) else { return };
+    let mut evicted = false;
+    while walks.len() > max_kept || (walks.len() > 1 && walks.values().map(walk_bytes).sum::<usize>() > max_bytes) {
+        let Some(oldest) = walks.iter().min_by_key(|(_, w)| w.at).map(|(id, _)| id.clone()) else { break };
         walks.remove(&oldest);
+        evicted = true;
+    }
+    if evicted {
+        give_back_freed();
     }
 }
 
@@ -1031,7 +1060,7 @@ fn landed_page_url(u: &url::Url, trace: &Trace) -> url::Url {
 }
 
 pub fn path_inputs(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, String)>, &'static str) {
-    let (found, by) = path_inputs_read(url, goal, trace);
+    let (found, by, lives) = path_inputs_read(url, goal, trace);
     // A piece the page's own form submits to is the form's address (`controls::form_address_pieces`): the walked
     // page says so in its markup, and it is noted as the site's own word is.
     if !found.is_empty() {
@@ -1048,16 +1077,6 @@ pub fn path_inputs(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, String
                 eprintln!("   [path] {} of the path the page's own form submits to: its address, not the caller's", written.join(", "));
                 note_address(url, &written);
             }
-            // And a piece most of the page's own links carry in the same place is where the site lives
-            // (`controls::link_address_pieces`): a language, a region, a section.
-            let lives: Vec<String> = trace
-                .exchanges
-                .iter()
-                .filter(|e| e.is_main_document() && (200..300).contains(&e.status) && e.url.path() == page.path())
-                .filter_map(|e| e.response_body.as_deref())
-                .flat_map(|html| unbrowse_learn::controls::link_address_pieces(html, &page))
-                .map(|(_, piece)| piece)
-                .collect();
             // Never the only thing the page was asked: a profile's own name leads most of its links too
             // (`/someone/` and `/someone/projects`), and there the name is what the caller came for. Something else
             // asked, in the path or the query, has to remain.
@@ -1142,8 +1161,8 @@ fn title_of(html: &str) -> Option<String> {
     Some(html[from..to].trim().to_string()).filter(|t| !t.is_empty())
 }
 
-fn path_inputs_read(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, String)>, &'static str) {
-    let Ok(u) = url::Url::parse(url) else { return (Vec::new(), "the rule") };
+fn path_inputs_read(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, String)>, &'static str, Vec<String>) {
+    let Ok(u) = url::Url::parse(url) else { return (Vec::new(), "the rule", Vec::new()) };
     let u = landed_page_url(&u, trace);
     let mut segs: Vec<String> = u
         .path_segments()
@@ -1172,11 +1191,13 @@ fn path_inputs_read(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, Strin
     // A piece the site wraps in marks of its own (`/search/chicken-`) holds the word that was asked where the page
     // it answered with names itself by that word: the page's title says the piece without its marks. The value is
     // the word; the marks stay the address's.
-    let titled: Vec<String> = trace
+    let documents = || trace
         .exchanges
         .iter()
         .filter(|e| e.is_main_document() && e.url.path() == u.path() && e.url.host_str() == u.host_str() && (200..300).contains(&e.status))
-        .filter_map(|e| title_of(e.response_body.as_deref().unwrap_or_default()))
+        .filter_map(|e| e.response_body.as_deref());
+    let titled: Vec<String> = documents()
+        .filter_map(title_of)
         .map(|t| t.to_lowercase())
         .collect();
     let mut worded = std::collections::BTreeSet::new();
@@ -1201,14 +1222,6 @@ fn path_inputs_read(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, Strin
             })
             .collect()
     };
-    if let Some(judge) = clef() {
-        let texts: Vec<String> = pieces.iter().map(|(_, s)| s.to_string()).collect();
-        if let Some(scores) = judge.ask_inputs(goal, u.as_str(), &texts) {
-            let mut at: std::collections::BTreeSet<usize> = pieces.iter().zip(scores).filter(|(_, p)| *p >= 0.7).map(|((i, _), _)| *i).collect();
-            at.extend(&said);
-            return (named(&at), "the decision model");
-        }
-    }
     let handed_on = |piece: &str| {
         answering.iter().any(|e| {
             unbrowse_learn::slots::slots(e)
@@ -1218,11 +1231,18 @@ fn path_inputs_read(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, Strin
     };
     let setting = address_setting;
     let asked_for = |s: &str| goal.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| w == s.to_lowercase());
-    let mut at: std::collections::BTreeSet<usize> = pieces
-        .iter()
-        .filter(|(_, s)| s.contains(' ') || (handed_on(s) && (!setting(s) || asked_for(s))))
-        .map(|(i, _)| *i)
-        .collect();
+    let scores = clef().and_then(|judge| {
+        let texts: Vec<String> = pieces.iter().map(|(_, s)| s.to_string()).collect();
+        judge.ask_inputs(goal, u.as_str(), &texts)
+    });
+    let proposed = scores.is_some();
+    let mut by = "the rule";
+    let mut at: std::collections::BTreeSet<usize> = if let Some(scores) = scores {
+        by = "the decision model";
+        pieces.iter().zip(scores).filter(|(_, p)| *p >= 0.7).map(|((i, _), _)| *i).collect()
+    } else {
+        pieces.iter().filter(|(_, s)| s.contains(' ') || (handed_on(s) && (!setting(s) || asked_for(s)))).map(|(i, _)| *i).collect()
+    };
     at.extend(&said);
     // A goal for one thing, on a page that names it under a collection (`/prices/bitcoin`), is asked of every page
     // of the collection: the thing is an input, and a call that reads it from the page (`BTCUSD` in the bitcoin
@@ -1230,12 +1250,33 @@ fn path_inputs_read(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, Strin
     // Only for a page people read: an address that answers with data itself is the call, and its pieces are inputs
     // only where its answer says them back.
     let a_page = trace.exchanges.iter().any(|e| e.url.path() == u.path() && e.url.host_str() == u.host_str() && e.response_mime.contains("html"));
-    if a_page && !goal.trim().is_empty() && wants_one(goal) && segs.iter().filter(|s| !s.is_empty()).count() >= 2 {
-        if let Some((i, _)) = segs.iter().enumerate().rev().find(|(_, s)| !s.is_empty()) {
-            at.insert(i);
+    let last = segs.iter().rposition(|s| !s.is_empty())
+        .filter(|&i| a_page && !goal.trim().is_empty() && segs[..i].iter().any(|s| !s.is_empty()));
+    if let Some(i) = last.filter(|_| !proposed && wants_one(goal)) {
+        at.insert(i);
+    }
+    // The page names its own subject and links to peers differing only there. That is
+    // evidence for the input even if the proposal was empty or chose only a locale.
+    // A query already named in the title is the subject. In that case the last
+    // segment and its peers can just be sections of the site's navigation.
+    let subject = last.filter(|&i| {
+        let named = |s: &str| titled.iter().any(|t| unbrowse_learn::trace::carries_whole(t, s));
+        named(&segs[i]) && !unbrowse_learn::trace::asked_pairs(&u).iter().any(|(_, v)| a_word(v) && named(v))
+    });
+    let mut lives = Vec::new();
+    if !at.is_empty() || subject.is_some() {
+        for html in documents() {
+            let (common, varies) = unbrowse_learn::controls::link_path_evidence(html, &u);
+            lives.extend(common.into_iter().map(|(_, piece)| piece));
+            if let Some(i) = subject.filter(|_| varies) {
+                at.retain(|&j| !setting(&segs[j]) || asked_for(&segs[j]) || said.contains(&j));
+                if at.insert(i) {
+                    by = "the page's title and links";
+                }
+            }
         }
     }
-    (named(&at), "the rule")
+    (named(&at), by, lives)
 }
 
 /// A path piece the site's own calls carry as a *setting* rather than as the caller's word: a language (`en`,
@@ -1341,19 +1382,44 @@ pub fn with_other_pages(url: &str, found: Vec<(String, String)>, others: &[Strin
     at.iter().map(|&i| (named(i), segs[i].clone())).collect()
 }
 
-/// Clef, the decision model, when this machine has a key for it: `TYPESAFE_API_KEY`, else the Keychain item
-/// `network.unbrowse.clef` / `api-key` (add it with `security add-generic-password -s network.unbrowse.clef -a api-key -w`).
-/// A test reads only `TYPESAFE_API_KEY`, never the machine's Keychain: a Mac that holds the owner's key would otherwise
-/// put a remote model behind every pick a test checks, the way `store::test_home` keeps a test out of `~/.unbrowse`.
+/// Clef, the decision model: uses an explicit `TYPESAFE_API_BASE` / `TYPESAFE_API_KEY` override when set, otherwise
+/// defaults to Unbrowse RPC's free Clef endpoint (`gateway::clef_url()`, member pass when signed in or public free
+/// endpoint), falling back to Keychain only if the gateway is turned off (`UNBROWSE_GATEWAY=off`).
+/// In unit tests (`cfg(test)`), only an explicit `TYPESAFE_API_KEY` enables remote calls so offline tests stay hermetic.
 fn clef() -> Option<unbrowse_learn::judge::TypesafeJudge> {
-    let key = std::env::var("TYPESAFE_API_KEY").ok().or_else(clef_from_keychain)?;
-    Some(unbrowse_learn::judge::TypesafeJudge::new(key.trim()))
+    if let Ok(key) = std::env::var("TYPESAFE_API_KEY") {
+        let trimmed = key.trim();
+        if !trimmed.is_empty() {
+            return Some(unbrowse_learn::judge::TypesafeJudge::new(trimmed));
+        }
+    }
+    if let Ok(base) = std::env::var("TYPESAFE_API_BASE") {
+        let trimmed = base.trim();
+        if !trimmed.is_empty() {
+            return Some(unbrowse_learn::judge::TypesafeJudge::for_rpc(trimmed));
+        }
+    }
+    #[cfg(not(test))]
+    {
+        if let Some(url) = crate::gateway::clef_url() {
+            return Some(unbrowse_learn::judge::TypesafeJudge::for_rpc(&url));
+        }
+        if let Some(key) = clef_from_keychain() {
+            return Some(unbrowse_learn::judge::TypesafeJudge::new(key.trim()));
+        }
+    }
+    None
 }
 
+/// Read once a run: the Keychain is asked on the first judgement, not on every one.
 #[cfg(not(test))]
 fn clef_from_keychain() -> Option<String> {
-    let item = keyring::Entry::new("network.unbrowse.clef", "api-key").ok()?;
-    unbrowse_core::keystore::retrying(|| item.get_password()).ok()
+    static KEY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        let item = keyring::Entry::new("network.unbrowse.clef", "api-key").ok()?;
+        unbrowse_core::keystore::retrying(|| item.get_password()).ok()
+    })
+    .clone()
 }
 
 #[cfg(test)]
@@ -2683,15 +2749,23 @@ fn hears_with(route: &Route, asked: &[String], answers: &mut impl FnMut(&unbrows
     // Each word is moved by itself. Moved together, a setting among them (`tbm=map`) breaks the call, and a call
     // that breaks reads as one that heard: the word beside it was never asked.
     let mut deaf: Vec<String> = Vec::new();
+    let mut too_short = false;
     for i in &probed {
         let mut moved = walked.clone();
         moved.insert(i.name.clone(), NOBODYS_WORD.to_string());
         // No answer to a word nobody searches for says nothing of this word: the site heard it, or a setting broke.
         let Some(second) = answers(&route.graph, &moved) else { continue };
-        let now = said_lines(&second, &[NOBODYS_WORD]);
-        if was.len() < TOO_LITTLE_TO_TELL {
-            return Hears::Unasked("its answer says too little to tell two apart");
+        if first == second && !was.is_empty() {
+            deaf.push(i.name.clone());
+            continue;
         }
+        if was.len() < TOO_LITTLE_TO_TELL {
+            // The overlap test cannot decide this word. Another word may
+            // still have a conclusive, exactly identical answer.
+            too_short = true;
+            continue;
+        }
+        let now = said_lines(&second, &[NOBODYS_WORD]);
         if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
             eprintln!("   [hears] {}: {} of the walked answer's {} lines are in the answer to a word nobody searches for ({} lines)", i.name, was.intersection(&now).count(), was.len(), now.len());
         }
@@ -2703,10 +2777,12 @@ fn hears_with(route: &Route, asked: &[String], answers: &mut impl FnMut(&unbrows
         }
     }
     // Deaf only where a word that was answered left the answer as it was; where none answered, the site heard.
-    if deaf.is_empty() {
-        Hears::Yes
-    } else {
+    if !deaf.is_empty() {
         Hears::Deaf(deaf)
+    } else if too_short {
+        Hears::Unasked("its answer says too little to tell two apart")
+    } else {
+        Hears::Yes
     }
 }
 
@@ -3117,6 +3193,12 @@ fn the_walkers_cookies_in_values(graph: &mut unbrowse_learn::Graph, trace: &Trac
 }
 
 fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, probes: &[unbrowse_learn::trace::Probe], history: &[(Trace, Vec<unbrowse_learn::trace::Probe>)], visited: Option<&[String]>, by_example: bool) -> Result<Route, String> {
+    // Writing a route asks the walk where the call's values came from, over and over: the plan, the body, every
+    // candidate body beside it. Each answer reads every answer of the walk, so without one memo the same reads are
+    // paid for again for each question — etsy.com's 400-call page spent minutes here and met the ask's wall (10 Dec
+    // 2026). The walks do not change while this route is written, so one memo holds them all (`compile` keeps its
+    // own inside this one, which nests).
+    let _memo = unbrowse_learn::provenance::Memo::start();
     let mut picked = trace.exchanges.get(index).ok_or("no such call in the walk")?.clone();
     // The walk before its assets are set aside: a page's scripts are where the values its own code makes come from.
     let walked = trace;
@@ -4964,16 +5046,24 @@ fn page_detoured_with(trace: &Trace, url: &str, visited: Option<&[String]>) -> O
         }
     }
     // Client-side SPA redirects (`history.pushState` / router navigation) never emit a second main-document HTTP
-    // response, so scan `visited` for a same-site detour or sign-in address, ignoring trailing subframes/workers
-    // (including same-host challenge frames or service workers).
+    // response and are strictly same-origin (same host as the loaded page), so check the *final* same-host
+    // non-background URL in `visited` (skipping static scripts like `/sw.js`, background SSO responder iframes
+    // like `/login/responder/`, and sibling-subdomain widget iframes like `challenges.example/widget/frame`).
+    let is_background_frame = |u: &url::Url| -> bool {
+        let path_lc = u.path().to_ascii_lowercase();
+        let is_static_script = [".js", ".mjs", ".css", ".wasm", ".json"].iter().any(|ext| path_lc.ends_with(ext));
+        is_static_script
+            || u.path_segments().into_iter().flatten().any(|seg| {
+                matches!(seg.to_ascii_lowercase().as_str(), "responder" | "silent" | "session-check")
+            })
+    };
+    let page_host = last.and_then(|m| m.url.host_str()).or_else(|| asked.host_str());
     if let Some(landed) = visited.and_then(|addrs| {
         addrs.iter().rev().find_map(|raw| {
             url::Url::parse(raw).ok().filter(|u| {
                 matches!(u.scheme(), "http" | "https")
-                    && asked.host_str().zip(u.host_str()).is_some_and(|(a, b)| unbrowse_learn::identity::same_site(a, b))
-                    && (unbrowse_learn::answer::detour(&asked, u)
-                        || last.is_some_and(|m| unbrowse_learn::answer::detour(&m.url, u))
-                        || unbrowse_learn::answer::sign_in_detour(&asked, u))
+                    && !is_background_frame(u)
+                    && page_host.zip(u.host_str()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
             })
         })
     }) {
@@ -5103,7 +5193,15 @@ fn shows_document_records(e: &Exchange) -> bool {
 /// list its results itself.
 const LISTS_IT: usize = 5;
 
+#[cfg(test)]
 fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String], scores: Vec<(f64, usize, bool, Vec<String>)>) -> Result<(usize, Vec<String>), String> {
+    ranked_pick(trace, view, goal, query_values, scores, None, &mut None)
+}
+
+fn ranked_pick(
+    trace: &Trace, view: &WalkView, goal: &str, query_values: &[String], scores: Vec<(f64, usize, bool, Vec<String>)>,
+    proposal: Option<usize>, eligible: &mut Option<Vec<usize>>,
+) -> Result<(usize, Vec<String>), String> {
     let fields = goal::fields(goal);
     let shown = page_shown(&trace.exchanges, &view.url, &[]);
     let mut held: Vec<(goal::Holding, f64, usize, Vec<String>)> = Vec::new();
@@ -5248,6 +5346,42 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
         .map(|(_, _, i, _)| (*i, !trace.exchanges[*i].is_main_document() && names_the_goal(&trace.exchanges[*i], goal)))
         .collect();
     let names_goal = |i: usize| named.get(&i).copied().unwrap_or(false);
+    // Compare the lists that passed the goal and visibility checks, never raw payload
+    // lengths. The model and the rule both have to yield to the walk's evidence.
+    let mut aside = None;
+    if !one && !query_values.is_empty() {
+        let before = held.len();
+        held.retain(|(_, _, i, _)| {
+            if !experiment::unchanged_in_walk(trace, *i, query_values) {
+                return true;
+            }
+            eprintln!("   [hears] candidate {i} gave the same answer for different inputs");
+            false
+        });
+        let rich = held.iter().filter(|(h, _, i, _)| {
+            h.echoes && h.records >= LISTS_IT && (is_the_page_itself(&trace.exchanges[*i], &view.url)
+                || query_values.iter().any(|v| sends_as_its_own(&trace.exchanges[*i], v)))
+        }).max_by_key(|(h, ..)| h.records).map(|(h, _, i, _)| (h.clone(), *i));
+        if let Some((best, at)) = &rich {
+            held.retain(|(h, _, i, _)| {
+                if lists_far_less(Some(h.records), Some(best.records))
+                    && h.covered.iter().all(|f| best.covered.contains(f))
+                    && (h.records == 0 || !names_goal(*i) || names_goal(*at))
+                {
+                    aside = Some(format!("set aside {} records beside {} for the same ask", h.records, best.records));
+                    return false;
+                }
+                true
+            });
+        }
+        // A preferred call or a fallback must not put a rejected list back.
+        if rich.is_some() || held.len() != before {
+            *eligible = Some(held.iter().map(|h| h.2).collect());
+        }
+    }
+    if let Some(i) = proposal.filter(|i| eligible.as_ref().is_none_or(|kept| kept.contains(i))) {
+        return Ok((i, vec!["the decision model was confident it answers the goal".to_string()]));
+    }
     // Of the calls that ask for it by itself, the site's data call over the page that renders it.
     // A call for a part of it (`/repos/react/react/pulls`) comes after one that doesn't name it at all.
     let markup = |e: &Exchange| unbrowse_learn::page::is_markup(e.response_header("content-type").unwrap_or(&e.response_mime), e.response_body.as_deref().unwrap_or_default());
@@ -5302,7 +5436,21 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
         };
         Some(goal::thing_holding(&answer, &fields, thing)).filter(|h| !h.covered.is_empty())
     };
-    let thing_has = |i: usize| thing_held(i).map_or(0, |h| h.covered.len());
+    let thing_has = |h: &goal::Holding, i: usize| {
+        if let Some(th) = thing_held(i) {
+            return th.covered.len();
+        }
+        let e = &trace.exchanges[i];
+        // A path-addressed entity data API (`/en/forecast/aggregated/2643743`, `/v8/finance/chart/AAPL`)
+        // already names the entity in its URL path tail; its response body often omits the ID instead of
+        // repeating it inside every record. Count its covered goal fields so a query-parameter sidecar
+        // that happens to echo the ID in metadata does not outrank the primary endpoint.
+        if one && !e.is_main_document() && !markup(e) && asks_for_itself_in_path(e, &subject) {
+            h.covered.len()
+        } else {
+            0
+        }
+    };
     let rank = |h: &goal::Holding, i: usize| -> (bool, bool, usize, bool, bool, bool, bool, bool, usize, usize, usize) {
         let e = &trace.exchanges[i];
         let names = asks_for_itself(e, &subject);
@@ -5315,9 +5463,12 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
             // Then, of the rest, a data call directly naming the thing over the page: it holds the thing's figures,
             // the page its words about it. A sub-resource under the thing (`names == Some(false)`) cannot outrank the
             // page merely by being non-document when `thing_has` ties.
-            // Of those, the one whose record of the thing holds the goal's fields itself, over one that holds them only
-            // in a list of other records it carries (a title's featured reviews, each with a rating of its own).
-            (true, itself, if itself { thing_has(i) } else { 0 }, itself && !e.is_main_document() && names != Some(false), names != Some(false), page_or_data, h.echoes, h.shaped > 0, h.shaped, h.covered.len(), 0)
+            // Among data calls naming the entity, prefer direct path-addressed entity endpoints (`/v8/finance/chart/AAPL`,
+            // `/en/forecast/aggregated/2643743`) or endpoints whose path names the goal over query-parameter sidecars
+            // (`/ws/insights?symbols=AAPL`, `/en/maps/forecasts-observations?locations=2643743`). For a single-entity
+            // goal, raw record count (`h.shaped`) must not outrank the primary entity object.
+            let path_tail = !e.is_main_document() && !markup(e) && asks_for_itself_in_path(e, &subject);
+            (true, itself, if itself { thing_has(h, i) } else { 0 }, itself && !e.is_main_document() && names != Some(false), path_tail, names != Some(false), page_or_data, h.echoes, usize::from(h.shaped > 0), h.covered.len(), 0)
         } else {
             // The site's data call before the page that renders it: HTML is the fallback, and a call that answers the
             // same question with records is the route. A call whose own address names the goal (`opname=…Availability`)
@@ -5347,6 +5498,7 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
         }
     }
     let (h, _, i, mut reasons) = held.into_iter().next().ok_or(NEEDS_HANDS)?;
+    reasons.extend(aside);
     reasons.insert(0, h.said());
     if let Some(own) = thing_held(i).filter(|_| one) {
         reasons.insert(0, format!("its record of {} holds {} itself", thing.as_deref().unwrap_or_default(), own.covered.join(", ")));
@@ -5357,6 +5509,12 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
 /// Whether a goal asks for one thing rather than a list: `goal::wants_one`, the one reader.
 pub(crate) fn wants_one(goal: &str) -> bool {
     goal::wants_one(goal)
+}
+
+/// Whether `e`'s final path segment directly names one of `values` (`/v8/finance/chart/AAPL`, `/aggregated/2643743`).
+fn asks_for_itself_in_path(e: &Exchange, values: &[String]) -> bool {
+    let segs: Vec<String> = e.url.path_segments().map(|s| s.filter(|p| !p.is_empty()).map(|p| p.to_lowercase()).collect()).unwrap_or_default();
+    values.iter().map(|v| v.to_lowercase()).filter(|v| v.chars().count() >= 2).any(|v| segs.last() == Some(&v))
 }
 
 /// Whether a call asks for the thing a page names by itself: a value the page was asked for is the last piece of the
@@ -5893,7 +6051,7 @@ type Met = Result<(String, Vec<(String, String, Option<f64>)>), String>;
 /// 2026-12-07 a walk met its check with the owner's session alone: a node nobody watched, with a solver configured,
 /// still reported the wall as standing. Nothing here names a site.
 fn meet_the_check_with_the_solver(site: &str, page: &str) -> Option<String> {
-    the_check_met(crate::challenge::solve_in_the_nodes_browser, || crate::solver::configured().is_some(), site, page)
+    the_check_met(crate::challenge::solve_in_the_nodes_browser, || !crate::solver::configured_chain().is_empty(), site, page)
 }
 
 /// [`meet_the_check_with_the_solver`], with the solve and whether a solver is configured given to it, for a test that
@@ -6530,7 +6688,7 @@ fn naming_value(class: &unbrowse_learn::graph::Class) -> Option<&String> {
 
 /// What a step's body says of which operation it is: each body key it fixes to a naming value (`naming_value`), in
 /// order. Empty for a body that fixes none, and for no body: such a call is told apart by its address alone.
-fn operation_of(step: &unbrowse_learn::Step) -> String {
+pub(crate) fn operation_of(step: &unbrowse_learn::Step) -> String {
     use unbrowse_learn::slots::Loc;
     let mut named: Vec<String> = step
         .fields
@@ -6619,11 +6777,12 @@ fn walk_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
     // words (`FlightListSearchSSE`) is read by the rule, and a model pick of a weaker call is not trusted over it.
     let score_of = |i: usize| scores.iter().find(|(_, j, _, _)| *j == i).map(|s| s.0);
     let top = scores.iter().filter(|(_, i, noise, _)| !*noise && passes(*i)).max_by(|a, b| a.0.total_cmp(&b.0));
-    if model_stands(model, top.map(|(best, at, _, _)| (*best, *at)), score_of) {
-        return Some((model.expect("a model pick that stands"), "the decision model", vec!["the decision model was confident it answers the goal".to_string()]));
+    let model = model.filter(|&i| model_stands(Some(i), top.map(|(best, at, _, _)| (*best, *at)), score_of));
+    if let Some(i) = model.filter(|_| query_values.is_empty() || wants_one(goal)) {
+        return Some((i, "the decision model", vec!["the decision model was confident it answers the goal".to_string()]));
     }
-    match rule_pick(trace, view, goal, query_values, scores) {
-        Ok((i, reasons)) => Some((i, "the rule", reasons)),
+    match ranked_pick(trace, view, goal, query_values, scores, model, &mut None) {
+        Ok((i, reasons)) => Some((i, if Some(i) == model { "the decision model" } else { "the rule" }, reasons)),
         // A stopped ask picks nothing, not the page in the call's place.
         Err(_) if unbrowse_learn::mint::asked_to_stop() => None,
         // No call answers, but a page the agent opened that serves the answer in its own content is the answer
@@ -7435,16 +7594,11 @@ fn learn_with(site: &str, browsing: &str, until: Option<f64>, who: &str, eye: Si
     learned
 }
 
-/// Hands what a learn freed back to the system. glibc keeps freed memory in the arena of the thread that freed it, and
-/// learns run on the blocking pool's threads, each with an arena of its own: without this a node held the largest learn
-/// each of those threads ever ran, all at once, and grew with every page it browsed long enough (UNB-208: a staging
-/// node went from 57 MB to 3.6 GB in 13 minutes of the bank).
+/// Hands what a learn freed back to the system. glibc and macOS libmalloc keep freed memory in per-thread
+/// arenas/magazines, and learns run on the blocking pool's threads: without this a node held the largest learn
+/// each of those threads ever ran, all at once (UNB-208).
 fn give_back_freed() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    // SAFETY: malloc_trim only returns free pages of the allocator's own arenas to the system; it touches no live allocation.
-    unsafe {
-        libc::malloc_trim(0);
-    }
+    crate::store::give_back_memory();
 }
 
 /// Where each browsing session's flow on a site starts, when that is later than the site's: (site, session, time).
@@ -8417,9 +8571,11 @@ fn learn_from_flow(
                     fails_goal(&trace.exchanges[i], g, about, asked, &landed(trace), trace).is_none()
                 }) && shows_nothing(&trace.exchanges[i], &shown, site, &values, goal.unwrap_or_default()).is_none()
             };
-            // With a goal, the rule picks as a walk's does (`rule_pick`): by what each answer holds of the goal (records
+            // With a goal, the rule picks as a walk's does (`ranked_pick`): by what each answer holds of the goal (records
             // that say back what was asked over a call that only scores higher), not by score alone.
-            let ruled = goal.and_then(|g| rule_pick(trace, &view, g, &values, scores.clone()).ok()).filter(|(i, _)| passes(*i));
+            let mut eligible = None;
+            let ruled = goal.and_then(|g| ranked_pick(trace, &view, g, &values, scores.clone(), None, &mut eligible).ok()).filter(|(i, _)| passes(*i));
+            let passes = |i: usize| eligible.as_ref().is_none_or(|kept| kept.contains(&i)) && passes(i);
             // Over the page, the call that fills it, when one holds what the goal asks.
             let filler = scores.iter().find(|c| !c.2 && fills(c.1) && passes(c.1)).map(|c| (c.1, c.3.clone()));
             let ruled = match (ruled, filler) {
@@ -8880,6 +9036,10 @@ mod tests {
         // The same strip of "popular" items whatever was asked.
         let mut deaf = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| Some(list("popular lamp"));
         assert_eq!(hears_with(&route(false), &asked, &mut deaf), Hears::Deaf(vec!["q".to_string()]));
+        // A complete, identical answer to a counterfactual is stronger evidence than
+        // the number of lines it contains, even when it names the original word.
+        let mut fixed = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| Some(serde_json::json!({"title": "Steel flask", "price": 12}));
+        assert_eq!(hears_with(&route(false), &asked, &mut fixed), Hears::Deaf(vec!["q".to_string()]));
         // Results for the word, and other results for the other word.
         let mut hears = |_: &unbrowse_learn::Graph, i: &HashMap<String, String>| Some(list(if i["q"] == "flask" { "steel flask" } else { "nothing like it" }));
         assert_eq!(hears_with(&route(false), &asked, &mut hears), Hears::Yes);
@@ -8917,6 +9077,16 @@ mod tests {
         // ones the site showed deaf are kept, whatever another one showed.
         let mut one_hears = |_: &unbrowse_learn::Graph, i: &HashMap<String, String>| Some(if i["kind"] == "shop" { list("popular lamp") } else { list("another thing") });
         assert_eq!(hears_with(&two, &both, &mut one_hears), Hears::Deaf(vec!["q".to_string()]), "deaf to the word, though it hears the other input");
+        // A short, changed reply to one input cannot overrule exact repetition
+        // for another. This has to hold whichever input was tried first.
+        let mut short = |_: &unbrowse_learn::Graph, i: &HashMap<String, String>| {
+            Some(serde_json::json!({"title": if i["kind"] == "shop" { "Steel flask" } else { "New releases" }}))
+        };
+        assert!(matches!(hears_with(&two, &["shop".into()], &mut short), Hears::Unasked(_)));
+        assert_eq!(hears_with(&two, &both, &mut short), Hears::Deaf(vec!["q".into()]));
+        let mut reversed = two.clone();
+        reversed.inputs.reverse();
+        assert_eq!(hears_with(&reversed, &both, &mut short), Hears::Deaf(vec!["q".into()]));
         // Not asked: the page makes the call, or the page was asked nothing the route takes.
         let mut never = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| -> Option<serde_json::Value> { panic!("a route that is not asked sends nothing") };
         assert!(matches!(hears_with(&route(true), &asked, &mut never), Hears::Unasked(_)));
@@ -10057,6 +10227,41 @@ mod tests {
         }
         assert_eq!(walks.len(), WALKS_KEPT);
         assert!(!walks.contains_key("w0") && walks.contains_key(&format!("w{}", WALKS_KEPT + 4)));
+    }
+
+    /// Heavy walks are evicted by byte budget even when fewer than `WALKS_KEPT` are present, always keeping the newest.
+    #[test]
+    fn walks_evict_past_byte_budget() {
+        let make = |n: u64, body_len: usize| {
+            let ex = Exchange {
+                method: "GET".into(),
+                url: url::Url::parse("https://shop.example/api").unwrap(),
+                request_headers: Vec::new(),
+                request_body: None,
+                status: 200,
+                response_headers: Vec::new(),
+                response_body: Some("x".repeat(body_len)),
+                response_mime: "application/json".into(),
+                resource_type: None,
+                main_frame: None,
+            };
+            Walk {
+                url: "https://shop.example/".into(),
+                trace: Trace { exchanges: vec![ex], inputs: Vec::new() }.into(),
+                probes: Vec::new(),
+                recording: None,
+                at: std::time::Instant::now() + std::time::Duration::from_secs(n),
+                addresses: None,
+                press: None,
+            }
+        };
+        let mut walks = HashMap::new();
+        // Cap at 10 KB; insert three 6 KB walks. Only the newest fits under 10 KB, so w0 and w1 must be evicted.
+        keep_walk_capped(&mut walks, "w0".into(), make(1, 6_000), WALKS_KEPT, 10_000);
+        keep_walk_capped(&mut walks, "w1".into(), make(2, 6_000), WALKS_KEPT, 10_000);
+        keep_walk_capped(&mut walks, "w2".into(), make(3, 6_000), WALKS_KEPT, 10_000);
+        assert_eq!(walks.len(), 1);
+        assert!(walks.contains_key("w2") && !walks.contains_key("w0") && !walks.contains_key("w1"));
     }
 
     /// A walk speaks for what its browser held and nothing else. A session the browser dropped goes, or it would be sent
@@ -13321,18 +13526,49 @@ mod tests {
 
     /// A page read by browsing, with what the node's browser logged of it: the document and the calls after it.
     fn read_by_browsing(document: &str, calls: &[(&str, &str)]) -> unbrowse_learn::session::Session {
+        read_by_browsing_at("https://bank.example/bank/overview.htm", document, calls)
+    }
+
+    fn read_by_browsing_at(page: &str, document: &str, calls: &[(&str, &str)]) -> unbrowse_learn::session::Session {
         let entry = |t: f64, kind: &str, url: &str, mime: &str, body: &str| {
             serde_json::json!({ "type": "exchange", "t": t, "resourceType": kind, "entry": { "_resourceType": kind,
                 "request": { "method": "GET", "url": url, "headers": [] },
                 "response": { "status": 200, "headers": [], "content": { "mimeType": mime, "text": body } } } })
         };
-        let page = "https://bank.example/bank/overview.htm";
         let mut lines = vec![
             serde_json::json!({ "type": "action", "t": 1.0, "action": "navigate", "value": page }),
             entry(1.5, "Document", page, "text/html", document),
         ];
         lines.extend(calls.iter().enumerate().map(|(n, (url, body))| entry(2.0 + n as f64, "XHR", url, "application/json", body)));
         unbrowse_learn::session::Session::from_log(&lines.iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n")).unwrap()
+    }
+
+    #[test]
+    fn route_validation_a_query_page_does_not_turn_navigation_links_into_a_subject() {
+        let page = "https://manual.example/fr-CA/search?q=rotate";
+        let doc = r#"<html><title>Search results for rotate</title>
+            <a href="help">Help</a><a href="topics">Topics</a></html>"#;
+        let session = read_by_browsing_at(page, doc, &[]);
+        let (extra, _) = path_inputs(page, "search the manual", &session.trace);
+        assert!(extra.is_empty(), "the query already names the subject: {extra:?}");
+    }
+
+    #[test]
+    fn route_validation_a_script_request_cannot_replace_the_pages_full_list_with_a_side_list() {
+        let page = "https://market.example/browse?q=lantern";
+        let records = |n: usize| serde_json::json!({"results": (0..n).map(|i| serde_json::json!({
+            "listing": {"id": i, "title": format!("Paper lantern {i}"), "price": format!("${i}.00")}
+        })).collect::<Vec<_>>()}).to_string();
+        let document = format!(r#"<html><title>Lanterns</title><body>
+            <script type="application/json">{}</script>
+            <script>fetch("/api/rental-search?q=lantern")</script></body></html>"#, records(40));
+        let session = read_by_browsing_at(page, &document, &[("https://market.example/api/rental-search?q=lantern", &records(3))]);
+        let goal = "search listings";
+        let eye = |e: Eye| eprintln!("eye {}", serde_json::to_string(&e).unwrap());
+        eye(Eye::Started { walk: "t".into(), url: page.into(), goal: goal.into(), agent: "test".into() });
+        let Ok(Outcome::Route { route, .. }) = learn_from_session(&session, "market.example", Some(goal), 0., 0., 100., "t", &eye, None)
+            else { panic!("expected the full results on the page") };
+        assert_eq!(route.graph.steps.last().unwrap().exchange, 0, "the full result is the first exchange: {}", route.path);
     }
 
     /// The walk that exposed it: an accounts page serves an empty table, and its script fills it from a call the script
@@ -15042,6 +15278,118 @@ $(document).ready(function() {
         let reached = page_detoured(&Trace { exchanges: vec![orders], inputs: Vec::new() }, url);
         let not_again = crate::import::again_signed_in("learn", reached.as_deref(), "app.example", |_| -> Option<Result<crate::import::Kept, String>> { unreachable!("the page was reached") }, || "x");
         assert_eq!(not_again, None);
+    }
+
+    /// Background SSO responder iframes (`/login/responder/v4/index.html`) and transient sync redirects (`/sgsync`)
+    /// recorded in `visited` when the top-level page stayed on the asked route must never be misclassified as a sign-in wall.
+    #[test]
+    fn background_sync_or_responder_frames_do_not_trigger_page_detoured() {
+        let flights_url = "https://www.google.com/travel/flights?q=Flights+from+Singapore+to+Tokyo";
+        let flights_page = walked("GET", flights_url, "<html><body><h1>Flights</h1></body></html>", true);
+        let flights_visited = vec![
+            flights_url.to_string(),
+            "https://www.google.com/sgsync?continue=https%3A%2F%2Fwww.google.com%2Ftravel%2Fflights%3Fq%3DFlights".to_string(),
+            flights_url.to_string(),
+        ];
+        assert_eq!(
+            page_detoured_with(&Trace { exchanges: vec![flights_page], inputs: Vec::new() }, flights_url, Some(&flights_visited)),
+            None,
+            "transient /sgsync when the page ended on /travel/flights is not a detour"
+        );
+
+        let espn_url = "https://www.espn.com/nba/scoreboard/_/date/20261123";
+        let espn_page = walked("GET", espn_url, "<html><body><h1>NBA Scoreboard</h1></body></html>", true);
+        let espn_visited = vec![
+            espn_url.to_string(),
+            "https://www.espn.com/login/responder/v4/index.html".to_string(),
+        ];
+        assert_eq!(
+            page_detoured_with(&Trace { exchanges: vec![espn_page], inputs: Vec::new() }, espn_url, Some(&espn_visited)),
+            None,
+            "background /login/responder iframe is not a sign-in detour"
+        );
+    }
+
+    /// For a single-entity goal (`wants_one`), a direct path-addressed entity endpoint (`/v8/finance/chart/AAPL`,
+    /// `/en/forecast/aggregated/2643743`) must beat a query-parameter sidecar endpoint (`/ws/insights?symbols=AAPL`,
+    /// `/en/maps/forecasts-observations?locations=2643743`) even if the sidecar carries more list items.
+    #[test]
+    fn single_entity_goal_prefers_path_addressed_primary_api_over_query_sidecar() {
+        let page_url = "https://finance.yahoo.com/quote/AAPL/";
+        let page = walked("GET", page_url, "<html><body><h1>Apple Inc. (AAPL)</h1></body></html>", true);
+        let insights = walked(
+            "GET",
+            "https://query1.finance.yahoo.com/ws/insights/v3/finance/insights?symbols=AAPL&lang=en-US",
+            r#"{"finance":{"result":[{"symbol":"AAPL","priceTarget":"250","secReports":[{"id":"1","title":"8-K","price":250},{"id":"2","title":"10-K","price":250},{"id":"3","title":"10-Q","price":250}]}]}}"#,
+            false,
+        );
+        let chart = walked(
+            "GET",
+            "https://query1.finance.yahoo.com/v8/finance/chart/AAPL?range=1d&interval=1m",
+            r#"{"chart":{"result":[{"meta":{"symbol":"AAPL","regularMarketPrice":248.13,"currency":"USD","previousClose":246.50}}]}}"#,
+            false,
+        );
+        let trace = Trace { exchanges: vec![page, insights, chart], inputs: Vec::new() };
+        let view = view_of("t", page_url, &site_of("finance.yahoo.com"), &trace, 0);
+        let scores = vec![
+            (31.7, 2, false, Vec::new()),
+            (20.0, 1, false, Vec::new()),
+            (10.0, 0, false, Vec::new()),
+        ];
+        let (picked_idx, _) = rule_pick(&trace, &view, "Get stock share price on Yahoo Finance", &["AAPL".to_string()], scores).expect("picks a candidate");
+        assert!(
+            trace.exchanges[picked_idx].url.path().contains("/v8/finance/chart/AAPL"),
+            "expected /v8/finance/chart/AAPL, got {}",
+            trace.exchanges[picked_idx].url
+        );
+    }
+
+    /// A path-addressed entity API (`/en/forecast/aggregated/2643743`) whose JSON response is already the entity's
+    /// record without redundantly echoing the numeric path ID inside the body must still beat a query-parameter
+    /// sidecar (`/en/maps/forecasts-observations?locations=2643743`) that echoes the ID on observation features.
+    #[test]
+    fn path_addressed_entity_api_without_echoed_id_beats_query_sidecar() {
+        let page_url = "https://www.bbc.com/weather/2643743";
+        let page = walked("GET", page_url, "<html><body><h1>London Weather</h1></body></html>", true);
+        let forecast = walked(
+            "GET",
+            "https://weather-broker-cdn.api.bbci.co.uk/en/forecast/aggregated/2643743",
+            r#"{"forecasts":[{"summary":{"report":{"localDate":"2026-12-12","maxTempC":11,"minTempC":5,"weatherTypeText":"Light rain","enhancedWeatherDescription":"Light rain and a gentle breeze"}}},{"summary":{"report":{"localDate":"2026-12-13","maxTempC":10,"minTempC":4,"weatherTypeText":"Sunny intervals"}}}],"isNight":false}"#,
+            false,
+        );
+        let obs = walked(
+            "GET",
+            "https://weather-broker-cdn.api.bbci.co.uk/en/maps/forecasts-observations?locations=2643743",
+            r#"{"features":[{"id":"2643743","properties":{"forecast":"hourly","observations":[{"day":"2026-12-12","time":{"utc":"2026-12-12T00:00:00Z"}},{"day":"2026-12-12","time":{"utc":"2026-12-12T01:00:00Z"}}]}}]}"#,
+            false,
+        );
+        let trace = Trace { exchanges: vec![page, forecast, obs], inputs: Vec::new() };
+        let view = view_of("t", page_url, &site_of("bbc.com"), &trace, 0);
+        let scores = vec![
+            (27.0, 1, false, Vec::new()),
+            (22.1, 2, false, Vec::new()),
+            (10.0, 0, false, Vec::new()),
+        ];
+        let (picked_idx, _) = rule_pick(&trace, &view, "Get BBC Weather 5-day forecast", &["2643743".to_string()], scores).expect("picks a candidate");
+        assert!(
+            trace.exchanges[picked_idx].url.path().contains("/en/forecast/aggregated/2643743"),
+            "expected /en/forecast/aggregated/2643743, got {}",
+            trace.exchanges[picked_idx].url
+        );
+    }
+
+    /// Server-rendered scoreboard pages embedding `window['__espnfitt__'] = {...}` with game events should be picked
+    /// directly instead of falling back to `needs_hands`.
+    #[test]
+    fn embedded_scoreboard_state_with_game_events_is_picked() {
+        let page_url = "https://www.espn.com/nba/scoreboard/_/date/20261123";
+        let html = r#"<html><head><title>NBA Scoreboard - ESPN</title></head><body><h1>NBA Scoreboard</h1><script>window['__espnfitt__']={"page":{"content":{"scoreboard":{"league":"nba","evts":[{"id":"401","shortName":"LAL @ BOS","date":"2026-11-23","competitors":[{"team":"LAL","score":"112"},{"team":"BOS","score":"108"}],"status":"Final"},{"id":"402","shortName":"GSW @ NYK","date":"2026-11-23","competitors":[{"team":"GSW","score":"104"},{"team":"NYK","score":"115"}],"status":"Final"},{"id":"403","shortName":"MIA @ PHI","date":"2026-11-23","competitors":[{"team":"MIA","score":"99"},{"team":"PHI","score":"102"}],"status":"Final"}]}}}};</script></body></html>"#;
+        let page = walked("GET", page_url, html, true);
+        let trace = Trace { exchanges: vec![page], inputs: Vec::new() };
+        let view = view_of("t", page_url, &site_of("espn.com"), &trace, 0);
+        let scores = vec![(26.0, 0, false, Vec::new())];
+        let (picked_idx, _) = rule_pick(&trace, &view, "Get ESPN NBA scoreboard final scores", &["20261123".to_string()], scores).expect("picks the scoreboard page");
+        assert_eq!(picked_idx, 0);
     }
 
     /// An account holder's walk, signed in (L24): the page and its call carry the owner's session cookie and token, and

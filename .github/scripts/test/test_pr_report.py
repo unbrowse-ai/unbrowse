@@ -87,6 +87,21 @@ class WhatTheReportSays(unittest.TestCase):
         self.assertIn("**Claude QA: 1 of 2 checks pass.**", b)
         self.assertNotIn("<img", b)
 
+    def test_a_shot_name_cannot_point_outside_the_artifacts(self):
+        # A shot is a name inside its artifact folder (mcp_check.py and collect_shots.py write `shot.name`);
+        # an absolute or climbing name in the artifact's JSON must not make the report put a picture from
+        # elsewhere on the runner.
+        outside = self.a.write("outside.png", PNG + b"out")
+        self.a.write("qa-screenshots/shots.json", {"checks": [{"n": 14, "shot": "../outside.png"}, {"n": 15, "shot": "check-15.png"}]})
+        self.a.write("qa-mcp-check/mcp-check.json", {"pass": False, "steps": [
+            {"part": "journey", "id": "do-data-url", "pass": False, "problems": [], "note": "x", "shot": str(outside)}]})
+        put = []
+        picture = lambda p: (put.append(p) or f"https://shots.example/s/x/{p.name}") if p and p.is_file() else None
+        runs = [run(1, "PR agent checks", "failure")]
+        R.render({"head": "fdb8890bea33"}, [("this pull request's", "fdb8890bea33", runs)], {1: self.a.root}, {}, picture)
+        self.assertNotIn(outside, put)
+        self.assertEqual([p.name for p in put], ["check-15.png"])
+
     def test_a_report_too_long_for_a_comment_is_cut_and_says_so(self):
         many = [{"n": i, "result": "fail", "note": "x" * 290, "shot": ""} for i in range(400)]
         self.a.write("qa-report-1/qa-verdict.json", {"checks": many})

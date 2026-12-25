@@ -1,4 +1,4 @@
-// Optional x402 payment gate for public `POST /clef/v1/systemone` calls (Privy member passes stay free).
+// Optional x402 payment gate for public CAPTCHA tasks.
 // Accepts exact EIP-3009 USDC `transferWithAuthorization` signatures on both:
 //   - Arc mainnet (`eip155:5042`, USDC `0x3600000000000000000000000000000000000000`, EIP-712 name `"USDC"`)
 //   - Base mainnet (`eip155:8453`, USDC `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`, EIP-712 name `"USD Coin"`)
@@ -8,7 +8,7 @@ import { recoverTypedDataAddress } from "viem";
 
 export const X402_VERSION = 2;
 export const DEFAULT_PAY_TO = "0x9F3b4e0bc5fA502F107b0274010f8BC998218E8c";
-/** Default per-decision price in USDC micro-units (6 decimals): 1000 = $0.001 USDC. */
+/** Default per-task price in USDC micro-units (6 decimals): 1000 = $0.001 USDC. */
 export const DEFAULT_PRICE_MICRO_USDC = "1000";
 const MAX_TIMEOUT_SECONDS = 300;
 const MAX_PAYMENT_HEADER_BYTES = 16 * 1024;
@@ -96,7 +96,7 @@ export function paymentRequirements(resourceUrl, env = {}) {
     x402Version: X402_VERSION,
     resource: {
       url: resourceUrl,
-      description: "Full Clef (@cf/cloudflare/clef) System One decision call",
+      description: "CAPTCHA task",
       mimeType: "application/json",
     },
     accepts: specs.map((spec) => ({
@@ -113,7 +113,7 @@ export function paymentRequirements(resourceUrl, env = {}) {
 }
 
 /** HTTP 402 challenge response carrying both `PAYMENT-REQUIRED` header (base64 JSON) and JSON body. */
-export function paymentRequiredResponse(resourceUrl, env, error = "payment required for public Clef inference (or use a free Privy member pass at /clef/<pass>/v1/systemone)") {
+export function paymentRequiredResponse(resourceUrl, env, error = "payment required for this CAPTCHA task") {
   const challenge = paymentRequirements(resourceUrl, env);
   return Response.json(
     { error, ...challenge },

@@ -632,6 +632,16 @@ fn records_of(path: &str) -> &str {
     }
 }
 
+/// Whether the list a field sits in names `word`: `output.listingCards.links[].text` sits in a list of a page's
+/// listings, so a search for listings answered with its links holds listings. Etsy.com, 10 December 2026: the route
+/// returned exactly those links and the reply was refused for "holding none of the fields the goal asks for",
+/// naming the walked answer's per-visit A/B keys instead.
+fn names_the_list(path: &str, word: &str) -> bool {
+    let list = records_of(path);
+    let container = list.trim_end_matches("[]").trim_end_matches("{}");
+    !container.is_empty() && keys(container).iter().any(|k| name_words(k).iter().any(|w| same_word(w, word)))
+}
+
 /// Whether `word` (a goal's) names the field: a key inside its record (`items[].price.amount` is price, amount), by the
 /// key's own words, plural or not. The list's own name (`markets` in `markets[].ticker`) names every record, not one
 /// of their fields.
@@ -1694,7 +1704,7 @@ const LEFT_OUT_PER_WORD: usize = 3;
 /// Whether `f` holds what the goal's field `w` asks for: a key of its path names it, or its value has the look asked for
 /// (a price, a link, a date).
 fn holds(f: &Field, w: &goal::Field) -> bool {
-    f.kind != "empty" && f.kind != "object" && (names(&f.path, &w.word) || looks_like(f, w.shape) || requested_text(f, &w.word) == Some(true))
+    f.kind != "empty" && f.kind != "object" && (names(&f.path, &w.word) || names_the_list(&f.path, &w.word) || looks_like(f, w.shape) || requested_text(f, &w.word) == Some(true))
 }
 
 /// The records of `answer`'s lists that name one of `subject` (at the start of a word, any case), when some do and
@@ -1753,19 +1763,49 @@ pub fn shown_for(answer: &Value, defaults: &[String], asked_for: &[String], goal
     shown_for_read(answer, paths(answer), defaults, asked_for, goal_text)
 }
 
+// A zero summary can be a real release. Set it aside only when the same object
+// supplies a nonzero release. Examples from different rows must never compete.
+fn conflicting_releases(fields: &[Field]) -> std::collections::HashMap<String, String> {
+    let mut releases = std::collections::HashMap::new();
+    let mut zeros = Vec::new();
+    for field in fields {
+        if field.path.contains("[]") || field.path.contains("{}") || !looks_like(field, Shape::ReleaseVersion) {
+            continue;
+        }
+        let parent = field.path.rsplit_once('.').map_or("", |(p, _)| p);
+        if field.whole.as_deref().or(field.example.as_deref()) == Some("0.0.0") {
+            zeros.push((parent, &field.path));
+        } else {
+            releases.entry(parent).or_insert(&field.path);
+        }
+    }
+    zeros.into_iter().filter_map(|(parent, zero)| Some((zero.clone(), (*releases.get(parent)?).clone()))).collect()
+}
+
+fn small_answer(value: &impl serde::Serialize) -> bool {
+    // The slice writer stops at the first byte that would force projection.
+    let mut scratch = [0_u8; WHOLE_UNDER - 1];
+    serde_json::to_writer(&mut &mut scratch[..], value).is_ok()
+}
+
 /// [`shown_for`], with the answer's fields already read (`paths`): a call reads them once to choose its defaults, and
 /// a page's state takes hundreds of milliseconds to read.
 pub fn shown_for_read(answer: &Value, all: Vec<Field>, defaults: &[String], asked_for: &[String], goal_text: &str) -> (Value, Shown) {
-    let small = answer.to_string().len() < WHOLE_UNDER;
     // A page read off its rendered text (title, text, links, and no state) is its text: trimming it leaves nothing.
     let rendered = answer.get("text").is_some() && answer.get("title").is_some() && answer.get("state").is_none_or(Value::is_null);
-    if small || rendered || asked_for.iter().any(|a| a == ALL) || defaults.is_empty() {
+    let wanted = goal::fields(goal_text);
+    let conflicts = if wanted.iter().any(|w| w.shape == Shape::ReleaseVersion) {
+        conflicting_releases(&all)
+    } else {
+        Default::default()
+    };
+    if rendered || asked_for.iter().any(|a| a == ALL) || defaults.is_empty() || (conflicts.is_empty() && small_answer(answer)) {
         return (answer.clone(), Shown { returned: vec![ALL.to_string()], more: Vec::new(), more_total: 0, whole: true, add: None, copies: Vec::new(), goal_left_out: Vec::new(), goal_held: (0, 0) });
     }
-    let wanted = goal::fields(goal_text);
     let copied: Vec<MarkedCopy> = copies(&all).into_iter().filter(|c| !asked_for_copy(c, &wanted)).collect();
     let mut keep: Vec<String> = Vec::new();
     for d in defaults {
+        let d = conflicts.get(d).unwrap_or(d);
         // A copy the caller asked for by its path is the caller's: it stays as asked, with nothing in its place.
         let stands_for = match copied.iter().find(|c| under(d, &c.part)).filter(|_| !asked_for.contains(d)) {
             Some(c) => original(c, d, &all),
@@ -1852,6 +1892,49 @@ pub fn shown_for_read(answer: &Value, all: Vec<Field>, defaults: &[String], aske
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bounded_answer_size_stops_at_the_encoded_limit() {
+        use super::{small_answer, WHOLE_UNDER};
+        use serde::ser::SerializeSeq;
+        for n in [WHOLE_UNDER - 1, WHOLE_UNDER, WHOLE_UNDER + 1] {
+            let mut text = "é\\\"".to_owned();
+            text.push_str(&"x".repeat(n - serde_json::to_vec(&text).unwrap().len()));
+            assert_eq!(small_answer(&text), n < WHOLE_UNDER);
+        }
+        struct Large;
+        impl serde::Serialize for Large {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut seq = serializer.serialize_seq(None)?;
+                seq.serialize_element(&"a".repeat(WHOLE_UNDER))?;
+                panic!("size check visited data beyond the whole-answer limit");
+            }
+        }
+        assert!(!small_answer(&Large));
+    }
+
+    #[test]
+    fn release_projection_respects_conflicting_versions_and_explicit_reads() {
+        use super::*;
+        use serde_json::json;
+        let goal = "latest published version of widget";
+        let mut data = json!({"crate":{"default_version":"1.54.2","newest_version":"0.0.0","max_version":"0.0.0","num_versions":204},
+                              "versions":[{"num":"1.54.2"}]});
+        let chosen = ["crate.default_version", "crate.newest_version", "crate.max_version"].map(str::to_owned);
+        for n in [WHOLE_UNDER * 2, 0] {
+            data["description"] = json!("x".repeat(n));
+            let (shown, _) = shown_for(&data, &chosen, &[], goal);
+            assert_eq!(shown["crate"]["default_version"], "1.54.2");
+            assert!(shown["crate"].get("newest_version").is_none(), "conflicting zero release shown: {}", shown["crate"]);
+            assert!(shown["crate"].get("max_version").is_none());
+            assert!(goal::holding(&shown, &goal::fields(goal), &[]).has_shapes());
+            assert_eq!(shown_for(&data, &chosen, &["crate.max_version".into()], goal).0["crate"]["max_version"], "0.0.0");
+            assert_eq!(shown_for(&data, &chosen, &[ALL.to_string()], goal).0, data);
+            assert_eq!(shown_for(&data, &chosen, &[], "package details").0["crate"]["max_version"], "0.0.0");
+        }
+        let only = json!({"crate":{"max_version":"0.0.0"}, "other":{"default_version":"1.0.0"}});
+        assert_eq!(shown_for(&only, &chosen, &[], goal).0, only);
+    }
+
     #[test]
     fn a_release_read_returns_the_version_field_after_projection() {
         use super::*;
@@ -3262,5 +3345,19 @@ mod tests {
             chosen.iter().any(|p| p.contains("structuredDisplayPrice")),
             "stay search must keep stay prices, got: {chosen:?}"
         );
+    }
+
+    /// A record inside a list named for the goal's word holds it: a page's listing links are listings even though
+    /// their own keys are `text` and `url` (etsy.com, 10 December 2026).
+    #[test]
+    fn a_field_inside_a_list_named_for_the_goal_holds_it() {
+        let listings = goal::fields("search Etsy listings");
+        let word = listings.iter().find(|w| w.word == "listings").expect("the goal asks for listings");
+        let in_list = Field { path: "output.listingCards.links[].text".into(), kind: "text", example: None, asking: None, whole: None, sole: false, most: 0, short: false, varies: false };
+        assert!(names_the_list(&in_list.path, "listings"), "the list it sits in is named for listings");
+        assert!(holds(&in_list, word), "so the field is judged as holding it");
+        let elsewhere = Field { path: "meta.flags[].text".into(), kind: "text", example: None, asking: None, whole: None, sole: false, most: 0, short: false, varies: false };
+        assert!(!names_the_list(&elsewhere.path, "listings"), "an unrelated list names nothing of the goal");
+        assert!(!holds(&elsewhere, word), "and a field inside it holds nothing of the goal");
     }
 }

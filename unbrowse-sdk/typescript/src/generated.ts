@@ -98,6 +98,7 @@ export type BountyView = {
 export type BrowseReply = {
   site: string;
   output: string;
+  vault_logins?: string[];
   learned?: LearnedRoute[];
   route_for_goal?: LearnedRoute;
   note?: string;
@@ -205,6 +206,14 @@ export type ChallengeReply = {
   next?: Next;
   ask?: string;
 };
+export type CheckoutHold = {
+  site: string;
+  hosts: string[];
+  since: number;
+  remind_at: number;
+  warnings: string[];
+  more: number;
+};
 export type CoinDone = { tx: string; coin: string; entry: string; amount: number | null };
 export type CoinLot = { delay: number; earning: number; pending: number; unstaking: number; ready_at: number };
 export type Coins = {
@@ -214,6 +223,7 @@ export type Coins = {
   coin_fetch: string;
   coin_bounties: string;
 };
+export type Confirmation = { id: string; question: string; seconds_left: number };
 export type Cut = { at: string; kept: number; total: number; unit: "items" | "chars" };
 export type Deployment = {
   usdc: string;
@@ -251,6 +261,9 @@ export type DoResult =
       entry: NetworkEntry;
       result: CallResult;
       route_failed?: RouteFailure;
+      network_skipped?: NetworkSkipped;
+      network_offers?: NetworkOffers;
+      payment_refused?: PaymentRefused;
       explored?: boolean;
       outcome?: Outcome;
       outcome_from?: string;
@@ -261,6 +274,7 @@ export type DoResult =
       how: "browse";
       site: string;
       page: string;
+      vault_logins?: string[];
       why: string;
       note?: string;
       outcome?: Outcome;
@@ -358,6 +372,14 @@ export type Funding = {
   other_chains: { cctp_domain: number; cctp_messenger: string; gateway_minter: string } | null;
 };
 export type GasShort = { have: number; need: number; why: string; chain_id: number };
+export type GoogleProfile = {
+  profile: string;
+  email: string;
+  browser: string;
+  subdir: string;
+  cookies: number;
+  updated: number;
+};
 export type Hands = { browsers: HandsBrowser[]; asks: HandsAsk[]; watching: string | null };
 export type HandsAsk = {
   id: string;
@@ -580,7 +602,14 @@ export type PasskeyArmed = { site: string; until: number; how: string };
 export type Passkeys = { on: boolean; never: string[]; passkeys: Passkey[] };
 export type PaymentApprover = { approver: "dialog" | "sdk"; since?: number };
 export type PaymentRefused = { entry_id: string; error: string; why: string };
+export type PendingApprovals = {
+  hands: HandsAsk[];
+  checkout_holds: CheckoutHold[];
+  confirmations: Confirmation[];
+  checkout_holds_error?: string | null;
+};
 export type Pricing = { auto: boolean; floor: number; ceiling: number; epoch: number; block: number; lines: number };
+export type ProfileField = { ref: string; profile: string; field: string; label: string; hint: string };
 export type Remote = {
   on: boolean;
   public: boolean;
@@ -659,6 +688,7 @@ export type Route =
       listed_as: { site: string; what: string };
       unverified: string;
       over_max?: string;
+      site_policy?: string;
       reputation: Reputation;
       link?: string;
     };
@@ -730,16 +760,24 @@ export type Settings = {
   keep_card_codes: boolean;
   accept_bearer: boolean;
   listing_budget_usdc_per_day: number | null;
+  telemetry: boolean;
 };
 export type Setup = {
   steps: SetupStep[];
   left: string[];
+  account?: "signed_out" | "pending" | "linked" | "failed" | "unavailable";
+  hosted_rpc?: boolean;
   did: string;
   ok: boolean;
   said: string;
   person: ForPerson | null;
 };
-export type SetupStatus = { steps: SetupStep[]; left: string[] };
+export type SetupStatus = {
+  steps: SetupStep[];
+  left: string[];
+  account?: "signed_out" | "pending" | "linked" | "failed" | "unavailable";
+  hosted_rpc?: boolean;
+};
 export type SetupStep = { id: string; done: boolean; optional: boolean; said: string; next: Next | null };
 export type ShareBlocked =
   | { kind: "locked" | "network_off" }
@@ -768,6 +806,7 @@ export type ShareStatus = {
 };
 export type Site = { host: string; walked: number | null };
 export type Split = { contributor: number; site: number; platform: number; serving: number; burn: number };
+export type SsoBinding = { site: string; provider: string; email: string; profile: string; updated: number };
 export type TermsText = { version: string; terms: string; privacy: string };
 export type Truncated = {
   kept_bytes: number;
@@ -808,6 +847,7 @@ export type VaultLogin = {
   code: boolean;
   derivation: number;
 };
+export type VaultProfile = { profile: string; field: string; label: string; hint: string; updated: number };
 export type Wallet = {
   address: string;
   chain_id: number;
@@ -957,8 +997,18 @@ export interface AgentPrimitives {
     };
   };
   unbrowse_logins: {
-    args: Record<string, never>;
-    result: { logins: Login[]; cards: Card[]; sign_up: string };
+    args: {
+      /** Site host or URL, including its subdomains. */
+      site?: string;
+    };
+    result: {
+      logins: Login[];
+      cards: Card[];
+      profile: ProfileField[];
+      sso: SsoBinding[];
+      google_profiles: GoogleProfile[];
+      sign_up: string;
+    };
   };
   unbrowse_open: {
     args: { link: string };
@@ -1026,7 +1076,7 @@ export interface AgentPrimitives {
   };
   unbrowse_setup: {
     args: {
-      do?: "accept_terms" | "sign_in" | "connect_apps" | "tools" | "web" | "connect_site";
+      do?: "accept_terms" | "sign_in" | "sign_up" | "connect_apps" | "tools" | "web" | "connect_site";
       host?: string;
     };
     result: Setup;
@@ -1074,7 +1124,7 @@ export const PRIMITIVES = {
   unbrowse_browse: { tool: "unbrowse_browse", method: "POST", path: "/v1/browse", renamed: [], args: ["do", "goal", "session", "site", "wait_ms"], required: ["do"], sdk: ["browser", "browse"], cli: "browse" },
   unbrowse_challenge: { tool: "unbrowse_challenge", method: "POST", path: "/v1/challenge", renamed: [], args: ["action", "key", "ms", "quick", "session", "site", "steps", "text", "to_x", "to_y", "url", "x", "y"], required: ["action"], sdk: ["challenge"], cli: "challenge" },
   unbrowse_observe: { tool: "unbrowse_observe", method: "POST", path: "/v1/observe", renamed: [], args: ["goal", "session", "site"], required: [], sdk: ["observe"], cli: "observe" },
-  unbrowse_logins: { tool: "unbrowse_logins", method: "GET", path: "/v1/logins", renamed: [], args: [], required: [], sdk: ["logins", "cards"], cli: "logins" },
+  unbrowse_logins: { tool: "unbrowse_logins", method: "GET", path: "/v1/logins", renamed: [], args: ["site"], required: [], sdk: ["logins", "cards"], cli: "logins" },
   unbrowse_open: { tool: "unbrowse_open", method: "GET", path: "/v1/open", renamed: [{ http: "q", tool: "link" }], args: ["link"], required: ["link"], sdk: ["open"], cli: "open" },
   unbrowse_call: { tool: "unbrowse_call", method: "POST", path: "/v1/routes/{id}/call", renamed: [{ http: "id", tool: "route_id" }], args: ["browser", "fields", "inputs", "route_id"], required: ["route_id"], sdk: ["call"], cli: "call" },
   unbrowse_inspect: { tool: "unbrowse_inspect", method: "GET", path: "/v1/routes/{id}/inspect", renamed: [{ http: "id", tool: "route_id" }], args: ["route_id"], required: ["route_id"], sdk: ["inspect"], cli: "inspect" },
@@ -1144,7 +1194,7 @@ export interface OwnerCommandTypes {
   };
   agent_connect: {
     args: {
-      clients: ("claude_code" | "claude_desktop" | "cursor" | "codex" | "vscode" | "windsurf" | "devin" | "gemini_cli" | "antigravity" | "qwen_code" | "copilot_cli" | "factory_droid" | "kiro" | "warp" | "amp" | "opencode" | "kilo_code" | "augment" | "junie" | "cline" | "roo_code" | "lm_studio" | "hermes" | "openclaw" | "elizaos")[];
+      clients: ("claude_code" | "claude_desktop" | "cursor" | "codex" | "vscode" | "vscode_insiders" | "windsurf" | "devin" | "gemini_cli" | "gemini_desktop" | "antigravity" | "grok" | "goose" | "zed" | "trae" | "fiveire" | "amazon_q" | "qwen_code" | "copilot_cli" | "factory_droid" | "kiro" | "warp" | "amp" | "opencode" | "kilo_code" | "augment" | "junie" | "cline" | "cline_cli" | "roo_code" | "kimi_code" | "mastracode" | "mcporter" | "pi" | "fx" | "lm_studio" | "hermes" | "openclaw" | "elizaos")[];
     };
     result: {
       results: { id: string; name: string; ok: boolean; restart_needed: boolean; error: string | null }[];
@@ -1379,6 +1429,10 @@ export interface OwnerCommandTypes {
     args: Record<string, never>;
     result: Funding;
   };
+  google_profiles: {
+    args: Record<string, never>;
+    result: GoogleProfile[];
+  };
   hands: {
     args: Record<string, never>;
     result: Hands;
@@ -1406,6 +1460,10 @@ export interface OwnerCommandTypes {
   identity: {
     args: Record<string, never>;
     result: Identity;
+  };
+  import_google_profiles: {
+    args: Record<string, never>;
+    result: GoogleProfile[];
   };
   import_session: {
     args: { host: string };
@@ -1486,6 +1544,10 @@ export interface OwnerCommandTypes {
   payment_approver: {
     args: { approver?: "dialog" | "sdk" | null };
     result: PaymentApprover;
+  };
+  pending_approvals: {
+    args: Record<string, never>;
+    result: PendingApprovals;
   };
   remote_answers: {
     args: { on?: boolean | null; via?: string | null };
@@ -1584,6 +1646,7 @@ export interface OwnerCommandTypes {
         keep_card_codes?: boolean;
         accept_bearer?: boolean;
         listing_budget_usdc_per_day?: number | null;
+        telemetry?: boolean;
       };
     };
     result: Settings;
@@ -1664,6 +1727,18 @@ export interface OwnerCommandTypes {
     args: Record<string, never>;
     result: VaultLogin[];
   };
+  vault_profile: {
+    args: Record<string, never>;
+    result: VaultProfile[];
+  };
+  vault_profile_remove: {
+    args: { profile?: string | null; field: string };
+    result: null;
+  };
+  vault_profile_set: {
+    args: { profile?: string | null; field: string; value: string; label?: string | null };
+    result: VaultProfile;
+  };
   vault_remove: {
     args: { site: string; account: string };
     result: null;
@@ -1675,6 +1750,18 @@ export interface OwnerCommandTypes {
   vault_rotate: {
     args: { site: string; account: string };
     result: VaultLogin;
+  };
+  vault_sso: {
+    args: Record<string, never>;
+    result: SsoBinding[];
+  };
+  vault_sso_remove: {
+    args: { site: string };
+    result: null;
+  };
+  vault_sso_set: {
+    args: { site: string; email: string; provider?: string | null; profile?: string | null };
+    result: SsoBinding;
   };
   wallet: {
     args: Record<string, never>;
@@ -1766,7 +1853,7 @@ export abstract class OwnerCommands {
   }
 
   /** Connects the named MCP clients to this node as its first agent: each gets `unb mcp --agent first` in its own config, checked to answer first, its file kept as it was beside it, and no token in it. */
-  connectAgents(clients: ("claude_code" | "claude_desktop" | "cursor" | "codex" | "vscode" | "windsurf" | "devin" | "gemini_cli" | "antigravity" | "qwen_code" | "copilot_cli" | "factory_droid" | "kiro" | "warp" | "amp" | "opencode" | "kilo_code" | "augment" | "junie" | "cline" | "roo_code" | "lm_studio" | "hermes" | "openclaw" | "elizaos")[]): Promise<{
+  connectAgents(clients: ("claude_code" | "claude_desktop" | "cursor" | "codex" | "vscode" | "vscode_insiders" | "windsurf" | "devin" | "gemini_cli" | "gemini_desktop" | "antigravity" | "grok" | "goose" | "zed" | "trae" | "fiveire" | "amazon_q" | "qwen_code" | "copilot_cli" | "factory_droid" | "kiro" | "warp" | "amp" | "opencode" | "kilo_code" | "augment" | "junie" | "cline" | "cline_cli" | "roo_code" | "kimi_code" | "mastracode" | "mcporter" | "pi" | "fx" | "lm_studio" | "hermes" | "openclaw" | "elizaos")[]): Promise<{
     results: { id: string; name: string; ok: boolean; restart_needed: boolean; error: string | null }[];
   }> {
     return this.command<OwnerResult<"agent_connect">>("agent_connect", { clients });
@@ -2049,6 +2136,11 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"funding">>("funding");
   }
 
+  /** Lists imported Google browser profiles available for Continue with Google across sites (non-secret metadata only). */
+  googleProfiles(): Promise<GoogleProfile[]> {
+    return this.command<OwnerResult<"google_profiles">>("google_profiles");
+  }
+
   /** The sites' browsers the owner can take over, the agents' asks waiting on them, and the site being watched. */
   hands(): Promise<Hands> {
     return this.command<OwnerResult<"hands">>("hands");
@@ -2082,6 +2174,11 @@ export abstract class OwnerCommands {
   /** This node's own address, the key that signs its writes and pays their gas, and whether this run made it. */
   identity(): Promise<Identity> {
     return this.command<OwnerResult<"identity">>("identity");
+  }
+
+  /** Copies signed-in Google auth cookies from all local Chromium browser profiles (Default, Profile 1..N) into isolated per-profile jars and re-seeds bound sites so Continue with Google works without re-signing in. */
+  importGoogleProfiles(): Promise<GoogleProfile[]> {
+    return this.command<OwnerResult<"import_google_profiles">>("import_google_profiles");
   }
 
   /** Takes a site's cookies from the owner's browsers on this machine (the Chromium browsers first, then Firefox and Safari, the first that holds the site's session kept whole) into the node's session for it, answering how many it kept. */
@@ -2182,6 +2279,11 @@ export abstract class OwnerCommands {
   /** Who approves a card payment an agent waits on: `dialog` (the default: the owner's yes in the node's dialog, or by passphrase) or `sdk` (`hands_give_back` naming the ask approves it with no dialog, for an owner who answers on another device, such as the daemon hub's Telegram bot). Card payments only: the recovery phrase, vault passwords, spend caps and wallets still wait on the dialog. Turning `sdk` on asks the owner first, in the dialog; `dialog` asks nothing. `approver` sets it; null only reads it. */
   paymentApprover(approver?: "dialog" | "sdk" | null): Promise<PaymentApprover> {
     return this.command<OwnerResult<"payment_approver">>("payment_approver", { approver });
+  }
+
+  /** Every action currently waiting on the owner across browser hand-offs, card checkout holds, and headless confirmations. */
+  pendingApprovals(): Promise<PendingApprovals> {
+    return this.command<OwnerResult<"pending_approvals">>("pending_approvals");
   }
 
   /** Whether an agent's ask for the owner (a sign-in, a two-step code) may be answered from another device through the owner SDK, such as the daemon hub's Telegram bot: off by default. With it on, an ask reaches the owner while such a device keeps calling this command with `via` (within 30 s), though no window is open on the machine, and `hands_answer` types the code they send into the page. Turning it on asks the owner first, in the node's dialog; off asks nothing. `on` sets it; null only reads it. `via` names the device that is there ("Telegram"). */
@@ -2349,6 +2451,21 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"vault_list">>("vault_list");
   }
 
+  /** The owner's saved profile fields across all named profiles (mobile numbers, registration emails, full name, company): profile, field, label, masked hint and updated timestamp. Never raw values. */
+  vaultProfile(): Promise<VaultProfile[]> {
+    return this.command<OwnerResult<"vault_profile">>("vault_profile");
+  }
+
+  /** Removes a saved owner profile field from the vault. */
+  vaultProfileRemove(field: string, profile?: string | null): Promise<null> {
+    return this.command<OwnerResult<"vault_profile_remove">>("vault_profile_remove", { field, profile });
+  }
+
+  /** Saves or updates a reusable owner profile field under a named profile (defaults to `default`), sealed in the vault and exposed to agents only as `vault:profile:<profile>:<field>`. */
+  vaultProfileSet(field: string, value: string, profile?: string | null, label?: string | null): Promise<VaultProfile> {
+    return this.command<OwnerResult<"vault_profile_set">>("vault_profile_set", { field, value, profile, label });
+  }
+
   /** Removes a login from the vault. */
   vaultRemove(site: string, account: string): Promise<null> {
     return this.command<OwnerResult<"vault_remove">>("vault_remove", { site, account });
@@ -2362,6 +2479,21 @@ export abstract class OwnerCommands {
   /** Moves a derived login on to its next password; the old one is gone. */
   vaultRotate(site: string, account: string): Promise<VaultLogin> {
     return this.command<OwnerResult<"vault_rotate">>("vault_rotate", { site, account });
+  }
+
+  /** Lists remembered site -> Google/SSO sign-in bindings. */
+  vaultSso(): Promise<SsoBinding[]> {
+    return this.command<OwnerResult<"vault_sso">>("vault_sso");
+  }
+
+  /** Removes a remembered site -> Google/SSO sign-in binding. */
+  vaultSsoRemove(site: string): Promise<null> {
+    return this.command<OwnerResult<"vault_sso_remove">>("vault_sso_remove", { site });
+  }
+
+  /** Binds a site to a Google/SSO account profile and immediately seeds that Google profile's cookies into the site's browser profile. */
+  vaultSsoSet(site: string, email: string, provider?: string | null, profile?: string | null): Promise<SsoBinding> {
+    return this.command<OwnerResult<"vault_sso_set">>("vault_sso_set", { site, email, provider, profile });
   }
 
   /** The owner's wallet on the chain: what it holds, the deposit, earnings and what is ready to take, and the node's fee and how it is split. */

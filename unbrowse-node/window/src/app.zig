@@ -1052,21 +1052,35 @@ pub const App = struct {
         if (a.new_node.? and s.advanced == null) a.saveSetting("advanced", .{ .bool = false });
     }
 
-    /// Whether the window shows its advanced screens: the owner's choice in Settings; never chosen, as on a node from
-    /// before the choice, it does.
+    /// Whether the window shows its advanced screens: off by default (Access-like Simple UI),
+    /// toggled on from the collapsed Advanced disclosure in Settings.
     pub fn advanced(a: *App) bool {
-        const s = a.store.get(.settings) orelse return true;
-        return s.advanced orelse true;
+        const s = a.store.get(.settings) orelse return false;
+        return s.advanced orelse false;
     }
 
-    /// Whether the sidebar lists screen `s`. The basic screens are the ones a newcomer comes back to: Agents (the apps
-    /// and the web address), Money, the Vault (logins and the sites connected) and Settings; the Browser comes and goes
-    /// with what it holds, an agent waiting on the owner or a page the owner has. With the advanced screens on, all of
-    /// them. Every screen still opens by its shortcut.
+    /// Display label for screen `s`: clean everyday labels in Simple mode, full power-user labels in Advanced mode.
+    pub fn screenLabel(a: *App, s: Screen) []const u8 {
+        if (!a.advanced()) {
+            return switch (s) {
+                .access => "AI Apps",
+                .vault => "Passwords",
+                .activity => "Activity",
+                .settings => "Settings",
+                .hands => "Browser",
+                else => screen_labels[@intFromEnum(s)],
+            };
+        }
+        return screen_labels[@intFromEnum(s)];
+    }
+
+    /// Whether the sidebar lists screen `s`. Simple mode mirrors Access's clean 4-tab layout
+    /// (AI Apps, Passwords, Activity, Settings; plus Browser only when waiting/holding).
+    /// With Advanced mode on, all 10 power-user screens are listed.
     pub fn listed(a: *App, s: Screen) bool {
         if (a.advanced()) return true;
         return switch (s) {
-            .access, .wallet, .vault, .settings => true,
+            .access, .vault, .activity, .settings => true,
             .hands => a.asks().len > 0 or a.holding() != null or a.screen == .hands,
             else => a.screen == s,
         };
@@ -1139,19 +1153,6 @@ pub const App = struct {
             .login => a.store.actWith(.link_start, "link_start", "link_start", .{ .mode = "login" }),
             .none => a.store.act(.link_start, "link_start", "link_start", "{}"),
         }
-    }
-
-    /// Past the first-run sign-up / login step with nothing linked: the window as it is for any node with no wallet of
-    /// the owner's.
-    pub fn skipSignIn(a: *App) void {
-        a.onboard_dir = 1;
-        a.sign_in_due = false;
-        a.sign_in_mode = .none;
-        a.sign_in_opened = false;
-        a.wipe(&a.sign_in_page);
-        a.err.len = 0;
-        a.screen = .access;
-        a.refresh();
     }
 
     /// Saves one setting (`Store.patchSettings`).

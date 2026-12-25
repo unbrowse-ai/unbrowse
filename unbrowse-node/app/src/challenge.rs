@@ -280,7 +280,7 @@ pub fn solve(who: &str, site: &str, session: &str, url: &str) -> Result<Value, S
     }
     let site = if at.is_empty() { site.to_string() } else { at };
     let mut reply = show(who, &site, session, "", Some(Act::Wait(1500)), false)?;
-    if reply.get("asks").and_then(Value::as_bool).unwrap_or(true) {
+    if reply_needs_solver(&reply) {
         match show(who, &site, session, "", Some(Act::Solve), false) {
             Ok(after) => {
                 tried.push("the node asked its captcha solver for a token".to_string());
@@ -291,6 +291,18 @@ pub fn solve(who: &str, site: &str, session: &str, url: &str) -> Result<Value, S
     }
     reply["tried"] = json!(tried);
     Ok(reply)
+}
+
+/// Whether a page read still needs the solver: an explicit challenge address still asks even if the page's DOM
+/// exposes no checkbox (a script-drawn widget, a redirect to a hosted check), and any other page that says it asks,
+/// or does not say at all, is tried. An ordinary address that says it asks nobody is left alone, never reloaded.
+fn reply_needs_solver(reply: &Value) -> bool {
+    let at_challenge = reply
+        .get("url")
+        .and_then(Value::as_str)
+        .and_then(|u| url::Url::parse(u).ok())
+        .is_some_and(|u| unbrowse_learn::challenge::challenge_address(&u));
+    at_challenge || reply.get("asks").and_then(Value::as_bool).unwrap_or(true)
 }
 
 /// Takes the step on the page.
@@ -310,6 +322,17 @@ fn take(page: &mut CdpPage, act: &Act) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The exit a wall is met from: the owner's own pin for `host`, else the gateway's (which is kept for `host`, so this
+/// walk and the ones after it leave through the address the solve did — a wall's cookie belongs to the IP that earned
+/// it). `None` when neither has one, which is said, never faked.
+fn exit_for(host: &str, gateway: impl FnOnce() -> Option<String>) -> Option<String> {
+    unbrowse_learn::proxy::pinned(host).or_else(|| {
+        let handed = gateway()?;
+        unbrowse_learn::proxy::pin(host, &handed);
+        Some(handed)
+    })
 }
 
 /// Where the challenge tool keeps the pictures it takes: the node's own, under its home.
@@ -617,10 +640,15 @@ impl CdpPage {
     /// owner signed in), and hands the token over in that document's main world, where the widget's code runs
     /// (`solver::HAND_JS`). What it did, in a line; the page's own answer after it decides whether it passed.
     fn solve(&mut self) -> Result<String, String> {
-        self.solve_with(crate::solver::configured())
+        self.solve_with_chain(crate::solver::configured_chain())
     }
 
+    #[cfg(test)]
     fn solve_with(&mut self, solver: Option<crate::solver::Solver>) -> Result<String, String> {
+        self.solve_with_chain(solver.map(crate::solver::SolverChain::from).unwrap_or_default())
+    }
+
+    fn solve_with_chain(&mut self, solvers: crate::solver::SolverChain) -> Result<String, String> {
         // A page with a check in its markup or in a frame is read as it stands; a challenge page draws its widget from
         // its own script, which has already run, so the page is loaded again with `HOOK_JS` in place and read then.
         let found = match self.check_on_the_page() {
@@ -635,9 +663,21 @@ impl CdpPage {
                 self.check_on_the_page()
             }
         };
-        let (_, context, check) = found.ok_or("no check the solver answers is on this page: no widget's public key beside a response field it fills, and no widget drawn by the page's own script")?;
-        let solver = solver.ok_or("no captcha solver: the owner configures one (UNBROWSE_CAPTCHA_SOLVER), or signs in on unbrowse.ai to use Unbrowse's")?;
-        let token = solver.token_for(&check)?;
+        let (_, context, check) = match found {
+            Some(found) => found,
+            // No widget on the page: it may be a wall the token tasks don't answer (Cloudflare's interstitial,
+            // DataDome's slider), which is met with a cookie instead.
+            None => return self.meet_the_wall(solvers),
+        };
+        let token = match solvers.resolve_token_or_escalate(&check) {
+            crate::solver::SolveOutcome::Token { token, .. } => token,
+            crate::solver::SolveOutcome::AskOwner { attempts, .. } if attempts.is_empty() => {
+                return Err(NO_SOLVER.into());
+            }
+            crate::solver::SolveOutcome::AskOwner { reason, attempts } => {
+                return Err(format!("{reason} ({})", attempts.join("; ")));
+            }
+        };
         // What the page sends once it has the token is heard, for the request that redeems it (`redeem`).
         let mut heard = self.client.subscribe_methods(&["Network.requestWillBeSent", "Network.responseReceivedExtraInfo"]);
         let from = self.url.clone();
@@ -651,6 +691,68 @@ impl CdpPage {
             line.push_str(&format!("; the request that redeemed it ({} {}) is kept, so a call that meets this check again passes it without a browser", kept.method, kept.to));
         }
         Ok(line)
+    }
+
+    /// Meets a page that asks for a person but shows no widget the token tasks answer: Cloudflare's interstitial JS
+    /// challenge, or DataDome's slider. Both answer with a cookie, so it is only worth having from the proxy the walk
+    /// exits through (the pass belongs to the IP that solved it); the cookie is set on the browser and the page is
+    /// read again.
+    fn meet_the_wall(&mut self, solvers: crate::solver::SolverChain) -> Result<String, String> {
+        let html = self.page_html().unwrap_or_default();
+        let wall = crate::solver::wall_in_html(&html).ok_or(NO_CHECK_FOR_THE_SOLVER)?;
+        if solvers.is_empty() {
+            return Err(NO_SOLVER.into());
+        }
+        let at = self
+            .page_url()
+            .or_else(|| Some(self.url.clone()).filter(|u| u.starts_with("http")))
+            .ok_or("the page's address isn't known, so no solver can be asked about it")?;
+        let host = url::Url::parse(&at).ok().and_then(|u| u.host_str().map(String::from)).ok_or("the page's address has no host")?;
+        let proxy = exit_for(&host, crate::gateway::exit_url).and_then(|p| crate::solver::proxy_line(&p)).ok_or_else(|| {
+            format!(
+                "{}'s pass belongs to the IP that solved it, and no exit is set for {host}: pin one in the node's proxies (UNBROWSE_PROXY), or sign in on unbrowse.ai so the gateway hands one over",
+                wall.name()
+            )
+        })?;
+        let ua = self.user_agent()?;
+        let task = crate::solver::wall_task(&wall, &at, &html, &proxy, &ua);
+        let cookies = solvers.wall_pass(task)?;
+        self.set_pass(&cookies, &at)?;
+        let from = at.clone();
+        let _ = self.send("Page.reload", json!({ "ignoreCache": true }));
+        self.landed(&from);
+        let names: Vec<&str> = cookies.iter().map(|(n, _)| n.as_str()).collect();
+        Ok(format!("{} was met with the solver: {} cookie(s) kept for {host} ({})", wall.name(), cookies.len(), names.join(", ")))
+    }
+
+    /// The page's own markup, as the browser holds it: how a wall that draws no widget is read.
+    fn page_html(&self) -> Result<String, String> {
+        let said = self.send("Runtime.evaluate", json!({ "expression": "document.documentElement.outerHTML", "returnByValue": true }))?;
+        said.pointer("/result/value").and_then(Value::as_str).map(str::to_string).ok_or_else(|| "the page wouldn't say its own markup".to_string())
+    }
+
+    /// Where the page is now, as the browser says it.
+    fn page_url(&self) -> Option<String> {
+        let said = self.send("Runtime.evaluate", json!({ "expression": "location.href", "returnByValue": true })).ok()?;
+        said.pointer("/result/value").and_then(Value::as_str).filter(|u| u.starts_with("http")).map(str::to_string)
+    }
+
+    /// The UA the browser shows the site: a wall's pass is bound to it as much as to the IP.
+    fn user_agent(&self) -> Result<String, String> {
+        let said = self.send("Runtime.evaluate", json!({ "expression": "navigator.userAgent", "returnByValue": true }))?;
+        said.pointer("/result/value")
+            .and_then(Value::as_str)
+            .filter(|ua| ua.starts_with("Mozilla/5.0"))
+            .map(str::to_string)
+            .ok_or_else(|| "the page wouldn't say its user agent, which a wall's pass is bound to".to_string())
+    }
+
+    /// Sets the wall's cookies on the page's host, where the browser will send them on the next load.
+    fn set_pass(&self, cookies: &[(String, String)], at: &str) -> Result<(), String> {
+        for (name, value) in cookies {
+            self.send("Network.setCookie", json!({ "name": name, "value": value, "url": at }))?;
+        }
+        Ok(())
     }
 
     /// The check one of the page's documents holds, with the main world it is in: the page's own first, then each
@@ -804,6 +906,10 @@ impl CdpPage {
 
 /// Where the page is, and whether it is loaded and shows words (`CdpPage::landed`).
 const LANDED_JS: &str = "JSON.stringify({url:location.href,ready:document.readyState==='complete'&&!!document.body&&document.body.innerText.trim().length>0})";
+/// What a solve says when the page shows no check the solver has a task for, and when no solver is configured: the
+/// same words whether the page was read for a widget or for a wall.
+const NO_CHECK_FOR_THE_SOLVER: &str = "no check the solver answers is on this page: no widget's public key beside a response field it fills, no Cloudflare interstitial and no DataDome slider, and no widget drawn by the page's own script";
+const NO_SOLVER: &str = "no captcha solver: the owner configures one (UNBROWSE_CAPTCHA_SOLVER), or signs in on unbrowse.ai to use Unbrowse's";
 /// How long a solve lets the page take the token on before it looks, and the most it then waits for the page to land.
 const LANDED_FIRST_MS: u64 = 1000;
 const LANDED_MOST_MS: u64 = 9000;

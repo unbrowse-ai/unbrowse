@@ -501,11 +501,18 @@ impl Held {
 /// The session values the node holds now ([`Held`]), with each value's issuing origin so replies emit
 /// `vault:session:<site>:<handle>` references (`credential.reference`). Fails closed: a running browser whose cookies
 /// can't be read can't be hidden, so the answer isn't given.
+#[allow(dead_code)]
 pub(crate) fn read() -> Result<std::sync::Arc<Held>, String> {
+    read_for_sites(None)
+}
+
+/// Like [`read`], scoping live browser `Storage.getCookies` queries to `sites` when provided (`Some(&[])` skips live
+/// browser sockets while still reading every disk jar, route, and noted trace value across all sites).
+pub(crate) fn read_for_sites(sites: Option<&[String]>) -> Result<std::sync::Arc<Held>, String> {
     let mut entries = jar_entries()?;
     entries.extend(route_entries());
     entries.extend(NOTED.locked().iter().map(|(s, v)| (v.clone(), Origin::Held { site: s.clone() })));
-    entries.extend(crate::browse::session_cookies_with_sites()?.into_iter().map(|(d, v)| (v, Origin::Held { site: norm_site(&d) })));
+    entries.extend(crate::browse::session_cookies_for_sites(sites)?.into_iter().map(|(d, v)| (v, Origin::Held { site: norm_site(&d) })));
     let mut origins: std::collections::HashMap<String, Origin> = std::collections::HashMap::with_capacity(entries.len());
     let mut values: Vec<String> = Vec::with_capacity(entries.len());
     for (v, origin) in entries {

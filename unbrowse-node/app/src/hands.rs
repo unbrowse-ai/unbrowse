@@ -314,6 +314,7 @@ async fn waits_on_owner(site: &str, tab: Option<&str>, why: &str, agent: &str, w
     let n = ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let a = Ask { id: format!("ask-{now}-{n}"), site: site.to_string(), why: why.to_string(), agent: agent.to_string(), asked_at: now, expires_at: now + wait.as_secs(), pay, login, otp, tab: tab.map(String::from) };
     {
+        let _pending = crate::commands::pending_write_guard();
         let mut asks = ASKS.locked();
         if alone && asks.iter().any(|(x, _)| x.site == site) {
             return None;
@@ -325,6 +326,7 @@ async fn waits_on_owner(site: &str, tab: Option<&str>, why: &str, agent: &str, w
     struct Leaves(String);
     impl Drop for Leaves {
         fn drop(&mut self) {
+            let _pending = crate::commands::pending_write_guard();
             ASKS.locked().retain(|(a, _)| a.id != self.0);
         }
     }
@@ -416,10 +418,12 @@ pub fn owner_reach_of(node: &crate::Node) -> &'static str {
     owner_reach(node.events.watchers() + usize::from(away_active(node)), crate::browsers::headless_only())
 }
 
-/// Resolves `name` beside `beside_dir` or on `path_env`, failing before spawning any wrapper (such as `systemd-run`).
-fn resolve_window_binary(
+/// Resolves `name` beside `beside_dir`, on `path_env`, or in `fallbacks` (such as macOS `.app` bundles),
+/// failing before spawning any wrapper (such as `systemd-run`).
+fn resolve_window_binary_with_fallbacks(
     beside_dir: Option<&std::path::Path>,
     path_env: Option<&std::ffi::OsStr>,
+    fallbacks: &[std::path::PathBuf],
     name: &str,
 ) -> Result<std::path::PathBuf, String> {
     if let Some(p) = beside_dir.map(|d| d.join(name)).filter(|p| p.is_file()) {
@@ -430,7 +434,39 @@ fn resolve_window_binary(
             return Ok(p);
         }
     }
+    if let Some(p) = fallbacks.iter().map(|d| d.join(name)).find(|p| p.is_file()) {
+        return Ok(p);
+    }
     Err(format!("{name}: not found"))
+}
+
+fn default_window_fallbacks() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(std::path::PathBuf::from("/Applications/Unbrowse.app/Contents/MacOS"));
+        if let Some(home) = std::env::var_os("HOME") {
+            let h = std::path::PathBuf::from(&home);
+            dirs.push(h.join("Applications/Unbrowse.app/Contents/MacOS"));
+            dirs.push(h.join(".local/bin"));
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(std::path::PathBuf::from(home).join(".local/bin"));
+        }
+    }
+    dirs
+}
+
+#[cfg(test)]
+fn resolve_window_binary(
+    beside_dir: Option<&std::path::Path>,
+    path_env: Option<&std::ffi::OsStr>,
+    name: &str,
+) -> Result<std::path::PathBuf, String> {
+    resolve_window_binary_with_fallbacks(beside_dir, path_env, &[], name)
 }
 
 fn build_window_command(program: &std::path::Path, scoped: bool) -> std::process::Command {
@@ -466,9 +502,10 @@ fn spawn_window_program(program: &std::path::Path, scoped: bool) -> Result<onesh
     Ok(rx)
 }
 
-fn open_window_from(
+fn open_window_from_with_fallbacks(
     beside_dir: Option<&std::path::Path>,
     path_env: Option<&std::ffi::OsStr>,
+    fallbacks: &[std::path::PathBuf],
     headless: bool,
     scoped: bool,
     name: &str,
@@ -476,8 +513,19 @@ fn open_window_from(
     if headless {
         return Err("the owner keeps windows off this node".into());
     }
-    let program = resolve_window_binary(beside_dir, path_env, name)?;
+    let program = resolve_window_binary_with_fallbacks(beside_dir, path_env, fallbacks, name)?;
     spawn_window_program(&program, scoped).map(Some)
+}
+
+#[cfg(test)]
+fn open_window_from(
+    beside_dir: Option<&std::path::Path>,
+    path_env: Option<&std::ffi::OsStr>,
+    headless: bool,
+    scoped: bool,
+    name: &str,
+) -> Result<Option<oneshot::Receiver<String>>, String> {
+    open_window_from_with_fallbacks(beside_dir, path_env, &[], headless, scoped, name)
 }
 
 /// Opens the owner's window, `unbrowse-window`: the one beside this program, else the one on the PATH. The window is
@@ -496,7 +544,8 @@ pub fn open_window_watching() -> Result<Option<oneshot::Receiver<String>>, Strin
     let name = if cfg!(windows) { "unbrowse-window.exe" } else { "unbrowse-window" };
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf));
     let scoped = std::env::var_os("INVOCATION_ID").is_some() && which("systemd-run");
-    open_window_from(exe_dir.as_deref(), std::env::var_os("PATH").as_deref(), crate::browsers::headless_only(), scoped, name)
+    let fallbacks = default_window_fallbacks();
+    open_window_from_with_fallbacks(exe_dir.as_deref(), std::env::var_os("PATH").as_deref(), &fallbacks, crate::browsers::headless_only(), scoped, name)
 }
 
 /// Whether `program` is on the PATH.
@@ -522,6 +571,7 @@ fn answers(a: &Ask, how: Answer, approved: Option<&Pay>) -> bool {
 
 /// `answer`, for the asks on `site` that `which` picks; the rest wait on.
 fn answer_where(site: &str, how: Answer, which: impl Fn(&Ask) -> bool) -> usize {
+    let _pending = crate::commands::pending_write_guard();
     let mut asks = ASKS.locked();
     let (on, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *asks).into_iter().partition(|(a, _)| a.site == site && which(a));
     *asks = rest;
@@ -534,12 +584,30 @@ fn answer_where(site: &str, how: Answer, which: impl Fn(&Ask) -> bool) -> usize 
 
 /// Why an agent's command on `site` waits, if the page is the owner's now: they hold it, or an agent asked for them.
 pub fn busy(site: &str) -> Option<String> {
+    busy_for(site, None)
+}
+
+/// Whether `a` blocks a command running on `tab`. Payment asks, untabbed site-wide asks, and callers without a tab
+/// context still block the whole site; a normal tabbed `ask_owner` only blocks its own tab so another session's
+/// isolated tab on the same registrable domain (e.g. a different subdomain or workflow) is not held hostage.
+fn ask_blocks_tab(a: &Ask, tab: Option<&str>) -> bool {
+    if a.pay.is_some() {
+        return true;
+    }
+    match (a.tab.as_deref(), tab) {
+        (Some(ask_tab), Some(caller_tab)) => ask_tab == caller_tab,
+        _ => true,
+    }
+}
+
+/// Why an agent's command on `site` (for `tab`, when known) waits, if the page is the owner's now.
+pub fn busy_for(site: &str, tab: Option<&str>) -> Option<String> {
     if held(site) {
         return Some(format!("the owner has {site}'s page in the node's window: you can read it (snapshot, screenshot, get url/title/text), and anything that would change it waits until they give it back (ask_owner answers when they do)"));
     }
     ASKS.locked()
         .iter()
-        .find(|(a, _)| a.site == site)
+        .find(|(a, _)| a.site == site && ask_blocks_tab(a, tab))
         .map(|(a, _)| format!("{site}'s page is waiting on the owner ({}: \"{}\"): you can read it (snapshot, screenshot, get url/title/text), and anything that would change it waits until ask_owner answers", a.agent, a.why))
 }
 
@@ -1697,6 +1765,37 @@ mod tests {
         assert_eq!(answer("wait.example", Answer::Done), 0, "nothing left to answer");
     }
 
+    #[tokio::test]
+    async fn an_ask_on_one_tab_does_not_block_another_sessions_tab() {
+        let told = Arc::new(Mutex::new(None));
+        let t = told.clone();
+        let waiting = tokio::spawn(async move {
+            ask("tabbed.example", Some("tab-a"), "solve puzzle", "other-agent", Duration::from_secs(30), None, move |a| *t.locked() = Some(a.clone())).await
+        });
+        while told.locked().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(busy_for("tabbed.example", Some("tab-a")).is_some(), "the asking tab still waits on the owner");
+        assert!(busy_for("tabbed.example", Some("tab-b")).is_none(), "another session's tab on the same site is not blocked");
+        assert!(busy("tabbed.example").is_some(), "site-wide busy() still reports the active ask for sweep protection");
+        assert_eq!(answer("tabbed.example", Answer::Done), 1);
+        assert_eq!(waiting.await.unwrap(), Answer::Done);
+
+        // Payment asks still block every tab on the site.
+        let told_pay = Arc::new(Mutex::new(None));
+        let tp = told_pay.clone();
+        let pay = Pay { card: "Visa 4242".into(), merchant: "pay-tab.example".into(), route: None, inputs: vec![], over: None, amount: Some(10.0) };
+        let waiting_pay = tokio::spawn(async move {
+            ask("pay-tab.example", Some("tab-a"), "confirm checkout", "agent", Duration::from_secs(30), Some(pay), move |a| *tp.locked() = Some(a.clone())).await
+        });
+        while told_pay.locked().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(busy_for("pay-tab.example", Some("tab-b")).is_some(), "payment ask blocks every tab on the site");
+        assert_eq!(answer("pay-tab.example", Answer::Declined), 1);
+        assert_eq!(waiting_pay.await.unwrap(), Answer::Declined);
+    }
+
     /// A login asked of the owner (`vault:ask:`) is answered by the vault taking it, not by the page coming back: adding
     /// that login answers it, and adding another one, or another account's, doesn't.
     #[tokio::test]
@@ -1804,6 +1903,17 @@ mod tests {
         let next_to = beside.join("unbrowse-window");
         std::fs::write(&next_to, b"bin").unwrap();
         assert_eq!(resolve_window_binary(Some(&beside), Some(path_dir.as_os_str()), "unbrowse-window").unwrap(), next_to);
+
+        let app_bundle = dir.join("Unbrowse.app/Contents/MacOS");
+        let empty = dir.join("empty");
+        std::fs::create_dir_all(&app_bundle).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        let bundled = app_bundle.join("unbrowse-window");
+        std::fs::write(&bundled, b"bin").unwrap();
+        assert_eq!(
+            resolve_window_binary_with_fallbacks(Some(&empty), Some(empty.as_os_str()), &[app_bundle], "unbrowse-window").unwrap(),
+            bundled
+        );
 
         let scoped_cmd = build_window_command(&next_to, true);
         assert_eq!(scoped_cmd.get_program(), "systemd-run");

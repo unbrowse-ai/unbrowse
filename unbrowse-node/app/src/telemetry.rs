@@ -510,10 +510,24 @@ routes it holds (a count, never a site), and once each time you change it, wheth
 page, request or answer, cookie, password, passkey, vault entry, name or IP address";
 pub const HOW_TO_STOP: &str = "turn it off with `unbrowse-node telemetry off` or UNBROWSE_TELEMETRY=0";
 
+/// Persists the owner's telemetry choice (`telemetry.json`) and emits `telemetry_choice` once when it changes.
+/// Returns `Ok(changed)`.
+pub fn set_on(on: bool) -> Result<bool, String> {
+    let file = path();
+    let (mut saved, _) = load_or_create(&file);
+    let was = saved.on;
+    saved.on = on;
+    store::write_json(&file, &unbrowse_files::TELEMETRY, &saved).map_err(|e| format!("saving the choice: {e}"))?;
+    if was != saved.on {
+        tell_choice(saved.on);
+    }
+    Ok(was != saved.on)
+}
+
 /// `unbrowse-node telemetry [on|off]`.
 pub fn cli(args: &[String]) -> i32 {
     let file = path();
-    let (mut saved, _) = load_or_create(&file);
+    let (saved, _) = load_or_create(&file);
     match args.first().map(String::as_str) {
         None => {
             let env = env_choice(std::env::var("UNBROWSE_TELEMETRY").ok().as_deref());
@@ -533,25 +547,16 @@ pub fn cli(args: &[String]) -> i32 {
             );
             0
         }
-        Some(c @ ("on" | "off")) => {
-            let was = saved.on;
-            saved.on = c == "on";
-            match store::write_json(&file, &unbrowse_files::TELEMETRY, &saved) {
-                Ok(()) => {
-                    // The choice itself is told once, so Unbrowse can count how many installs stand on and how many
-                    // chose off. Sent after the file is written, and whether the new choice is on or off.
-                    if was != saved.on {
-                        tell_choice(saved.on);
-                    }
-                    println!("telemetry {c}; {}", if c == "off" { "a running node stops sending at once" } else { "a running node takes it at its next start" });
-                    0
-                }
-                Err(e) => {
-                    eprintln!("saving the choice: {e}");
-                    1
-                }
+        Some(c @ ("on" | "off")) => match set_on(c == "on") {
+            Ok(_) => {
+                println!("telemetry {c}; {}", if c == "off" { "a running node stops sending at once" } else { "a running node takes it at its next start" });
+                0
             }
-        }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        },
         _ => {
             eprintln!("usage: unbrowse-node telemetry [on | off]");
             2
@@ -575,7 +580,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             endpoint: std::env::var("UNBROWSE_TELEMETRY_URL").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| ENDPOINT.into()),
-            every: Duration::from_secs(60),
+            every: Duration::from_secs(15),
             timeout: Duration::from_secs(3),
             may_send: may_send_now,
         }
@@ -758,9 +763,22 @@ fn ship(rx: mpsc::Receiver<Event>, config: Config) {
     };
     let mut batch: Vec<Event> = Vec::with_capacity(BATCH);
     let mut due = Instant::now() + config.every;
+    let mut awaiting_first_call = true;
     loop {
         match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
             Ok(e) => {
+                // A first task may finish after the start batch left. Give it the same
+                // short deadline once, keeping subsequent calls on the usual interval.
+                let first_call = awaiting_first_call && e.event == INTENT_EVENT;
+                if first_call {
+                    awaiting_first_call = false;
+                }
+                if e.event == FROM_EVENT || first_call {
+                    let soon = Instant::now() + config.every.min(Duration::from_secs(2));
+                    if soon < due {
+                        due = soon;
+                    }
+                }
                 batch.push(e);
                 if batch.len() < BATCH {
                     continue;
@@ -933,9 +951,25 @@ mod tests {
         let mut e = event();
         e.as_object_mut().unwrap().remove("install_id");
         assert!(check(&e).is_err());
-        // What the node sends has exactly those fields.
-        let sent = serde_json::to_value(Event {
-            event: "tool_call",
+        // What the node sends has exactly those fields. No one event carries every optional one: `from` and
+        // `routes` go on a start, `intent` on a call, `choice` on the owner's act. Their union is the whole list.
+        let start = serde_json::to_value(Event {
+            event: FROM_EVENT,
+            version: "1.0.0".into(),
+            os: "linux",
+            install_id: ID.into(),
+            tool: None,
+            outcome: "ok",
+            duration_ms: None,
+            error_class: None,
+            from: Some("hn".into()),
+            intent: None,
+            routes: Some(3),
+            choice: None,
+        })
+        .unwrap();
+        let call = serde_json::to_value(Event {
+            event: INTENT_EVENT,
             version: "1.0.0".into(),
             os: "linux",
             install_id: ID.into(),
@@ -949,12 +983,32 @@ mod tests {
             choice: None,
         })
         .unwrap();
-        assert_eq!(check(&sent), Ok(()));
-        // With `from`, which only a start carries, that is every field.
-        let mut keys: Vec<&str> = sent.as_object().unwrap().keys().map(String::as_str).chain(["from"]).collect();
-        keys.sort();
+        let chosen = serde_json::to_value(Event {
+            event: CHOICE_EVENT,
+            version: "1.0.0".into(),
+            os: "linux",
+            install_id: ID.into(),
+            tool: None,
+            outcome: "ok",
+            duration_ms: None,
+            error_class: None,
+            from: None,
+            intent: None,
+            routes: None,
+            choice: Some("off"),
+        })
+        .unwrap();
+        for sent in [&start, &call, &chosen] {
+            assert_eq!(check(sent), Ok(()));
+        }
+        let mut keys: Vec<&str> = Vec::new();
+        for sent in [&start, &call, &chosen] {
+            keys.extend(sent.as_object().unwrap().keys().map(String::as_str));
+        }
+        keys.sort_unstable();
+        keys.dedup();
         let mut fields = FIELDS.to_vec();
-        fields.sort();
+        fields.sort_unstable();
         assert_eq!(keys, fields);
     }
 
@@ -1141,6 +1195,46 @@ mod tests {
         }
         assert_eq!(events[0]["choice"], "off", "the one sent as it is turned off");
         assert_eq!(events[1]["choice"], "on");
+    }
+
+    #[test]
+    fn first_call_after_start_reaches_the_worker_before_a_short_run_ends() {
+        let _home = store::scratch_home("telemetry-first-call");
+        let (url, got) = worker();
+        let t = Telemetry::new(true, ID, "13.23.0", Config {
+            endpoint: url,
+            every: Duration::from_secs(60),
+            timeout: Duration::from_secs(3),
+            may_send: || true,
+        });
+        t.start_event(0);
+        wait_for(&got, 1);
+        assert_eq!(got.locked().len(), 1);
+        t.tool_call("unbrowse_do", Duration::from_millis(1), &Ok(json!({"ok": true})), None);
+        wait_for(&got, 2);
+        let batches = got.locked();
+        assert_eq!(batches.len(), 2, "first call missing after the start batch was sent");
+        assert_eq!(batches[1]["events"][0]["event"], "tool_call");
+    }
+
+    /// `node_start` flushes immediately rather than waiting for the periodic batch interval (60s), so short-lived
+    /// first runs are never silently dropped before they are counted.
+    #[test]
+    fn node_start_flushes_promptly_without_waiting_full_batch_interval() {
+        let _home = store::scratch_home("telemetry-fast-start-flush");
+        let (url, got) = worker();
+        let started = Instant::now();
+        let t = Telemetry::new(true, "0123456789abcdef0123456789abcdef", "13.23.0", Config {
+            endpoint: url,
+            every: Duration::from_secs(60),
+            timeout: Duration::from_secs(3),
+            may_send: || true,
+        });
+        t.start_event(0);
+        wait_for(&got, 1);
+        assert!(started.elapsed() < Duration::from_secs(3), "node_start should flush promptly, took {:?}", started.elapsed());
+        let batch = got.locked();
+        assert_eq!(batch[0]["events"][0]["event"], "node_start");
     }
 
     /// `--from` wins over `UNBROWSE_FROM`; anything not in a tag's shape is ignored, with a line saying why.

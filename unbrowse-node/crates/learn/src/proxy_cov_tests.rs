@@ -130,5 +130,5 @@ fn a_pinned_site_is_carried_by_an_upstream_that_greets_and_authenticates_as_sock
     assert!(block_on(chain(&format!("socks5://exit:wrong@127.0.0.1:{}", at.port()), &[site])).is_none(), "credentials refused");
     let (at, _) = upstream(vec![5, 0], vec![], vec![5, 5, 0, 1, 0, 0, 0, 0, 0, 0]);
     assert!(block_on(chain(&format!("socks5://127.0.0.1:{}", at.port()), &[site])).is_none(), "connection refused");
-    assert!(block_on(chain("http://127.0.0.1:1", &[site])).is_none(), "only a socks5 upstream can carry a pinned site");
+    assert!(block_on(chain("ftp://127.0.0.1:1", &[site])).is_none(), "only a socks5 or http upstream can carry a pinned site");
 }

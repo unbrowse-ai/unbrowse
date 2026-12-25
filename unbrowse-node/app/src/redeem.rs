@@ -235,7 +235,7 @@ pub fn clearer(host: String, browser: bool) -> Clearer {
     clearer_with(
         host,
         browser,
-        || crate::solver::configured().map(|s| -> Token { Box::new(move |check| s.token_for(check)) }),
+        || crate::solver::configured_chain().into_option().map(|s| -> Token { Box::new(move |check| s.token_for(check)) }),
         // The transport the site's calls go out over (`client::presenting`): the browser the jar's sample names and the
         // address a pinned host leaves from, so the pass is earned by the client that will send it.
         |host| unbrowse_learn::client::presenting(Some(host), &store::jars_dir(), unbrowse_learn::egress::Egress::Own, None).map(|n| Box::new(n) as Box<dyn Fetch>).map_err(|e| e.to_string()),

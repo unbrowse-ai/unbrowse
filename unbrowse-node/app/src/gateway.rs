@@ -20,6 +20,12 @@ pub const RENEW: std::time::Duration = std::time::Duration::from_secs(12 * 3600)
 
 /// The pass the running node holds: the network it is for and the pass itself (`<node>.<expiry>.<signature>`).
 static PASS: RwLock<Option<(String, String)>> = RwLock::new(None);
+/// The Clef decision-model pass (`network: clef`) held alongside `PASS` for free member inference on Unbrowse RPC.
+static CLEF_PASS: RwLock<Option<String>> = RwLock::new(None);
+/// The residential exit the gateway handed this node, and when it was asked (`exit_url`).
+static EXIT: RwLock<Option<(String, std::time::Instant)>> = RwLock::new(None);
+/// How long the exit the gateway handed over is kept before it is asked for again.
+const EXIT_LIFE: std::time::Duration = std::time::Duration::from_secs(300);
 /// Why the gateway refused this node, once it has: the node reads the network's public RPC from then on.
 static REFUSED: RwLock<Option<String>> = RwLock::new(None);
 
@@ -51,10 +57,15 @@ pub fn sign(keys: &(dyn unbrowse_core::KeyStore + Sync), network: &str, expiry: 
     Ok(format!("{:#x}.{expiry}.0x{}", signer.address(), hex::encode(sig.as_bytes())))
 }
 
-/// Signs and holds a pass for `network` for the running node, good for a day from now.
+/// Signs and holds a pass for `network` for the running node, good for a day from now, plus a `"clef"` pass for the
+/// decision model on Unbrowse RPC.
 pub fn hold(keys: &(dyn unbrowse_core::KeyStore + Sync), network: &str) -> Result<(), String> {
-    let pass = sign(keys, network, crate::store::now() + PASS_LIFE_S)?;
+    let expiry = crate::store::now() + PASS_LIFE_S;
+    let pass = sign(keys, network, expiry)?;
     *PASS.writing() = Some((network.to_string(), pass));
+    if let Ok(clef_pass) = sign(keys, "clef", expiry) {
+        *CLEF_PASS.writing() = Some(clef_pass);
+    }
     Ok(())
 }
 
@@ -75,23 +86,6 @@ pub fn url_held(network: &str) -> Option<String> {
     (held.0 == network).then(|| format!("{base}/{network}/{}", held.1))
 }
 
-/// The network a Clef pass is signed for. The chain pass is a different network, and the gateway rejects it here
-/// (`unbrowse-rpc/src/clef.js`, `decide.rpc-clef-browse`).
-pub const CLEF_SCOPE: &str = "clef";
-
-/// The member Clef address (`{base}/clef/{pass}/v1/systemone`). Signed for [`CLEF_SCOPE`], and it does not replace the
-/// chain pass [`hold`] keeps. `None` when the gateway is off or has refused this node.
-pub fn clef_systemone(keys: &(dyn unbrowse_core::KeyStore + Sync)) -> Result<Option<String>, String> {
-    if refused().is_some() {
-        return Ok(None);
-    }
-    let Some(base) = base() else {
-        return Ok(None);
-    };
-    let pass = sign(keys, CLEF_SCOPE, crate::store::now() + PASS_LIFE_S)?;
-    Ok(Some(format!("{base}/{CLEF_SCOPE}/{pass}/v1/systemone")))
-}
-
 /// The gateway's captcha solver for the running node (`<base>/<network>/<pass>`, to which the solver protocol's
 /// `createTask` and `getTaskResult` are joined), unless the gateway is off, the node holds no pass, or the gateway has
 /// refused it. The gateway puts Unbrowse's own key in, for members only (`unbrowse-rpc/src/captcha.js`).
@@ -101,6 +95,53 @@ pub fn solver_url() -> Option<String> {
     }
     let network = PASS.reading().as_ref().map(|(n, _)| n.clone())?;
     url_held(&network)
+}
+
+/// The gateway's free Clef decision-model base URL (`<base>/clef/<pass>` for signed-in member nodes, or `<base>/clef`
+/// for public free inference on Unbrowse RPC). Returns `None` only when `UNBROWSE_GATEWAY=off`.
+#[allow(dead_code)]
+pub fn clef_url() -> Option<String> {
+    let base = base()?;
+    if refused().is_none() {
+        if let Some(pass) = CLEF_PASS.reading().clone() {
+            return Some(format!("{base}/clef/{pass}"));
+        }
+    }
+    Some(format!("{base}/clef"))
+}
+
+/// The gateway's residential exit for a node with none of its own (`<base>/<network>/<pass>/proxy`), kept a few
+/// minutes: a wall's pass belongs to the IP and UA that solved it, so a node that meets one walks through the exit it
+/// solved from. `None` when the gateway is off or has refused the node, holds no exit, or the node holds no pass.
+pub fn exit_url() -> Option<String> {
+    if refused().is_some() {
+        return None;
+    }
+    let network = PASS.reading().as_ref().map(|(n, _)| n.clone())?;
+    let pass_url = url_held(&network)?;
+    if let Some((held, at)) = EXIT.reading().clone() {
+        if at.elapsed() < EXIT_LIFE {
+            return Some(held);
+        }
+    }
+    let fresh = exit_from(&pass_url)?;
+    *EXIT.writing() = Some((fresh.clone(), std::time::Instant::now()));
+    Some(fresh)
+}
+
+/// [`exit_url`]'s one request, with the pass's own address given: the exit the gateway names, when it names one.
+fn exit_from(pass_url: &str) -> Option<String> {
+    let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(10)).build().ok()?;
+    let said: serde_json::Value = http
+        .get(format!("{pass_url}/proxy"))
+        .header("accept", "application/json")
+        .send()
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .ok()?;
+    said.get("proxy").and_then(serde_json::Value::as_str).map(str::trim).filter(|p| p.contains("://")).map(str::to_string)
 }
 
 /// How often a node off the gateway (refused, or the gateway didn't answer) asks it again. An owner who signs in while
@@ -240,6 +281,31 @@ mod tests {
         assert_ne!(crate::link::signer_of(&pass_message("arc-mainnet", 1_900_000_000), parts[2]).ok(), Some(me), "and only for its network");
     }
 
+    /// The exit is read from the gateway's answer for the pass's own address; a gateway with none, or an error, says
+    /// nothing (the wall then stands with its own words, never a made-up proxy).
+    #[test]
+    fn the_gateways_exit_is_read_from_its_answer() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (status, body) = if req.starts_with("GET /arc-mainnet/0xabc.1.0xdef/proxy") {
+                    ("200 OK", r#"{"proxy":"http://u:p@us.rapidproxy.io:5001","expires":1800000600}"#)
+                } else {
+                    ("404 Not Found", r#"{"error":"not found"}"#)
+                };
+                let _ = s.write_all(format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes());
+            }
+        });
+        assert_eq!(exit_from(&format!("{base}/arc-mainnet/0xabc.1.0xdef")).as_deref(), Some("http://u:p@us.rapidproxy.io:5001"));
+        assert_eq!(exit_from(&format!("{base}/arc-mainnet/0xabc.1.0xbad")), None);
+        assert_eq!(exit_from(&format!("{base}/arc-mainnet/0xabc.1.0xdef")), Some("http://u:p@us.rapidproxy.io:5001".to_string()), "asked again, answered again");
+    }
+
     #[test]
     fn the_gateway_is_on_by_default_and_named_or_turned_off_by_hand() {
         assert_eq!(base_from(None).as_deref(), Some(DEFAULT));
@@ -268,32 +334,6 @@ mod tests {
         assert_eq!(scrub_with(other, Some(base), None), other);
         assert_eq!(scrub_with(&format!("{base}/ is down"), Some(base), None), format!("{base}/ is down"));
         assert_eq!(scrub_with("nothing to hide", Some(base), Some(pass)), "nothing to hide");
-    }
-
-    /// A Clef address is a pass signed for `clef`, beside the chain pass, and a log of it keeps the pass out.
-    #[test]
-    fn a_clef_member_pass_is_signed_for_clef_and_leaves_the_chain_pass() {
-        let keys = unbrowse_core::MemoryStore::default();
-        unbrowse_core::load_or_create(&keys).unwrap();
-        forget_refusal();
-        hold(&keys, "arc-testnet").unwrap();
-        let chain = url_held("arc-testnet");
-        let url = clef_systemone(&keys).unwrap().expect("the gateway is on");
-        let base = base().unwrap();
-        let prefix = format!("{base}/clef/");
-        assert!(url.starts_with(&prefix) && url.ends_with("/v1/systemone"), "a clef address is /clef/<pass>/v1/systemone");
-        let pass = &url[prefix.len()..url.len() - "/v1/systemone".len()];
-        let parts: Vec<&str> = pass.split('.').collect();
-        assert_eq!(parts.len(), 3, "a pass is address, expiry, signature");
-        let expiry: u64 = parts[1].parse().unwrap();
-        let me = crate::chain::owner_signer(&keys).unwrap().address();
-        let signer = crate::link::signer_of(&pass_message(CLEF_SCOPE, expiry), parts[2]).unwrap();
-        assert_eq!(signer, me, "a clef pass recovers for network clef, not the chain");
-        assert_ne!(crate::link::signer_of(&pass_message("arc-mainnet", expiry), parts[2]).ok(), Some(me), "a clef pass recovers for network clef, not the chain");
-        assert_eq!(url_held("arc-testnet"), chain, "signing a clef pass leaves the chain pass held");
-        let logged = scrub_with(&format!("asked {url}"), Some(&base), None);
-        assert!(!logged.contains(parts[2]), "a clef address logged its pass");
-        assert_eq!(shown(&url), format!("{base}/clef/<pass>"));
     }
 
     #[test]

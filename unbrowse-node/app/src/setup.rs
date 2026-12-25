@@ -18,7 +18,7 @@ pub const TERMS_PAGE: &str = "https://unbrowse.ai/terms";
 
 /// What `unbrowse_setup` takes as `do`.
 /// With none, the list itself.
-pub const DOES: &[&str] = &["accept_terms", "sign_in", "connect_apps", "tools", "web", "connect_site"];
+pub const DOES: &[&str] = &["accept_terms", "sign_in", "sign_up", "connect_apps", "tools", "web", "connect_site"];
 
 /// One step of the list: its id, whether it is done, whether setup is complete without it, a line saying where it
 /// stands, and, while it isn't done, the call that does it (`next`, type `Next`).
@@ -44,6 +44,20 @@ fn names(list: &[&str]) -> String {
         [] => String::new(),
         [one] => one.to_string(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+fn account_state(link: &Value) -> &'static str {
+    if link["owner"].is_string() {
+        "linked"
+    } else if link["waiting"] == true {
+        "pending"
+    } else if link["error"].is_string() {
+        "failed"
+    } else if link["waiting"] == false {
+        "signed_out"
+    } else {
+        "unavailable"
     }
 }
 
@@ -73,17 +87,16 @@ pub fn status(node: &Arc<Node>) -> Value {
         Some("accept_terms"),
     ));
 
-    let owner = crate::link::status(node).ok().and_then(|l| l["owner"].as_str().map(str::to_string));
-    steps.push(step(
-        "sign_in",
-        owner.is_some(),
-        true,
-        match &owner {
-            Some(o) => format!("signed in as {o}"),
-            None => "not signed in (optional): the node works without an account; sign up or log in anytime to link this node and earn under your account".into(),
-        },
-        Some("sign_in"),
-    ));
+    let link = crate::link::status(node).unwrap_or(Value::Null);
+    let account = account_state(&link);
+    let (said, next) = match account {
+        "linked" => ("Account linked.", None),
+        "pending" => ("Waiting for the owner to finish signing in and approve the link. Check setup again.", None),
+        "failed" => ("The account link failed or expired. Ask the owner before trying again.", Some("sign_in")),
+        "signed_out" => ("An account is optional for local use. For hosted RPC and CAPTCHA solving, use sign_up for a new account or sign_in for an existing one.", Some("sign_in")),
+        _ => ("Account status unavailable. Check setup again.", None),
+    };
+    steps.push(step("sign_in", account == "linked", true, said.into(), next));
 
     let found = apps(node);
     let connected: Vec<&str> = found.iter().filter(|c| c.connected).map(|c| c.name).collect();
@@ -151,7 +164,7 @@ pub fn status(node: &Arc<Node>) -> Value {
     ));
 
     let left: Vec<Value> = steps.iter().filter(|s| s["done"] == false && s["optional"] == false).map(|s| s["id"].clone()).collect();
-    json!({ "steps": steps, "left": left })
+    json!({ "steps": steps, "left": left, "account": account, "hosted_rpc": crate::chain::on_gateway() })
 }
 
 /// What `unbrowse_setup` answers: the list, what it did (`did`, `ok`, `said`), and what the agent hands its person
@@ -202,19 +215,27 @@ pub async fn act(node: &Arc<Node>, agent: &str, what: &str, host: Option<&str>) 
                 Err(why) => Ok(answered(node, what, false, why, None)),
             }
         }
-        "sign_in" => {
-            if crate::link::status(node).ok().and_then(|l| l["owner"].as_str().map(str::to_string)).is_some() {
-                return Ok(answered(node, what, true, "signed in already".into(), None));
+        "sign_in" | "sign_up" => {
+            // Two agent calls must not replace one another's pending approval.
+            static START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+            let _guard = START.lock().await;
+            match account_state(&crate::link::status(node)?) {
+                "linked" => return Ok(answered(node, what, true, "Account already linked.".into(), None)),
+                "pending" => return Ok(answered(node, what, false, "Waiting for the owner. Check setup again.".into(), None)),
+                "signed_out" | "failed" => {}
+                _ => return Err("Account status unavailable.".into()),
             }
-            let started = crate::link::start(node).await?;
-            let url = started["url"].as_str().unwrap_or_default().to_string();
-            let opened = started["opened"].as_bool() == Some(true);
+            let started = if what == "sign_up" {
+                crate::link::start_page(node, Some(crate::link::AuthMode::SignUp), false).await?
+            } else {
+                crate::link::start(node).await?
+            };
             let person = json!({
                 "kind": "link",
-                "url": url,
-                "say": "Sign up or log in to Unbrowse on this page. Unbrowse then asks you on your computer's screen to link it.",
+                "url": started["url"],
+                "say": "Open this page to create or access your Unbrowse account, then approve linking this computer.",
             });
-            Ok(answered(node, what, true, if opened { "the sign-in page is open in the person's browser".into() } else { "give the person the sign-in page".into() }, Some(person)))
+            Ok(answered(node, what, what == "sign_in", "Link started. Hand the link to the owner and check setup until account is linked or failed.".into(), Some(person)))
         }
         "connect_apps" => {
             let waiting: Vec<connect::Status> = apps(node).into_iter().filter(|c| !c.connected).collect();
@@ -365,6 +386,22 @@ mod tests {
     /// A new node's list: the terms first and the only step setup needs; signing in, the apps, the skill and the commands
     /// where this computer's agents read them, the web address, a site and a first call are each the owner's to do or not.
     /// Each step not done names the unbrowse_setup call that does it.
+    #[test]
+    fn agent_signup_is_explicit_and_waits_for_a_verified_owner() {
+        let _lock = crate::link::SIGN_IN_TESTS.blocking_lock();
+        assert_eq!(account_state(&json!({"waiting":true})), "pending");
+        assert_eq!(account_state(&json!({"waiting":false,"error":"expired"})), "failed");
+        assert_eq!(account_state(&json!({"owner":"verified","waiting":false})), "linked");
+        assert_eq!(account_state(&Value::Null), "unavailable");
+        assert!(DOES.contains(&"sign_up"), "agent signup missing");
+        let (home, _rt, node) = fresh("setup-signup");
+        let list = status(&node);
+        assert_eq!(list["account"], "signed_out");
+        assert_eq!(list["steps"][1]["done"], false);
+        names_no_command(&list);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
     #[test]
     fn a_new_nodes_list_names_every_step_and_needs_only_the_terms() {
         let (home, _rt, node) = fresh("setup-list");

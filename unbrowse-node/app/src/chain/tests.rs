@@ -3889,7 +3889,7 @@ async fn a_revoke_owed_is_cleared_only_by_a_witnessed_grant_read() {
     let (settlement, payer, agent) = (Address::repeat_byte(1), Address::repeat_byte(2), Address::repeat_byte(3));
     // The first lies: revoked. The honest second reads the grant still paid.
     let (first, _) = scripted_rpc(vec![ok("\"0x539\""), ok(&block), ok(&grant(5, true))]).await;
-    let (second, _) = scripted_rpc(vec![ok(&block), ok(&block), ok(&grant(5, false))]).await;
+    let (second, _) = scripted_rpc(vec![ok(&block), ok(&grant(5, false))]).await;
     let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", first.port().unwrap().to_string())]);
     store::save_settings(&store::Settings { check_rpc: Some(second.to_string()), ..store::Settings::default() }).unwrap();
     let p = ProviderBuilder::new().connect_http(first.clone());
@@ -3900,7 +3900,7 @@ async fn a_revoke_owed_is_cleared_only_by_a_witnessed_grant_read() {
     crate::rpc::unhalt();
     // Both read it revoked: settled.
     let (first, _) = scripted_rpc(vec![ok("\"0x539\""), ok(&block), ok(&grant(5, true))]).await;
-    let (second, _) = scripted_rpc(vec![ok(&block), ok(&block), ok(&grant(5, true))]).await;
+    let (second, _) = scripted_rpc(vec![ok(&block), ok(&grant(5, true))]).await;
     let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", first.port().unwrap().to_string())]);
     store::save_settings(&store::Settings { check_rpc: Some(second.to_string()), ..store::Settings::default() }).unwrap();
     let p = ProviderBuilder::new().connect_http(first.clone());

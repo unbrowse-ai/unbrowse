@@ -7,11 +7,21 @@
 import { secp256k1 } from "@noble/curves/secp256k1";
 import { keccak_256 } from "@noble/hashes/sha3";
 
-/** The Arc networks the gateway relays to, and the upstream each one goes to (the key is appended from a secret). */
-export const NETWORKS = {
-  "arc-mainnet": { chainId: 5042, upstream: "https://arc-mainnet.g.alchemy.com/v2/" },
-  "arc-testnet": { chainId: 5042002, upstream: "https://arc-testnet.g.alchemy.com/v2/" },
-};
+/** The Arc networks the gateway relays to, their per-network RPC URL secret (e.g. QuickNode), and the Alchemy fallback base. */
+export const NETWORKS = Object.assign(Object.create(null), {
+  "arc-mainnet": { chainId: 5042, urlSecret: "RPC_URL_ARC_MAINNET", upstream: "https://arc-mainnet.g.alchemy.com/v2/" },
+  "arc-testnet": { chainId: 5042002, urlSecret: "RPC_URL_ARC_TESTNET", upstream: "https://arc-testnet.g.alchemy.com/v2/" },
+});
+
+/** Upstream JSON-RPC URL for `network`: prefers the full per-network secret URL (e.g. QuickNode), else falls back to Alchemy. */
+export function upstreamUrl(network, env) {
+  const net = NETWORKS[network];
+  if (!net || !env) return null;
+  const custom = typeof env[net.urlSecret] === "string" ? env[net.urlSecret].trim() : "";
+  if (custom) return /^https?:\/\//i.test(custom) ? custom : null;
+  const alchemyKey = typeof env.ALCHEMY_KEY === "string" ? env.ALCHEMY_KEY.trim() : "";
+  return alchemyKey ? net.upstream + alchemyKey : null;
+}
 
 /** The methods a node calls (`unbrowse-node/app/src/rpc.rs`, `proof.rs`, `chain/`), and nothing else: no filters,
  *  traces or debug methods, which a node never needs and which cost the most upstream. */
@@ -28,6 +38,9 @@ export const METHODS = new Set([
 export const MAX_LOG_SPAN = 10_000n;
 /** The most calls one request may batch. */
 export const MAX_BATCH = 50;
+/** The largest JSON-RPC body relayed upstream: MAX_BATCH bounds the call count, not the bytes, and the rate
+ *  limit charges per call, so without this one call could carry unbounded params to the paid upstream. */
+export const MAX_RPC_BODY_BYTES = 1_000_000;
 /** How far ahead a pass may run out: a node signs one a day (`rpc::gateway_pass`). */
 export const MAX_PASS_AHEAD_S = 2 * 24 * 3600;
 
@@ -62,9 +75,23 @@ export function signerOf(message, signature) {
   }
 }
 
+/** Verified passes kept in Worker memory so repeated requests with the same 24h pass skip secp256k1 recovery. */
+const PASS_CACHE_MAX = 2048;
+const passCache = new Map();
+
 /** A pass read from the path (`<node>.<expiry>.<signature>`): the node it is for, if its signature is that node's and it
  *  hasn't run out, else why not. */
 export function readPass(network, pass, nowS) {
+  const key = `${network}\0${pass || ""}`;
+  const hit = passCache.get(key);
+  if (hit) {
+    if (hit.expiry <= nowS) {
+      passCache.delete(key);
+      return { why: "the pass ran out: the node signs a new one" };
+    }
+    if (hit.expiry > nowS + MAX_PASS_AHEAD_S) return { why: "the pass runs out too far ahead" };
+    return { node: hit.node };
+  }
   const [node, expiryText, signature] = (pass || "").split(".");
   if (!/^0x[0-9a-fA-F]{40}$/.test(node || "") || !/^\d{1,12}$/.test(expiryText || "") || !signature) return { why: "a pass is <node>.<expiry>.<signature>" };
   const expiry = Number(expiryText);
@@ -72,7 +99,18 @@ export function readPass(network, pass, nowS) {
   if (expiry > nowS + MAX_PASS_AHEAD_S) return { why: "the pass runs out too far ahead" };
   const signer = signerOf(passMessage(network, expiry), signature);
   if (!signer || signer !== node.toLowerCase()) return { why: "the pass isn't signed by the node it names" };
+  if (passCache.size >= PASS_CACHE_MAX) passCache.clear();
+  passCache.set(key, { node: signer, expiry });
   return { node: signer };
+}
+
+/** Static JSON-RPC result for methods whose answer is a fixed network constant, or null if upstream must be asked. */
+export function staticAnswer(network, call) {
+  const net = NETWORKS[network];
+  if (!net || !call || typeof call.method !== "string") return null;
+  if (call.method === "eth_chainId") return "0x" + net.chainId.toString(16);
+  if (call.method === "net_version") return String(net.chainId);
+  return null;
 }
 
 /** Why a JSON-RPC call isn't relayed, or null when it is: a method a node never calls, or a log range wider than it
@@ -107,11 +145,24 @@ export async function privyUser(token, jwks, appId, nowS) {
   } catch {
     return { why: "not a token" };
   }
+  // JSON that parses is not necessarily a header or claims object: "null"
+  // (or a number, a string, an array) must be refused here, not throw when
+  // its fields are read below.
+  const plain = (v) => v && typeof v === "object" && !Array.isArray(v);
+  if (!plain(header) || !plain(claims)) return { why: "not a token" };
   if (header.alg !== "ES256") return { why: "not a Privy token" };
   const jwk = (jwks.keys || []).find((k) => k.kid === header.kid) || ((jwks.keys || []).length === 1 ? jwks.keys[0] : null);
   if (!jwk) return { why: "signed by a key Privy doesn't publish" };
   const key = await crypto.subtle.importKey("jwk", { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y }, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
-  const ok = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, b64url(parts[2]), new TextEncoder().encode(`${parts[0]}.${parts[1]}`));
+  // The signature segment is sender-controlled too: one that is not valid
+  // base64url is a token that doesn't hold, not an exception.
+  let ok;
+  try {
+    const signature = b64url(parts[2]);
+    ok = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, signature, new TextEncoder().encode(`${parts[0]}.${parts[1]}`));
+  } catch {
+    return { why: "the token's signature doesn't hold" };
+  }
   if (!ok) return { why: "the token's signature doesn't hold" };
   if (claims.iss !== "privy.io") return { why: "not issued by Privy" };
   const aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
@@ -140,4 +191,31 @@ export function cachedMember(hit, now) {
 export async function withinRate(limiter, node, calls) {
   const results = await Promise.all(calls.map(() => limiter.limit({ key: node })));
   return results.every((r) => r.success);
+}
+
+/** Read and parse a JSON-RPC body within MAX_RPC_BODY_BYTES, streaming so an oversized body is refused
+ *  (413) before it is fully buffered, parsed or relayed; unparseable is 400. */
+export async function readRpcBody(request) {
+  if (Number(request.headers.get("content-length")) > MAX_RPC_BODY_BYTES) return { status: 413 };
+  const reader = request.body?.getReader();
+  if (!reader) return { status: 400 };
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let bytes = 0;
+  let text = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.length;
+      if (bytes > MAX_RPC_BODY_BYTES) {
+        await reader.cancel();
+        return { status: 413 };
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    return { body: JSON.parse(text + decoder.decode()) };
+  } catch {
+    await reader.cancel().catch(() => {});
+    return { status: 400 };
+  }
 }

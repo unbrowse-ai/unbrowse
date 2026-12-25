@@ -33,6 +33,8 @@ pub struct CallResult {
     /// this is the node's own mark of it.
     #[serde(skip)]
     pub refused: Option<String>,
+    /// The call ended on the site's rate limit (429): how many seconds the site asked to be left, when it said.
+    pub rate_limited: Option<Option<u64>>,
     /// How a failed call failed, as a bug report may say it (`failure_variant`): its variant, step and status, and
     /// nothing the site said. None when it passed. The node's own mark, never said to the caller.
     #[serde(skip)]
@@ -670,6 +672,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // A failure comes back twice: as the caller is told it, and whole, for the owner's log; and a third time as its
     // variant and status alone (`failure_variant`), the only words of it a bug report may carry.
     let mut refused = None;
+    let mut rate_limited = None;
     let mut variant = None;
     // What the call said of the route's steps (`health::Said`): nothing, until a replay of its chain says.
     let mut said = unbrowse_learn::health::Said::Nothing;
@@ -862,6 +865,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         }
         let steps = route.graph.steps.len();
         variant = answer.as_ref().err().map(|e| failure_variant(e, steps));
+        if let Err(unbrowse_learn::ReplayError::Failed { status: 429, url, .. }) = &answer {
+            rate_limited = Some(unbrowse_learn::replay::rests_for(url).map(|left| left.as_millis().div_ceil(1000) as u64));
+        }
         said = unbrowse_learn::health::said(&answer, steps);
         (answer.map_err(|e| (told(&e, steps), e.to_string())), ledger)
     };
@@ -1067,7 +1073,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         }
     }
     let variant = variant.filter(|_| !ok);
-    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, variant, fields: shown, more, browser: browser_used, fell_back, unheld, learned_again: None, records, failure_stands, whole: whole_answer, issued_cookies })
+    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, rate_limited, variant, fields: shown, more, browser: browser_used, fell_back, unheld, learned_again: None, records, failure_stands, whole: whole_answer, issued_cookies })
 }
 
 /// What the owner is asked before a route that came from another node runs: a write of it sends a value an earlier step
@@ -1164,6 +1170,7 @@ pub fn signs_in_as_its_owner(route: &store::Route, who: &str, node: Option<&crat
     }
     let logins: Vec<crate::vault::Ref> = crate::vault::list()
         .into_iter()
+        .filter(|l| l.kind != "retired")
         .map(|l| crate::vault::Ref { site: l.site, account: l.account, new: false, code: false, session: false })
         .filter(|r| r.fits(&site))
         .collect();
@@ -1987,11 +1994,11 @@ pub(crate) fn as_a_reply_with_learned(
     use unbrowse_learn::goal;
     let data = result_record_view(route, answer.data, asked_for);
     let wanted = goal::fields(&route.what);
-    let (data, links_drawn) = if wanted.iter().any(|field| field.shape == goal::Shape::Link) {
-        read_reply_markup(route, data, asked_for, &wanted)
-    } else {
-        (data, Vec::new())
-    };
+    // Read the markup a field carries as a page is, whatever the goal asks: what a call lists can sit in one big
+    // HTML field beside ranker/AB metadata, and the direct-call builder (run_route) already reads it for every goal.
+    // Gating this on a link goal made the served reply fall back to the richest record list — metadata, not the
+    // listings (Etsy, 11 Dec 2026).
+    let (data, links_drawn) = read_reply_markup(route, data, asked_for, &wanted);
     answer.data = data;
     let all = unbrowse_learn::fields::paths(&answer.data);
     let held = !route.fields.is_empty()
@@ -2742,7 +2749,7 @@ mod tests {
         let a = CallEvent::start(&r, "Claude", Some(0));
         let b = CallEvent::start(&r, "Claude", Some(0));
         assert_ne!(a.id, b.id);
-        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, variant: None, fields: None, more: None, browser: false, fell_back: Vec::new(), unheld: None, learned_again: None, records: None, failure_stands: false, whole: None, issued_cookies: Vec::new() };
+        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, rate_limited: None, variant: None, fields: None, more: None, browser: false, fell_back: Vec::new(), unheld: None, learned_again: None, records: None, failure_stands: false, whole: None, issued_cookies: Vec::new() };
         let end = b.end(&res, None);
         assert_eq!((end.id, end.phase, end.ok, end.ms), (b.id, "end", Some(true), Some(412)));
         assert!(end.at_ms >= b.at_ms);
@@ -4122,5 +4129,38 @@ mod tests {
         let reply = as_a_reply(&markup_route, &HashMap::new(), &[], raw_markup.into(), 12, false);
         assert!(!reply["truncated"].is_null(), "expected oversized raw markup to be truncated: {reply}");
         assert_eq!(reply["ok"].as_bool(), Some(false), "cut raw markup for a list goal must not be ok:true: {reply}");
+    }
+
+    /// 11 Dec 2026 (Etsy, www.etsy.com/search?q=ceramic+mug): the listings come back as one big markup field beside
+    /// A/B ranker metadata, for a goal that asks no link. The browser-served reply must read that markup as a page
+    /// is, so the links it lists are the reply's defaults. This path read markup only for link goals, so the served
+    /// reply fell back to the richest record list — the ranker metadata, not the mugs — and answered ok:true on it.
+    #[test]
+    fn a_served_answer_reads_its_markup_even_when_the_goal_asks_no_link() {
+        let cards: String = (0..40)
+            .map(|i| format!(r#"<li class="listing"><a href="/listing/{i}">handmade ceramic mug {i}</a> <span>SGD 24.99</span></li>"#))
+            .collect();
+        let markup = format!("<ul>{cards}</ul>");
+        assert!(markup.len() >= 2000, "the markup field must be long enough to be read as a page");
+        let ranker: Vec<_> = (0..40).map(|_| serde_json::json!({ "model_metadata": { "name": "SEARCH_LISTING_CARD_STATIC_RANK_DESKTOP_V1" } })).collect();
+        let mut route: store::Route = serde_json::from_value(serde_json::json!({
+            "id": "etsy-markup", "site": "www.etsy.com", "what": "find a handmade ceramic mug under $30",
+            "method": "POST", "path": "/api/v3/ajax/bespoke/member/neu/specs/listingCards",
+            "root": "https://www.etsy.com/search?q=ceramic+mug",
+            "inputs": [], "steps": 1, "browser_assisted": false, "write": false, "provisional": true, "learned_at": 1,
+            "graph": { "provisional": true, "steps": [] }
+        })).unwrap();
+        route.fields = vec![];
+        route.judged.fields = false;
+        let data = serde_json::json!({
+            "eventData": { "badge_lc_ranker_data": ranker },
+            "output": { "listingCards": markup }
+        });
+        let reply = as_a_reply(&route, &HashMap::new(), &[], data.into(), 12, false);
+        let drawn = reply["data"]["output"]["listingCards"]["links"].as_array();
+        assert!(drawn.is_some(), "the served reply must carry the markup's links, not the ranker metadata: {reply}");
+        let links = drawn.unwrap();
+        assert!(links.len() >= 3, "the drawn links are the listing's: {reply}");
+        assert!(links[0]["url"].as_str().is_some_and(|u| u.contains("/listing/")), "each drawn link names a listing: {reply}");
     }
 }

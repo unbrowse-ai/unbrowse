@@ -59,6 +59,8 @@ pub const Settings = struct {
     /// The vault keeps cards' security codes, so agents pay where a checkout asks for one without the owner: off until
     /// the owner turns it on (#185), through its own command (`keep_card_codes`), never a settings save.
     keep_card_codes: bool = false,
+    /// Usage telemetry (`telemetry.json`): on by default; toggled hidden under Advanced Settings.
+    telemetry: bool = true,
 };
 
 /// Where the node's updates stand (update.rs).

@@ -1,0 +1,18 @@
+{
+  "claim": "resolve_window_binary_with_fallbacks finds unbrowse-window in macOS Unbrowse.app bundle fallback directories when not beside the binary or on PATH",
+  "test": [
+    "sh",
+    ".contracts/regressions/macos_app_bundle_owner_window_fallback.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/hands.rs"
+  ],
+  "verifier_inputs": [
+    ".contracts/regressions/macos_app_bundle_owner_window_fallback.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-11T00:54:00+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}

@@ -307,6 +307,51 @@ pub(crate) fn build_moved(saved: &str, chosen: bool, build: &str) -> Option<&'st
     live(build)
 }
 
+/// Records a headless/unmoved live-chain mismatch keyed to `store::home()` so `/v1/health` fails loud when a node stays
+/// on an older live chain (e.g. `arc-testnet`) under a newer build (e.g. `arc-mainnet`) without an owner prompt.
+#[cfg(not(test))]
+static HEADLESS_CHAIN_MISMATCH: RwLock<Option<(std::path::PathBuf, String)>> = RwLock::new(None);
+
+#[cfg(test)]
+thread_local! {
+    static HEADLESS_CHAIN_MISMATCH: std::cell::RefCell<Option<(std::path::PathBuf, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+fn set_headless_chain_mismatch(msg: Option<String>) {
+    let entry = msg.map(|m| (store::home(), m));
+    #[cfg(test)]
+    HEADLESS_CHAIN_MISMATCH.with(|cell| *cell.borrow_mut() = entry);
+    #[cfg(not(test))]
+    {
+        *HEADLESS_CHAIN_MISMATCH.writing() = entry;
+    }
+}
+
+/// Active headless chain mismatch for the current home, if `offer_chain` could not move an unchosen live chain to this
+/// build's default network.
+pub(crate) fn headless_chain_mismatch() -> Option<String> {
+    let here = store::home();
+    #[cfg(test)]
+    let stored = HEADLESS_CHAIN_MISMATCH.with(|cell| cell.borrow().clone());
+    #[cfg(not(test))]
+    let stored = HEADLESS_CHAIN_MISMATCH.reading().clone();
+    stored.and_then(|(home, msg)| (home == here).then_some(msg))
+}
+
+/// Pure check for whether the current home sits on an unchosen live network that disagrees with `build`'s default live
+/// network while `UNBROWSE_CHAIN` (`env`) does not override it.
+pub(crate) fn unchosen_live_mismatch(build: &str, env: Option<&str>) -> Option<String> {
+    if env.is_some_and(|c| !c.trim().is_empty()) {
+        return None;
+    }
+    let s = store::load_settings();
+    let to = build_moved(&s.chain, s.chain_chosen, build)?;
+    Some(format!(
+        "headless chain mismatch: this node is on {} under a {to} build; select {to} explicitly before serving",
+        s.chain
+    ))
+}
+
 /// The owner's pick of a chain, as `unbrowse-node chain <name>` and a yes to a move make it: kept with `chain_chosen`,
 /// so no release offers to move it.
 pub fn pick(name: &str) -> Result<(), String> {
@@ -314,7 +359,9 @@ pub fn pick(name: &str) -> Result<(), String> {
     let mut s = store::load_settings();
     s.chain = name.into();
     s.chain_chosen = true;
-    store::save_settings(&s)
+    store::save_settings(&s)?;
+    set_headless_chain_mismatch(None);
+    Ok(())
 }
 
 /// Offers the owner `build`'s network when [`build_moved`] says to: moving is moving where the node pays, with that
@@ -327,12 +374,20 @@ pub async fn offer_chain(build: &str, keys: Option<&(dyn unbrowse_core::KeyStore
     let question = format!(
         "Unbrowse's network is on {to} now, and this node is still on {from}. Move it to {to}? There it pays network fees and paid calls in real USDC, once its wallet holds some. The node restarts to move. No keeps it on {from}."
     );
-    if crate::owner_dialog::ask(keys, question).await.is_err() {
+    if let Err(why) = crate::owner_dialog::ask(keys, question).await {
+        set_headless_chain_mismatch(Some(format!(
+            "headless chain mismatch: this node stayed on {from} under a {to} build ({why}); select {to} explicitly"
+        )));
         return Some((format!("chain: this node is on {from}, and Unbrowse's network is on {to}: `unbrowse-node chain {to}` moves it"), false));
     }
     match pick(to) {
         Ok(()) => Some((format!("chain: moved to {to} on the owner's yes; `unbrowse-node chain {from}` goes back"), true)),
-        Err(e) => Some((format!("chain: the owner said yes to {to}, and the setting couldn't be written ({e}): `unbrowse-node chain {to}` moves it"), false)),
+        Err(e) => {
+            set_headless_chain_mismatch(Some(format!(
+                "headless chain mismatch: couldn't move from {from} to {to} ({e})"
+            )));
+            Some((format!("chain: the owner said yes to {to}, and the setting couldn't be written ({e}): `unbrowse-node chain {to}` moves it"), false))
+        }
     }
 }
 

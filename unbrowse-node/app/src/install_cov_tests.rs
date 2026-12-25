@@ -594,3 +594,74 @@ fn windows_alias_creates_idempotent_unbrowse_exe_and_preserves_foreign_file() {
     assert!(said.contains(r"added to HKCU\Environment\Path"), "{said}");
     assert!(!said.contains("one line added"), "{said}");
 }
+
+/// Setup always binds the Unbrowse steering block into CLAUDE.md and AGENTS.md (plus any detected agent
+/// instruction files), preserves existing user instructions with a backup, replaces only the bounded block on
+/// upgrade, and is idempotent on repeat runs.
+#[test]
+fn setup_binds_steering_instructions_in_claude_md_and_agents_md_idempotently() {
+    let (_s, m) = machine("instructions", &["claude", "codex", "cursor"]);
+    let claude_md = m.home.join(".claude/CLAUDE.md");
+    let codex_agents = m.home.join(".codex/AGENTS.md");
+    let cursor_agents = m.home.join(".cursor/AGENTS.md");
+    std::fs::create_dir_all(claude_md.parent().unwrap()).unwrap();
+    std::fs::write(&claude_md, "# My Custom Rules\nKeep my rules intact.\n").unwrap();
+
+    // Dry run writes nothing.
+    let dry = run(&m, &m.programs[0], Parts { skill: true, commands: false, mcp: false, remove_commands: false }, true);
+    assert!(!codex_agents.exists(), "dry run must not create AGENTS.md");
+    assert_eq!(read_at(&claude_md), "# My Custom Rules\nKeep my rules intact.\n");
+    assert!(dry.instructions.iter().any(|p| p.at == claude_md && p.changed));
+
+    // Real run binds CLAUDE.md, AGENTS.md, and detected agent AGENTS.md while preserving user text.
+    let first = run(&m, &m.programs[0], Parts { skill: true, commands: false, mcp: false, remove_commands: false }, false);
+    assert!(first.instructions.iter().any(|p| p.at == claude_md && p.changed && p.kept.is_some()));
+    assert!(first.instructions.iter().any(|p| p.at == codex_agents && p.changed));
+    assert!(first.instructions.iter().any(|p| p.at == cursor_agents && p.changed));
+
+    let claude_text = read_at(&claude_md);
+    assert!(claude_text.contains("# My Custom Rules\nKeep my rules intact."), "{claude_text}");
+    assert!(claude_text.contains(INSTRUCTION_START) && claude_text.contains(INSTRUCTION_END), "{claude_text}");
+    assert!(claude_text.contains("unbrowse_do"), "{claude_text}");
+    assert!(read_at(&codex_agents).contains(INSTRUCTION_BLOCK));
+    assert!(read_at(&cursor_agents).contains(INSTRUCTION_BLOCK));
+    assert!(read_at(&m.home.join(".agents/skills/unbrowse/SKILL.md")) == SKILL);
+
+    // Repeat run is a strict no-op (changed == false everywhere).
+    let second = run(&m, &m.programs[0], Parts { skill: true, commands: false, mcp: false, remove_commands: false }, false);
+    assert!(second.instructions.iter().all(|p| !p.changed), "{second:?}");
+    assert_eq!(read_at(&claude_md), claude_text);
+
+    // Upgrading an older marker-bounded block replaces only the block and keeps surrounding text.
+    let older = format!("# Top\n\n{INSTRUCTION_START}\nold copy\n{INSTRUCTION_END}\n\n# Bottom\n");
+    let upgraded = upsert_instruction_block(&older).unwrap();
+    assert!(upgraded.starts_with("# Top\n\n"));
+    assert!(upgraded.ends_with("\n\n# Bottom\n"));
+    assert!(!upgraded.contains("old copy"));
+    assert!(upgraded.contains(INSTRUCTION_BLOCK));
+
+    // Stripping removes only the bounded block and preserves surrounding text.
+    let stripped = strip_instruction_block(&upgraded).unwrap();
+    assert_eq!(stripped, "# Top\n\n# Bottom\n");
+
+    // Uninstall (remove_commands) removes the steering block from instruction files and keeps user text intact.
+    let removed = run(&m, &m.programs[0], Parts { skill: false, commands: false, mcp: false, remove_commands: true }, false);
+    assert!(removed.instructions.iter().any(|p| p.at == claude_md && p.changed));
+    assert_eq!(read_at(&claude_md), "# My Custom Rules\nKeep my rules intact.\n");
+    assert!(!codex_agents.exists(), "newly created AGENTS.md removed when stripped empty");
+
+    // Non-UTF-8 file fails closed without modifying the file.
+    let bad_utf8 = m.home.join(".claude/BAD.md");
+    let bad_bytes = [0xffu8, 0xfe, 0x00, 0x80];
+    std::fs::write(&bad_utf8, bad_bytes).unwrap();
+    assert!(bind_instruction_file(&bad_utf8, "bad", false).is_err());
+    assert_eq!(std::fs::read(&bad_utf8).unwrap(), bad_bytes);
+
+    // Orphaned start marker fails closed on BOTH first and second runs, never eating user text.
+    let orphan = m.home.join(".claude/ORPHAN.md");
+    let orphan_content = format!("{INSTRUCTION_START}\n# User text that must survive\n");
+    std::fs::write(&orphan, &orphan_content).unwrap();
+    assert!(bind_instruction_file(&orphan, "orphan", false).is_err());
+    assert!(bind_instruction_file(&orphan, "orphan", false).is_err());
+    assert_eq!(read_at(&orphan), orphan_content);
+}

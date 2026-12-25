@@ -42,6 +42,41 @@ impl OwnerCommand {
     }
 }
 
+/// Shared snapshot boundary across `hands`, `payhold`, and `owner_dialog` pending lists.
+/// Writers hold a read guard strictly outside their own mutex (never across `.await`); `pending_approvals()` holds
+/// the exclusive write guard across all three reads so concurrent transitions cannot split a snapshot.
+static PENDING_SNAPSHOT: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+pub(crate) fn pending_write_guard() -> std::sync::RwLockReadGuard<'static, ()> {
+    PENDING_SNAPSHOT.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// An atomic snapshot of every action currently waiting on the owner across browser hand-offs, card checkout holds,
+/// and headless confirmations.
+#[derive(serde::Serialize)]
+pub struct PendingApprovals {
+    pub hands: Vec<crate::hands::Ask>,
+    pub checkout_holds: Vec<crate::payhold::Hold>,
+    pub confirmations: Vec<crate::owner_dialog::Confirmation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkout_holds_error: Option<String>,
+}
+
+/// Reads the owner's pending hands asks, card checkout holds, and headless confirmations under a shared snapshot gate.
+pub fn pending_approvals() -> PendingApprovals {
+    let _snapshot = PENDING_SNAPSHOT.write().unwrap_or_else(|e| e.into_inner());
+    let (checkout_holds, checkout_holds_error) = match crate::payhold::list() {
+        Ok(holds) => (holds, None),
+        Err(err) => (Vec::new(), Some(err)),
+    };
+    PendingApprovals {
+        hands: crate::hands::asks(),
+        checkout_holds,
+        confirmations: crate::owner_dialog::confirmations(),
+        checkout_holds_error,
+    }
+}
+
 /// The arguments object: these properties, `required` among them always given. Anything else is read past.
 fn args(properties: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": properties, "required": required })
@@ -282,6 +317,9 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
         )),
         // What can't be brought back, asked as `vault_remove` is, from the window or a shell.
         "vault_card_remove" => Some(format!("Something on this computer is asking Unbrowse to delete the saved card {}: it can't be brought back. {only}", said("card"))),
+        "vault_profile_remove" => Some(format!("Something on this computer is asking Unbrowse to delete the saved profile field {}.{}: it can't be brought back. {only}", a.get("profile").and_then(Value::as_str).unwrap_or("default"), said("field"))),
+        "vault_sso_remove" => Some(format!("Something on this computer is asking Unbrowse to forget the remembered Google sign-in for {}: {only}", said("site"))),
+        "import_google_profiles" => Some(format!("Something on this computer is asking Unbrowse to copy your signed-in Google browser profiles so Continue with Google works without re-signing in. {only}")),
         "passkey_remove" => Some(format!("Something on this computer is asking Unbrowse to delete the passkey {}: it can't be brought back, and the site may then not let you in without another. {only}", said("id"))),
         "import_session" => Some(match a.get("from").and_then(Value::as_str) {
             Some(file) => format!(
@@ -306,6 +344,7 @@ pub fn yolo_allows_command(cmd: &str, a: &Value) -> bool {
         | "remote_key_create"
         | "remote_answers"
         | "import_session"
+        | "import_google_profiles"
         | "passkey_use"
         | "passkey_enrol"
         | "passkey_remove"
@@ -313,6 +352,8 @@ pub fn yolo_allows_command(cmd: &str, a: &Value) -> bool {
         | "vault_remove"
         | "vault_rotate"
         | "vault_card_remove"
+        | "vault_profile_remove"
+        | "vault_sso_remove"
         | "card_limit"
         | "checkout_release"
         | "bounty_auto"
@@ -733,7 +774,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     OwnerCommand {
         name: "agent_connect",
         description: "Connects the named MCP clients to this node as its first agent: each gets `unb mcp --agent first` in its own config, checked to answer first, its file kept as it was beside it, and no token in it.",
-        input: || args(json!({ "clients": { "type": "array", "items": { "type": "string", "enum": crate::connect::ALL.map(|c| c.id()) } } }), &["clients"]),
+        input: || args(json!({ "clients": { "type": "array", "items": { "type": "string", "enum": crate::connect::ALL.map(|c| c.id()).as_slice() } } }), &["clients"]),
         returns: || {
             json!({ "type": "object", "properties": { "results": { "type": "array", "items": { "type": "object",
                 "properties": { "id": s(), "name": s(), "ok": yes(), "restart_needed": yes(), "error": { "type": ["string", "null"] } },
@@ -971,6 +1012,114 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
             Box::pin(async move {
                 let card = arg::<String>(a, "card")?;
                 out(vault::remove_card(&node_vault(node)?, &card, "You")?)
+            })
+        },
+    },
+    OwnerCommand {
+        name: "vault_profile",
+        description: "The owner's saved profile fields across all named profiles (mobile numbers, registration emails, full name, company): profile, field, label, masked hint and updated timestamp. Never raw values.",
+        input: none,
+        returns: || list(r("VaultProfile")),
+        sdk_ts: "vaultProfile",
+        sdk_py: "vault_profile",
+        run: |_, _| Box::pin(async move { out(vault::profiles()) }),
+    },
+    OwnerCommand {
+        name: "vault_profile_set",
+        description: "Saves or updates a reusable owner profile field under a named profile (defaults to `default`), sealed in the vault and exposed to agents only as `vault:profile:<profile>:<field>`.",
+        input: || args(json!({ "profile": { "type": ["string", "null"] }, "field": s(), "value": s(), "label": { "type": ["string", "null"] } }), &["field", "value"]),
+        returns: || r("VaultProfile"),
+        sdk_ts: "vaultProfileSet",
+        sdk_py: "vault_profile_set",
+        run: |node, a| {
+            Box::pin(async move {
+                let profile = arg::<Option<String>>(a, "profile")?;
+                let field = arg::<String>(a, "field")?;
+                let value = needed_secret(a, "value")?;
+                let label = arg::<Option<String>>(a, "label")?;
+                out(vault::set_profile(&node_vault(node)?, profile.as_deref(), &field, &value, label.as_deref(), "You")?)
+            })
+        },
+    },
+    OwnerCommand {
+        name: "vault_profile_remove",
+        description: "Removes a saved owner profile field from the vault.",
+        input: || args(json!({ "profile": { "type": ["string", "null"] }, "field": s() }), &["field"]),
+        returns: nothing,
+        sdk_ts: "vaultProfileRemove",
+        sdk_py: "vault_profile_remove",
+        run: |node, a| {
+            Box::pin(async move {
+                let profile = arg::<Option<String>>(a, "profile")?;
+                let field = arg::<String>(a, "field")?;
+                out(vault::remove_profile(&node_vault(node)?, profile.as_deref(), &field, "You")?)
+            })
+        },
+    },
+    OwnerCommand {
+        name: "vault_sso",
+        description: "Lists remembered site -> Google/SSO sign-in bindings.",
+        input: none,
+        returns: || list(r("SsoBinding")),
+        sdk_ts: "vaultSso",
+        sdk_py: "vault_sso",
+        run: |_, _| Box::pin(async move { out(vault::sso_bindings()) }),
+    },
+    OwnerCommand {
+        name: "vault_sso_set",
+        description: "Binds a site to a Google/SSO account profile and immediately seeds that Google profile's cookies into the site's browser profile.",
+        input: || args(json!({ "site": s(), "email": s(), "provider": { "type": ["string", "null"] }, "profile": { "type": ["string", "null"] } }), &["site", "email"]),
+        returns: || r("SsoBinding"),
+        sdk_ts: "vaultSsoSet",
+        sdk_py: "vault_sso_set",
+        run: |_, a| {
+            Box::pin(async move {
+                let site = arg::<String>(a, "site")?;
+                let email = arg::<String>(a, "email")?;
+                let provider = arg::<Option<String>>(a, "provider")?;
+                let profile = arg::<Option<String>>(a, "profile")?;
+                let binding = vault::set_sso(&site, provider.as_deref(), &email, profile.as_deref(), "You")?;
+                let b_site = binding.site.clone();
+                let b_prof = binding.profile.clone();
+                let _ = tokio::task::spawn_blocking(move || import::seed_google_cookies_for_site(&b_site, &b_prof)).await;
+                out(binding)
+            })
+        },
+    },
+    OwnerCommand {
+        name: "vault_sso_remove",
+        description: "Removes a remembered site -> Google/SSO sign-in binding.",
+        input: || args(json!({ "site": s() }), &["site"]),
+        returns: nothing,
+        sdk_ts: "vaultSsoRemove",
+        sdk_py: "vault_sso_remove",
+        run: |_, a| {
+            Box::pin(async move {
+                let site = arg::<String>(a, "site")?;
+                out(vault::remove_sso(&site, "You")?)
+            })
+        },
+    },
+    OwnerCommand {
+        name: "google_profiles",
+        description: "Lists imported Google browser profiles available for Continue with Google across sites (non-secret metadata only).",
+        input: none,
+        returns: || list(r("GoogleProfile")),
+        sdk_ts: "googleProfiles",
+        sdk_py: "google_profiles",
+        run: |_, _| Box::pin(async move { out(import::google_profile_list()) }),
+    },
+    OwnerCommand {
+        name: "import_google_profiles",
+        description: "Copies signed-in Google auth cookies from all local Chromium browser profiles (Default, Profile 1..N) into isolated per-profile jars and re-seeds bound sites so Continue with Google works without re-signing in.",
+        input: none,
+        returns: || list(r("GoogleProfile")),
+        sdk_ts: "importGoogleProfiles",
+        sdk_py: "import_google_profiles",
+        run: |_, _| {
+            Box::pin(async move {
+                let list = tokio::task::spawn_blocking(import::google_profiles).await.map_err(|e| e.to_string())??;
+                out(list)
             })
         },
     },
@@ -1480,7 +1629,27 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || json!({ "type": "integer" }),
         sdk_ts: "checkoutRelease",
         sdk_py: "checkout_release",
-        run: |_, a| Box::pin(async move { out(crate::payhold::release_by(&arg::<String>(a, "site")?, &arg::<String>(a, "how")?)?) }),
+        run: |node, a| {
+            Box::pin(async move {
+                let site = arg::<String>(a, "site")?;
+                let how = arg::<String>(a, "how")?;
+                let n = crate::payhold::release_and_emit(&site, Some(&how), |count| {
+                    if count > 0 || site == "*" {
+                        node.events.emit("checkout", json!({ "kind": "released", "site": site, "how": how, "count": count }));
+                    }
+                })?;
+                out(n)
+            })
+        },
+    },
+    OwnerCommand {
+        name: "pending_approvals",
+        description: "Every action currently waiting on the owner across browser hand-offs, card checkout holds, and headless confirmations.",
+        input: none,
+        returns: || r("PendingApprovals"),
+        sdk_ts: "pendingApprovals",
+        sdk_py: "pending_approvals",
+        run: |_, _| Box::pin(async move { out(pending_approvals()) }),
     },
     // ---- bounties (spec ch. 8): UNB posted for a site no route answers yet, as a limit order ----
     OwnerCommand {
@@ -1493,10 +1662,8 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         run: |node, a| {
             Box::pin(async move {
                 let days = arg::<Option<f64>>(a, "days")?.unwrap_or((chain::BOUNTY_OPEN / 86_400) as f64);
-                if !(days > 0.0) || !days.is_finite() {
-                    return Err(OwnerError::Failed("days: a bounty stays open for some days above zero".into()));
-                }
-                out(bounty::post(node, arg(a, "site")?, arg(a, "amount")?, arg(a, "limit")?, (days * 86_400.0) as u64).await?)
+                let open_for = chain::open_seconds(days).map_err(|e| OwnerError::Failed(format!("days: {e}")))?;
+                out(bounty::post(node, arg(a, "site")?, arg(a, "amount")?, arg(a, "limit")?, open_for).await?)
             })
         },
     },
@@ -1980,9 +2147,9 @@ mod tests {
         let mut asked: Vec<&str> = OWNER_COMMANDS.iter().filter(|c| asks_the_owner(c.name, &every).is_some()).map(|c| c.name).collect();
         asked.sort_unstable();
         let want = [
-            "agent_create", "agent_set_cap", "bounty_confirm", "card_limit", "chain_kept_release", "checkout_release", "coin_buy", "coin_dev_buy", "coin_launch", "coin_sell", "import_session", "link_wallet", "passkey_remove", "remote_key_create",
+            "agent_create", "agent_set_cap", "bounty_confirm", "card_limit", "chain_kept_release", "checkout_release", "coin_buy", "coin_dev_buy", "coin_launch", "coin_sell", "import_google_profiles", "import_session", "link_wallet", "passkey_remove", "remote_key_create",
             "report_send",
-            "save_settings", "vault_card_remove", "vault_remove", "vault_reveal", "vault_rotate", "wallet_export", "wallet_import", "wallet_phrase", "wallet_restore", "wallet_send",
+            "save_settings", "vault_card_remove", "vault_profile_remove", "vault_remove", "vault_reveal", "vault_rotate", "vault_sso_remove", "wallet_export", "wallet_import", "wallet_phrase", "wallet_restore", "wallet_send",
         ];
         assert_eq!(asked, want, "the commands the node asks the owner about");
         // Turning bounty steps on, or raising the listing's first buy past its default, is asked about; turning either
@@ -2119,6 +2286,7 @@ mod tests {
             ("call_route", "calls the route's site"),
             ("passkey_remove", "needs a passkey, which only a browser makes"),
             ("passkey_enrol", "drives a browser"),
+            ("import_google_profiles", "reads the owner's real Chromium profiles on disk"),
             ("passkey_use", "drives a browser"),
             ("wallet", "reads the chain"),
             ("faucet", "writes to the chain"),
@@ -2276,6 +2444,13 @@ mod tests {
             ("vault_card_add", json!({ "label": "mc", "number": "5555555555554444", "expiry": "02/31", "name": "Ada Lovelace", "cvv": "123" })),
             ("vault_cards", json!({})),
             ("vault_card_remove", json!({ "card": "mc" })),
+            ("vault_profile_set", json!({ "profile": "personal", "field": "phone", "value": "+15551234567", "label": "Mobile" })),
+            ("vault_profile", json!({})),
+            ("vault_profile_remove", json!({ "profile": "personal", "field": "phone" })),
+            ("vault_sso_set", json!({ "site": "a.example", "email": "ada@example.com", "provider": "google", "profile": "Default" })),
+            ("vault_sso", json!({})),
+            ("vault_sso_remove", json!({ "site": "a.example" })),
+            ("google_profiles", json!({})),
             ("passkeys", json!({})),
             ("passkey_never", json!({ "site": "a.example" })),
             ("wallet_phrase", json!({})),
@@ -2287,6 +2462,7 @@ mod tests {
             ("browsers", json!({})),
             ("update_status", json!({})),
             ("confirmations", json!({})),
+            ("pending_approvals", json!({})),
         ];
         let t = types();
         for (name, a) in &exercised {
@@ -3057,6 +3233,7 @@ mod tests {
             "bounty_auto",
             "card_limit",
             "checkout_release",
+            "import_google_profiles",
             "import_session",
             "passkey_enrol",
             "passkey_remove",
@@ -3066,9 +3243,11 @@ mod tests {
             "report_send",
             "save_settings",
             "vault_card_remove",
+            "vault_profile_remove",
             "vault_remove",
             "vault_reveal",
             "vault_rotate",
+            "vault_sso_remove",
         ];
         for cmd in routine {
             assert!(yolo_allows_command(cmd, &routine_args), "{cmd} should auto-approve under --yolo");

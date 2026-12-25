@@ -97,278 +97,24 @@ async function signPayment(account, network, overrides = {}) {
   };
 }
 
-test("POST /clef/v1/systemone advertises both Arc mainnet and Base mainnet USDC in 402 challenge", async () => {
-  const store = makeNonceStore();
+test("POST /clef/v1/systemone is free by default when CLEF_CHARGE is unset", async () => {
   const aiCalls = [];
-  const env = {
-    MEMBERS: { idFromName: (n) => n, get: () => store },
-    AI: { run: async (...args) => (aiCalls.push(args), { model: "clef", answers: {} }) },
-  };
-
-  assert.equal((await worker.fetch(new Request("https://rpc.example/clef/v1/systemone", { method: "GET" }), env)).status, 405);
-
-  const res = await worker.fetch(
-    new Request("https://rpc.example/clef/v1/systemone", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(validBody),
-    }),
-    env,
-  );
-  assert.equal(res.status, 402);
-  assert.equal(res.headers.get("cache-control"), "no-store");
-  const headerB64 = res.headers.get("payment-required");
-  assert.ok(headerB64, "402 response must carry PAYMENT-REQUIRED header");
-  const decoded = JSON.parse(Buffer.from(headerB64, "base64").toString("utf8"));
-  assert.equal(decoded.x402Version, 2);
-  assert.equal(decoded.accepts.length, 2);
-  assert.deepEqual(
-    decoded.accepts.map((a) => [a.network, a.asset, a.payTo, a.amount, a.extra.name, a.extra.version]),
-    [
-      ["eip155:5042", "0x3600000000000000000000000000000000000000", DEFAULT_PAY_TO, DEFAULT_PRICE_MICRO_USDC, "USDC", "2"],
-      ["eip155:8453", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", DEFAULT_PAY_TO, DEFAULT_PRICE_MICRO_USDC, "USD Coin", "2"],
-    ],
-  );
-  assert.deepEqual(aiCalls, []);
-});
-
-test("x402 rejects a model it does not serve before consuming payment and fails closed when facilitator is unset", async () => {
-  const account = privateKeyToAccount(generatePrivateKey());
-  const store = makeNonceStore();
-  const signed = await signPayment(account, "eip155:5042");
-  const env = {
-    MEMBERS: { idFromName: (n) => n, get: () => store },
-    AI: { run: async () => ({ model: "clef", answers: {} }) },
-  };
-
-  // A model the gateway does not serve is rejected with 400 before checking facilitator or reserving nonce.
-  const flash = await worker.fetch(
-    new Request("https://rpc.example/clef/v1/systemone", {
-      method: "POST",
-      headers: { "payment-signature": signed.header },
-      body: JSON.stringify({ ...validBody, model: "clef-ultra" }),
-    }),
-    env,
-  );
-  assert.equal(flash.status, 400);
-  assert.equal(store.rows.size, 0, "an unserved model must never reserve a payment nonce");
-
-  // Unconfigured facilitator must fail closed (503) instead of granting free inference.
-  const noFac = await worker.fetch(
-    new Request("https://rpc.example/clef/v1/systemone", {
-      method: "POST",
-      headers: { "payment-signature": signed.header },
-      body: JSON.stringify(validBody),
-    }),
-    env,
-  );
-  assert.equal(noFac.status, 503);
-  assert.equal(store.rows.size, 0);
-});
-
-test("x402 accepts valid signed EIP-3009 USDC on both Arc mainnet and Base mainnet and blocks replay", async () => {
-  const payer = privateKeyToAccount(generatePrivateKey());
-  const stranger = privateKeyToAccount(generatePrivateKey());
-  const store = makeNonceStore();
-  const aiCalls = [];
-  const facCalls = [];
   const reply = { model: "clef", answers: { action: { type: "choice", choice: "CLICK" } } };
-
   const env = {
-    X402_FACILITATOR_URL: "https://facilitator.example",
-    X402_FETCH: async (url, init) => {
-      facCalls.push({ url, body: JSON.parse(init.body) });
-      if (url.endsWith("/verify")) return Response.json({ isValid: true });
-      if (url.endsWith("/settle")) return Response.json({ success: true, transaction: "0xdeadbeef" });
-      return new Response("not found", { status: 404 });
-    },
-    MEMBERS: { idFromName: (n) => n, get: () => store },
     PER_NODE: { limit: async () => ({ success: true }) },
     AI: { run: async (...args) => (aiCalls.push(args), reply) },
   };
-
-  // Both Arc mainnet (PAYMENT-SIGNATURE v2) and Base mainnet (X-PAYMENT v1) succeed once.
-  for (const [network, headerName] of [["eip155:5042", "payment-signature"], ["eip155:8453", "x-payment"]]) {
-    const signed = await signPayment(payer, network);
-    const ok = await worker.fetch(
-      new Request("https://rpc.example/clef/v1/systemone", {
-        method: "POST",
-        headers: { [headerName]: signed.header },
-        body: JSON.stringify(validBody),
-      }),
-      env,
-    );
-    assert.equal(ok.status, 200, `${network} payment must succeed`);
-    assert.deepEqual(await ok.json(), reply);
-    const receipt = JSON.parse(Buffer.from(ok.headers.get("payment-response"), "base64").toString("utf8"));
-    assert.equal(receipt.success, true);
-    assert.equal(receipt.network, network);
-    assert.equal(receipt.transaction, "0xdeadbeef");
-
-    // Replaying the exact same signed nonce is rejected with 409 Conflict.
-    const replay = await worker.fetch(
-      new Request("https://rpc.example/clef/v1/systemone", {
-        method: "POST",
-        headers: { [headerName]: signed.header },
-        body: JSON.stringify(validBody),
-      }),
-      env,
-    );
-    assert.equal(replay.status, 409, `${network} replayed nonce must return 409`);
-  }
-  assert.equal(aiCalls.length, 2);
-  assert.equal(aiCalls[0][0], "@cf/cloudflare/clef");
-  assert.equal(aiCalls[1][0], "@cf/cloudflare/clef");
-  assert.equal(facCalls.length, 4);
-
-  // Bad signatures / parameters rejected with 402 before hitting facilitator or DO.
-  const badCases = [
-    await signPayment(payer, "eip155:5042", { value: "999" }),
-    await signPayment(payer, "eip155:8453", { to: stranger.address }),
-    await signPayment(payer, "eip155:5042", { validBefore: Math.floor(Date.now() / 1000) - 10 }),
-    await signPayment(payer, "eip155:8453", { from: stranger.address }),
-    await signPayment(payer, "eip155:5042", { networkHeader: "eip155:1" }),
-    await signPayment(payer, "eip155:8453", { scheme: "upto" }),
-  ];
-  for (const bad of badCases) {
-    const res = await worker.fetch(
-      new Request("https://rpc.example/clef/v1/systemone", {
-        method: "POST",
-        headers: { "payment-signature": bad.header },
-        body: JSON.stringify(validBody),
-      }),
-      env,
-    );
-    assert.equal(res.status, 402);
-  }
-  assert.equal(aiCalls.length, 2);
-  assert.equal(facCalls.length, 4);
-});
-
-test("x402 releases reservation on pre-settlement AI failure and locks nonce on ambiguous settle timeout", async () => {
-  const payer = privateKeyToAccount(generatePrivateKey());
-  const store = makeNonceStore();
-
-  // 1. AI fails before /settle -> nonce released so caller can retry without double-paying.
-  let aiShouldFail = true;
-  let settleShouldThrow = false;
-  const env = {
-    X402_FACILITATOR_URL: "https://facilitator.example",
-    X402_FETCH: async (url) => {
-      if (url.endsWith("/verify")) return Response.json({ isValid: true });
-      if (settleShouldThrow) throw new Error("network timeout");
-      return Response.json({ success: true, transaction: "0xabc" });
-    },
-    MEMBERS: { idFromName: (n) => n, get: () => store },
-    AI: {
-      run: async () => {
-        if (aiShouldFail) throw new Error("ai down");
-        return { model: "clef", answers: {} };
-      },
-    },
-  };
-  const first = await signPayment(payer, "eip155:5042");
-  const r1 = await worker.fetch(
+  const res = await worker.fetch(
     new Request("https://rpc.example/clef/v1/systemone", {
       method: "POST",
-      headers: { "payment-signature": first.header },
+      headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.10" },
       body: JSON.stringify(validBody),
     }),
     env,
   );
-  assert.equal(r1.status, 502);
-  assert.equal(store.rows.size, 0, "nonce must be released when AI fails before settlement");
-
-  // Retry succeeds once AI recovers.
-  aiShouldFail = false;
-  const r2 = await worker.fetch(
-    new Request("https://rpc.example/clef/v1/systemone", {
-      method: "POST",
-      headers: { "payment-signature": first.header },
-      body: JSON.stringify(validBody),
-    }),
-    env,
-  );
-  assert.equal(r2.status, 200);
-
-  // 2. Ambiguous /settle network error -> nonce stays locked as "uncertain" (no replay window).
-  settleShouldThrow = true;
-  const second = await signPayment(payer, "eip155:8453");
-  const r3 = await worker.fetch(
-    new Request("https://rpc.example/clef/v1/systemone", {
-      method: "POST",
-      headers: { "payment-signature": second.header },
-      body: JSON.stringify(validBody),
-    }),
-    env,
-  );
-  assert.equal(r3.status, 502);
-  const k = `eip155:8453:${payer.address.toLowerCase()}:${second.nonce.toLowerCase()}`;
-  assert.equal(store.rows.get(k)?.status, "uncertain");
-
-  const r4 = await worker.fetch(
-    new Request("https://rpc.example/clef/v1/systemone", {
-      method: "POST",
-      headers: { "payment-signature": second.header },
-      body: JSON.stringify(validBody),
-    }),
-    env,
-  );
-  assert.equal(r4.status, 409, "uncertain nonce must stay blocked against replay");
-
-  // 3. Facilitator /verify rejection releases reservation and returns 402; rate limit returns 429; explicit /settle failure releases.
-  const third = await signPayment(payer, "eip155:5042");
-  const rejected = await worker.fetch(
-    new Request("https://rpc.example/clef/v1/systemone", {
-      method: "POST",
-      headers: { "payment-signature": third.header },
-      body: JSON.stringify(validBody),
-    }),
-    {
-      ...env,
-      X402_FETCH: async () => Response.json({ isValid: false, invalidReason: "insufficient balance" }),
-    },
-  );
-  assert.equal(rejected.status, 402);
-  assert.equal(store.rows.has(`eip155:5042:${payer.address.toLowerCase()}:${third.nonce.toLowerCase()}`), false);
-
-  const settleDeclined = await worker.fetch(
-    new Request("https://rpc.example/clef/v1/systemone", {
-      method: "POST",
-      headers: { "payment-signature": third.header },
-      body: JSON.stringify(validBody),
-    }),
-    {
-      ...env,
-      X402_FETCH: async (url) =>
-        url.endsWith("/verify")
-          ? Response.json({ isValid: true })
-          : Response.json({ success: false, errorReason: "reverted" }),
-    },
-  );
-  assert.equal(settleDeclined.status, 402);
-  assert.equal(store.rows.has(`eip155:5042:${payer.address.toLowerCase()}:${third.nonce.toLowerCase()}`), false);
-
-  const verifyDown = await worker.fetch(
-    new Request("https://rpc.example/clef/v1/systemone", {
-      method: "POST",
-      headers: { "payment-signature": third.header },
-      body: JSON.stringify(validBody),
-    }),
-    { ...env, X402_FETCH: async () => { throw new Error("unreachable"); } },
-  );
-  assert.equal(verifyDown.status, 502);
-  assert.equal(store.rows.has(`eip155:5042:${payer.address.toLowerCase()}:${third.nonce.toLowerCase()}`), false);
-
-  const limited = await worker.fetch(
-    new Request("https://rpc.example/clef/v1/systemone", {
-      method: "POST",
-      headers: { "payment-signature": third.header },
-      body: JSON.stringify(validBody),
-    }),
-    { ...env, PER_NODE: { limit: async () => ({ success: false }) } },
-  );
-  assert.equal(limited.status, 429);
+  assert.equal(res.status, 200);
+  assert.equal(aiCalls.length, 1);
+  assert.deepEqual(await res.json(), reply);
 });
 
 test("Members Durable Object SQLite reservePayment / finalizePayment enforces single-use nonces", async () => {
@@ -398,4 +144,158 @@ test("Members Durable Object SQLite reservePayment / finalizePayment enforces si
   await members.finalizePayment("eip155:5042", "0xabc", nonce, "release");
   assert.deepEqual(await members.reservePayment("eip155:5042", "0xabc", nonce, "1000", 104), { ok: false, status: "settled" });
   db.close();
+});
+
+/// A captcha task from a caller with no member pass while the gateway charges (`CAPTCHA_CHARGE`): the gateway answers
+/// 402, the same task with a signed payment is relayed to the solver and its payment settled, and the task it started
+/// is read back by that same payer with no second payment. This is what `unbrowse-node`'s solver does when no account
+/// is tied to the node (`solver.rs`: pay).
+test("a captcha task with no member pass is paid for, and its answer is read back without paying again", async () => {
+  const account = privateKeyToAccount(generatePrivateKey());
+  const store = makeNonceStore();
+  store.tasks = new Map();
+  store.nextTask = 41;
+  store.reserveTask = async (node, today, user) => {
+    const slot = store.nextTask++;
+    store.tasks.set(slot, { node: node || user, task: null, today });
+    return { slot };
+  };
+  store.settleTask = async (slot, task) => {
+    const row = store.tasks.get(slot);
+    if (task) row.task = task;
+    else store.tasks.delete(slot);
+  };
+  store.ownsTask = async (node, task) => [...store.tasks.values()].some((r) => r.task === task && r.node === node);
+  store.ownerOfTask = async (task) => [...store.tasks.values()].find((r) => r.task === task)?.node ?? null;
+  const solverCalls = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    solverCalls.push([String(url), JSON.parse(init.body)]);
+    const body = String(url).endsWith("/createTask") ? { errorId: 0, taskId: 4101 } : { errorId: 0, status: "ready", solution: { gRecaptchaResponse: "paid-token" } };
+    return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  const env = {
+    MEMBERS: { idFromName: (n) => n, get: () => store },
+    SOLVER_KEY: "unbrowse-solver-key",
+    CAPTCHA_CHARGE: "1",
+    X402_FACILITATOR_URL: "https://facilitator.example",
+    X402_FETCH: async () => new Response(JSON.stringify({ success: true, transaction: "0xtx" }), { status: 200, headers: { "content-type": "application/json" } }),
+  };
+  try {
+    const task = { clientKey: "x402", task: { type: "RecaptchaV2EnterpriseTaskProxyless", websiteURL: "https://shop.example/search?q=1", websiteKey: "6Lc-site" } };
+    const ask = (body, payment) =>
+      worker.fetch(
+        new Request("https://rpc.example/arc-testnet/x402/createTask", {
+          method: "POST",
+          headers: { "content-type": "application/json", ...(payment ? { "PAYMENT-SIGNATURE": payment } : {}) },
+          body: JSON.stringify(body),
+        }),
+        env,
+      );
+    const unpaid = await ask(task);
+    assert.equal(unpaid.status, 402, "no member pass and no payment: the task is priced");
+    const challenge = JSON.parse(Buffer.from(unpaid.headers.get("payment-required"), "base64").toString("utf8"));
+    assert.deepEqual(
+      challenge.accepts.map((a) => [a.network, a.asset, a.payTo, a.amount, a.extra.name, a.extra.version]),
+      [
+        ["eip155:5042", "0x3600000000000000000000000000000000000000", DEFAULT_PAY_TO, DEFAULT_PRICE_MICRO_USDC, "USDC", "2"],
+        ["eip155:8453", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", DEFAULT_PAY_TO, DEFAULT_PRICE_MICRO_USDC, "USD Coin", "2"],
+      ],
+    );
+
+    const signed = await signPayment(account, "eip155:5042");
+    const paid = await ask(task, signed.header);
+    assert.equal(paid.status, 200, await paid.clone().text());
+    assert.deepEqual(await paid.json(), { errorId: 0, taskId: 4101 }, "the solver's answer rides the paid reply");
+    assert.equal(solverCalls.length, 1, "the task reached the solver once");
+    assert.equal(solverCalls[0][1].clientKey, "unbrowse-solver-key", "with Unbrowse's key, not the payer's");
+    assert.ok(paid.headers.get("payment-response"), "the settlement receipt rides the reply");
+    assert.equal([...store.rows.values()].filter((r) => r.status === "settled").length, 1, "the nonce is settled, not left reserved");
+
+    const replay = await ask(task, signed.header);
+    assert.equal(replay.status, 409);
+    assert.equal(solverCalls.length, 1);
+    const poll = await worker.fetch(
+      new Request("https://rpc.example/arc-testnet/x402/getTaskResult", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ clientKey: "x402", taskId: 4101 }),
+      }),
+      env,
+    );
+    assert.equal(poll.status, 200, "the payer reads back the task it paid for, with no second payment");
+    assert.equal((await poll.json()).solution.gRecaptchaResponse, "paid-token");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+/// A captcha task from a caller with no member pass while the gateway does not charge (the default): it is relayed to
+/// the solver free, with no 402 and no settlement, and the task it started is read back by that same caller's IP. A
+/// different caller cannot read it. This is what `unbrowse-node`'s solver does when no account is tied to the node and
+/// the gateway serves the captcha free.
+test("a captcha task with no member pass is free while the gateway does not charge, and its answer is read back by the same caller", async () => {
+  const store = makeNonceStore();
+  store.tasks = new Map();
+  store.nextTask = 61;
+  store.reserveTask = async (node, today, user) => {
+    const slot = store.nextTask++;
+    store.tasks.set(slot, { node: node || user, task: null, today });
+    return { slot };
+  };
+  store.settleTask = async (slot, task) => {
+    const row = store.tasks.get(slot);
+    if (task) row.task = task;
+    else store.tasks.delete(slot);
+  };
+  store.ownsTask = async (node, task) => [...store.tasks.values()].some((r) => r.task === task && r.node === node);
+  store.ownerOfTask = async (task) => [...store.tasks.values()].find((r) => r.task === task)?.node ?? null;
+  const solverCalls = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    solverCalls.push([String(url), JSON.parse(init.body)]);
+    const body = String(url).endsWith("/createTask") ? { errorId: 0, taskId: 6101 } : { errorId: 0, status: "ready", solution: { gRecaptchaResponse: "free-token" } };
+    return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  const env = {
+    MEMBERS: { idFromName: (n) => n, get: () => store },
+    SOLVER_KEY: "unbrowse-solver-key",
+    // No CAPTCHA_CHARGE and no X402_FACILITATOR_URL: the gateway serves the captcha free.
+  };
+  try {
+    const task = { clientKey: "x402", task: { type: "RecaptchaV2EnterpriseTaskProxyless", websiteURL: "https://shop.example/search?q=1", websiteKey: "6Lc-site" } };
+    const ask = (body, ip) =>
+      worker.fetch(
+        new Request("https://rpc.example/arc-testnet/x402/createTask", {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-connecting-ip": ip },
+          body: JSON.stringify(body),
+        }),
+        env,
+      );
+    const free = await ask(task, "203.0.113.7");
+    assert.equal(free.status, 200, await free.clone().text());
+    assert.deepEqual(await free.json(), { errorId: 0, taskId: 6101 }, "the solver's answer rides the free reply");
+    assert.equal(solverCalls.length, 1, "the task reached the solver once");
+    assert.equal(solverCalls[0][1].clientKey, "unbrowse-solver-key", "with Unbrowse's key, not the caller's");
+    assert.equal(free.headers.get("payment-response"), null, "no settlement receipt on a free task");
+
+    const pollFrom = async (ip) =>
+      worker.fetch(
+        new Request("https://rpc.example/arc-testnet/x402/getTaskResult", {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-connecting-ip": ip },
+          body: JSON.stringify({ clientKey: "x402", taskId: 6101 }),
+        }),
+        env,
+      );
+    const other = await pollFrom("198.51.100.9");
+    assert.equal(other.status, 401, "a different caller cannot read a free task it did not start");
+
+    const poll = await pollFrom("203.0.113.7");
+    assert.equal(poll.status, 200, "the caller reads back the free task it started, with no second payment");
+    assert.equal((await poll.json()).solution.gRecaptchaResponse, "free-token");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });

@@ -446,7 +446,176 @@ pub fn of_route(route: &store::Route) -> Result<Recipe, String> {
     }
     leaks(&canonical(&recipe))?;
     split_card(&recipe)?;
+    guard_no_unresolved_placeholders(&recipe)?;
     Ok(recipe)
+}
+
+/// Extracts single-token `{placeholder}` names (`{session}`, `{path[0]}`, `{missing_param}`, etc.) from `text`,
+/// including percent-encoded `%7B...%7D` variants produced by `url::Url::parse`. Leaves JSON object literals
+/// (`{"a":1}`) and multi-word GraphQL blocks (`{ items { id } }`) untouched.
+fn find_template_placeholders(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut scan = |s: &str| {
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'{' {
+                if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'}') {
+                    let inner = &s[i + 1..i + 1 + rel_end];
+                    let valid = !inner.is_empty()
+                        && (inner.as_bytes()[0].is_ascii_alphabetic() || inner.as_bytes()[0] == b'_');
+                    let all_ident = !inner.is_empty()
+                        && inner
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b':' | b'[' | b']'));
+                    if valid && all_ident {
+                        if !out.iter().any(|existing| existing == inner) {
+                            out.push(inner.to_string());
+                        }
+                        i = i + 1 + rel_end + 1;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+    };
+    scan(text);
+    if text.contains("%7B") || text.contains("%7b") {
+        let decoded = percent_encoding::percent_decode_str(text).decode_utf8_lossy();
+        scan(&decoded);
+    }
+    out
+}
+
+/// Serialization guard rejecting unresolved `{...}` template placeholders (such as `{session}` leaked into site, root,
+/// endpoint, URL, defaults, or constant fields, or any `{slot}` in a URL not bound to a declared step field).
+pub fn guard_no_unresolved_placeholders(recipe: &Recipe) -> Result<(), String> {
+    if let Some(ph) = find_template_placeholders(&recipe.site).into_iter().next() {
+        return Err(refuse(format!("its site carries an unresolved template placeholder {{{ph}}}")));
+    }
+    if let Some(ph) = find_template_placeholders(&recipe.root).into_iter().next() {
+        return Err(refuse(format!("its start page carries an unresolved template placeholder {{{ph}}}")));
+    }
+    for p in &recipe.params {
+        if let Some(ph) = find_template_placeholders(&p.name).into_iter().next() {
+            return Err(refuse(format!("an input name carries an unresolved template placeholder {{{ph}}}")));
+        }
+        if let Some(d) = &p.default {
+            if let Some(ph) = find_template_placeholders(d).into_iter().next() {
+                return Err(refuse(format!("input {}'s default carries an unresolved template placeholder {{{ph}}}", p.name)));
+            }
+        }
+        for opt in &p.options {
+            if let Some(ph) = find_template_placeholders(&opt.value).into_iter().next() {
+                return Err(refuse(format!("input {}'s option carries an unresolved template placeholder {{{ph}}}", p.name)));
+            }
+        }
+    }
+
+    let check_url = |label: &str, url: &str, step: &RecipeStep| -> Result<(), String> {
+        let mut declared = std::collections::BTreeSet::<String>::new();
+        for f in &step.fields {
+            match &f.loc {
+                Loc::Path(i) => {
+                    declared.insert(format!("path[{i}]"));
+                    if let Source::Param { name } = &f.from {
+                        declared.insert(name.clone());
+                    }
+                }
+                Loc::Query(k) => {
+                    declared.insert(k.clone());
+                    declared.insert(format!("query:{k}"));
+                    if let Source::Param { name } = &f.from {
+                        declared.insert(name.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        for ph in find_template_placeholders(url) {
+            if ph.eq_ignore_ascii_case("session") || !declared.contains(&ph) {
+                return Err(refuse(format!("{label} carries an unresolved template placeholder {{{ph}}}")));
+            }
+        }
+        Ok(())
+    };
+
+    if let Some(target) = recipe.steps.last() {
+        check_url("its endpoint", &recipe.endpoint, target)?;
+    } else if let Some(ph) = find_template_placeholders(&recipe.endpoint).into_iter().next() {
+        return Err(refuse(format!("its endpoint carries an unresolved template placeholder {{{ph}}}")));
+    }
+
+    for (n, step) in recipe.steps.iter().enumerate() {
+        check_url(&format!("step {}'s URL", n + 1), &step.url, step)?;
+        for f in &step.fields {
+            if let Source::Constant { value, .. } = &f.from {
+                if let Some(ph) = find_template_placeholders(value).into_iter().next() {
+                    return Err(refuse(format!("step {} {} carries an unresolved template placeholder {{{ph}}}", n + 1, f.loc)));
+                }
+            }
+        }
+        if let Some(body_text) = &step.body {
+            if let Ok(body) = serde_json::from_str::<Body>(body_text) {
+                match body {
+                    Body::Json { template, .. } => {
+                        let mut leaked: Option<String> = None;
+                        walk_strings(&template, &mut |s| {
+                            if leaked.is_none() {
+                                leaked = find_template_placeholders(s).into_iter().next();
+                            }
+                        });
+                        if let Some(ph) = leaked {
+                            return Err(refuse(format!("step {}'s JSON body carries an unresolved template placeholder {{{ph}}}", n + 1)));
+                        }
+                    }
+                    Body::Form { fields } => {
+                        for (k, v) in fields {
+                            if let Some(val) = v {
+                                if let Some(ph) = find_template_placeholders(&val).into_iter().next() {
+                                    return Err(refuse(format!("step {}'s form field {k} carries an unresolved template placeholder {{{ph}}}", n + 1)));
+                                }
+                            }
+                        }
+                    }
+                    Body::Multipart { parts, .. } => {
+                        for part in parts {
+                            if let Some(json) = &part.json {
+                                let mut leaked: Option<String> = None;
+                                walk_strings(json, &mut |s| {
+                                    if leaked.is_none() {
+                                        leaked = find_template_placeholders(s).into_iter().next();
+                                    }
+                                });
+                                if let Some(ph) = leaked {
+                                    return Err(refuse(format!("step {}'s multipart part {} carries an unresolved template placeholder {{{ph}}}", n + 1, part.name)));
+                                }
+                            }
+                            if let Some(text) = &part.text {
+                                if let Some(ph) = find_template_placeholders(text).into_iter().next() {
+                                    return Err(refuse(format!("step {}'s multipart part {} carries an unresolved template placeholder {{{ph}}}", n + 1, part.name)));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if let Some(sign_in) = &recipe.sign_in {
+        guard_no_unresolved_placeholders(sign_in)?;
+    }
+    Ok(())
+}
+
+/// Canonical serialization guarded against unresolved `{...}` template placeholders.
+#[allow(dead_code)]
+pub fn canonical_checked(r: &Recipe) -> Result<Vec<u8>, String> {
+    guard_no_unresolved_placeholders(r)?;
+    Ok(canonical(r))
 }
 
 /// Refuses a recipe one of whose steps carries a card number split across its fixed values (`card::split_across`):
@@ -1157,6 +1326,7 @@ fn check_foreign_with(r: &Recipe, detect: bool) -> Result<(), String> {
             }
         }
     }
+    guard_no_unresolved_placeholders(r)?;
     Ok(())
 }
 
@@ -2826,5 +2996,80 @@ mod tests {
             let b = canonical(&r);
             assert!(recheck(&b, &content_id(&b), Egress::Own).is_err(), "{loc}: served body with it is refused");
         }
+    }
+
+    /// Serialization guard: compiled route output must never carry unresolved `{...}` template placeholders
+    /// (such as `{session}` in site/root/url/constants or an undeclared `{slot}` in a step URL).
+    #[test]
+    fn compiled_route_serialization_rejects_unresolved_template_placeholders() {
+        // 1. `{session}` leaked into step URL
+        let leaked_url = route_of(serde_json::json!([step("https://shop.example/api/search?sid={session}", serde_json::json!([]))]));
+        assert!(of_route(&leaked_url).is_err(), "unresolved {{session}} in step URL must be refused");
+
+        // 2. Undeclared `{missing_param}` in step URL with no corresponding field
+        let undeclared = route_of(serde_json::json!([step("https://shop.example/api/{missing_param}/items", serde_json::json!([]))]));
+        assert!(of_route(&undeclared).is_err(), "undeclared {{missing_param}} in step URL must be refused");
+
+        // 3. `{session}` leaked into route site or root
+        let mut bad_site = route_of(serde_json::json!([step("https://shop.example/api/search", serde_json::json!([]))]));
+        bad_site.site = "{session}.example".into();
+        assert!(of_route(&bad_site).is_err(), "unresolved {{session}} in site must be refused");
+
+        let mut bad_root = route_of(serde_json::json!([step("https://shop.example/api/search", serde_json::json!([]))]));
+        bad_root.root = "https://shop.example/{session}".into();
+        assert!(of_route(&bad_root).is_err(), "unresolved {{session}} in root must be refused");
+
+        // 4. `{session}` leaked into a constant field value
+        let bad_const = route_of(serde_json::json!([step("https://shop.example/api/search", serde_json::json!([
+            { "loc": { "in": "query", "key": "place_id" }, "class": "constant", "value": "place_{session}" }
+        ]))]));
+        assert!(of_route(&bad_const).is_err(), "unresolved {{session}} in constant value must be refused");
+
+        // 5. Body-only Source::Param must NOT authorize an unresolved `{q}` placeholder in the step URL
+        let base = of_route(&route_of(serde_json::json!([step("https://shop.example/api/search", serde_json::json!([]))]))).unwrap();
+        let mut body_param_url_leak = base.clone();
+        body_param_url_leak.steps[0].url = "https://shop.example/api/{q}/items".into();
+        body_param_url_leak.steps[0].fields.push(RecipeField {
+            loc: Loc::Json("/q".into()),
+            from: Source::Param { name: "q".into() },
+        });
+        assert!(
+            guard_no_unresolved_placeholders(&body_param_url_leak).is_err(),
+            "body-only Source::Param must not authorize URL placeholder {{q}}"
+        );
+
+        // 6. Non-session unresolved placeholder in JSON constant, multipart constant, and Body::Json/Multipart must fail
+        let mut bad_json_const = base.clone();
+        bad_json_const.steps[0].fields.push(RecipeField {
+            loc: Loc::Json("/cursor".into()),
+            from: Source::Constant { value: "{missing_cursor}".into(), seen_in: None },
+        });
+        assert!(
+            guard_no_unresolved_placeholders(&bad_json_const).is_err(),
+            "unresolved placeholder in Loc::Json constant must be refused"
+        );
+
+        let mut bad_part_const = base.clone();
+        bad_part_const.steps[0].fields.push(RecipeField {
+            loc: Loc::Part("meta".into(), "/token".into()),
+            from: Source::Constant { value: "{missing_part}".into(), seen_in: None },
+        });
+        assert!(
+            guard_no_unresolved_placeholders(&bad_part_const).is_err(),
+            "unresolved placeholder in Loc::Part constant must be refused"
+        );
+
+        let mut bad_json_body = base.clone();
+        bad_json_body.steps[0].body = Some(
+            serde_json::to_string(&Body::Json {
+                template: serde_json::json!({ "cursor": "{missing_var}" }),
+                types: Default::default(),
+            })
+            .unwrap(),
+        );
+        assert!(
+            guard_no_unresolved_placeholders(&bad_json_body).is_err(),
+            "unresolved non-session placeholder in Body::Json must be refused"
+        );
     }
 }

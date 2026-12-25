@@ -34,23 +34,32 @@ test("A member reaches the Clef model it names: clef is @cf/cloudflare/clef, cle
   const { model: _asked, ...asked } = input;
   let member = false;
   let limited = false;
+  let rateKey = null;
   const env = {
     MEMBERS: {
       idFromName: (name) => name,
       get: () => ({ has: async (node) => member && node === account.address.toLowerCase() }),
     },
-    PER_NODE: { limit: async () => ({ success: !limited }) },
+    PER_NODE: { limit: async ({ key }) => ((rateKey = key), { success: !limited }) },
     AI: { run: async (...args) => (calls.push(args), reply) },
   };
-  const ask = (proof, body, method = "POST") => worker.fetch(
-    new Request(`https://rpc.example/clef/${proof}/v1/systemone`, { method, body }), env,
+  const ask = (proof, body, method = "POST", headers = {}) => worker.fetch(
+    new Request(`https://rpc.example/clef/${proof}/v1/systemone`, { method, body, headers }), env,
   );
 
   assert.equal((await ask("invalid", JSON.stringify(input))).status, 401, "the Clef path must validate its signed pass");
   assert.equal((await ask(await passFor("arc-mainnet"), JSON.stringify(input))).status, 401);
   assert.equal((await ask(pass, JSON.stringify(input), "PUT")).status, 405);
-  assert.equal((await ask(pass, JSON.stringify(input))).status, 403);
   assert.deepEqual(calls, []);
+
+  // Regression test (UpRock 2026-12-19): a node that signed a local clef pass without signing in on unbrowse.ai
+  // must still get free Clef under the IP bucket instead of HTTP 403.
+  const nonMemberRes = await ask(pass, JSON.stringify(input), "POST", { "cf-connecting-ip": "203.0.113.9" });
+  assert.equal(nonMemberRes.status, 200, "a valid non-member pass must fall back to free Clef, not 403");
+  assert.equal(rateKey, "free:203.0.113.9", "non-member pass falls back to the IP rate-limit bucket");
+  assert.deepEqual(await nonMemberRes.json(), reply);
+  assert.deepEqual(calls, [["@cf/cloudflare/clef", { ...asked, model: "clef" }]]);
+  calls.length = 0;
 
   // A separate node avoids the production negative membership cache.
   const signedIn = privateKeyToAccount(generatePrivateKey());
@@ -68,14 +77,14 @@ test("A member reaches the Clef model it names: clef is @cf/cloudflare/clef, cle
 
   const flash = await ask(memberPass, JSON.stringify({ ...input, model: "clef-flash" }));
   assert.equal(flash.status, 200, "a member asking for clef-flash is served");
-  assert.deepEqual(calls, [["@cf/cloudflare/clef-flash", asked]]);
+  assert.deepEqual(calls, [["@cf/cloudflare/clef-flash", { ...asked, model: "clef-flash" }]]);
 
   calls.length = 0;
   const response = await ask(memberPass, JSON.stringify(input));
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("cache-control"), "no-store");
   assert.deepEqual(await response.json(), reply);
-  assert.deepEqual(calls, [["@cf/cloudflare/clef", asked]]);
+  assert.deepEqual(calls, [["@cf/cloudflare/clef", { ...asked, model: "clef" }]]);
 
   for (const name of ["wrangler.jsonc", "wrangler.staging.jsonc"]) {
     const config = readFileSync(new URL(`../${name}`, import.meta.url), "utf8");
@@ -112,7 +121,7 @@ test("a choice with one answer is answered by the gateway and never sent to the 
   const only = { type: "choice", instructions: "Choose the target.", criteria: { none_of_the_above: "No target." } };
   const res = await ask({ model: "clef", state: { goal: "g" }, questions: { click_target: click, type_target: only } });
   assert.equal(res.status, 200);
-  assert.deepEqual(calls, [["@cf/cloudflare/clef", { state: { goal: "g" }, questions: { click_target: click } }]], "the one-answer choice never reaches the model");
+  assert.deepEqual(calls, [["@cf/cloudflare/clef", { model: "clef", state: { goal: "g" }, questions: { click_target: click } }]], "the one-answer choice never reaches the model");
   const body = await res.json();
   assert.equal(body.answers.click_target.choice, "e1");
   assert.deepEqual(body.answers.type_target, { type: "choice", choice: "none_of_the_above", probabilities: { none_of_the_above: 1 }, confidence: 1 });
@@ -137,4 +146,42 @@ test("a model that refuses the decision says why, not only that Clef did not ans
   const { error } = await res.json();
   assert.match(error, /^Clef did not answer: /);
   assert.match(error, /failed validation/);
+});
+
+test("public decisions stay free even with legacy billing enabled", async () => {
+  const url = "https://rpc.example/clef/v1/systemone";
+  const questions = { action: { type: "choice", instructions: "Pick the next action", criteria: { DONE: "Visible", CLICK: "Open" } } };
+  const state = { goal: "Find books" };
+  const calls = [];
+  const env = {
+    CLEF_CHARGE: "1", CAPTCHA_CHARGE: "1",
+    PER_NODE: { limit: async () => ({ success: true }) },
+    AI: { run: async (id, input) => {
+      calls.push([id, input]);
+      return { answers: { action: { type: "choice", choice: "DONE" } } };
+    } },
+  };
+  const ask = (model, headers = {}) => worker.fetch(new Request(url, {
+    method: "POST", headers, body: JSON.stringify({ model, state, questions }),
+  }), env);
+  for (const model of ["clef", "clef-flash"]) {
+    const res = await ask(model, model === "clef" ? {} : { "payment-signature": "ignored" });
+    assert.equal(res.status, 200, model + " must be free");
+    assert.equal((await res.json()).answers.action.choice, "DONE");
+    assert.deepEqual(calls.at(-1), ["@cf/cloudflare/" + model, { model, state, questions }]);
+    for (const h of ["payment-required", "payment-response", "x-payment-response"]) assert.ok(!res.headers.has(h));
+  }
+  assert.equal((await ask("unknown")).status, 400);
+  env.PER_NODE.limit = async () => ({ success: false });
+  assert.equal((await ask("clef")).status, 429);
+  assert.equal(calls.length, 2);
+});
+
+test("joining with a JSON null body is a 400, not a crash", async () => {
+  const response = await worker.fetch(
+    new Request("https://rpc.example/members", { method: "POST", body: "null" }),
+    {},
+  );
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), { error: "a node address" });
 });

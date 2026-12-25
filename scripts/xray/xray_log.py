@@ -18,6 +18,7 @@ import html, json, re, urllib.parse as U
 
 E = html.escape
 TAGS = ('held', 'rank', 'try', 'trial', 'route', 'hears', 'verify', 'links', 'sign', 'fields', 'call', 'heal', 'learn', 'goal')
+PLAIN_UNCHANGED = 'the plain read answered different inputs alike'
 NO_CONNECTION = re.compile(r'dns error|client error \(Connect\)|error sending request|error reading a body|error decoding response body|did not complete', re.I)
 
 
@@ -41,23 +42,35 @@ def hush(text, words):
     return t[:260]
 
 
+def _learn(walk, goal='', address='', aside=None):
+    url = U.urlsplit(address)
+    words = {v for _, v in U.parse_qsl(url.query) if len(v) >= 3}
+    return {'walk': walk, 'goal': goal, 'site': url.hostname or '', 'page': url.path, 'words': words,
+            'seen': [], 'candidates': [], 'held': [], 'picked': None, 'saved': None,
+            'failed': None, 'door': None, 'builds': [[]], 'after': [], 'set_aside': aside}
+
+
 def read(path):
     """The log as learns, in order: {walk, goal, site, page, seen, candidates, held, picked, saved, failed, builds, after}."""
     learns, by_walk, now, aside = [], {}, None, None
     try:
         with open(path, encoding='utf-8', errors='replace') as f: lines = f.read().split('\n')
     except OSError: return []
-    for raw in lines:
+    for number, raw in enumerate(lines, 1):
         line = raw.strip()
+        # A rejected plain read precedes any walk. Keep only the decision and
+        # its log line number, never the path or the names in the raw message.
+        if re.fullmatch(r'\[hears\] a plain request for .* answers the same whatever .* says: the page is walked', line):
+            trial = _learn('plain-%d' % number)
+            trial['failed'] = PLAIN_UNCHANGED
+            learns.append(trial)
+            continue
         if line.startswith('eye {'):
             try: e = json.loads(line[4:])
             except ValueError: continue
             kind, walk = e.get('kind'), e.get('walk')
             if kind == 'started':
-                url = U.urlsplit(e.get('url') or '')
-                words = {v for _, v in U.parse_qsl(url.query) if len(v) >= 3}
-                now = {'walk': walk, 'goal': e.get('goal') or '', 'site': url.hostname or '', 'page': url.path, 'words': words, 'seen': [], 'candidates': [], 'held': [], 'picked': None, 'saved': None,
-                       'failed': None, 'door': None, 'builds': [[]], 'after': [], 'set_aside': aside}
+                now = _learn(walk, e.get('goal') or '', e.get('url') or '', aside)
                 aside = None
                 learns.append(now)
                 by_walk[walk] = now
@@ -118,6 +131,8 @@ def findings(l):
     """What the log itself says went wrong, as (finding id, more)."""
     out = []
     failure = l.get('failed') or ''
+    if failure == PLAIN_UNCHANGED:
+        out.append(('unchanged-answer', failure))
     if not l['saved'] and failure.startswith('the captured navigation did not reach the requested page'):
         out.append(('browser-flow-landing', hush(failure, l['words'])))
     taken = door_said(l)
@@ -128,6 +143,12 @@ def findings(l):
         mine = next((c.get('score') for c in l['candidates'] if c.get('index') == l['picked'].get('index')), None)
         if mine is not None and mine < top: out.append(('picked-below-top', 'picked at %.1f, the highest scored %.1f' % (mine, top)))
         if any(re.search(r'none of the goal.s fields', r) for r in l['picked'].get('reasons') or []): out.append(('picked-without-fields', "the engine's own reason for the pick"))
+        for reason in l['picked'].get('reasons') or []:
+            if re.fullmatch(r'set aside \d+ records beside \d+ for the same ask', reason):
+                out.append(('narrow-list', reason))
+    for tag, line in l['after']:
+        if tag == 'hears' and re.fullmatch(r'candidate \d+ gave the same answer for different inputs', line):
+            out.append(('unchanged-answer', line))
     lost = [r for t, r in l['after'] if t == 'call' and NO_CONNECTION.search(r)]
     refused = [r for t, r in l['after'] if t == 'links' and re.search(r'not kept|did not answer', r)]
     if lost and refused: out.append(('connection-as-refusal', '%d request(s) never connected; %d verdict(s) say the site did not answer' % (len(lost), len(refused))))
@@ -159,6 +180,8 @@ def history(l, final=None):
 def text(l, final=None):
     w = l['words']
     out = ['  what the engine surfaced (from the node log):']
+    if l['failed'] == PLAIN_UNCHANGED:
+        return out + ['    [hears] %s. The engine will walk the page.' % PLAIN_UNCHANGED]
     if l.get('set_aside'): out.append('    why this learn began: [goal] %s' % hush(l['set_aside'], w))
     sorts = {}
     for s in l['seen']: sorts[s.get('sort') or '?'] = sorts.get(s.get('sort') or '?', 0) + 1

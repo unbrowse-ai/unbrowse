@@ -866,3 +866,232 @@ fn wait_otp_and_vault_otp_fill_expose_typed_otp_ask_and_wake_on_answer() {
         let _ = std::fs::remove_dir_all(&home);
     });
 }
+
+#[test]
+fn headed_window_requests_and_login_refs_parse_cleanly() {
+    assert_eq!(
+        parse_headed_window_request(&["open_window".into(), "https://github.com/login".into()]),
+        Some((Some("https://github.com/login".into()), true))
+    );
+    assert_eq!(
+        parse_headed_window_request(&["open".into(), "https://github.com/login".into(), "--headed".into()]),
+        Some((Some("https://github.com/login".into()), true))
+    );
+    assert_eq!(parse_headed_window_request(&["show_window".into()]), Some((None, true)));
+    assert_eq!(parse_headed_window_request(&["open".into(), "https://github.com/login".into()]), None);
+
+    let snap = r#"
+- heading "Sign in" [level=1]
+- textbox "Email address" [ref=e2]
+- textbox "Password" [ref=e4]
+- button "Sign in" [ref=e6]
+"#;
+    assert_eq!(
+        extract_login_refs(snap),
+        (Some("@e2".into()), Some("@e4".into()), Some("@e6".into()))
+    );
+
+    let two_step = r#"
+- button "Continue with Google" [ref=e0]
+- button "Sign in with Apple" [ref=e9]
+- textbox "Username or email" [ref=e1]
+- button "Continue" [ref=e3]
+"#;
+    assert_eq!(
+        extract_login_refs(two_step),
+        (Some("@e1".into()), None, Some("@e3".into())),
+        "federated OAuth buttons must be skipped in favor of the real Next/Continue button"
+    );
+}
+
+#[test]
+fn password_login_flow_covers_one_step_two_step_failures_vault_selection_and_headless_refusal() {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let chosen = crate::vault::Ref {
+        site: "app.example".into(),
+        account: "alice@example.com".into(),
+        new: false,
+        code: false,
+        session: false,
+    };
+
+    // 1. Vault ref selection: explicit ref, account match, default first ref, and missing login -> 404.
+    let logins = vec![crate::vault::Login {
+        site: "app.example".into(),
+        account: "alice@example.com".into(),
+        kind: "stored".into(),
+        counter: 0,
+        created: 0,
+        code: false,
+        derivation: 1,
+    }];
+    let refs = vec!["vault:app.example:alice@example.com".into()];
+    assert_eq!(select_login_vault_ref(None, "app.example", &logins, &refs).unwrap().name(), "vault:app.example:alice@example.com");
+    assert_eq!(select_login_vault_ref(Some("ALICE@EXAMPLE.COM"), "app.example", &logins, &refs).unwrap().name(), "vault:app.example:alice@example.com");
+    assert_eq!(select_login_vault_ref(None, "app.example", &[], &[]).unwrap_err().0, StatusCode::NOT_FOUND);
+    assert_eq!(select_login_vault_ref(Some("bob@example.com"), "app.example", &logins, &refs).unwrap_err().0, StatusCode::NOT_FOUND);
+    // Mismatched site and non-password vault refs must be rejected before typing anything.
+    assert_eq!(select_login_vault_ref(Some("vault:other.example:alice@example.com"), "app.example", &logins, &refs).unwrap_err().0, StatusCode::FORBIDDEN);
+    assert_eq!(select_login_vault_ref(Some("vault:new:app.example:alice@example.com"), "app.example", &logins, &refs).unwrap_err().0, StatusCode::BAD_REQUEST);
+    assert_eq!(select_login_vault_ref(Some("vault:code:app.example:alice@example.com"), "app.example", &logins, &refs).unwrap_err().0, StatusCode::BAD_REQUEST);
+    assert_eq!(select_login_vault_ref(Some("vault:session:app.example:alice@example.com"), "app.example", &logins, &refs).unwrap_err().0, StatusCode::BAD_REQUEST);
+
+    // 2. Headless-only refusal for open_window, show_window, and open --headed.
+    assert_eq!(
+        reject_headed_window_if_headless_only(&["open_window".into(), "https://app.example/login".into()], true).unwrap_err().0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        reject_headed_window_if_headless_only(&["show_window".into()], true).unwrap_err().0,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(reject_headed_window_if_headless_only(&["open_window".into(), "https://app.example/login".into()], false).is_ok());
+
+    // 3. One-step login: fills email AND password, clicks Sign in, verifies post-login snapshot -> logged_in: true.
+    rt.block_on(async {
+        let mut cmds: Vec<Vec<String>> = Vec::new();
+        let mut snaps = vec![
+            "- textbox \"Email\" [ref=e1]\n- textbox \"Password\" [ref=e2]\n- button \"Sign in\" [ref=e3]".to_string(),
+            "- heading \"Dashboard\" [level=1]\n- button \"Sign out\" [ref=e9]".to_string(),
+        ]
+        .into_iter();
+        let res = execute_password_login_flow(
+            "app.example",
+            &chosen,
+            Some("https://app.example/login".into()),
+            |cmd| {
+                cmds.push(cmd.clone());
+                let out = if cmd[0] == "snapshot" {
+                    json!({ "output": snaps.next().unwrap_or_default() })
+                } else {
+                    json!({ "output": "ok" })
+                };
+                async move { Ok(out) }
+            },
+            || async { Some("https://app.example/dashboard".into()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["logged_in"], true, "{res}");
+        assert_eq!(res["stage"], "verified", "{res}");
+        assert!(cmds.iter().any(|c| c == &vec!["fill", "@e1", "alice@example.com"]), "one-step must fill email: {cmds:?}");
+        assert!(cmds.iter().any(|c| c == &vec!["fill", "@e2", "vault:app.example:alice@example.com"]), "{cmds:?}");
+        assert!(cmds.iter().any(|c| c == &vec!["click", "@e3"]), "{cmds:?}");
+    });
+
+    // 4. Two-step login skipping OAuth button -> fills email, clicks real Next, fills password, submits -> verified.
+    rt.block_on(async {
+        let mut cmds: Vec<Vec<String>> = Vec::new();
+        let mut snaps = vec![
+            "- button \"Continue with Google\" [ref=e0]\n- textbox \"Email\" [ref=e1]\n- button \"Next\" [ref=e2]".to_string(),
+            "- textbox \"Password\" [ref=e5]\n- button \"Sign in\" [ref=e6]".to_string(),
+            "- link \"Account settings\" [ref=e10]\n- button \"Log out\" [ref=e11]".to_string(),
+        ]
+        .into_iter();
+        let res = execute_password_login_flow(
+            "app.example",
+            &chosen,
+            Some("https://app.example/signin".into()),
+            |cmd| {
+                cmds.push(cmd.clone());
+                let out = if cmd[0] == "snapshot" {
+                    json!({ "output": snaps.next().unwrap_or_default() })
+                } else {
+                    json!({ "output": "ok" })
+                };
+                async move { Ok(out) }
+            },
+            || async { Some("https://app.example/home".into()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["logged_in"], true, "{res}");
+        assert!(!cmds.iter().any(|c| c == &vec!["click", "@e0"]), "must never click Google OAuth: {cmds:?}");
+        assert!(cmds.iter().any(|c| c == &vec!["click", "@e2"]), "{cmds:?}");
+        assert!(cmds.iter().any(|c| c == &vec!["fill", "@e5", "vault:app.example:alice@example.com"]), "{cmds:?}");
+    });
+
+    // 5. Rejected password, OTP step, generic /mfa code step, email confirmation, ambiguous workspace/URL-only redirect,
+    // and Challenge step must all return logged_in: false.
+    for (post_snap, after_url, expected_stage) in [
+        ("- alert \"Invalid password. Try again.\"\n- textbox \"Password\" [ref=e2]", "https://app.example/login", "rejected"),
+        ("- heading \"Enter verification code\"\n- textbox \"6-digit code\" [ref=e8]", "https://app.example/auth/mfa", "otp_required"),
+        ("- textbox \"Code\" [ref=e1]\n- button \"Verify\" [ref=e2]", "https://app.example/mfa", "otp_required"),
+        ("- heading \"Check your inbox to confirm it's you\"", "https://app.example/login", "pending_confirmation"),
+        ("- heading \"Sign in to your workspace\"", "https://app.example/login", "unverified"),
+        ("- heading \"Welcome\"", "https://app.example/home", "unverified"),
+        ("- heading \"Verify you are human\" [ref=e9]", "https://app.example/login", "challenge"),
+    ] {
+        rt.block_on(async {
+            let mut snaps = vec![
+                "- textbox \"Email\" [ref=e1]\n- textbox \"Password\" [ref=e2]\n- button \"Sign in\" [ref=e3]".to_string(),
+                post_snap.to_string(),
+            ]
+            .into_iter();
+            let res = execute_password_login_flow(
+                "app.example",
+                &chosen,
+                Some("https://app.example/login".into()),
+                |cmd| {
+                    let out = if cmd[0] == "snapshot" {
+                        json!({ "output": snaps.next().unwrap_or_default() })
+                    } else {
+                        json!({ "output": "ok" })
+                    };
+                    async move { Ok(out) }
+                },
+                || async move { Some(after_url.into()) },
+            )
+            .await
+            .unwrap();
+            assert_eq!(res["logged_in"], false, "{res}");
+            assert_eq!(res["stage"], expected_stage, "{res}");
+        });
+    }
+
+    // 6. Missing password field after two-step email submit -> stage: no_password_field, logged_in: false.
+    rt.block_on(async {
+        let mut snaps = vec![
+            "- textbox \"Email\" [ref=e1]\n- button \"Continue\" [ref=e2]".to_string(),
+            "- heading \"Check your inbox for a magic link\"".to_string(),
+        ]
+        .into_iter();
+        let res = execute_password_login_flow(
+            "app.example",
+            &chosen,
+            Some("https://app.example/login".into()),
+            |cmd| {
+                let out = if cmd[0] == "snapshot" {
+                    json!({ "output": snaps.next().unwrap_or_default() })
+                } else {
+                    json!({ "output": "ok" })
+                };
+                async move { Ok(out) }
+            },
+            || async { Some("https://app.example/login".into()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["logged_in"], false, "{res}");
+        assert_eq!(res["stage"], "no_password_field", "{res}");
+    });
+}
+
+#[test]
+fn select_login_vault_ref_supports_vault_ask_and_allows_first_party_vendor_submit_button() {
+    let ask = select_login_vault_ref(Some("vault:ask:github.com:octocat"), "github.com", &[], &[]).unwrap();
+    assert_eq!(ask.site, "github.com");
+    assert_eq!(ask.account, "octocat");
+    assert!(!ask.new && !ask.code && !ask.session);
+
+    // Cross-site vault:ask is still rejected with FORBIDDEN.
+    let cross = select_login_vault_ref(Some("vault:ask:other.example:alice"), "github.com", &[], &[]);
+    assert_eq!(cross.unwrap_err().0, StatusCode::FORBIDDEN);
+
+    // First-party submit button mentioning the vendor name is selected, while "Continue with GitHub" is skipped.
+    let first_party = "- textbox \"Username\" [ref=e1]\n- textbox \"Password\" [ref=e2]\n- button \"Continue with Google\" [ref=e3]\n- button \"Sign in to GitHub\" [ref=e4]";
+    let (email, pw, btn) = extract_login_refs(first_party);
+    assert_eq!(email.as_deref(), Some("@e1"));
+    assert_eq!(pw.as_deref(), Some("@e2"));
+    assert_eq!(btn.as_deref(), Some("@e4"));
+}

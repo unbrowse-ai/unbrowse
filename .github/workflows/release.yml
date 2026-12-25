@@ -52,11 +52,6 @@ on:
         description: Publish npm & signed updates from an already-published GitHub Release tag (e.g. v13.22.0) without rebuilding binaries
         type: string
         default: ""
-      # Names the rc of a release/X.Y candidate explicitly (rc_n=3 releases X.Y.0-rc.3); blank keeps the run's number.
-      rc_n:
-        description: Explicit rc number for a release/X.Y candidate (blank means the run number)
-        type: string
-        default: ""
 
 # One release at a time, each reading the tags the last one made.
 concurrency:
@@ -128,7 +123,6 @@ jobs:
         env:
           REF: ${{ github.event_name == 'workflow_run' && format('refs/heads/{0}', github.event.workflow_run.head_branch) || github.ref }}
           RUN: ${{ github.run_number }}
-          RC_N: ${{ inputs.rc_n }}
           FROM_RELEASE: ${{ inputs.from_release }}
         run: |
           if [ -n "$FROM_RELEASE" ]; then
@@ -289,7 +283,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang lld llvm nasm cmake perl p7zip-full zip unzip
           curl -fsSL https://github.com/rust-cross/cargo-xwin/releases/download/v0.18.6/cargo-xwin-v0.18.6.x86_64-unknown-linux-musl.tar.gz | tar -xz -C /usr/local/bin
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: 1.99.1
           targets: ${{ matrix.platform == 'linux-arm64' && 'aarch64-unknown-linux-gnu' || (matrix.platform == 'win32-x64' && 'x86_64-pc-windows-msvc' || '') }}

@@ -63,6 +63,10 @@ pub struct Change {
     /// withdrawn (R2.16), and the node that reads the notice checks it against the listing it keeps. Opaque here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signed: Vec<String>,
+    /// For each entry, in order, the listing version its signed withdrawal takes back (Core #533), or none at all.
+    /// Bound into the withdrawal digest so a peer that only read an older version still records the version withdrawn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub versions: Vec<u64>,
 }
 
 /// A notice this node read: what it says, and the node that published it, with the identity it counts under.
@@ -100,7 +104,7 @@ impl Change {
     /// A notice of `kind` for `entries` on `site`, now.
     pub fn now(site: &str, kind: ChangeKind, entries: Vec<String>) -> Change {
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        Change { site: site.to_string(), kind, entries, at, signed: vec![] }
+        Change { site: site.to_string(), kind, entries, at, signed: vec![], versions: vec![] }
     }
 
     /// Whether the notice is one a node reads: for a registrable site, naming 1 to `MAX_CHANGED` entry ids, made within
@@ -121,6 +125,9 @@ impl Change {
         }
         if !self.signed.is_empty() && (self.signed.len() != self.entries.len() || self.signed.iter().any(|w| w.is_empty() || w.len() > MAX_WITHDRAWAL_CHARS)) {
             return Err("a notice signs a withdrawal for each entry it names, or for none");
+        }
+        if !self.versions.is_empty() && (self.versions.len() != self.entries.len() || self.signed.is_empty() || self.versions.contains(&0)) {
+            return Err("a notice names a non-zero version for each signed withdrawal, or for none");
         }
         Ok(())
     }
@@ -241,12 +248,15 @@ mod tests {
     #[test]
     fn only_a_notice_that_reads_is_read() {
         let now = 1_000_000;
-        let good = Change { site: "example.com".into(), kind: ChangeKind::Delisted, entries: vec![entry(1)], at: now, signed: vec![] };
+        let good = Change { site: "example.com".into(), kind: ChangeKind::Delisted, entries: vec![entry(1)], at: now, signed: vec![], versions: vec![] };
         let on = topic("example.com").hash();
         let bytes = serde_json::to_vec(&good).unwrap();
         assert_eq!(Change::read(&bytes, &on, now), Some(good.clone()));
-        let withdrawn = Change { signed: vec![format!("0x{}", "ab".repeat(65))], ..good.clone() };
-        assert_eq!(Change::read(&serde_json::to_vec(&withdrawn).unwrap(), &on, now), Some(withdrawn), "with its withdrawal");
+        let sig = format!("0x{}", "ab".repeat(65));
+        let withdrawn = Change { signed: vec![sig.clone()], versions: vec![2], ..good.clone() };
+        assert_eq!(Change::read(&serde_json::to_vec(&withdrawn).unwrap(), &on, now), Some(withdrawn), "with its versioned withdrawal");
+        let legacy = Change { signed: vec![sig.clone()], versions: vec![], ..good.clone() };
+        assert_eq!(Change::read(&serde_json::to_vec(&legacy).unwrap(), &on, now), Some(legacy), "legacy notice without versions still decodes");
         assert!(Change::read(&bytes, &topic("other.example").hash(), now).is_none(), "on another site's topic");
         assert_eq!(Change::read(&bytes, &topic_of("example.com", 2).hash(), now), Some(good.clone()), "or another version's topic of its site");
         assert_eq!(version_on("example.com", &topic_of("example.com", 2).hash()), Some(2));
@@ -259,6 +269,9 @@ mod tests {
             Change { entries: (0..=MAX_CHANGED as u8).map(entry).collect(), ..good.clone() },
             Change { signed: vec!["0xab".into(), "0xcd".into()], ..good.clone() },
             Change { signed: vec!["0x".to_string() + &"a".repeat(MAX_WITHDRAWAL_CHARS)], ..good.clone() },
+            Change { versions: vec![1], ..good.clone() },
+            Change { signed: vec![sig.clone()], versions: vec![0], ..good.clone() },
+            Change { signed: vec![sig], versions: vec![1, 2], ..good.clone() },
         ] {
             assert!(Change::read(&serde_json::to_vec(&bad).unwrap(), &topic(&bad.site).hash(), now).is_none(), "{bad:?}");
         }

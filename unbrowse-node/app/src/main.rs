@@ -34,6 +34,7 @@ mod legacy;
 mod signed_client;
 mod redeem;
 mod solver;
+mod x402;
 mod applinks;
 mod arc;
 mod autobounty;
@@ -54,7 +55,6 @@ mod formats;
 mod frames;
 mod gateway;
 mod hands;
-mod jev;
 mod health;
 mod heard;
 mod import;
@@ -75,6 +75,7 @@ mod owner_authn;
 mod owner_dialog;
 mod tty;
 mod owner_nodes;
+mod owner_sync;
 mod optout;
 mod earnings;
 mod passkey;
@@ -598,7 +599,9 @@ fn forget_session(host: String) -> Result<(), String> {
 // ---- settings ----
 
 fn settings() -> store::Settings {
-    store::load_settings()
+    let mut s = store::load_settings();
+    s.telemetry = telemetry::saved_on();
+    s
 }
 
 fn save_settings(mut settings: store::Settings) -> Result<store::Settings, String> {
@@ -646,6 +649,9 @@ fn save_settings(mut settings: store::Settings) -> Result<store::Settings, Strin
         || settings.excluded.len() < kept.excluded.len()
         || chain::any_pending_delists();
     store::save_settings(&settings)?;
+    if settings.telemetry != telemetry::saved_on() {
+        let _ = telemetry::set_on(settings.telemetry);
+    }
     unbrowse_learn::egress::allow_private(settings.private_network);
     if wake_backfill {
         autolist::wake();
@@ -3078,9 +3084,9 @@ async fn agents_spend(node: St<'_>) -> Result<Vec<AgentSpend>, String> {
 /// Claims every agent's passed lines for this epoch and the last (the claim window is one epoch), and the lines other
 /// nodes' agents sent for calls this node served, and those it holds as a watchtower: now, when the owner asks, or once
 /// they are worth their gas, as the claim loop does (`chain::ClaimWhen`), then the burn batch if this epoch's is due
-/// (`chain::burn_batch`); and for the owner's own payers, the coin buys a fetch parked (`coins::complete_own_buys`),
-/// route shares Settlement held (`coins::send_own_held`) and a sample of a held coin's price when one is due
-/// (`coins::poke_due`). One claim that fails doesn't hold up the others: each is tried, and the first failure is
+/// (`chain::burn_batch`); and for the owner's own payers, the coin buys a fetch parked (`coins::complete_own_buys`,
+/// which samples a coin's price only when that is what refused such a buy) and route shares Settlement held
+/// (`coins::send_own_held`). One claim that fails doesn't hold up the others: each is tried, and the first failure is
 /// reported after.
 async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
     let epoch = chain::current_epoch(&node.chain).await?;
@@ -3110,15 +3116,11 @@ async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
         failed.get_or_insert(e);
     }
     // A fetch's buy that couldn't run in its claim is parked for (coin, payer): the owner's own are completed here, as
-    // the route shares Settlement held when the fetch's call failed are sent on, and the coins they buy are sampled for
-    // the fetch's drift bound (`chain::coins`). None of these is a claim, so none is counted; a failure is said.
+    // the route shares Settlement held when the fetch's call failed are sent on (`chain::coins`). None of these is a claim, so none is counted; a failure is said.
     if let Err(e) = chain::coins::send_own_held(&node.chain, node.key()?).await {
         failed.get_or_insert(e);
     }
     if let Err(e) = chain::coins::complete_own_buys(&node.chain, node.key()?).await {
-        failed.get_or_insert(e);
-    }
-    if let Err(e) = chain::coins::poke_due(&node.chain, node.key()?).await {
         failed.get_or_insert(e);
     }
     if n > 0 {
@@ -3820,9 +3822,10 @@ fn set_passphrase(keys: &dyn KeyStore) -> Result<String, String> {
     })
 }
 
-/// `unbrowse-node confirm [--wait <seconds>]`: answers, on this terminal, the questions a node with no screen waits on
-/// the owner's yes for: each is shown, and the owner passphrase typed here allows it; Enter alone refuses it. With
-/// nothing waiting, it waits for a question (two minutes, or `--wait`).
+/// `unbrowse-node confirm [--wait <seconds>]`: answers, on this terminal (an SSH session's too), the questions waiting on
+/// the owner's yes, whether or not a dialog shows them too: the node's, and those a shell's command parked (one an agent
+/// ran with no terminal). Each is shown, and the owner passphrase typed here allows it; Enter alone refuses it. With
+/// nothing waiting, it waits for a question (two minutes, or `--wait`). With no node running, it answers the parked ones.
 fn confirm_cli(args: &[String]) -> i32 {
     let wait = match args {
         [] => owner_dialog::WAIT_SECS,
@@ -3838,7 +3841,17 @@ fn confirm_cli(args: &[String]) -> i32 {
             return 2;
         }
     };
-    match confirm_on_terminal(wait, &|cmd, body| owner_call_within(cmd, body, std::time::Duration::from_secs(owner_dialog::WAIT_SECS + 30))) {
+    let node = |cmd: &str, body: serde_json::Value| match owner_ask(cmd, body, std::time::Duration::from_secs(owner_dialog::WAIT_SECS + 30)) {
+        Ok(v) => Ok(v),
+        // No node here: only the questions shells parked wait.
+        Err(Unanswered::NoNode(_)) if cmd == "confirmations" => Ok(serde_json::json!([])),
+        Err(e) => Err(String::from(e)),
+    };
+    let parked = Parked {
+        list: &owner_dialog::parked_confirmations,
+        answer: &|id, typed| root_store().and_then(|keys| owner_dialog::answer_parked(keys.as_ref(), id, typed)),
+    };
+    match confirm_all(wait, &node, &parked) {
         Ok(said) => {
             println!("{said}");
             0
@@ -3850,15 +3863,28 @@ fn confirm_cli(args: &[String]) -> i32 {
     }
 }
 
-/// The questions waiting on the node, answered on this terminal, through `call` (the node's owner door).
+/// The questions shells' commands parked for `confirm`: listed, and answered with what is typed (`None`: refused).
+struct Parked<'a> {
+    list: &'a dyn Fn() -> Vec<owner_dialog::Confirmation>,
+    answer: &'a dyn Fn(&str, Option<&str>) -> Result<String, String>,
+}
+
+/// The node's questions waiting on the owner's yes, answered on this terminal, through `call` (the node's owner door).
 fn confirm_on_terminal(wait_secs: u64, call: &dyn Fn(&str, serde_json::Value) -> Result<serde_json::Value, String>) -> Result<String, String> {
+    confirm_all(wait_secs, call, &Parked { list: &Vec::new, answer: &|_, _| Err("no question is parked here".into()) })
+}
+
+/// The questions waiting on the owner's yes, answered on this terminal: the node's, through `call` (the node's owner
+/// door), then those shells parked (`parked`).
+fn confirm_all(wait_secs: u64, call: &dyn Fn(&str, serde_json::Value) -> Result<serde_json::Value, String>, parked: &Parked) -> Result<String, String> {
     tty::say("")?;
     let started = std::time::Instant::now();
-    let waiting: Vec<owner_dialog::Confirmation> = loop {
+    let (waiting, shells): (Vec<owner_dialog::Confirmation>, Vec<owner_dialog::Confirmation>) = loop {
         let v = call("confirmations", serde_json::json!({}))?;
         let list: Vec<owner_dialog::Confirmation> = serde_json::from_value(v).map_err(|e| e.to_string())?;
-        if !list.is_empty() {
-            break list;
+        let shells = (parked.list)();
+        if !list.is_empty() || !shells.is_empty() {
+            break (list, shells);
         }
         if started.elapsed().as_secs() >= wait_secs {
             return Ok("nothing is waiting on the owner's yes".into());
@@ -3877,6 +3903,32 @@ fn confirm_on_terminal(wait_secs: u64, call: &dyn Fn(&str, serde_json::Value) ->
                     break;
                 }
                 Err(e) if e.contains("more tries") => tty::say(&format!("{e}\n"))?,
+                Err(e) => {
+                    said.push(e);
+                    break;
+                }
+            }
+        }
+    }
+    for q in shells {
+        tty::say(&format!("\n{}\n({} seconds left)\n", q.question, q.seconds_left))?;
+        let mut wrong = 0;
+        loop {
+            let typed = tty::read_secret("Type the owner passphrase to allow it, or press Enter to refuse: ")?;
+            match (parked.answer)(&q.id, Some(typed.as_str()).filter(|t| !t.is_empty())) {
+                Ok(v) => {
+                    said.push(v);
+                    break;
+                }
+                Err(e) if e.contains("isn't the owner passphrase") && wrong + 1 < owner_dialog::TRIES_PER_QUESTION => {
+                    wrong += 1;
+                    tty::say(&format!("{e}: {} more tries for this question\n", owner_dialog::TRIES_PER_QUESTION - wrong))?;
+                }
+                Err(e) if e.contains("isn't the owner passphrase") => {
+                    let _ = (parked.answer)(&q.id, None);
+                    said.push(format!("{e}, {} times: the question was refused", owner_dialog::TRIES_PER_QUESTION));
+                    break;
+                }
                 Err(e) => {
                     said.push(e);
                     break;
@@ -4803,6 +4855,10 @@ fn listening_here(port: u16) -> bool {
 ///   unbrowse-node vault list
 ///   unbrowse-node vault add <site> <account>            a derived password, made from the root key, never stored
 ///   unbrowse-node vault add <site> <account> --stored   the password read from stdin
+///   unbrowse-node vault restore-archived <site> <account>   reactivate an archived password
+///   unbrowse-node vault replace-retired <site> <account>   replacement read from stdin
+///   unbrowse-node vault revision <site> <account>   identifier for the current sealed record
+///   unbrowse-node vault retire-confirmed <site> <account> <revision>   keep the account and its code
 ///   unbrowse-node vault remove <site> <account>
 ///   unbrowse-node vault rotate <site> <account>         a new derived password; the old one is gone
 ///   unbrowse-node vault code <site> <account>           the one-time code key read from stdin (otpauth:// or secret)
@@ -4851,6 +4907,17 @@ fn vault_cli(args: &[String]) -> i32 {
                 Err(e) => Err(format!("couldn't read the password from stdin: {e}")),
             }
         }
+        ("restore-archived", 3) => cli_vault_keep().and_then(|k| vault::restore_archived(&k, a(1), a(2)))
+            .map(|_| println!("Archived password restored.")),
+        ("replace-retired", 3) => {
+            let mut password = zeroize::Zeroizing::new(String::new());
+            std::io::stdin().read_line(&mut password).map_err(|_| "could not read replacement".to_string())
+                .and_then(|_| vault::replace_retired(&cli_vault_keep()?, a(1), a(2), password.trim_end_matches(['\n', '\r'])))
+                .map(|_| println!("Replacement saved."))
+        }
+        ("revision", 3) => cli_vault_keep().and_then(|k| vault::revision(&k, a(1), a(2))).map(|id| println!("{id}")),
+        ("retire-confirmed", 4) => cli_vault_keep().and_then(|k| vault::retire_confirmed(&k, a(1), a(2), a(3)))
+            .map(|_| println!("Outdated password archived. Account and code retained.")),
         ("remove", 3) => cli_vault_keep().and_then(|k| vault::remove(&k, a(1), a(2))).map(|_| println!("removed {} on {}", a(2), a(1))),
         ("rotate", 3) => vault::rotate(a(1), a(2)).map(|l| println!("rotated vault:{}:{}: the next password is new", l.site, l.account)),
         ("code", 3) => {
@@ -5464,7 +5531,10 @@ async fn hold_gateway_pass(n: &Arc<Node>) {
         // with the new one.
         let mut renewed_at = std::time::Instant::now();
         loop {
-            tokio::time::sleep(crate::gateway::RETAKE).await;
+            tokio::select! {
+                _ = tokio::time::sleep(crate::gateway::RETAKE) => {},
+                _ = crate::link::SIGNED_IN.notified() => {},
+            }
             if renewed_at.elapsed() >= crate::gateway::RENEW {
                 renewed_at = std::time::Instant::now();
                 match node.key().and_then(|k| crate::gateway::hold(k, network)) {
@@ -5736,6 +5806,7 @@ async fn claim_loop(n: &Arc<Node>) {
         // node's own within a minute, not at the next hourly upkeep.
         owner_nodes::follow(n).await;
         top_up(n).await;
+        health::refresh_public_settlement(n).await;
         // Every chain call it makes is bounded (rpc.rs), so a pass ends even while the chain doesn't answer.
         sut_reachable!("a node's background pass of claims, pricing and holding completed");
         sut_sometimes!(
@@ -5778,7 +5849,13 @@ fn funding_watch_baseline(
     }
 }
 
-/// Watches the node's own wallet token/gas balances every 1s ONLY while listings or route-coin launches are explicitly
+/// Poll cadence for `wait_external_funding`: 1s on a local devnet (fast tests, zero cost), 15s on a live network
+/// (cuts unfunded-node RPC traffic 15x while still waking well before the 60s background pass).
+fn funding_poll_interval(live: bool) -> std::time::Duration {
+    if live { std::time::Duration::from_secs(15) } else { std::time::Duration::from_secs(1) }
+}
+
+/// Watches the node's own wallet token/gas balances ONLY while listings or route-coin launches are explicitly
 /// waiting on funds (`blocked_on_gas`, `coins::waiting_for_funds`, `listing::pending_for_funds`), waking `claim_loop`
 /// promptly when an external transfer arrives — including a transfer that landed mid-pass (no RPC calls when idle).
 async fn wait_external_funding(n: &Node, before: Option<(alloy::primitives::U256, alloy::primitives::U256, alloy::primitives::U256)>) {
@@ -5786,7 +5863,7 @@ async fn wait_external_funding(n: &Node, before: Option<(alloy::primitives::U256
         std::future::pending::<()>().await;
         return;
     };
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    let mut tick = tokio::time::interval(funding_poll_interval(chain::live().is_some()));
     loop {
         tick.tick().await;
         let Ok(keys) = n.key() else { return };
@@ -6599,6 +6676,13 @@ fn main() {
         // The owner's per-site egress pins: the browser and the browserless calls leave through one address each.
         store::apply_proxies();
         update::run(node.clone());
+        // Routes a node kept once per value, before a learn found the call's route by its call, are made one.
+        std::thread::spawn(|| {
+            let folded = store::merge_same_calls();
+            if folded > 0 {
+                eprintln!("routes: {folded} kept again for a call another route already makes were folded into it");
+            }
+        });
         // The first Keychain read can wait on a macOS dialog for as long as the owner takes, so it runs on its own
         // thread and nothing else holds for it.
         let n = node.clone();
@@ -7548,6 +7632,8 @@ mod tests {
         assert_eq!(funding_watch_baseline(Some(bal(10, 0, 0)), None), Some(bal(10, 0, 0)));
         assert_eq!(funding_watch_baseline(None, Some(bal(20, 0, 0))), Some(bal(20, 0, 0)));
         assert_eq!(funding_watch_baseline(None, None), None);
+        assert_eq!(funding_poll_interval(false), std::time::Duration::from_secs(1), "devnet stays fast");
+        assert_eq!(funding_poll_interval(true), std::time::Duration::from_secs(15), "live network polls 15x less often");
     }
 
     #[test]
@@ -7896,6 +7982,24 @@ mod tests {
         };
         tty::test::type_in(&["typo", "the owner's own words", ""]);
         assert_eq!(confirm_on_terminal(0, &node).unwrap(), "allowed\nrefused");
+        // And the questions shells parked, after the node's: a wrong passphrase asks again, up to the question's tries.
+        let shell_said = std::cell::RefCell::new(Vec::new());
+        let answer = |id: &str, typed: Option<&str>| -> Result<String, String> {
+            shell_said.borrow_mut().push((id.to_string(), typed.map(str::to_string)));
+            match typed {
+                Some("the owner's own words") => Ok("allowed".into()),
+                Some(_) => Err("that isn't the owner passphrase".into()),
+                None => Ok("refused".into()),
+            }
+        };
+        let list = || vec![owner_dialog::Confirmation { id: "s1".into(), question: "Turn the bounty steps on?".into(), seconds_left: 90 }];
+        let shells = Parked { list: &list, answer: &answer };
+        let nothing = |cmd: &str, _: serde_json::Value| -> Result<serde_json::Value, String> { if cmd == "confirmations" { Ok(serde_json::json!([])) } else { Err("no node".into()) } };
+        tty::test::type_in(&["typo", "the owner's own words"]);
+        assert_eq!(confirm_all(0, &nothing, &shells).unwrap(), "allowed", "with no node, the parked questions are answered");
+        tty::test::type_in(&["typo", "typo", "typo"]);
+        assert!(confirm_all(0, &nothing, &shells).unwrap().contains("refused"));
+        assert_eq!(shell_said.borrow().last(), Some(&("s1".to_string(), None)), "three wrong ones refuse it");
         let sent = sent.into_inner();
         assert_eq!(sent.iter().filter(|(c, _)| c == "confirm").map(|(_, b)| b["id"].as_str().unwrap().to_string()).collect::<Vec<_>>(), ["q1", "q1", "q2"]);
         assert!(tty::test::said().iter().any(|t| t.contains("Export the key?")));

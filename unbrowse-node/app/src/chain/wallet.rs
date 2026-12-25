@@ -92,9 +92,14 @@ pub async fn wallet_token_balances(chain: &Chain, keys: &(dyn KeyStore + Sync)) 
     let d = chain.deployed().ok()?;
     let me = owner_signer(keys).ok()?.address();
     let p = ProviderBuilder::new().connect_http(url());
-    let usdc = USDC::new(d.usdc, &p).balanceOf(me).call().await.ok()?;
-    let unb = UNB::new(d.unb, &p).balanceOf(me).call().await.ok()?;
-    let native = p.get_balance(me).await.ok()?;
+    let usdc_c = USDC::new(d.usdc, &p);
+    let unb_c = UNB::new(d.unb, &p);
+    let (usdc, unb, native) = tokio::try_join!(
+        async { usdc_c.balanceOf(me).call().await.ok().ok_or(()) },
+        async { unb_c.balanceOf(me).call().await.ok().ok_or(()) },
+        async { p.get_balance(me).await.ok().ok_or(()) },
+    )
+    .ok()?;
     Some((usdc, unb, native))
 }
 
@@ -103,12 +108,18 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
     let me = owner_signer(keys)?.address();
     let p = ProviderBuilder::new().connect_http(url());
     let s = LeanSettlement::new(d.settlement, &p);
-    let epoch: u64 = s.epoch().call().await.map_err(|e| e.to_string())?;
-    let acct = s.account(me).call().await.map_err(|e| e.to_string())?;
-    let held = USDC::new(d.usdc, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
-    let unb_held = UNB::new(d.unb, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
-    let block = p.get_block_number().await.map_err(|e| e.to_string())?;
-    let earnings = crate::earnings::of(chain, me).await.ok();
+    let usdc_c = USDC::new(d.usdc, &p);
+    let unb_c = UNB::new(d.unb, &p);
+    let (epoch, acct, held, unb_held, block, fee_raw, earnings, earned_val) = tokio::try_join!(
+        async { s.epoch().call().await.map_err(|e| e.to_string()) },
+        async { s.account(me).call().await.map_err(|e| e.to_string()) },
+        async { usdc_c.balanceOf(me).call().await.map_err(|e| e.to_string()) },
+        async { unb_c.balanceOf(me).call().await.map_err(|e| e.to_string()) },
+        async { p.get_block_number().await.map_err(|e| e.to_string()) },
+        async { s.feeOf(me).call().await.map_err(|e| e.to_string()) },
+        async { Ok::<_, String>(crate::earnings::of(chain, me).await.ok()) },
+        async { Ok::<_, String>(earned(&p, &d, me).await.unwrap_or_default()) },
+    )?;
     Ok(WalletView {
         address: format!("{me:#x}"),
         chain_id: d.chain_id,
@@ -123,9 +134,9 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
         deposit: d.usdc_f(acct.balance),
         pending_withdrawal: d.usdc_f(acct.pending),
         withdraw_epoch: acct.availableAt,
-        earned: earned(&p, &d, me).await.unwrap_or_default(),
+        earned: earned_val,
         to_claim: earnings.as_ref().map_or(0.0, |e| e.to_claim),
-        fee: effective_fee(d.usdc_f(s.feeOf(me).call().await.map_err(|e| e.to_string())?)),
+        fee: effective_fee(d.usdc_f(fee_raw)),
         pricing: store::load_pricing(),
         split: SPLIT,
     })

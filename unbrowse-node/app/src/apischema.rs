@@ -77,18 +77,22 @@ pub fn types() -> Map<String, Value> {
             json!({ "anyOf": [
                 // `verdict`, `why` and `was`: what a confirming browse or the route's own call said of a route of one
                 // sighting, beside an unbrowse_do reply (`api::goal`). Unpublished, every such reply broke this schema
-                // (QA's MCP check, run 44694418133, UNB-235).
+                // (QA's MCP check, run 44694418133, UNB-235). `site_policy` likewise: search marks a network route its
+                // site refuses (R4.17), and unpublished every such reply broke this schema the same way.
                 obj(json!({ "id": s(), "site": s(), "what": s(), "method": s(), "path": s(), "write": yes(), "listed": yes(), "yours": yes(),
                     "inputs": list(r("RouteInput")), "link": s(), "also_sends": list(r("RouteStep")),
                     "verdict": one_of(&["agreed", "differed", "failed", "cannot-tell"]), "why": s_null(), "was": s() }),
                     &["id", "site", "what", "method", "path", "write", "listed", "yours", "inputs"]),
                 obj(json!({ "id": s(), "remote": { "type": "boolean", "enum": [true] }, "contributor": s(), "fee": num(),
-                    "listed_as": all(json!({ "site": s(), "what": s() })), "unverified": s(), "over_max": s(), "reputation": r("Reputation"), "link": s() }),
+                    "listed_as": all(json!({ "site": s(), "what": s() })), "unverified": s(), "over_max": s(), "site_policy": s(), "reputation": r("Reputation"), "link": s() }),
                     &["id", "remote", "contributor", "fee", "listed_as", "unverified", "reputation"]),
             ] }),
         ),
         ("CardLimit", all(json!({ "card": s(), "site": s(), "per_payment": num(), "per_day": num(), "day": int(), "spent": num() }))),
         ("CardCodes", all(json!({ "on": yes(), "forgotten": list(s()) }))),
+        ("CheckoutHold", all(json!({ "site": s(), "hosts": list(s()), "since": int(), "remind_at": int(), "warnings": list(s()), "more": int() }))),
+        ("Confirmation", all(json!({ "id": s(), "question": s(), "seconds_left": int() }))),
+        ("PendingApprovals", obj(json!({ "hands": list(r("HandsAsk")), "checkout_holds": list(r("CheckoutHold")), "confirmations": list(r("Confirmation")), "checkout_holds_error": s_null() }), &["hands", "checkout_holds", "confirmations"])),
         ("PaymentApprover", obj(json!({ "approver": { "type": "string", "enum": ["dialog", "sdk"] }, "since": { "type": "integer" } }), &["approver"])),
         (
             "LinkPreview",
@@ -138,9 +142,9 @@ pub fn types() -> Map<String, Value> {
             json!({ "anyOf": [
                 variant("how", &["called", "learned"], json!({ "route": r("Route"), "result": r("CallResult"), "picked_by": s(), "learned_routes": list(s()), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "ask": s(),
                     "notes": list(s()), "route_failed": r("RouteFailure"), "network_skipped": r("NetworkSkipped"), "network_offers": r("NetworkOffers"), "payment_refused": r("PaymentRefused") }), &["route", "result"], true),
-                variant("how", &["network"], json!({ "entry": r("NetworkEntry"), "result": r("CallResult"), "route_failed": r("RouteFailure"), "explored": yes(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "ask": s() }),
+                variant("how", &["network"], json!({ "entry": r("NetworkEntry"), "result": r("CallResult"), "route_failed": r("RouteFailure"), "network_skipped": r("NetworkSkipped"), "network_offers": r("NetworkOffers"), "payment_refused": r("PaymentRefused"), "explored": yes(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "ask": s() }),
                     &["entry", "result"], true),
-                variant("how", &["browse"], json!({ "site": s(), "page": s(), "why": s(), "note": s(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "ask": s(), "route_failed": r("RouteFailure"),
+                variant("how", &["browse"], json!({ "site": s(), "page": s(), "vault_logins": list(s()), "why": s(), "note": s(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "ask": s(), "route_failed": r("RouteFailure"),
                     "network_skipped": r("NetworkSkipped"), "network_offers": r("NetworkOffers"), "payment_refused": r("PaymentRefused") }), &["site", "page", "why", "next"], true),
                 // The work goes on behind the reply: `next` collects its answer by `ask` (`asks::answer_within`).
                 variant("how", &["working"], json!({ "ask": s(), "phase": s(), "note": s(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next") }), &["ask", "phase", "outcome", "outcome_from", "next"], true),
@@ -164,7 +168,7 @@ pub fn types() -> Map<String, Value> {
         (
             "BrowseReply",
             obj(
-                json!({ "site": s(), "output": s(), "learned": list(r("LearnedRoute")), "route_for_goal": r("LearnedRoute"), "note": s(),
+                json!({ "site": s(), "output": s(), "vault_logins": list(s()), "learned": list(r("LearnedRoute")), "route_for_goal": r("LearnedRoute"), "note": s(),
                     "owner": one_of(&["done", "declined", "no_answer"]), "url": s(), "waited_s": int(), "needs_owner": yes(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "ask": s(),
                     "auto_login": r("AutoLoginHint"), "candidate_logins": list(s()), "auto_register": r("AutoRegisterHint") }),
                 &["site", "output"],
@@ -184,11 +188,11 @@ pub fn types() -> Map<String, Value> {
         // The node's setup as one list (`setup::status`): `setup_status` for the owner, `unbrowse_setup` for an agent, which
         // also says what it did and what to hand the person (`person`), never a command.
         ("SetupStep", obj(json!({ "id": s(), "done": yes(), "optional": yes(), "said": s(), "next": or_null(r("Next")) }), &["id", "done", "optional", "said", "next"])),
-        ("SetupStatus", obj(json!({ "steps": list(r("SetupStep")), "left": list(s()) }), &["steps", "left"])),
+        ("SetupStatus", obj(json!({ "steps": list(r("SetupStep")), "left": list(s()), "account": one_of(&["signed_out", "pending", "linked", "failed", "unavailable"]), "hosted_rpc": yes() }), &["steps", "left"])),
         (
             "Setup",
             obj(
-                json!({ "steps": list(r("SetupStep")), "left": list(s()), "did": s(), "ok": yes(), "said": s(), "person": or_null(r("ForPerson")) }),
+                json!({ "steps": list(r("SetupStep")), "left": list(s()), "account": one_of(&["signed_out", "pending", "linked", "failed", "unavailable"]), "hosted_rpc": yes(), "did": s(), "ok": yes(), "said": s(), "person": or_null(r("ForPerson")) }),
                 &["steps", "left", "did", "ok", "said", "person"],
             ),
         ),
@@ -242,6 +246,9 @@ pub fn types() -> Map<String, Value> {
             })),
         ),
         ("Login", obj(json!({ "ref": s(), "site": s(), "code": s(), "from": s() }), &["ref", "site"])),
+        ("ProfileField", all(json!({ "ref": s(), "profile": s(), "field": s(), "label": s(), "hint": s() }))),
+        ("SsoBinding", all(json!({ "site": s(), "provider": s(), "email": s(), "profile": s(), "updated": int() }))),
+        ("GoogleProfile", all(json!({ "profile": s(), "email": s(), "browser": s(), "subdir": s(), "cookies": int(), "updated": int() }))),
         (
             "Card",
             // `cvv` only for a card kept with its security code, which the vault keeps only when the owner chose to (#185).
@@ -399,6 +406,7 @@ pub fn types() -> Map<String, Value> {
             all(json!({ "site": s(), "account": s(), "kind": one_of(&["derived", "stored"]), "counter": int(), "created": int(), "code": yes(), "derivation": int() })),
         ),
         ("VaultCard", all(json!({ "label": s(), "last4": s(), "created": int(), "code": yes() }))),
+        ("VaultProfile", all(json!({ "profile": s(), "field": s(), "label": s(), "hint": s(), "updated": int() }))),
         ("VaultImport", all(json!({ "added": int(), "codes": int(), "known": int(), "restored": int(), "skipped": list(all(json!({ "why": s(), "count": int() }))) }))),
         ("BrowserFound", all(json!({ "name": s(), "path": s(), "downloaded": yes() }))),
         (
@@ -557,6 +565,7 @@ pub fn settings(taking: bool) -> Value {
         "gas_reserve_usdc": num, "max_gas_price_gwei": num, "gas_budget_usdc_per_day": num, "check_rpc": { "type": ["string", "null"] }, "claim_gas_share": num, "bounty_auto": yes, "keep_card_codes": yes, "accept_bearer": yes
     });
     props.as_object_mut().unwrap().insert("listing_budget_usdc_per_day".into(), json!({ "type": ["number", "null"] }));
+    props.as_object_mut().unwrap().insert("telemetry".into(), yes);
     if taking {
         return open(props, &["map_while_browsing", "hold_routes", "signed_in_calls", "paused", "api_port", "storage_gb", "excluded"]);
     }

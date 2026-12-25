@@ -71,6 +71,8 @@ before(async () => {
         return res.end(JSON.stringify(proof));
       }
       seen.push({ method: req.method, url: req.url, headers: req.headers, body });
+      // A goal the node never answers: the call is still in flight until whoever made it gives up on it.
+      if (body?.goal === "never answers") return;
       const [status, json] = answer(req, body);
       res.writeHead(status, { "content-type": "application/json" });
       res.end(JSON.stringify(json));
@@ -227,4 +229,15 @@ test("the package ships a self-contained entry: OpenClaw installs plugins withou
   const bundle = readFileSync(join(root, "dist/index.js"), "utf8");
   assert.doesNotMatch(bundle, /from\s+["']unbrowse/);
   assert.doesNotMatch(bundle, /from\s+["']openclaw/);
+});
+
+test("cancelling a call the node is still working on ends it at once, not at its own timeout", async () => {
+  const tool = load().get("unbrowse_do").tool;
+  const giveUp = new AbortController();
+  const call = tool.execute("1", { goal: "never answers" }, giveUp.signal);
+  // Let the call reach the node, then cancel it as OpenClaw does when the run is stopped.
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(last().body.goal, "never answers");
+  giveUp.abort();
+  await assert.rejects(call, (e) => e?.name === "AbortError");
 });

@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Standing regression check for PR C: full @cf/cloudflare/clef (27B only, rejecting clef-flash),
-# optional x402 payment gate on Arc mainnet USDC (eip155:5042) & Base mainnet USDC (eip155:8453)
-# with Members DO atomic nonce replay protection, Quint state machine, and bounded `unb act` loop.
+# Free decisions, separate CAPTCHA settlement and bounded typed actions.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
@@ -11,7 +9,7 @@ import pathlib
 
 clef = pathlib.Path("unbrowse-rpc/src/clef.js").read_text(encoding="utf-8")
 assert '"@cf/cloudflare/clef"' in clef, "clef.js must bind full @cf/cloudflare/clef (27B)"
-assert "clef-flash" not in clef or "reject" in clef.lower(), "clef.js must not serve clef-flash"
+assert '"@cf/cloudflare/clef-flash"' in clef, "missing Clef Flash"
 assert pathlib.Path("unbrowse-rpc/src/x402.js").is_file(), "missing unbrowse-rpc/src/x402.js"
 assert pathlib.Path("unbrowse-rpc/spec/clef_x402.qnt").is_file(), "missing unbrowse-rpc/spec/clef_x402.qnt"
 

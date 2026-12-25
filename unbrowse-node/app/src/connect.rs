@@ -28,10 +28,18 @@ pub enum Client {
     Cursor,
     Codex,
     VsCode,
+    VsCodeInsiders,
     Windsurf,
     Devin,
     GeminiCli,
+    GeminiDesktop,
     Antigravity,
+    Grok,
+    Goose,
+    Zed,
+    Trae,
+    Fiveire,
+    AmazonQ,
     QwenCode,
     CopilotCli,
     FactoryDroid,
@@ -43,23 +51,37 @@ pub enum Client {
     Augment,
     Junie,
     Cline,
+    ClineCli,
     RooCode,
+    KimiCode,
+    MastraCode,
+    Mcporter,
+    Pi,
+    Fx,
     LmStudio,
     Hermes,
     OpenClaw,
     ElizaOs,
 }
 
-pub const ALL: [Client; 25] = [
+pub const ALL: [Client; 39] = [
     Client::ClaudeCode,
     Client::ClaudeDesktop,
     Client::Cursor,
     Client::Codex,
     Client::VsCode,
+    Client::VsCodeInsiders,
     Client::Windsurf,
     Client::Devin,
     Client::GeminiCli,
+    Client::GeminiDesktop,
     Client::Antigravity,
+    Client::Grok,
+    Client::Goose,
+    Client::Zed,
+    Client::Trae,
+    Client::Fiveire,
+    Client::AmazonQ,
     Client::QwenCode,
     Client::CopilotCli,
     Client::FactoryDroid,
@@ -71,7 +93,13 @@ pub const ALL: [Client; 25] = [
     Client::Augment,
     Client::Junie,
     Client::Cline,
+    Client::ClineCli,
     Client::RooCode,
+    Client::KimiCode,
+    Client::MastraCode,
+    Client::Mcporter,
+    Client::Pi,
+    Client::Fx,
     Client::LmStudio,
     Client::Hermes,
     Client::OpenClaw,
@@ -87,12 +115,16 @@ enum Shape {
     Stdio,
     /// GitHub Copilot CLI: `"type": "local"`, and every tool the server lists (`"tools": ["*"]`).
     CopilotLocal,
-    /// opencode and Kilo Code: `{type: "local", command: [program, args…], environment}`.
+    /// opencode, Kilo Code, and fx: `{type: "local", command: [program, args…], environment, enabled: true}`.
     Local,
-    /// Codex's `[mcp_servers.unbrowse]` table.
+    /// Zed: `{source: "custom", command, args, env}` under `context_servers`.
+    ZedCustom,
+    /// Codex and Grok's `[mcp_servers.unbrowse]` table.
     Toml,
     /// Hermes Agent's `mcp_servers:` in YAML, `{command, args, env}`.
     Yaml,
+    /// Goose's `extensions:` in YAML, `{name, type: stdio, enabled: true, cmd, args, envs, timeout: 300}`.
+    GooseYaml,
     /// Set up per project, in code (ElizaOS's characters): found and named, never written.
     Manual,
 }
@@ -105,10 +137,18 @@ impl Client {
             Client::Cursor => "cursor",
             Client::Codex => "codex",
             Client::VsCode => "vscode",
+            Client::VsCodeInsiders => "vscode_insiders",
             Client::Windsurf => "windsurf",
             Client::Devin => "devin",
             Client::GeminiCli => "gemini_cli",
+            Client::GeminiDesktop => "gemini_desktop",
             Client::Antigravity => "antigravity",
+            Client::Grok => "grok",
+            Client::Goose => "goose",
+            Client::Zed => "zed",
+            Client::Trae => "trae",
+            Client::Fiveire => "fiveire",
+            Client::AmazonQ => "amazon_q",
             Client::QwenCode => "qwen_code",
             Client::CopilotCli => "copilot_cli",
             Client::FactoryDroid => "factory_droid",
@@ -120,7 +160,13 @@ impl Client {
             Client::Augment => "augment",
             Client::Junie => "junie",
             Client::Cline => "cline",
+            Client::ClineCli => "cline_cli",
             Client::RooCode => "roo_code",
+            Client::KimiCode => "kimi_code",
+            Client::MastraCode => "mastracode",
+            Client::Mcporter => "mcporter",
+            Client::Pi => "pi",
+            Client::Fx => "fx",
             Client::LmStudio => "lm_studio",
             Client::Hermes => "hermes",
             Client::OpenClaw => "openclaw",
@@ -135,10 +181,18 @@ impl Client {
             Client::Cursor => "Cursor",
             Client::Codex => "Codex",
             Client::VsCode => "VS Code",
+            Client::VsCodeInsiders => "VS Code Insiders",
             Client::Windsurf => "Windsurf",
             Client::Devin => "Devin",
             Client::GeminiCli => "Gemini CLI",
+            Client::GeminiDesktop => "Gemini Desktop",
             Client::Antigravity => "Antigravity",
+            Client::Grok => "Grok",
+            Client::Goose => "Goose",
+            Client::Zed => "Zed",
+            Client::Trae => "Trae",
+            Client::Fiveire => "5ire",
+            Client::AmazonQ => "Amazon Q Developer",
             Client::QwenCode => "Qwen Code",
             Client::CopilotCli => "GitHub Copilot CLI",
             Client::FactoryDroid => "Factory Droid",
@@ -150,7 +204,13 @@ impl Client {
             Client::Augment => "Augment",
             Client::Junie => "Junie",
             Client::Cline => "Cline",
+            Client::ClineCli => "Cline CLI",
             Client::RooCode => "Roo Code",
+            Client::KimiCode => "Kimi Code",
+            Client::MastraCode => "Mastra Code",
+            Client::Mcporter => "MCPorter",
+            Client::Pi => "Pi",
+            Client::Fx => "fx",
             Client::LmStudio => "LM Studio",
             Client::Hermes => "Hermes Agent",
             Client::OpenClaw => "OpenClaw",
@@ -173,9 +233,16 @@ impl Client {
             Client::ClaudeDesktop
                 | Client::Cursor
                 | Client::VsCode
+                | Client::VsCodeInsiders
                 | Client::Windsurf
                 | Client::Devin
+                | Client::GeminiDesktop
                 | Client::Antigravity
+                | Client::Grok
+                | Client::Goose
+                | Client::Zed
+                | Client::Trae
+                | Client::Fiveire
                 | Client::Warp
                 | Client::Augment
                 | Client::Junie
@@ -195,11 +262,13 @@ impl Client {
 
     fn shape(self) -> Shape {
         match self {
-            Client::Codex => Shape::Toml,
-            Client::ClaudeCode | Client::VsCode => Shape::Stdio,
+            Client::Codex | Client::Grok => Shape::Toml,
+            Client::ClaudeCode | Client::VsCode | Client::VsCodeInsiders => Shape::Stdio,
             Client::CopilotCli => Shape::CopilotLocal,
-            Client::Opencode | Client::KiloCode => Shape::Local,
+            Client::Opencode | Client::KiloCode | Client::Fx => Shape::Local,
+            Client::Zed => Shape::ZedCustom,
             Client::Hermes => Shape::Yaml,
+            Client::Goose => Shape::GooseYaml,
             Client::ElizaOs => Shape::Manual,
             _ => Shape::Plain,
         }
@@ -208,10 +277,11 @@ impl Client {
     /// Where in its JSON file the client keeps its servers: `mcpServers` for most.
     fn servers_at(self) -> &'static [&'static str] {
         match self {
-            Client::VsCode => &["servers"],
+            Client::VsCode | Client::VsCodeInsiders => &["servers"],
+            Client::Zed => &["context_servers"],
             Client::Amp => &["amp.mcpServers"],
             Client::Opencode | Client::OpenClaw => &["mcp", "servers"],
-            Client::KiloCode => &["mcp"],
+            Client::KiloCode | Client::Fx => &["mcp"],
             _ => &["mcpServers"],
         }
     }
@@ -225,10 +295,34 @@ impl Client {
             Client::Cursor => h.join(".cursor").join("mcp.json"),
             Client::Codex => m.codex_toml(),
             Client::VsCode => vscode_user(m).join("mcp.json"),
+            Client::VsCodeInsiders => app_dir(m, "Code - Insiders").join("User").join("mcp.json"),
             Client::Windsurf => h.join(".codeium").join("windsurf").join("mcp_config.json"),
             Client::Devin => devin_dir(m).join("mcp_config.json"),
             Client::GeminiCli => h.join(".gemini").join("settings.json"),
-            Client::Antigravity => h.join(".gemini").join("config").join("mcp_config.json"),
+            Client::GeminiDesktop => h.join(".gemini").join("config").join("mcp_config.json"),
+            Client::Antigravity => {
+                let modern = h.join(".gemini").join("config").join("mcp_config.json");
+                let legacy = h.join(".gemini").join("antigravity").join("mcp_config.json");
+                if !modern.exists() && legacy.exists() { legacy } else { modern }
+            }
+            Client::Grok => h.join(".grok").join("config.toml"),
+            Client::Goose => {
+                if cfg!(windows) {
+                    app_dir(m, "Block").join("goose").join("config").join("config.yaml")
+                } else {
+                    config_home(m).join("goose").join("config.yaml")
+                }
+            }
+            Client::Zed => {
+                if cfg!(windows) {
+                    app_dir(m, "Zed").join("settings.json")
+                } else {
+                    config_home(m).join("zed").join("settings.json")
+                }
+            }
+            Client::Trae => app_dir(m, "Trae").join("User").join("mcp.json"),
+            Client::Fiveire => app_dir(m, "5ire").join("mcp.json"),
+            Client::AmazonQ => h.join(".aws").join("amazonq").join("mcp.json"),
             Client::QwenCode => h.join(".qwen").join("settings.json"),
             Client::CopilotCli => h.join(".copilot").join("mcp-config.json"),
             Client::FactoryDroid => h.join(".factory").join("mcp.json"),
@@ -240,7 +334,13 @@ impl Client {
             Client::Augment => h.join(".augment").join("settings.json"),
             Client::Junie => h.join(".junie").join("mcp").join("mcp.json"),
             Client::Cline => vscode_user(m).join("globalStorage").join("saoudrizwan.claude-dev").join("settings").join("cline_mcp_settings.json"),
+            Client::ClineCli => h.join(".cline").join("data").join("settings").join("cline_mcp_settings.json"),
             Client::RooCode => vscode_user(m).join("globalStorage").join("rooveterinaryinc.roo-cline").join("settings").join("mcp_settings.json"),
+            Client::KimiCode => h.join(".kimi-code").join("mcp.json"),
+            Client::MastraCode => h.join(".mastracode").join("mcp.json"),
+            Client::Mcporter => h.join(".mcporter").join("mcporter.json"),
+            Client::Pi => h.join(".pi").join("agent").join("mcp.json"),
+            Client::Fx => h.join(".fx").join("mcp.json"),
             Client::LmStudio => h.join(".lmstudio").join("mcp.json"),
             Client::Hermes => h.join(".hermes").join("config.yaml"),
             Client::OpenClaw => h.join(".openclaw").join("openclaw.json"),
@@ -255,8 +355,9 @@ impl Client {
     /// installed agent is connected.
     pub fn found(self, m: &Machine) -> bool {
         match self {
-            // Claude Code writes `~/.claude.json` itself, and nothing else does.
+            // Claude Code, Grok, and Amazon Q write their own config files.
             Client::ClaudeCode => m.claude_json().exists() || program(m, self.programs()),
+            Client::Grok | Client::AmazonQ => self.config(m).exists() || program(m, self.programs()),
             Client::Cline => vscode_extension(m, "saoudrizwan.claude-dev-"),
             Client::RooCode => vscode_extension(m, "rooveterinaryinc.roo-cline-"),
             _ => program(m, self.programs()),
@@ -271,10 +372,18 @@ impl Client {
             Client::Cursor => &["Cursor.app", "cursor", "cursor-agent"],
             Client::Codex => &["codex", "Codex.app"],
             Client::VsCode => &["Visual Studio Code.app", "code"],
+            Client::VsCodeInsiders => &["Visual Studio Code - Insiders.app", "code-insiders"],
             Client::Windsurf => &["Windsurf.app", "windsurf"],
             Client::Devin => &["Devin.app", "devin"],
             Client::GeminiCli => &["gemini"],
-            Client::Antigravity => &["Antigravity.app", "antigravity", "agy"],
+            Client::GeminiDesktop => &["Gemini.app", "Gemini.exe"],
+            Client::Antigravity => &["Antigravity.app", "Antigravity Desktop.app", "antigravity", "agy"],
+            Client::Grok => &["Grok Bot.app", "grok", "gork", "Grok Bot.exe"],
+            Client::Goose => &["Goose.app", "goose", "Goose.exe"],
+            Client::Zed => &["Zed.app", "zed", "Zed.exe"],
+            Client::Trae => &["Trae.app", "trae", "Trae.exe"],
+            Client::Fiveire => &["5ire.app", "5ire", "5ire.exe"],
+            Client::AmazonQ => &["Amazon Q.app", "amazon-q", "q-cli", "Amazon Q.exe"],
             Client::QwenCode => &["qwen"],
             Client::CopilotCli => &["copilot"],
             Client::FactoryDroid => &["droid"],
@@ -286,6 +395,12 @@ impl Client {
             Client::Augment => &["auggie"],
             Client::Junie => &["junie"],
             Client::Cline | Client::RooCode => &[],
+            Client::ClineCli => &["cline"],
+            Client::KimiCode => &["kimi", "kimi-code"],
+            Client::MastraCode => &["mastracode"],
+            Client::Mcporter => &["mcporter"],
+            Client::Pi => &["pi"],
+            Client::Fx => &["fx"],
             Client::LmStudio => &["LM Studio.app", "lms"],
             Client::Hermes => &["hermes"],
             Client::OpenClaw => &["openclaw"],
@@ -359,8 +474,9 @@ pub fn entry(unb: &Path, node: &str) -> Value {
 fn entry_for(client: Client, entry: &Value) -> Value {
     let mut e = entry.clone();
     match client.shape() {
-        Shape::Plain | Shape::Toml | Shape::Yaml | Shape::Manual => {}
+        Shape::Plain | Shape::Toml | Shape::Yaml | Shape::GooseYaml | Shape::Manual => {}
         Shape::Stdio => e["type"] = json!("stdio"),
+        Shape::ZedCustom => e["source"] = json!("custom"),
         Shape::CopilotLocal => {
             e["type"] = json!("local");
             e["tools"] = json!(["*"]);
@@ -368,7 +484,7 @@ fn entry_for(client: Client, entry: &Value) -> Value {
         Shape::Local => {
             let mut command = vec![entry["command"].clone()];
             command.extend(entry["args"].as_array().cloned().unwrap_or_default());
-            return json!({ "type": "local", "command": command, "environment": entry["env"].clone() });
+            return json!({ "type": "local", "command": command, "environment": entry["env"].clone(), "enabled": true });
         }
     }
     e
@@ -474,10 +590,11 @@ fn parse_json(file: &Path, text: Option<&str>) -> Result<Map<String, Value>, Str
 /// nothing is written to it.
 fn current(c: Client, file: &Path) -> Result<Option<Value>, String> {
     let text = read_text(file)?;
-    match c {
-        Client::Codex => codex_entry(file, text.as_deref().unwrap_or("")),
-        Client::Hermes => Ok(yaml_entry(text.as_deref().unwrap_or(""))),
-        Client::ElizaOs => Ok(None),
+    match c.shape() {
+        Shape::Toml => codex_entry(file, text.as_deref().unwrap_or("")),
+        Shape::Yaml => Ok(yaml_entry(text.as_deref().unwrap_or(""))),
+        Shape::GooseYaml => Ok(goose_yaml_entry(text.as_deref().unwrap_or(""))),
+        Shape::Manual => Ok(None),
         _ => {
             let doc = Value::Object(parse_json(file, text.as_deref())?);
             Ok(c.servers_at().iter().try_fold(&doc, |v, k| v.get(*k)).and_then(|s| s.get(NAME)).cloned())
@@ -565,10 +682,11 @@ fn codex_table(entry: &Value) -> String {
 /// `text` with the client's `unbrowse` entry set to `to` (or taken out, for `None`). For Codex, `previous` is the text
 /// to put back in its place, as `undo` restores it.
 fn rewrite(c: Client, file: &Path, text: Option<&str>, to: Option<&Value>, previous: Option<&str>) -> Result<String, String> {
-    match c {
-        Client::Hermes => yaml_rewrite(file, text.unwrap_or(""), to, previous),
-        Client::ElizaOs => Err(format!("ElizaOS is {ELIZA_NOTE}")),
-        Client::Codex => {
+    match c.shape() {
+        Shape::Yaml => yaml_rewrite(file, text.unwrap_or(""), to, previous),
+        Shape::GooseYaml => goose_yaml_rewrite(file, text.unwrap_or(""), to, previous),
+        Shape::Manual => Err(format!("ElizaOS is {ELIZA_NOTE}")),
+        Shape::Toml => {
             let (kept, _) = codex_without(text.unwrap_or(""));
             let mut out = kept.trim_end().to_string();
             let add = match (to, previous) {
@@ -710,6 +828,107 @@ fn yaml_rewrite(file: &Path, text: &str, to: Option<&Value>, previous: Option<&s
     let view: Vec<&str> = lines.iter().map(String::as_str).collect();
     if !yaml_children(&view, header_at).any(|i| !view[i].trim().is_empty() && !view[i].trim_start().starts_with('#')) {
         lines[header_at] = "mcp_servers: {}".into();
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    Ok(out)
+}
+
+// ---- Goose's YAML (`extensions:`) ----
+
+fn goose_yaml_header(lines: &[&str]) -> Option<(usize, String)> {
+    lines.iter().position(|l| l.starts_with("extensions:")).map(|i| (i, lines[i]["extensions:".len()..].split(" #").next().unwrap_or("").trim().to_string()))
+}
+
+fn goose_yaml_block(text: &str) -> Option<(std::ops::Range<usize>, String)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let (h, _) = goose_yaml_header(&lines)?;
+    let kids = yaml_children(&lines, h);
+    let start = kids.clone().find(|&i| lines[i].trim_start().starts_with(&format!("{NAME}:")) && lines[i].trim_start()[NAME.len() + 1..].trim().is_empty())?;
+    let ci = indent(lines[start]);
+    let end = (start + 1..kids.end).find(|&i| !lines[i].trim().is_empty() && indent(lines[i]) <= ci).unwrap_or(kids.end);
+    Some((start..end, lines[start..end].iter().map(|l| format!("{l}\n")).collect()))
+}
+
+fn goose_yaml_entry(text: &str) -> Option<Value> {
+    let (_, block) = goose_yaml_block(text)?;
+    let mut e = Map::new();
+    for line in block.lines().skip(1) {
+        let Some((k, v)) = line.trim().split_once(':') else { continue };
+        let k = k.trim();
+        let v = v.trim();
+        let value = serde_json::from_str::<Value>(v).unwrap_or_else(|_| json!(v.trim_matches(|c| c == '"' || c == '\'')));
+        match k {
+            "cmd" => { e.insert("command".into(), value); }
+            "args" => { e.insert("args".into(), value); }
+            "envs" => { e.insert("env".into(), value); }
+            "uri" | "url" => { e.insert("url".into(), value); }
+            _ => {}
+        }
+    }
+    if !e.get("args").is_none_or(Value::is_array) || !e.get("env").is_none_or(Value::is_object) {
+        e.insert("command".into(), json!("(not readable)"));
+    }
+    Some(Value::Object(e))
+}
+
+fn goose_yaml_entry_lines(entry: &Value, pad: usize) -> Vec<String> {
+    let (p, q) = (" ".repeat(pad), " ".repeat(pad * 2));
+    let json = |v: &Value| serde_json::to_string(v).unwrap_or_default();
+    vec![
+        format!("{p}{NAME}:"),
+        format!("{q}name: \"Unbrowse\""),
+        format!("{q}type: stdio"),
+        format!("{q}enabled: true"),
+        format!("{q}cmd: {}", json(&entry["command"])),
+        format!("{q}args: {}", json(&entry["args"])),
+        format!("{q}envs: {}", json(&entry["env"])),
+        format!("{q}timeout: 300"),
+    ]
+}
+
+fn goose_yaml_rewrite(file: &Path, text: &str, to: Option<&Value>, previous: Option<&str>) -> Result<String, String> {
+    let by_hand = || format!("{} keeps extensions in a form this can't edit safely, so it was left as it is: add the unbrowse server there by hand", file.display());
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    if let Some((range, _)) = goose_yaml_block(text) {
+        lines.drain(range);
+    }
+    let add: Vec<String> = match (to, previous) {
+        (Some(_), _) => Vec::new(),
+        (None, Some(p)) if !p.trim().is_empty() => p.lines().map(str::to_string).collect(),
+        _ => Vec::new(),
+    };
+    let view: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let header = goose_yaml_header(&view);
+    let header_at = match header {
+        Some((i, rest)) if rest.is_empty() || rest == "{}" => {
+            lines[i] = "extensions:".into();
+            i
+        }
+        Some(_) => return Err(by_hand()),
+        None if to.is_none() && add.is_empty() => return Ok(if lines.is_empty() { String::new() } else { lines.join("\n") + "\n" }),
+        None => {
+            if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
+                lines.push(String::new());
+            }
+            lines.push("extensions:".into());
+            lines.len() - 1
+        }
+    };
+    let view: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let kids = yaml_children(&view, header_at);
+    let pad = kids.clone().find(|&i| !view[i].trim().is_empty() && !view[i].trim_start().starts_with('#')).map(|i| indent(view[i])).unwrap_or(2);
+    if pad == 0 {
+        return Err(by_hand());
+    }
+    let new = match to {
+        Some(e) => goose_yaml_entry_lines(e, pad),
+        None => add,
+    };
+    lines.splice(header_at + 1..header_at + 1, new);
+    let view: Vec<&str> = lines.iter().map(String::as_str).collect();
+    if !yaml_children(&view, header_at).any(|i| !view[i].trim().is_empty() && !view[i].trim_start().starts_with('#')) {
+        lines[header_at] = "extensions: {}".into();
     }
     let mut out = lines.join("\n");
     out.push('\n');
@@ -885,12 +1104,13 @@ pub fn write(client: Client, m: &Machine, entry: &Value, at: &str, claude: Optio
         _ => write_whole(&file, &new)?,
     }
     let new = read_text(&file)?.unwrap_or(new);
-    let previous_text = match client {
-        Client::Codex => codex_without(text.as_deref().unwrap_or("")).1,
-        Client::Hermes => yaml_block(text.as_deref().unwrap_or("")).map(|(_, b)| b).unwrap_or_default(),
+    let previous_text = match client.shape() {
+        Shape::Toml => codex_without(text.as_deref().unwrap_or("")).1,
+        Shape::Yaml => yaml_block(text.as_deref().unwrap_or("")).map(|(_, b)| b).unwrap_or_default(),
+        Shape::GooseYaml => goose_yaml_block(text.as_deref().unwrap_or("")).map(|(_, b)| b).unwrap_or_default(),
         _ => String::new(),
     };
-    let previous = if matches!(client, Client::Codex | Client::Hermes) { Value::Null } else { have.unwrap_or(Value::Null) };
+    let previous = if matches!(client.shape(), Shape::Toml | Shape::Yaml | Shape::GooseYaml) { Value::Null } else { have.unwrap_or(Value::Null) };
     Ok(Some(Change { client: client.id().into(), file, previous, previous_text, created: text.is_none(), backup, written: new }))
 }
 
@@ -1300,14 +1520,14 @@ mod tests {
         let read = |c: Client| -> Value { serde_json::from_str(&std::fs::read_to_string(c.config(&m)).unwrap()).unwrap() };
         let unb = "/Applications/Unbrowse.app/Contents/MacOS/unb";
         for c in every.iter().copied() {
-            if matches!(c, Client::Codex | Client::Hermes) {
+            if matches!(c.shape(), Shape::Toml | Shape::Yaml | Shape::GooseYaml) {
                 continue;
             }
             let doc = read(c);
             let at = c.servers_at().iter().fold(&doc, |v, k| &v[*k]);
             let e = &at[NAME];
-            match c {
-                Client::Opencode | Client::KiloCode => {
+            match c.shape() {
+                Shape::Local => {
                     assert_eq!(e["type"], "local", "{}", c.name());
                     assert_eq!(e["command"], json!([unb, "mcp", "--agent", "first"]), "{}", c.name());
                     assert_eq!(e["environment"]["UNBROWSE_NODE"], NODE, "{}", c.name());
@@ -1331,8 +1551,14 @@ mod tests {
         assert_eq!(read(Client::GeminiCli)["mcpServers"]["nanomon"]["command"], "nanomon");
         let hermes = std::fs::read_to_string(Client::Hermes.config(&m)).unwrap();
         assert_eq!(hermes, format!("model: hermes-4\nmcp_servers:\n  unbrowse:\n    command: \"{unb}\"\n    args: [\"mcp\",\"--agent\",\"first\"]\n    env: {{\"UNBROWSE_NODE\":\"{NODE}\"}}\n"));
+        let grok = std::fs::read_to_string(Client::Grok.config(&m)).unwrap();
+        assert!(grok.contains("[mcp_servers.unbrowse]"), "grok toml: {grok}");
+        let goose = std::fs::read_to_string(Client::Goose.config(&m)).unwrap();
+        assert!(goose.contains("extensions:\n  unbrowse:\n") && goose.contains("type: stdio"), "goose yaml: {goose}");
+        assert_eq!(read(Client::Zed)["context_servers"]["unbrowse"]["source"], "custom");
+        assert_eq!(read(Client::Fx)["mcp"]["unbrowse"]["type"], "local");
         let list: Vec<Status> = clients(&m, &ours()).into_iter().filter(|s| !s.manual).collect();
-        assert!(list.len() == 24 && list.iter().all(|s| s.found && s.connected && s.note.is_none()), "{list:?}");
+        assert!(list.len() == 38 && list.iter().all(|s| s.found && s.connected && s.note.is_none()), "{list:?}");
         assert!(connect(&m, &every, &ours(), &rec, "20261122T000001Z", None, &mut ok).iter().all(|o| o.ok));
         assert!(!rec.join("20261122T000001Z.json").exists(), "a second run changed something");
         undo(&rec).unwrap();

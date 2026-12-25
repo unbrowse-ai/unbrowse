@@ -14,6 +14,20 @@ export const DAILY_WEI = 20n * 10n ** 18n;
 /** The least a drip pays a unit of gas: Arc's mempool silently drops anything under 20 gwei. */
 export const MIN_FEE_WEI = 25_000_000_000n;
 
+/** How long a network holds further drips when the gas wallet cannot pay (15 min) or upstream rate-limits (30 s). */
+export const UNFUNDED_HOLD_MS = 15 * 60 * 1000;
+export const RATE_LIMIT_HOLD_MS = 30 * 1000;
+
+/** The Ethereum address of the gas wallet's private key. */
+export function walletOf(key) {
+  return privateKeyToAccount(key).address;
+}
+
+/** Whether an upstream JSON-RPC error message means the gas wallet cannot cover the drip + fee. */
+export function isInsufficientFundsError(message) {
+  return /insufficient funds/i.test(String(message || ""));
+}
+
 /** What a drip's transaction may use: a plain value transfer. A recipient that needs more (a contract's fallback) fails
  *  at this limit, so the gas wallet pays at most this much a drip. */
 export const DRIP_GAS = 21_000n;

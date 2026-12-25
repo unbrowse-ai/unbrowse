@@ -46,25 +46,30 @@ VIAddVersionKey "LegalCopyright" "Unbrowse"
 
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Unbrowse"
 
-; A running copy holds its program files open, so an upgrade or an uninstall stops it first. The node keeps everything
-; it needs in %USERPROFILE%\.unbrowse and starts again with the window.
-!macro StopUnbrowse
-  nsExec::Exec 'taskkill /F /T /IM unbrowse-window.exe'
-  Pop $0
-  nsExec::Exec 'taskkill /F /T /IM unbrowse-node.exe'
-  Pop $0
-  nsExec::Exec 'taskkill /F /T /IM agent-browser.exe'
-  Pop $0
-  nsExec::Exec 'taskkill /F /T /IM unb.exe'
-  Pop $0
-  nsExec::Exec 'taskkill /F /T /IM unbrowse.exe'
-  Pop $0
-  Sleep 500
+; Check existing files before changing any of them. Never terminate a running program.
+!macro CheckProgram name
+  ${If} ${FileExists} "$INSTDIR\${name}"
+    System::Call 'kernel32::CreateFileW(w "$INSTDIR\${name}", i 0x40000000, i 0, p 0, i 3, i 0, p 0) p.r0'
+    ${If} $0 == -1
+      MessageBox MB_OK|MB_ICONSTOP "Cannot update ${name}. Close Unbrowse and try again." /SD IDOK
+      SetErrorLevel 32
+      Quit
+    ${EndIf}
+    System::Call 'kernel32::CloseHandle(p r0)'
+  ${EndIf}
+!macroend
+
+!macro CheckPrograms
+  !insertmacro CheckProgram "unbrowse-window.exe"
+  !insertmacro CheckProgram "unbrowse-node.exe"
+  !insertmacro CheckProgram "agent-browser.exe"
+  !insertmacro CheckProgram "unb.exe"
+  !insertmacro CheckProgram "unbrowse.exe"
 !macroend
 
 Section "Unbrowse" SecMain
   SectionIn RO
-  !insertmacro StopUnbrowse
+  !insertmacro CheckPrograms
   SetOutPath "$INSTDIR"
   ; Remove any prior unbrowse.exe alias before refreshing unb.exe so upgrades never leave a stale copy.
   Delete "$INSTDIR\unbrowse.exe"
@@ -101,7 +106,7 @@ Section "Unbrowse" SecMain
 SectionEnd
 
 Section "Uninstall"
-  !insertmacro StopUnbrowse
+  !insertmacro CheckPrograms
   ; Remove $INSTDIR from HKCU\Environment\Path before deleting unb.exe (and broadcast WM_SETTINGCHANGE).
   ${If} ${FileExists} "$INSTDIR\unb.exe"
     nsExec::Exec '"$INSTDIR\unb.exe" install --remove-commands'

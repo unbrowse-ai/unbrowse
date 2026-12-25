@@ -1,0 +1,17 @@
+{
+  "claim": "Only same-origin explicit outdated notices qualify across sites",
+  "test": [
+    "sh",
+    ".contracts/regressions/notice.sh"
+  ],
+  "inputs": [
+    "app/src/browse.rs"
+  ],
+  "role": "execution",
+  "against": "5da0a031",
+  "qualified": {
+    "at": "2026-12-12T08:59:16.819549+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}
