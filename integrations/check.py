@@ -49,12 +49,53 @@ def walk(root: Path):
 
 def load_json(p: Path):
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
+        parsed = json.loads(p.read_text(encoding="utf-8"))
     except FileNotFoundError:
         fail(f"{rel(p)}: missing")
+        return None
     except ValueError as e:
         fail(f"{rel(p)}: doesn't parse as JSON: {e}")
-    return None
+        return None
+    # Every file read here is a marketplace, a manifest or a package: a JSON object. Anything else
+    # is a problem to report, not a shape the checks below crash on.
+    if not isinstance(parsed, dict):
+        fail(f"{rel(p)}: should be a JSON object, not {type(parsed).__name__}")
+        return None
+    return parsed
+
+
+def mapping(value, what: str) -> dict:
+    if isinstance(value, dict):
+        return value
+    fail(f"{what} should be a JSON object, not {type(value).__name__}")
+    return {}
+
+
+def entries(value, what: str) -> list:
+    """The objects in a list a manifest names; a wrong shape is reported, never crashed on or skipped."""
+    if not isinstance(value, list):
+        fail(f"{what} should be a list, not {type(value).__name__}")
+        return []
+    out = []
+    for item in value:
+        if isinstance(item, dict):
+            out.append(item)
+        else:
+            fail(f"{what} should list JSON objects, not {type(item).__name__}")
+    return out
+
+
+def names(value, what: str) -> list:
+    if not isinstance(value, list):
+        fail(f"{what} should be a list, not {type(value).__name__}")
+        return []
+    out = []
+    for item in value:
+        if isinstance(item, str):
+            out.append(item)
+        else:
+            fail(f"{what} should list paths, not {type(item).__name__}")
+    return out
 
 
 def must_exist(p: Path, what: str) -> bool:
@@ -89,7 +130,7 @@ for p in json_files:
 # ---- the Claude Code marketplace and plugin ----
 
 claude_market = load_json(REPO / ".claude-plugin" / "marketplace.json") or {}
-for entry in claude_market.get("plugins", []):
+for entry in entries(claude_market.get("plugins", []), ".claude-plugin/marketplace.json's plugins"):
     src = entry.get("source")
     if not isinstance(src, str) or not src.startswith("./"):
         fail(f".claude-plugin/marketplace.json: {entry.get('name')}'s source should be a ./ path, not {src!r}")
@@ -100,15 +141,17 @@ for entry in claude_market.get("plugins", []):
     manifest = load_json(plugin / ".claude-plugin" / "plugin.json") or {}
     if manifest.get("name") != entry.get("name"):
         fail(f"{src}: plugin.json names {manifest.get('name')!r}, the marketplace {entry.get('name')!r}")
-    user_config = set((manifest.get("userConfig") or {}).keys())
+    raw_user_config = manifest.get("userConfig")
+    user_config = set(mapping({} if raw_user_config is None else raw_user_config, f"{src} plugin.json's userConfig").keys())
     mcp_path = plugin / ".mcp.json"
     if must_exist(mcp_path, f"Claude Code plugin {entry.get('name')}'s MCP servers"):
         text = mcp_path.read_text(encoding="utf-8")
         for name in re.findall(r"\$\{user_config\.([A-Za-z0-9_]+)\}", text):
             if name not in user_config:
                 fail(f"{rel(mcp_path)}: ${{user_config.{name}}} isn't in plugin.json's userConfig")
-        servers = (load_json(mcp_path) or {}).get("mcpServers", {})
-        for sname, server in servers.items():
+        servers = mapping((load_json(mcp_path) or {}).get("mcpServers", {}), f"{rel(mcp_path)}'s mcpServers")
+        for sname, raw in servers.items():
+            server = mapping(raw, f"{rel(mcp_path)}: server {sname}")
             # The token goes through `unbrowse mcp`, which proves the node first; an HTTP entry hands it to the client.
             if server.get("command") != "unbrowse" or (server.get("args") or [None])[0] != "mcp" or "--agent" not in (server.get("args") or []) or "UNBROWSE_AGENT_TOKEN" in json.dumps(server) or "url" in server or "headers" in server:
                 fail(f"{rel(mcp_path)}: server {sname} should start `unbrowse mcp`, never send the token itself")
@@ -120,8 +163,9 @@ for entry in claude_market.get("plugins", []):
 # ---- the Codex marketplace and plugin ----
 
 codex_market = load_json(REPO / ".agents" / "plugins" / "marketplace.json") or {}
-for entry in codex_market.get("plugins", []):
-    src = (entry.get("source") or {}).get("path")
+for entry in entries(codex_market.get("plugins", []), ".agents/plugins/marketplace.json's plugins"):
+    raw_src = entry.get("source")
+    src = mapping({} if raw_src is None else raw_src, f".agents/plugins/marketplace.json: {entry.get('name')}'s source").get("path")
     if not isinstance(src, str) or not src.startswith("./"):
         fail(f".agents/plugins/marketplace.json: {entry.get('name')}'s source.path should be a ./ path, not {src!r}")
         continue
@@ -132,14 +176,24 @@ for entry in codex_market.get("plugins", []):
     if manifest.get("name") != entry.get("name"):
         fail(f"{src}: plugin.json names {manifest.get('name')!r}, the marketplace {entry.get('name')!r}")
     for key in ("skills", "mcpServers"):
-        if key in manifest:
+        if key in manifest and not isinstance(manifest[key], str):
+            fail(f"{src}: plugin.json's {key} should be a path, not {type(manifest[key]).__name__}")
+        elif key in manifest:
             must_exist(plugin / manifest[key], f"Codex plugin.json's {key}")
-    for skill in (plugin / manifest.get("skills", "skills")).iterdir():
-        if skill.is_symlink():
-            fail(f"{rel(skill)}: Codex skips links when it installs a plugin; carry a copy (integrations/sync-skills.py)")
-        must_exist(skill / "SKILL.md", f"Codex plugin skill {skill.name}")
-    servers = (load_json(plugin / manifest.get("mcpServers", ".mcp.json")) or {}).get("mcpServers", {})
-    for sname, server in servers.items():
+    raw_skills = manifest.get("skills", "skills")
+    if isinstance(raw_skills, str):
+        skills_dir = plugin / raw_skills
+        if not skills_dir.is_dir():
+            fail(f"{src}: Codex plugin skills directory {rel(skills_dir)} is missing or not a directory")
+        else:
+            for skill in skills_dir.iterdir():
+                if skill.is_symlink():
+                    fail(f"{rel(skill)}: Codex skips links when it installs a plugin; carry a copy (integrations/sync-skills.py)")
+                must_exist(skill / "SKILL.md", f"Codex plugin skill {skill.name}")
+    mcp_name = manifest.get("mcpServers", ".mcp.json")
+    servers = mapping((load_json(plugin / (mcp_name if isinstance(mcp_name, str) else ".mcp.json")) or {}).get("mcpServers", {}), f"{src} mcpServers")
+    for sname, raw in servers.items():
+        server = mapping(raw, f"{src}: server {sname}")
         if (
             server.get("command") != "unbrowse"
             or (server.get("args") or [None])[0] != "mcp"
@@ -153,16 +207,17 @@ for entry in codex_market.get("plugins", []):
 # ---- the tools each plugin declares, against what the node serves ----
 
 api = load_json(REPO / "unbrowse-node" / "agent-api.json") or {}
-served = [p["tool"] for p in api.get("primitives", [])]
+served = [p["tool"] for p in entries(api.get("primitives", []), "unbrowse-node/agent-api.json's primitives")
+          if isinstance(p.get("tool"), str) or fail("unbrowse-node/agent-api.json: a primitive names no tool")]
 if not served:
     fail("unbrowse-node/agent-api.json lists no primitives")
 
 
 openclaw = load_json(HERE / "openclaw" / "openclaw.plugin.json") or {}
-for d in openclaw.get("skills", []):
+for d in names(openclaw.get("skills", []), "openclaw.plugin.json's skills"):
     must_exist(HERE / "openclaw" / d, "openclaw.plugin.json's skills")
 openclaw_pkg = load_json(HERE / "openclaw" / "package.json") or {}
-for f in openclaw_pkg.get("files", []):
+for f in names(openclaw_pkg.get("files", []), "openclaw/package.json's files"):
     if f != "dist":
         must_exist(HERE / "openclaw" / f, "openclaw/package.json's files")
 

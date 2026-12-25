@@ -198,6 +198,17 @@ class ReleaseOrder(unittest.TestCase):
         for step in self.jobs["sdks"]["steps"]:
             self.assertNotRegex(str(step.get("run", "")), r"\bpip3?\s+install\b", "the sdks job installs Python tools only through pack-sdks.sh")
 
+    def test_staging_release_reads_npm_latest_and_does_not_timeout_on_multi_hour_gates(self):
+        # 4 Dec 2026 fresh-install benchmark (UNB-374): staging npm publish stopped/mis-versioned because
+        # release.yml didn't feed npm latest into release-version.sh and waited 3600s on multi-hour Gate 1k / Gate bank.
+        steps = self.jobs["version"]["steps"]
+        next_step = next(s for s in steps if s.get("id") == "next")
+        self.assertIn("NPM_LATEST", next_step["run"], "staging version must consider npm latest")
+        gate_step = next(s for s in steps if s.get("name") == "Every check on this commit is green")
+        self.assertIn('"$CHANNEL" = staging', gate_step["run"], "staging must ignore multi-hour Gate 1k / Gate bank like preproduction")
+        self.assertIn('--ignore-workflow "Gate 1k"', gate_step["run"])
+        self.assertIn('--ignore-workflow "Gate bank"', gate_step["run"])
+
 
 if __name__ == "__main__":
     unittest.main()

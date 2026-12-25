@@ -40,6 +40,32 @@ fn read_at(p: &Path) -> String {
     std::fs::read_to_string(p).unwrap_or_default()
 }
 
+/// An installer wires the node's MCP server into the agents it finds, the way a tool like treg's `mcp install` does:
+/// so an agent has Unbrowse's tools the moment it opens, with nothing connected by hand. Before: each agent that starts
+/// MCP servers lacks the entry (`mcp_missing` names it); after: the entry is there and `mcp_missing` is empty.
+#[test]
+fn the_installer_wires_the_mcp_server_into_each_agent_it_finds() {
+    // A file-based client (opencode) beside two that edit their own files, so none is written through a CLI that a
+    // fake machine has no real program for.
+    let (_s, m) = machine("mcp-wire", &["opencode", "cursor", "codex"]);
+    let before = mcp_missing(&m);
+    assert!(before.contains(&"opencode".to_string()), "opencode starts MCP servers and has no entry yet: {before:?}");
+    assert!(before.contains(&"Codex".to_string()), "Codex starts MCP servers and has no entry yet: {before:?}");
+
+    let done = run(&m, &m.programs[0], Parts::ALL, false);
+    let wired: Vec<&str> = done.mcp.iter().filter(|p| p.changed).map(|p| p.what.as_str()).collect();
+    assert!(wired.contains(&"opencode"), "opencode's entry was written: {done:?}");
+    assert!(mcp_missing(&m).is_empty(), "every found agent that starts MCP servers now has the entry: {:?}", mcp_missing(&m));
+
+    // opencode's config file now names `unbrowse`, pointed at this machine's node.
+    let config = read_at(&m.home.join(".config/opencode/opencode.json"));
+    assert!(config.contains("\"mcp\"") && config.contains("unbrowse") && config.contains("mcp --agent first") || config.contains("--agent"), "opencode's config carries the entry: {config}");
+
+    // Running again changes nothing: the entry is already the node's.
+    let again = run(&m, &m.programs[0], Parts::ALL, false);
+    assert!(again.mcp.iter().all(|p| !p.changed), "a second install leaves the entry as it is: {again:?}");
+}
+
 /// The skill goes into the skills folder of every agent found here, and nowhere else: an agent that isn't installed gets
 /// nothing, so no folder an agent never reads is made to look like one it does.
 #[test]
@@ -61,7 +87,7 @@ fn a_copy_unbrowse_didnt_write_is_kept_beside_the_skills_and_never_deleted() {
     let own = m.home.join(".claude/skills/unbrowse");
     std::fs::create_dir_all(&own).unwrap();
     std::fs::write(own.join("SKILL.md"), "the owner's own skill").unwrap();
-    let done = run(&m, &m.programs[0], Parts { skill: true, commands: false }, false);
+    let done = run(&m, &m.programs[0], Parts { skill: true, commands: false, mcp: false, remove_commands: false }, false);
     assert_eq!(read_at(&own.join("SKILL.md")), SKILL);
     let kept = done.skill[0].kept.as_ref().expect("what was there is kept");
     assert_eq!(read_at(&kept.join("SKILL.md")), "the owner's own skill");
@@ -73,9 +99,9 @@ fn a_copy_unbrowse_didnt_write_is_kept_beside_the_skills_and_never_deleted() {
 fn a_copy_edited_after_its_install_is_the_owners() {
     let (_s, m) = machine("edited", &["claude"]);
     let own = m.home.join(".claude/skills/unbrowse");
-    run(&m, &m.programs[0], Parts { skill: true, commands: false }, false);
+    run(&m, &m.programs[0], Parts { skill: true, commands: false, mcp: false, remove_commands: false }, false);
     std::fs::write(own.join("SKILL.md"), "a line the owner added").unwrap();
-    let done = run(&m, &m.programs[0], Parts { skill: true, commands: false }, false);
+    let done = run(&m, &m.programs[0], Parts { skill: true, commands: false, mcp: false, remove_commands: false }, false);
     let kept = done.skill[0].kept.as_ref().expect("the edit is kept");
     assert_eq!(read_at(&kept.join("SKILL.md")), "a line the owner added");
     assert_eq!(read_at(&own.join("SKILL.md")), SKILL);
@@ -152,6 +178,7 @@ fn the_commands_are_links_to_the_programs_of_the_install_that_made_them() {
 
 /// The PATH line goes in once, into the file this shell reads, and a file that already names `~/.local/bin` is left
 /// exactly as it was, whatever put the line there.
+#[cfg(unix)]
 #[test]
 fn a_path_line_goes_in_once_and_a_shell_that_has_it_is_left_alone() {
     let _shell = ShellGuard::lock(Some("/bin/zsh"));
@@ -319,7 +346,7 @@ fn a_skills_folder_that_cant_be_made_is_said_and_the_file_there_kept() {
     let (_s, m) = machine("noskills", &["claude"]);
     std::fs::create_dir_all(m.home.join(".claude")).unwrap();
     std::fs::write(m.home.join(".claude/skills"), "a file of the owner's").unwrap();
-    let done = run(&m, &m.programs[0], Parts { skill: true, commands: false }, false);
+    let done = run(&m, &m.programs[0], Parts { skill: true, commands: false, mcp: false, remove_commands: false }, false);
     assert!(done.skill.is_empty(), "{done:?}");
     assert!(done.skipped.as_deref().unwrap_or_default().contains("skills"), "{done:?}");
     assert_eq!(read_at(&m.home.join(".claude/skills")), "a file of the owner's");
@@ -332,7 +359,7 @@ fn commands_that_cant_be_linked_are_said_and_add_no_path_line() {
     let (_s, m) = machine("nobin", &[]);
     std::fs::create_dir_all(m.home.join(".local")).unwrap();
     std::fs::write(m.home.join(".local/bin"), "a file of the owner's").unwrap();
-    let done = run(&m, &m.programs[0], Parts { skill: false, commands: true }, false);
+    let done = run(&m, &m.programs[0], Parts { skill: false, commands: true, mcp: false, remove_commands: false }, false);
     assert!(done.commands.is_empty(), "{done:?}");
     assert!(done.path_file.is_none(), "{done:?}");
     assert!(done.skipped.is_some(), "{done:?}");
@@ -347,8 +374,294 @@ fn a_path_line_that_cant_be_written_is_said() {
     for f in [".zprofile", ".bash_profile", ".profile", ".config/fish/config.fish"] {
         std::fs::create_dir_all(m.home.join(f)).unwrap();
     }
-    let done = run(&m, &m.programs[0], Parts { skill: false, commands: true }, false);
+    let done = run(&m, &m.programs[0], Parts { skill: false, commands: true, mcp: false, remove_commands: false }, false);
     assert_eq!(done.commands.len(), 3, "{done:?}");
     assert!(done.path_file.is_none(), "{done:?}");
     assert!(done.skipped.is_some(), "{done:?}");
+}
+
+/// Windows PATH directory cleaning strips `\\?\` / `\\?\UNC\` verbatim prefixes and trailing separators while preserving
+/// drive roots (`C:\`).
+#[test]
+fn windows_clean_dir_strips_verbatim_prefixes_and_trailing_separators() {
+    assert_eq!(
+        clean_windows_dir(Path::new(r"\\?\C:\Users\Lewis\AppData\Local\Programs\Unbrowse\")),
+        r"C:\Users\Lewis\AppData\Local\Programs\Unbrowse"
+    );
+    assert_eq!(
+        clean_windows_dir(Path::new(r"\\?\UNC\fileserver\tools\Unbrowse\\")),
+        r"\\fileserver\tools\Unbrowse"
+    );
+    assert_eq!(clean_windows_dir(Path::new(r"C:\Tools\Unbrowse")), r"C:\Tools\Unbrowse");
+    assert_eq!(clean_windows_dir(Path::new(r"C:\")), r"C:\");
+    assert_eq!(clean_windows_dir(Path::new(r"C:\\\")), r"C:\");
+    assert_eq!(clean_windows_dir(Path::new("")), "");
+}
+
+/// Adding Unbrowse's folder to Windows user `PATH` is idempotent (case-insensitive, trailing-backslash-insensitive,
+/// quote-insensitive, env-var-aware), preserves `%VAR%` placeholders unexpanded, quotes semicolon-containing paths,
+/// and never truncates long PATHs (>1024).
+#[test]
+fn windows_path_add_is_idempotent_preserves_env_vars_and_handles_long_paths() {
+    let target = r"C:\Users\Lewis\AppData\Local\Programs\Unbrowse";
+    assert_eq!(windows_path_add("", ""), None);
+    assert_eq!(windows_path_add("", target).as_deref(), Some(target));
+    assert_eq!(
+        windows_path_add(r"%USERPROFILE%\AppData\Local\Microsoft\WindowsApps;", target).as_deref(),
+        Some(r"%USERPROFILE%\AppData\Local\Microsoft\WindowsApps;C:\Users\Lewis\AppData\Local\Programs\Unbrowse")
+    );
+    // Already present with different casing, quotes, trailing slash or forward slashes: no duplicate.
+    assert_eq!(windows_path_add(r#"C:\Bin;"c:\users\lewis\appdata\local\programs\unbrowse\";C:\Tools"#, target), None);
+    assert_eq!(windows_path_add(r"C:/Users/Lewis/AppData/Local/Programs/Unbrowse/", target), None);
+    // Already present via %LOCALAPPDATA% in REG_EXPAND_SZ: matched without expanding stored text.
+    let vars = [("LOCALAPPDATA", r"C:\Users\Lewis\AppData\Local"), ("EMPTY", "")];
+    assert_eq!(
+        windows_path_add_for_value(r"%USERPROFILE%\bin;%LOCALAPPDATA%\Programs\Unbrowse", target, &vars, true),
+        None
+    );
+    // In REG_SZ Windows does NOT expand %LOCALAPPDATA%, so a literal placeholder must not block appending the real dir.
+    assert_eq!(
+        windows_path_add_for_value(r"%LOCALAPPDATA%\Programs\Unbrowse", target, &vars, false).as_deref(),
+        Some(r"%LOCALAPPDATA%\Programs\Unbrowse;C:\Users\Lewis\AppData\Local\Programs\Unbrowse")
+    );
+    assert_eq!(replace_ascii_case_insensitive("abc", "", "x"), "abc");
+    assert_eq!(replace_ascii_case_insensitive("ab", "abcd", "x"), "ab");
+    // Semicolon-containing install directory is quoted on add, recognised on repeat, and removed whole on uninstall.
+    let semi = r"C:\Tools;Portable\Unbrowse";
+    let with_semi = windows_path_add(r"C:\Bin", semi).expect("quoted semicolon dir added");
+    assert_eq!(with_semi, r#"C:\Bin;"C:\Tools;Portable\Unbrowse""#);
+    assert_eq!(split_windows_path(&with_semi), vec![r"C:\Bin", r#""C:\Tools;Portable\Unbrowse""#]);
+    assert_eq!(windows_path_add(&with_semi, semi), None, "quoted semicolon dir is deduplicated");
+    assert_eq!(windows_path_remove(&with_semi, semi).as_deref(), Some(r"C:\Bin"), "quoted semicolon dir removed whole");
+    // Long PATH (> 2,500 chars) survives intact without NSIS's 1024-char truncation.
+    let long_prefix: String = (0..60).map(|i| format!(r"C:\Tools\VeryLongToolDirectoryNumber{i:02}\bin")).collect::<Vec<_>>().join(";");
+    assert!(long_prefix.len() > 2048);
+    let added = windows_path_add(&long_prefix, target).expect("appended to long PATH");
+    assert!(added.starts_with(&long_prefix));
+    assert!(added.ends_with(target));
+    assert_eq!(windows_path_add(&added, target), None);
+}
+
+/// Auto-update version cache directories (`~/.unbrowse/versions/<ver>/...` or custom `UNBROWSE_HOME/versions/...`) are
+/// detected so Windows first-start setup never leaks an ephemeral version folder onto `HKCU\Environment\Path`.
+#[test]
+fn windows_version_cache_dir_is_detected_and_not_confused_with_install_dir() {
+    assert!(is_windows_version_cache_dir(r"C:\Users\Lewis\.unbrowse\versions\13.25.0\bin", None));
+    assert!(is_windows_version_cache_dir(r"c:/users/lewis/.unbrowse/versions/13.25.0", None));
+    assert!(is_windows_version_cache_dir(r"C:\Users\Lewis\.unbrowse\versions", None));
+    let custom_home = Path::new(r"D:\Data\UnbrowseHome");
+    assert!(is_windows_version_cache_dir(r"D:\Data\UnbrowseHome\versions\13.25.0\bin", Some(custom_home)));
+    assert!(!is_windows_version_cache_dir(r"C:\Users\Lewis\AppData\Local\Programs\Unbrowse", Some(custom_home)));
+    assert!(!is_windows_version_cache_dir(r"D:\Data\UnbrowseHome\bin", Some(custom_home)));
+}
+
+/// Removing Unbrowse's folder from Windows user `PATH` deletes only matching entries and leaves everything else intact.
+#[test]
+fn windows_path_remove_deletes_only_matching_entries() {
+    let target = r"C:\Users\Lewis\AppData\Local\Programs\Unbrowse";
+    assert_eq!(windows_path_remove(r"%USERPROFILE%\bin", ""), None);
+    assert_eq!(windows_path_remove(r"%USERPROFILE%\bin;C:\Tools", target), None);
+    assert_eq!(windows_path_remove(target, target).as_deref(), Some(""));
+    assert_eq!(
+        windows_path_remove(
+            r#"%USERPROFILE%\bin;"c:\users\lewis\appdata\local\programs\unbrowse\";C:\Tools"#,
+            target
+        )
+        .as_deref(),
+        Some(r"%USERPROFILE%\bin;C:\Tools")
+    );
+    let vars = [("LOCALAPPDATA", r"C:\Users\Lewis\AppData\Local")];
+    assert_eq!(
+        windows_path_remove_with_env(r"%LOCALAPPDATA%\Programs\Unbrowse;C:\Tools", target, &vars).as_deref(),
+        Some(r"C:\Tools")
+    );
+    // Uninstall only removes a PATH entry Unbrowse itself added; pre-existing tools folders stay untouched.
+    assert!(!windows_path_is_owned(None, r"C:\Tools"));
+    assert!(!windows_path_is_owned(Some(target), r"C:\Tools"));
+    assert!(windows_path_is_owned(Some(r"c:/users/lewis/appdata/local/programs/unbrowse/"), target));
+    assert_eq!(
+        windows_path_remove_owned(r"C:\Bin;C:\Tools", r"C:\Tools", None, &vars, true),
+        None,
+        "pre-existing tools folder already on PATH must not be removed on uninstall"
+    );
+    assert_eq!(
+        windows_path_remove_owned(r"C:\Bin;C:\Tools", r"C:\Tools", Some(target), &vars, true),
+        None,
+        "unrelated recorded owner must not authorise removing another PATH entry"
+    );
+    assert_eq!(
+        windows_path_remove_owned(
+            r"C:\Bin;C:\Users\Lewis\AppData\Local\Programs\Unbrowse",
+            target,
+            Some(target),
+            &vars,
+            true
+        )
+        .as_deref(),
+        Some(r"C:\Bin")
+    );
+    // In REG_SZ, owned uninstall removes only the literal directory Unbrowse added, preserving literal %LOCALAPPDATA%.
+    assert_eq!(
+        windows_path_remove_owned(
+            r"%LOCALAPPDATA%\Programs\Unbrowse;C:\Users\Lewis\AppData\Local\Programs\Unbrowse",
+            target,
+            Some(target),
+            &vars,
+            false
+        )
+        .as_deref(),
+        Some(r"%LOCALAPPDATA%\Programs\Unbrowse")
+    );
+    // Registering a second Unbrowse folder (e.g. an extracted ZIP alongside NSIS) preserves ownership of both folders
+    // independently, so uninstalling the first removes its entry while keeping ownership of the second intact.
+    let zip_dir = r"D:\Tools\unbrowse-zip";
+    let owners_one = windows_path_owners_add(None, target);
+    assert_eq!(owners_one, target);
+    let owners_two = windows_path_owners_add(Some(&owners_one), zip_dir);
+    assert_eq!(owners_two, format!("{target};{zip_dir}"));
+    assert_eq!(windows_path_owners_add(Some(&owners_two), target), owners_two, "duplicate owner add is a no-op");
+    assert!(windows_path_is_owned(Some(&owners_two), target));
+    assert!(windows_path_is_owned(Some(&owners_two), zip_dir));
+    assert!(!windows_path_is_owned(Some(&owners_two), r"C:\Tools"));
+    let path_both = format!(r"C:\Bin;{target};{zip_dir}");
+    let path_after_nsis = windows_path_remove_owned(&path_both, target, Some(&owners_two), &vars, true).unwrap();
+    assert_eq!(path_after_nsis, format!(r"C:\Bin;{zip_dir}"));
+    let owners_after_nsis = windows_path_owners_remove(Some(&owners_two), target).unwrap();
+    assert_eq!(owners_after_nsis, zip_dir);
+    assert_eq!(windows_path_owners_remove(None, target), None);
+    let path_after_zip =
+        windows_path_remove_owned(&path_after_nsis, zip_dir, Some(&owners_after_nsis), &vars, true).unwrap();
+    assert_eq!(path_after_zip, r"C:\Bin");
+    assert_eq!(windows_path_owners_remove(Some(&owners_after_nsis), zip_dir).as_deref(), Some(""));
+    // `remove_commands` runs cleanly without touching skills or failing on Unix.
+    let (_s, m) = machine("win-remove-parts", &[]);
+    let removed = run(&m, &m.programs[0], Parts { skill: false, commands: false, mcp: false, remove_commands: true }, true);
+    assert!(removed.skipped.is_none(), "{removed:?}");
+    assert!(removed.skill.is_empty());
+}
+
+/// On Windows, `ensure_windows_alias` places `unbrowse.exe` beside `unb.exe`, is idempotent on repeat runs, respects
+/// `--dry-run`, and never overwrites a different program already at `unbrowse.exe`.
+#[test]
+fn windows_alias_creates_idempotent_unbrowse_exe_and_preserves_foreign_file() {
+    let (_s, m) = machine("win-alias", &[]);
+    let dir = &m.programs[0];
+
+    // Without unb.exe present, no alias is created and no error is returned.
+    let absent = ensure_windows_alias(dir, false).unwrap();
+    assert!(!absent.changed);
+    assert!(!dir.join("unbrowse.exe").exists());
+    assert!(!same_file_bytes(&dir.join("missing-a"), &dir.join("missing-b")));
+
+    std::fs::write(dir.join("unb.exe"), b"unb-binary-bytes").unwrap();
+
+    let dry = ensure_windows_alias(dir, true).unwrap();
+    assert!(dry.changed);
+    assert!(!dir.join("unbrowse.exe").exists(), "dry run writes nothing");
+
+    let first = ensure_windows_alias(dir, false).unwrap();
+    assert!(first.changed);
+    assert!(first.note.is_none());
+    assert_eq!(std::fs::read(dir.join("unbrowse.exe")).unwrap(), b"unb-binary-bytes");
+
+    let second = ensure_windows_alias(dir, false).unwrap();
+    assert!(!second.changed);
+    assert!(second.note.is_none());
+
+    // A non-Unbrowse program already at unbrowse.exe (different length, and same length / different bytes) is preserved.
+    std::fs::remove_file(dir.join("unbrowse.exe")).unwrap();
+    std::fs::write(dir.join("unbrowse.exe"), b"somebody-elses-program").unwrap();
+    let foreign = ensure_windows_alias(dir, false).unwrap();
+    assert!(!foreign.changed);
+    assert!(foreign.note.is_some());
+    assert_eq!(std::fs::read(dir.join("unbrowse.exe")).unwrap(), b"somebody-elses-program");
+
+    std::fs::write(dir.join("unbrowse.exe"), b"Xnb-binary-bytes").unwrap();
+    let same_len_diff = ensure_windows_alias(dir, false).unwrap();
+    assert!(!same_len_diff.changed);
+    assert!(same_len_diff.note.is_some());
+
+    // Done::said() describes Windows registry PATH additions cleanly without saying "one line added".
+    let done = Done {
+        commands: vec![
+            Placed { what: "unb".into(), at: dir.join("unb.exe"), kept: None, changed: false, note: None },
+            Placed { what: "unbrowse".into(), at: dir.join("unbrowse.exe"), kept: None, changed: true, note: None },
+        ],
+        path_file: Some(Placed { what: "PATH".into(), at: PathBuf::from(WINDOWS_PATH_KEY), kept: None, changed: true, note: None }),
+        ..Done::default()
+    };
+    let said = done.said();
+    assert!(said.contains(r"added to HKCU\Environment\Path"), "{said}");
+    assert!(!said.contains("one line added"), "{said}");
+}
+
+/// Setup always binds the Unbrowse steering block into CLAUDE.md and AGENTS.md (plus any detected agent
+/// instruction files), preserves existing user instructions with a backup, replaces only the bounded block on
+/// upgrade, and is idempotent on repeat runs.
+#[test]
+fn setup_binds_steering_instructions_in_claude_md_and_agents_md_idempotently() {
+    let (_s, m) = machine("instructions", &["claude", "codex", "cursor"]);
+    let claude_md = m.home.join(".claude/CLAUDE.md");
+    let codex_agents = m.home.join(".codex/AGENTS.md");
+    let cursor_agents = m.home.join(".cursor/AGENTS.md");
+    std::fs::create_dir_all(claude_md.parent().unwrap()).unwrap();
+    std::fs::write(&claude_md, "# My Custom Rules\nKeep my rules intact.\n").unwrap();
+
+    // Dry run writes nothing.
+    let dry = run(&m, &m.programs[0], Parts { skill: true, commands: false, mcp: false, remove_commands: false }, true);
+    assert!(!codex_agents.exists(), "dry run must not create AGENTS.md");
+    assert_eq!(read_at(&claude_md), "# My Custom Rules\nKeep my rules intact.\n");
+    assert!(dry.instructions.iter().any(|p| p.at == claude_md && p.changed));
+
+    // Real run binds CLAUDE.md, AGENTS.md, and detected agent AGENTS.md while preserving user text.
+    let first = run(&m, &m.programs[0], Parts { skill: true, commands: false, mcp: false, remove_commands: false }, false);
+    assert!(first.instructions.iter().any(|p| p.at == claude_md && p.changed && p.kept.is_some()));
+    assert!(first.instructions.iter().any(|p| p.at == codex_agents && p.changed));
+    assert!(first.instructions.iter().any(|p| p.at == cursor_agents && p.changed));
+
+    let claude_text = read_at(&claude_md);
+    assert!(claude_text.contains("# My Custom Rules\nKeep my rules intact."), "{claude_text}");
+    assert!(claude_text.contains(INSTRUCTION_START) && claude_text.contains(INSTRUCTION_END), "{claude_text}");
+    assert!(claude_text.contains("unbrowse_do"), "{claude_text}");
+    assert!(read_at(&codex_agents).contains(INSTRUCTION_BLOCK));
+    assert!(read_at(&cursor_agents).contains(INSTRUCTION_BLOCK));
+    assert!(read_at(&m.home.join(".agents/skills/unbrowse/SKILL.md")) == SKILL);
+
+    // Repeat run is a strict no-op (changed == false everywhere).
+    let second = run(&m, &m.programs[0], Parts { skill: true, commands: false, mcp: false, remove_commands: false }, false);
+    assert!(second.instructions.iter().all(|p| !p.changed), "{second:?}");
+    assert_eq!(read_at(&claude_md), claude_text);
+
+    // Upgrading an older marker-bounded block replaces only the block and keeps surrounding text.
+    let older = format!("# Top\n\n{INSTRUCTION_START}\nold copy\n{INSTRUCTION_END}\n\n# Bottom\n");
+    let upgraded = upsert_instruction_block(&older).unwrap();
+    assert!(upgraded.starts_with("# Top\n\n"));
+    assert!(upgraded.ends_with("\n\n# Bottom\n"));
+    assert!(!upgraded.contains("old copy"));
+    assert!(upgraded.contains(INSTRUCTION_BLOCK));
+
+    // Stripping removes only the bounded block and preserves surrounding text.
+    let stripped = strip_instruction_block(&upgraded).unwrap();
+    assert_eq!(stripped, "# Top\n\n# Bottom\n");
+
+    // Uninstall (remove_commands) removes the steering block from instruction files and keeps user text intact.
+    let removed = run(&m, &m.programs[0], Parts { skill: false, commands: false, mcp: false, remove_commands: true }, false);
+    assert!(removed.instructions.iter().any(|p| p.at == claude_md && p.changed));
+    assert_eq!(read_at(&claude_md), "# My Custom Rules\nKeep my rules intact.\n");
+    assert!(!codex_agents.exists(), "newly created AGENTS.md removed when stripped empty");
+
+    // Non-UTF-8 file fails closed without modifying the file.
+    let bad_utf8 = m.home.join(".claude/BAD.md");
+    let bad_bytes = [0xffu8, 0xfe, 0x00, 0x80];
+    std::fs::write(&bad_utf8, bad_bytes).unwrap();
+    assert!(bind_instruction_file(&bad_utf8, "bad", false).is_err());
+    assert_eq!(std::fs::read(&bad_utf8).unwrap(), bad_bytes);
+
+    // Orphaned start marker fails closed on BOTH first and second runs, never eating user text.
+    let orphan = m.home.join(".claude/ORPHAN.md");
+    let orphan_content = format!("{INSTRUCTION_START}\n# User text that must survive\n");
+    std::fs::write(&orphan, &orphan_content).unwrap();
+    assert!(bind_instruction_file(&orphan, "orphan", false).is_err());
+    assert!(bind_instruction_file(&orphan, "orphan", false).is_err());
+    assert_eq!(read_at(&orphan), orphan_content);
 }

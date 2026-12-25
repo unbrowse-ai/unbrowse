@@ -29,18 +29,49 @@ pub struct Tabs {
     refs_target: Option<String>,
     /// Each page a page opened (a popup, a `target=_blank` link, a 3-D Secure window), by its opener.
     opened_from: HashMap<String, String>,
+    /// Each frame of another site that runs as its own target (a "Sign in with Google" button is one), by the page
+    /// or frame that holds it: what a window such a frame opens is followed through to the page.
+    frame_in: HashMap<String, String>,
 }
 
 impl Tabs {
     /// Notes which page opened a new one, from the event that announces it.
     pub fn on_event(&mut self, method: &str, params: &Value) {
+        if method == "Target.targetDestroyed" || method == "Target.detachedFromTarget" {
+            if let Some(target) = params["targetId"].as_str() {
+                self.frame_in.remove(target);
+            }
+            return;
+        }
         if method != "Target.targetCreated" && method != "Target.attachedToTarget" {
             return;
         }
         let info = &params["targetInfo"];
-        if let (Some(target), Some(opener)) = (info["targetId"].as_str(), info["openerId"].as_str()) {
-            self.opened_from.insert(target.to_string(), opener.to_string());
+        let Some(target) = info["targetId"].as_str() else { return };
+        if info["type"] == "iframe" {
+            if let Some(holder) = info["parentFrameId"].as_str() {
+                self.frame_in.insert(target.to_string(), holder.to_string());
+            }
+            return;
         }
+        // A window a frame of another site opened names that frame (its target, else only its frame id), not the
+        // page: the page that holds the frame is the opener a session follows.
+        if let Some(opener) = info["openerId"].as_str().or_else(|| info["openerFrameId"].as_str()) {
+            let page = self.page_holding(opener);
+            self.opened_from.insert(target.to_string(), page);
+        }
+    }
+
+    /// The page that holds the frame `at`, through frames of frames; `at` itself when it is no frame it knows.
+    fn page_holding(&self, at: &str) -> String {
+        let mut at = at;
+        for _ in 0..32 {
+            match self.frame_in.get(at) {
+                Some(holder) => at = holder,
+                None => break,
+            }
+        }
+        at.to_string()
     }
 }
 
@@ -212,6 +243,28 @@ mod tests {
         assert_eq!(session_page(&pages, &tabs.opened_from, "c"), None, "no tab yet");
         assert_eq!(session_of_page(&pages, &tabs.opened_from, "popup2").as_deref(), Some("a"));
         assert_eq!(session_of_page(&pages, &tabs.opened_from, "stray"), None);
+    }
+
+    /// A sign-in window opened by a frame of another site that a session's page holds (a site's "Sign in with
+    /// Google" button is one) is that session's. Chrome names the frame's own target as the window's opener, and the
+    /// frame names the page that holds it; a frame of a page that has closed opens nothing anybody follows.
+    #[test]
+    fn a_window_a_cross_site_frame_opened_is_its_pages_sessions() {
+        let pages = [page(1, Some("a"), "ta"), page(2, Some("b"), "tb"), page(3, None, "signin"), page(4, None, "by-frame-id"), page(5, None, "orphan")];
+        let mut tabs = Tabs::default();
+        tabs.on_event("Target.attachedToTarget", &json!({ "targetInfo": { "targetId": "button", "type": "iframe", "parentFrameId": "ta" } }));
+        tabs.on_event("Target.attachedToTarget", &json!({ "targetInfo": { "targetId": "inner", "type": "iframe", "parentFrameId": "button" } }));
+        tabs.on_event("Target.targetCreated", &json!({ "targetInfo": { "targetId": "signin", "type": "page", "openerId": "button" } }));
+        assert_eq!(session_page(&pages, &tabs.opened_from, "a"), Some(3), "the session acts in the sign-in window");
+        assert_eq!(session_of_page(&pages, &tabs.opened_from, "signin").as_deref(), Some("a"));
+        assert_eq!(session_page(&pages, &tabs.opened_from, "b"), Some(2), "another session keeps its own tab");
+        // Only the opener's frame named, a frame nested in another site's frame.
+        tabs.on_event("Target.targetCreated", &json!({ "targetInfo": { "targetId": "by-frame-id", "type": "page", "openerFrameId": "inner" } }));
+        assert_eq!(session_of_page(&pages, &tabs.opened_from, "by-frame-id").as_deref(), Some("a"));
+        // A frame gone with its page leaves nothing to follow.
+        tabs.on_event("Target.targetDestroyed", &json!({ "targetId": "button" }));
+        tabs.on_event("Target.targetCreated", &json!({ "targetInfo": { "targetId": "orphan", "type": "page", "openerId": "button" } }));
+        assert_eq!(session_of_page(&pages, &tabs.opened_from, "orphan"), None);
     }
 
     /// Only a command that acts on a page is moved to its tab.

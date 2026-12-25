@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any, Dict, Iterable, List, Optional
 
+from .._inputs import float_string
 from ..client import UnbrowseError, UnbrowseNode
 from ._tools import TOOLS
 
@@ -66,6 +68,55 @@ def _is_string_map(s: Optional[Dict[str, Any]]) -> bool:
     return bool(s) and s.get("type") == "object" and (s.get("additionalProperties") or {}).get("type") == "string"
 
 
+def _js_json(v: Any) -> str:
+    """Serializes a JSON value with JavaScript's JSON.stringify number rules: finite floats use
+    ``float_string`` (so ``1.0`` is ``1`` and ``-0.0`` is ``0``), and non-finite floats (NaN/Infinity)
+    serialize as ``null`` instead of invalid JSON tokens."""
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        return float_string(v) if math.isfinite(v) else "null"
+    if isinstance(v, str):
+        return json.dumps(v, ensure_ascii=False)
+    if isinstance(v, (list, tuple)):
+        return "[" + ",".join(_js_json(x) for x in v) + "]"
+    if isinstance(v, dict):
+        return "{" + ",".join(f"{json.dumps(str(k), ensure_ascii=False)}:{_js_json(val)}" for k, val in v.items()) + "}"
+    return json.dumps(v, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def _string_value(v: Any) -> str:
+    """One value of a string-valued map (a route's inputs) as the string both SDKs send for it: a float as
+    JavaScript writes it, anything else that isn't a string as its JS-compatible JSON, as the node itself
+    reads a bare value in such a map."""
+    if isinstance(v, str):
+        return v
+    if isinstance(v, float):
+        return float_string(v)
+    return _js_json(v)
+
+
+def _as_schema(s: Optional[Dict[str, Any]], v: Any) -> Any:
+    """An argument as its schema says: a string-valued map's values as strings, and a list of records (a
+    batch's pages) with only each record's own arguments, theirs read the same way, so a page's own inputs
+    are strings as the call's are."""
+    if _is_string_map(s) and isinstance(v, dict):
+        # Missing inputs use the route defaults. Nulls inside a JSON value remain part of that value.
+        return {n: _string_value(x) for n, x in v.items() if x is not None}
+    items = (s or {}).get("items") or {}
+    props = items.get("properties") if isinstance(items, dict) else None
+    if props and isinstance(v, list):
+        return [
+            {n: _as_schema(props[n], x) for n, x in page.items() if n in props and x is not None} if isinstance(page, dict) else page
+            for page in v
+        ]
+    return v
+
+
 def run_tool(node: UnbrowseNode, spec: Dict[str, Any], given: Optional[Dict[str, Any]]) -> Any:
     """Runs one tool against the node and answers what the MCP server would: the node's own JSON, in its snake case, or
     ``{"error", "code"}`` when the call fails. It never raises for a failed call."""
@@ -76,7 +127,7 @@ def run_tool(node: UnbrowseNode, spec: Dict[str, Any], given: Optional[Dict[str,
             # Only the tool's own arguments; a model in non-strict mode may send None for one it leaves out.
             if k not in props or v is None:
                 continue
-            args[k] = {n: x if isinstance(x, str) else json.dumps(x) for n, x in v.items()} if _is_string_map(props[k]) and isinstance(v, dict) else v
+            args[k] = _as_schema(props[k], v)
         # As the MCP server answers a call missing an argument it needs.
         for k in spec["input_schema"].get("required", []):
             if args.get(k) in (None, ""):

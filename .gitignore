@@ -47,3 +47,6 @@ LOCAL-USE.md
 .wrangler.preview.*
 unbrowse-telemetry/.wrangler/
 unbrowse-ci-shots/.wrangler/
+
+/.spec-cache/
+/gen/

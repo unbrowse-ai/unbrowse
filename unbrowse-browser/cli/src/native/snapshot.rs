@@ -184,6 +184,7 @@ pub struct SnapshotOptions {
     pub compact: bool,
     pub depth: Option<usize>,
     pub urls: bool,
+    pub fast: bool,
 }
 
 struct TreeNode {
@@ -341,6 +342,18 @@ pub async fn take_snapshot(
     frame_id: Option<&str>,
     iframe_sessions: &HashMap<String, String>,
 ) -> Result<String, String> {
+    if options.fast
+        && options.selector.is_none()
+        && options.depth.is_none()
+        && !options.compact
+        && frame_id.is_none()
+    {
+        if let Ok(fast_tree) = take_fast_dom_snapshot(client, session_id, ref_map).await {
+            if fast_tree != "(empty)" {
+                return Ok(fast_tree);
+            }
+        }
+    }
     client
         .send_command_no_params("DOM.enable", Some(session_id))
         .await?;
@@ -1915,4 +1928,391 @@ mod tests {
 
         assert_eq!(nodes[0].role, "LabelText"); // unchanged
     }
+
+    #[test]
+    fn fast_dom_snapshot_formats_elements_and_registers_selector_refs() {
+        let mut ref_map = RefMap::new();
+        let items = vec![
+            FastDomElement {
+                node: 1,
+                role: "textbox".into(),
+                label: "Search".into(),
+                value: String::new(),
+                href: String::new(),
+                ctx: String::new(),
+                checked: None,
+                expanded: None,
+                hint: None,
+            },
+            FastDomElement {
+                node: 2,
+                role: "link".into(),
+                label: "238 comments".into(),
+                value: String::new(),
+                href: "item?id=50843712".into(),
+                ctx: "1. Show HN: Fast browser".into(),
+                checked: None,
+                expanded: None,
+                hint: None,
+            },
+        ];
+        let out = format_fast_dom_snapshot(&items, "sess-1", Some("fast:doc1"), &mut ref_map);
+        assert!(out.contains(r#"- textbox "Search" [ref=e1]"#), "{out}");
+        assert!(
+            out.contains(r#"- link "238 comments" [ref=e2] href="item?id=50843712" ctx="1. Show HN: Fast browser""#),
+            "{out}"
+        );
+        let e1 = ref_map.get("e1").expect("e1 registered");
+        assert_eq!(e1.selector.as_deref(), Some(r#"[data-unb-fast="1"]"#));
+        assert_eq!(e1.backend_node_id, None);
+        let e2 = ref_map.get("e2").expect("e2 registered");
+        assert_eq!(e2.selector.as_deref(), Some(r#"[data-unb-fast="2"]"#));
+        assert_eq!(e2.role, "link");
+    }
+
+    #[test]
+    fn fast_dom_snapshot_preserves_durable_refs_across_repeated_snapshots() {
+        let mut ref_map = RefMap::new();
+        let items = vec![
+            FastDomElement {
+                node: 1,
+                role: "textbox".into(),
+                label: "Email".into(),
+                value: String::new(),
+                href: String::new(),
+                ctx: String::new(),
+                checked: None,
+                expanded: None,
+                hint: None,
+            },
+            FastDomElement {
+                node: 2,
+                role: "button".into(),
+                label: "Continue".into(),
+                value: String::new(),
+                href: String::new(),
+                ctx: String::new(),
+                checked: None,
+                expanded: None,
+                hint: None,
+            },
+        ];
+
+        ref_map.begin_snapshot();
+        let first = format_fast_dom_snapshot(&items, "sess-1", Some("fast:doc1"), &mut ref_map);
+        assert!(first.contains(r#"- button "Continue" [ref=e2]"#), "{first}");
+
+        // Simulate unbrowse-node `browse::look()` running `snapshot -i` right before `click e2`:
+        // the same document's unchanged controls MUST keep their exact refs (`e1`, `e2`),
+        // and newly appeared elements get the next monotonic ref (`e3`).
+        let mut items_with_new = items.clone();
+        items_with_new.push(FastDomElement {
+            node: 3,
+            role: "link".into(),
+            label: "Forgot password".into(),
+            value: String::new(),
+            href: "/reset".into(),
+            ctx: String::new(),
+            checked: None,
+            expanded: None,
+            hint: None,
+        });
+        ref_map.begin_snapshot();
+        let second =
+            format_fast_dom_snapshot(&items_with_new, "sess-1", Some("fast:doc1"), &mut ref_map);
+        assert!(second.contains(r#"- textbox "Email" [ref=e1]"#), "{second}");
+        assert!(second.contains(r#"- button "Continue" [ref=e2]"#), "{second}");
+        assert!(second.contains(r#"- link "Forgot password" [ref=e3]"#), "{second}");
+        assert!(ref_map.get("e2").is_some(), "e2 must stay valid in RefMap across snapshot -i");
+
+        // Navigating to a new document mints fresh monotonic refs (`e4`, `e5`) and invalidates old refs.
+        ref_map.begin_snapshot();
+        let navigated =
+            format_fast_dom_snapshot(&items, "sess-1", Some("fast:doc2"), &mut ref_map);
+        assert!(navigated.contains(r#"- textbox "Email" [ref=e4]"#), "{navigated}");
+        assert!(navigated.contains(r#"- button "Continue" [ref=e5]"#), "{navigated}");
+        assert!(ref_map.get("e1").is_none() && ref_map.get("e2").is_none());
+    }
+}
+
+#[derive(Clone, serde::Deserialize)]
+struct FastDomElement {
+    node: u64,
+    role: String,
+    label: String,
+    #[serde(default)]
+    value: String,
+    #[serde(default)]
+    href: String,
+    #[serde(default)]
+    ctx: String,
+    #[serde(default)]
+    checked: Option<String>,
+    #[serde(default)]
+    expanded: Option<String>,
+    #[serde(default)]
+    hint: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct FastDomSnapshotPayload {
+    #[serde(default)]
+    doc: String,
+    #[serde(default)]
+    items: Vec<FastDomElement>,
+}
+
+/// Single-call direct-DOM interactive snapshot (no `Accessibility.getFullAXTree`).
+/// Stamps a transient `data-unb-fast` id on each visible interactive element so subsequent
+/// `click`/`fill`/`select` commands resolve directly via CSS selector without an AXTree walk.
+const FAST_DOM_SNAPSHOT_JS: &str = r#"(() => {
+  if (!document.body) return { doc: '', items: [] };
+  const state = (window.__unbFast ||= {
+    next: 1,
+    doc: 'fast:' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2),
+  });
+  const safe = (e) => !['password', 'file', 'hidden'].includes(e.type);
+  const visible = (e) =>
+    !e.closest('[aria-hidden="true"],[inert]') &&
+    (typeof e.checkVisibility === 'function'
+      ? e.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+      : e.offsetParent !== null);
+  const accName = (e, seen = new Set()) => {
+    if (!e || seen.has(e)) return '';
+    seen.add(e);
+    const labelled = (e.getAttribute('aria-labelledby') || '')
+      .split(/\s+/)
+      .map((id) => accName(document.getElementById(id), seen))
+      .filter(Boolean)
+      .join(' ');
+    const txt =
+      labelled ||
+      e.getAttribute('aria-label') ||
+      [...(e.labels || [])].map((l) => accName(l, seen)).filter(Boolean).join(' ') ||
+      (['button', 'submit', 'reset'].includes(e.type) ? e.value : '') ||
+      e.getAttribute('alt') ||
+      (e.tagName === 'INPUT' ? '' : e.innerText || e.textContent || '') ||
+      e.getAttribute('title') ||
+      e.getAttribute('placeholder') ||
+      '';
+    return txt.replace(/\s+/g, ' ').trim().slice(0, 100);
+  };
+  const roles = [
+    'button', 'link', 'checkbox', 'radio', 'switch', 'tab',
+    'menuitem', 'option', 'combobox', 'textbox', 'searchbox', 'spinbutton'
+  ];
+  const selector =
+    'a[href],button,input,textarea,select,summary,[contenteditable="true"],' +
+    roles.map((r) => '[role="' + r + '"]').join(',');
+  const roleOf = (e) => {
+    const exp = e.getAttribute('role');
+    if (roles.includes(exp)) return exp;
+    if (e.tagName === 'BUTTON' || e.tagName === 'SUMMARY') return 'button';
+    if (e.tagName === 'A') return 'link';
+    if (e.tagName === 'SELECT') return 'combobox';
+    if (e.tagName === 'TEXTAREA' || e.isContentEditable) return 'textbox';
+    if (e.tagName === 'INPUT') {
+      if (['checkbox', 'radio'].includes(e.type)) return e.type;
+      if (['button', 'submit', 'reset', 'image'].includes(e.type)) return 'button';
+      if (e.type === 'search') return 'searchbox';
+      if (e.type === 'number') return 'spinbutton';
+      if (!e.type || ['text', 'email', 'url', 'tel'].includes(e.type)) return 'textbox';
+    }
+    return null;
+  };
+  const ctxOf = (e) => {
+    const row = e.closest('tr,li,article,[role="row"],form');
+    if (!row) return '';
+    if (row.tagName === 'TR' && row.previousElementSibling && row.previousElementSibling.tagName === 'TR') {
+      const prev = row.previousElementSibling;
+      if (!prev.querySelector('input,button,select,textarea')) {
+        const pt = (prev.innerText || '').replace(/\s+/g, ' ').trim();
+        if (pt.length > 0 && pt.length <= 120) return pt.slice(0, 90);
+      }
+    }
+    const raw = (row.innerText || '').replace(/\s+/g, ' ').trim();
+    return raw.length > 0 && raw.length <= 120 ? raw.slice(0, 90) : '';
+  };
+  const out = [];
+  const seenKey = new Set();
+  const skipTags = new Set([
+    'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'META', 'LINK', 'BR', 'HR', 'HEAD'
+  ]);
+  // Preserve stylesheet cursor:pointer and JS-assigned el.onclick controls
+  // alongside native controls without a second CDP call, capping cursor-only
+  // entries so native controls are never starved on large pages.
+  const MAX_NATIVE = 60;
+  const MAX_CURSOR = 200;
+  let nativeCount = 0;
+  let cursorCount = 0;
+  for (const e of document.body.querySelectorAll('*')) {
+    if (nativeCount >= MAX_NATIVE && cursorCount >= MAX_CURSOR) break;
+    if (skipTags.has(e.tagName)) continue;
+    const isNative = e.matches(selector);
+    if (isNative) {
+      if (nativeCount >= MAX_NATIVE) continue;
+    } else if (cursorCount >= MAX_CURSOR) {
+      continue;
+    }
+    if (!safe(e) || !visible(e) || e.matches(':disabled') || e.closest('[aria-disabled="true"]')) continue;
+    let rname = isNative ? roleOf(e) : null;
+    let hint = null;
+    if (!isNative && !e.parentElement?.closest(selector)) {
+      const hasPointer = getComputedStyle(e).cursor === 'pointer';
+      const onclick = e.hasAttribute('onclick') || typeof e.onclick === 'function';
+      const hasTabIndex = e.hasAttribute('tabindex') && e.tabIndex >= 0;
+      if (!hasPointer && !onclick && !hasTabIndex) continue;
+      if (
+        hasPointer &&
+        !onclick &&
+        !hasTabIndex &&
+        e.parentElement &&
+        getComputedStyle(e.parentElement).cursor === 'pointer'
+      ) {
+        continue;
+      }
+      if (hasPointer || onclick) {
+        rname = 'clickable';
+        hint = [hasPointer && 'cursor:pointer', onclick && 'onclick'].filter(Boolean).join(', ');
+      } else {
+        rname = 'focusable';
+        hint = 'tabindex';
+      }
+    }
+    if (!rname) continue;
+    const r = e.getBoundingClientRect();
+    if (r.width <= 1 || r.height <= 1) continue;
+    const cx = r.x + r.width / 2;
+    const cy = r.y + r.height / 2;
+    if (!hint && (cx < 0 || cx >= innerWidth || cy < 0 || cy >= innerHeight * 1.5)) continue;
+    const label = accName(e) || rname;
+    const href = e.tagName === 'A' ? (e.getAttribute('href') || '').slice(0, 80) : '';
+    const ctx = ctxOf(e);
+    const value = !hint && 'value' in e ? String(e.value || '').slice(0, 60) : '';
+    const key = rname + '|' + label + '|' + href + '|' + Math.round(r.y / 10);
+    if (seenKey.has(key)) continue;
+    seenKey.add(key);
+    if (hint) {
+      cursorCount++;
+    } else {
+      nativeCount++;
+    }
+    let id = Number(e.getAttribute('data-unb-fast'));
+    if (!id) {
+      id = state.next++;
+      e.setAttribute('data-unb-fast', String(id));
+    }
+    const checked = ['checkbox', 'radio'].includes(e.type)
+      ? String(e.checked)
+      : e.getAttribute('aria-checked');
+    const expanded = e.getAttribute('aria-expanded');
+    out.push({
+      node: id,
+      role: rname,
+      hint,
+      label,
+      value,
+      href,
+      ctx: ctx && ctx !== label ? ctx : '',
+      checked: checked || null,
+      expanded: expanded || null,
+    });
+  }
+  return { doc: state.doc, items: out };
+})()"#;
+
+fn format_fast_dom_snapshot(
+    items: &[FastDomElement],
+    page_session: &str,
+    doc_id: Option<&str>,
+    ref_map: &mut RefMap,
+) -> String {
+    let durable = doc_id
+        .filter(|d| !d.is_empty())
+        .is_some_and(|d| ref_map.observe_document(page_session, None, page_session, Some(d)));
+    let mut lines = Vec::with_capacity(items.len());
+    let mut next = ref_map.next_ref_num();
+    for item in items {
+        let node_key = item.node as i64;
+        let ref_id = if durable {
+            if let Some(existing) = ref_map.durable_ref(page_session, None, node_key) {
+                existing.to_string()
+            } else {
+                let fresh = format!("e{next}");
+                next += 1;
+                ref_map.remember_durable_ref(page_session, None, node_key, &fresh);
+                fresh
+            }
+        } else {
+            let fresh = format!("e{next}");
+            next += 1;
+            fresh
+        };
+        let selector = format!(r#"[data-unb-fast="{}"]"#, item.node);
+        ref_map.add_selector(ref_id.clone(), selector, &item.role, &item.label, None);
+        let escaped_label = item.label.replace('"', "\\\"");
+        let mut attrs = Vec::new();
+        if let Some(ref c) = item.checked {
+            attrs.push(format!("checked={c}"));
+        }
+        if let Some(ref exp) = item.expanded {
+            attrs.push(format!("expanded={exp}"));
+        }
+        if !item.value.is_empty() {
+            attrs.push(format!("value=\"{}\"", item.value.replace('"', "\\\"")));
+        }
+        attrs.push(format!("ref={ref_id}"));
+        let mut line = format!("- {} \"{}\" [{}]", item.role, escaped_label, attrs.join(", "));
+        if let Some(hint) = &item.hint {
+            line.push_str(&format!(" [{hint}]"));
+        }
+        if !item.href.is_empty() {
+            line.push_str(&format!(" href=\"{}\"", item.href.replace('"', "\\\"")));
+        }
+        if !item.ctx.is_empty() {
+            line.push_str(&format!(" ctx=\"{}\"", item.ctx.replace('"', "\\\"")));
+        }
+        lines.push(line);
+    }
+    ref_map.set_next_ref_num(next);
+    if lines.is_empty() {
+        "(empty)".to_string()
+    } else {
+        lines.join("\n")
+    }
+}
+
+async fn take_fast_dom_snapshot(
+    client: &CdpClient,
+    session_id: &str,
+    ref_map: &mut RefMap,
+) -> Result<String, String> {
+    let result: EvaluateResult = client
+        .send_command_typed(
+            "Runtime.evaluate",
+            &EvaluateParams {
+                expression: FAST_DOM_SNAPSHOT_JS.to_string(),
+                return_by_value: Some(true),
+                await_promise: Some(false),
+            },
+            Some(session_id),
+        )
+        .await?;
+    if let Some(exception) = result.exception_details {
+        let detail = exception
+            .exception
+            .and_then(|e| e.description)
+            .unwrap_or(exception.text);
+        return Err(format!("Fast DOM snapshot failed: {detail}"));
+    }
+    let val = result.result.value.unwrap_or(Value::Null);
+    let payload: FastDomSnapshotPayload =
+        serde_json::from_value(val).map_err(|e| format!("Fast DOM snapshot parse failed: {e}"))?;
+    let doc_id = (!payload.doc.is_empty()).then_some(payload.doc.as_str());
+    Ok(format_fast_dom_snapshot(
+        &payload.items,
+        session_id,
+        doc_id,
+        ref_map,
+    ))
 }

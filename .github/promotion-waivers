@@ -6,3 +6,6 @@
 13.22.0 coverage Lewis, 2026-12-03: ship 13.22.0 promoted from v13.22.0-rc.2 + PR #1133 (decide.list-launch-and-use-to-own); core CI/Coverage/Node/Window verified on release/13.22 and PR #1133
 13.22.0 bank Lewis, 2026-12-03: ship 13.22.0 promoted from v13.22.0-rc.2 + PR #1133 while external-site gate-bank slice flakes are tracked separately
 13.22.0 top1k Lewis, 2026-12-03: ship 13.22.0 promoted from v13.22.0-rc.2 + PR #1133 without re-running the 1k-site bench on the public sync tree
+13.23.0 coverage Lewis, 2026-12-25: ship 13.23.0 with rust:browser-cli at 89.61% (0.39% below 90%; unbrowse-node 91.39%, browser-core 93.46%, sdk:typescript 99.88%, sdk:python 99.33%, Coverage run 51700426552)
+13.23.0 bank Lewis, 2026-12-25: ship 13.23.0 from verified staging + PR #809 while external-site full gate-bank runs separately
+13.23.0 top1k Lewis, 2026-12-25: ship 13.23.0 before test-banks/gate/promoted-1k.json baseline is recorded from top1k run 51592178620

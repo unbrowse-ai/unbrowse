@@ -2,7 +2,7 @@
 """The skills this repository ships (skills/*/SKILL.md), checked without a model (UNB-235).
 
 A skill is read by an agent that will act on every word of it, so what it names must exist:
-- its frontmatter has the folder's `name` and a `description` an agent can choose it by (the description is what makes
+- its frontmatter parses as YAML (a plain value holding ': ' makes installers skip the skill), has the folder's `name` and a `description` an agent can choose it by (the description is what makes
   it trigger: 50 to 1024 characters);
 - every file it links or names (`[x](references/a.md)`, `scripts/unbrowse-verify`) is there;
 - every node tool it names (`unbrowse_do`, ...) is one the node lists now (`--tools`, the tools.json mcp_check.py
@@ -36,12 +36,34 @@ def frontmatter(text):
     return out
 
 
+def unparseable_values(text):
+    """Frontmatter keys whose value a YAML parser refuses: a plain (unquoted) value may not hold ": " or " #", nor
+    start with an indicator. Installers parse the frontmatter as YAML and skip the skill on that error (`npx skills
+    add` did, for skills/unbrowse, 9 Dec 2026), so quote such a value."""
+    if not text.startswith("---\n"):
+        return []
+    head = text[4 : text.find("\n---", 4)]
+    bad = []
+    for line in head.splitlines():
+        if ":" not in line or line.startswith((" ", "#")):
+            continue
+        key, value = line.split(":", 1)
+        value = value.strip()
+        if not value or value[0] in "\"'|>[{":
+            continue
+        if ": " in value or " #" in value or value.endswith(":") or value[0] in "-?:,]}&*!%@`":
+            bad.append(key.strip())
+    return bad
+
+
 def check(skill_dir, tools):
     text = (skill_dir / "SKILL.md").read_text()
     meta = frontmatter(text)
     problems = []
     if meta.get("name") != skill_dir.name:
         problems.append(f"frontmatter name is {meta.get('name')!r}, the folder {skill_dir.name!r}")
+    for key in unparseable_values(text):
+        problems.append(f"frontmatter {key} is plain YAML holding ': ' or ' #', so installers skip the skill: quote it")
     description = meta.get("description", "")
     if not 50 <= len(description) <= 1024:
         problems.append(f"description is {len(description)} characters: 50 to 1024 lets an agent choose by it")

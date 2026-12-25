@@ -1,0 +1,18 @@
+{
+  "claim": "unbrowse-node-app passes cargo clippy --all-targets --locked -- -D warnings cleanly without redundant guard or rlim_t useless conversion warnings",
+  "test": [
+    "sh",
+    "-c",
+    "cargo clippy --manifest-path unbrowse-node/Cargo.toml -p unbrowse-node-app --all-targets --locked -- -D warnings"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/main.rs"
+  ],
+  "role": "execution",
+  "verifier_inputs": [],
+  "qualified": {
+    "at": "2026-12-04T07:31:07.321697+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}

@@ -115,24 +115,46 @@ pub fn form_address_pieces(html: &str, page: &Url) -> Vec<String> {
 /// the page was asked sits in its own address and in few of its links: the menus go elsewhere without it. Only
 /// where the page links to enough of its own site to say so. Lowercased, with each piece's place.
 pub fn link_address_pieces(html: &str, page: &Url) -> Vec<(usize, String)> {
+    link_path_evidence(html, page).0
+}
+
+/// Read the fixed prefix and the evidence for a variable last piece in one pass.
+/// Two distinct links must change just that piece and name their own replacement.
+/// Fragments, repetitions of one link and links to other sections do not count.
+pub fn link_path_evidence(html: &str, page: &Url) -> (Vec<(usize, String)>, bool) {
     const ENOUGH_LINKS: usize = 12;
     let doc = Html::parse_document(html);
     let pieces = |u: &Url| -> Vec<String> { u.path_segments().map(|s| s.filter(|p| !p.is_empty()).map(|p| p.to_lowercase()).collect()).unwrap_or_default() };
     let here = pieces(page);
+    let mut siblings = std::collections::BTreeSet::new();
     let links: Vec<Vec<String>> = doc
         .select(&sel("a[href]"))
-        .filter_map(|a| a.value().attr("href").and_then(|h| page.join(h).ok()))
-        .filter(|to| to.host_str() == page.host_str() && to.path() != page.path() && to.path() != "/")
-        .map(|to| pieces(&to))
+        .filter_map(|a| {
+            let to = page.join(a.value().attr("href")?).ok()?;
+            if to.host_str() != page.host_str() || to.path() == page.path() || to.path() == "/" {
+                return None;
+            }
+            let path = pieces(&to);
+            if siblings.len() < 2 && here.len() >= 2 && path.len() == here.len() && path != here
+                && path[..path.len() - 1] == here[..here.len() - 1] && to.origin() == page.origin()
+            {
+                let last = percent_encoding::percent_decode_str(path.last()?).decode_utf8_lossy();
+                if crate::trace::carries_whole(&a.text().collect::<String>(), &last) {
+                    siblings.insert(last.into_owned());
+                }
+            }
+            Some(path)
+        })
         .collect();
     if links.len() < ENOUGH_LINKS {
-        return Vec::new();
+        return (Vec::new(), siblings.len() >= 2);
     }
-    here.iter()
+    let shared = here.iter()
         .enumerate()
         .filter(|(at, piece)| links.iter().filter(|l| l.get(*at) == Some(*piece)).count() * 5 >= links.len() * 4)
         .map(|(at, piece)| (at, piece.clone()))
-        .collect()
+        .collect();
+    (shared, siblings.len() >= 2)
 }
 
 /// Reads what the form sending to this page takes. Only a GET form asks for a page: a POST changes something.
@@ -397,4 +419,14 @@ mod tests {
         assert!(link_address_pieces(r#"<a href="/en/a">a</a><a href="/en/b">b</a>"#, &page).is_empty());
     }
 
+    #[test]
+    fn only_distinct_named_links_under_the_same_parent_vary_the_subject() {
+        let page = "https://manual.example/guide/rotate".parse().unwrap();
+        let links = r#"<a href="reverse"><code>reverse()</code></a>
+            <a href="reverse#usage">reverse</a><a href="other">Next</a>
+            <a href="/else/slice">slice</a><a href="https://else.example/guide/slice">slice</a>"#;
+        assert!(!link_path_evidence(links, &page).1);
+        let more = format!("{links}<a href='take%20last'>Take last</a>");
+        assert!(link_path_evidence(&more, &page).1);
+    }
 }

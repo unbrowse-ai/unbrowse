@@ -21,22 +21,22 @@ pub fn view(a: *App, c: *ui.Context) void {
     }
     if (!a.advanced()) {
         {
-            const sec = section(c, "General", "Control whether Unbrowse is active and whether you earn by sharing your APIs.");
+            const sec = section(c, "General", "Control whether connected AI apps can reach your sites.");
             defer sec.end();
-            toggle(a, c, "Pause Unbrowse", "AI apps get a clear refusal while paused.", s.paused, "paused");
-            shareSimple(a, c, s.share_routes);
+            toggle(a, c, "Pause AI connections", "Temporarily pause all AI app requests.", s.paused, "paused");
         }
-        look.rule(c);
-        payingSimple(a, c, s.max_fetch_usdc);
-        look.rule(c);
-        mappingSimple(a, c, s);
         look.rule(c);
         accountAndUpdates(a, c, s.auto_update);
         look.rule(c);
         {
-            const sec = section(c, "Advanced", "Developer tools, route details, and crypto/protocol settings.");
+            const r = ui.div(c).row().wFull().gap(8).itemsCenter();
+            defer r.end();
+            if (look.ghost(c, if (a.settings_advanced) "Advanced  ▾" else "Advanced  ›", .{})) a.settings_advanced = !a.settings_advanced;
+        }
+        if (a.settings_advanced) {
+            const sec = section(c, "Advanced", "Switch to the full Unbrowse interface with routes, wallet, and network tools.");
             defer sec.end();
-            toggle(a, c, "Advanced mode", "Show developer tools, route details, and crypto/protocol settings", false, "advanced");
+            toggle(a, c, "Advanced mode", "Show the full Unbrowse interface with all screens, routes, and wallet controls", false, "advanced");
         }
         return;
     }
@@ -71,7 +71,7 @@ pub fn view(a: *App, c: *ui.Context) void {
             f.end();
         }
         look.rule(c);
-        sharing(a, c, s.share_routes, s.list_per_day);
+        sharing(a, c, s.share_routes, s.list_per_day, s.listing_budget_usdc_per_day);
         look.rule(c);
         paying(a, c, s.max_fetch_usdc);
         look.rule(c);
@@ -90,83 +90,25 @@ pub fn view(a: *App, c: *ui.Context) void {
             defer sec.end();
             toggle(a, c, "Advanced mode", "Show developer tools, route details, and crypto/protocol settings", true, "advanced");
         }
-        // Advanced: launching the owner's entries' coins, which spends their UNB by itself.
+        // Advanced: launching the owner's entries' coins, and usage telemetry (tucked away here).
         look.rule(c);
         {
             const r = ui.div(c).row().wFull().gap(8).itemsCenter();
             defer r.end();
             if (look.ghost(c, if (a.settings_advanced) "Advanced  ▾" else "Advanced  ›", .{})) a.settings_advanced = !a.settings_advanced;
-            look.small(c, "Launching your entries' coins, which spends your UNB by itself");
+            look.small(c, "Launching your entries' coins and usage telemetry");
         }
-        if (a.settings_advanced) devBuy(a, c, s.coin_dev_buy_bps);
-    }
-}
-
-/// Simple Mode sharing toggle: On ("used") or Off ("off").
-fn shareSimple(a: *App, c: *ui.Context, mode: []const u8) void {
-    ui.key(c, "share_simple");
-    const r = ui.div(c).row().wFull().gap(16).itemsStart();
-    defer r.end();
-    const w = ui.div(c).column().grow().gap(2);
-    look.label(c, "Make money sharing your APIs");
-    look.small(c, "Share site connections you learn so other users can pay to use them. Your logins never leave your computer.");
-    w.end();
-    var v = !std.mem.eql(u8, mode, "off");
-    if (look.toggle(c, &v)) a.saveSetting("share_routes", .{ .string = if (v) "used" else "off" });
-}
-
-/// Simple Mode per-request spend limit.
-fn payingSimple(a: *App, c: *ui.Context, max: f64) void {
-    const sec = section(c, "Max spend per request ($)", "The most Unbrowse pays automatically for a single shared app connection.");
-    defer sec.end();
-    App.seed(&a.max_fetch_field, &a.max_fetch_seen, c.print("{d}", .{max}));
-    const f = kit.field(c, "Max spend per request ($)", .{ .hint = "0 uses only free connections and your own." });
-    defer f.end();
-    const r = ui.div(c).row().gap(8).itemsCenter();
-    defer r.end();
-    const res = ui.textField(c, &a.max_fetch_field, .{ .width = .{ .px = 120 } });
-    const n = maxFetch(a.max_fetch_field.text());
-    const ok = if (n) |v| v != max else false;
-    if ((look.secondary(c, "Save maximum", .{ .disabled = !ok }) or (res.submitted and ok))) a.saveSetting("max_fetch_usdc", .{ .float = n.? });
-}
-
-/// Simple Mode exclusions.
-fn mappingSimple(a: *App, c: *ui.Context, s: anytype) void {
-    const sec = section(c, "Sites to never touch", "Unbrowse will never open or learn from these sites.");
-    defer sec.end();
-    {
-        const box = ui.div(c).column().wFull().bg(c.theme.surface).rounded(10).border(look.x(c).frame).clip();
-        defer box.end();
-        if (s.excluded.len == 0) {
-            const d = ui.div(c).p(12);
-            defer d.end();
-            look.body(c, "No sites excluded.");
+        if (a.settings_advanced) {
+            devBuy(a, c, s.coin_dev_buy_bps);
+            look.rule(c);
+            telemetrySection(a, c, s.telemetry);
         }
-        for (s.excluded, 0..) |h, i| {
-            if (i > 0) look.rule(c);
-            ui.key(c, h);
-            const r = ui.div(c).row().wFull().px(12).py(8).itemsCenter();
-            defer r.end();
-            look.label(c, h);
-            ui.spacer(c);
-            if (look.ghost(c, c.print("Remove {s}", .{h}), .{})) setExcluded(a, s.excluded, null, h);
-        }
-    }
-    const f = kit.field(c, "Exclude a site", .{});
-    defer f.end();
-    const r = ui.div(c).row().wFull().gap(8).itemsCenter();
-    defer r.end();
-    const res = ui.textField(c, &a.exclude, .{ .width = .fill, .placeholder = "www.ocbc.com" });
-    const host = hostOf(c, a.exclude.text());
-    if ((look.secondary(c, "Exclude", .{ .disabled = host.len == 0, .size = .md }) or res.submitted) and host.len > 0) {
-        setExcluded(a, s.excluded, host, null);
-        a.exclude.clear();
     }
 }
 
 /// Simple Mode Account & Updates.
 fn accountAndUpdates(a: *App, c: *ui.Context, auto_update: bool) void {
-    const sec = section(c, "Account & Updates", "Sign in to link your account and keep Unbrowse up to date.");
+    const sec = section(c, "Account & Updates", "Sign up or log in to link your account, and keep Unbrowse up to date.");
     defer sec.end();
     if (a.store.get(.link_status)) |l| {
         if (l.owner) |owner| {
@@ -236,7 +178,7 @@ fn remote(a: *App, c: *ui.Context) void {
 /// A linked wallet, which is optional: signed in with email or Google in the browser, linked to this node by one
 /// signature. The node needs none: it is on the network with its own wallet (spec §86).
 fn account(a: *App, c: *ui.Context) void {
-    const sec = section(c, "Your account", "Your node needs no account to run. Sign in with email or Google in your browser and it earns under your account, and withdrawals go there. This node keeps only the signature that links them.");
+    const sec = section(c, "Your account", "Your node needs no account to run. Sign up or log in with email or Google in your browser and it earns under your account, and withdrawals go there. This node keeps only the signature that links them.");
     defer sec.end();
     const l = a.store.get(.link_status) orelse return look.body(c, "Reading…");
     if (l.owner) |owner| {
@@ -301,9 +243,9 @@ pub fn shareHint(mode: []const u8) []const u8 {
     return "Lists the routes your agents keep using, so listing costs stay small.";
 }
 
-/// Share routes I learn: which routes the node lists by itself, and delisting them all.
-fn sharing(a: *App, c: *ui.Context, mode: []const u8, per_day: ?f64) void {
-    const sec = section(c, "Share routes I learn", "Other nodes fetch a route you list and pay its fee; your agents' sessions never go with it. Listing costs you nothing: the node signs each listing, and the first payment for it puts it on the chain. It shares a bounded number a day.");
+/// Share routes I learn: which routes the node lists by itself, optional daily listing budget, and delisting them all.
+fn sharing(a: *App, c: *ui.Context, mode: []const u8, per_day: ?f64, listing_budget: ?f64) void {
+    const sec = section(c, "Share routes I learn", "Other nodes fetch a route you list and pay its fee; your agents' sessions never go with it. Listing costs nothing up front: with $0 or once an optional daily budget is spent, routes still list for free and earn USDC.");
     defer sec.end();
     {
         const r = ui.div(c).row().gap(4).itemsCenter();
@@ -317,8 +259,13 @@ fn sharing(a: *App, c: *ui.Context, mode: []const u8, per_day: ?f64) void {
             }
         }
     }
-    const day: f64 = per_day orelse if (std.mem.eql(u8, mode, "all")) 20 else if (std.mem.eql(u8, mode, "off")) 0 else 5;
-    look.small(c, if (std.mem.eql(u8, mode, "off")) shareHint(mode) else c.print("{s} At most {d} a day.", .{ shareHint(mode), @as(u64, @intFromFloat(day)) }));
+    look.small(c, if (std.mem.eql(u8, mode, "off"))
+        shareHint(mode)
+    else if (per_day) |day|
+        c.print("{s} At most {d} a day.", .{ shareHint(mode), @as(u64, @intFromFloat(day)) })
+    else
+        shareHint(mode));
+    listingBudgetField(a, c, listing_budget);
     const r = ui.div(c).row().wFull().gap(8).itemsCenter();
     defer r.end();
     if (look.secondary(c, "Delist every route", .{ .loading = a.store.isBusy("delist_all") })) a.store.act(.generic, "delist_all", "delist_all", "{}");
@@ -326,6 +273,36 @@ fn sharing(a: *App, c: *ui.Context, mode: []const u8, per_day: ?f64) void {
     const note = ui.div(c).grow().minW(0);
     defer note.end();
     look.small(c, "Turning sharing off delists nothing; this does, and keeps each off until you share it again.");
+}
+
+/// Opt-in daily USDC budget for route-listing spend (coin dev-buy + listing gas). Unset (null) is unlimited by default.
+fn listingBudgetField(a: *App, c: *ui.Context, budget: ?f64) void {
+    const seeded = if (budget) |b| c.print("{d}", .{b}) else "";
+    App.seed(&a.listing_budget_field, &a.listing_budget_seen, seeded);
+    const f = kit.field(c, "Daily route-listing budget, $ (optional)", .{
+        .hint = "Unlimited by default; $0 or spent still lists routes for free to earn USDC.",
+    });
+    defer f.end();
+    {
+        const r = ui.div(c).row().gap(8).itemsCenter();
+        defer r.end();
+        const res = ui.textField(c, &a.listing_budget_field, .{ .width = .{ .px = 120 }, .placeholder = "Unlimited" });
+        const parsed = listingBudget(a.listing_budget_field.text());
+        const can_save = if (parsed) |v| (if (budget) |b| v != b else true) else false;
+        if ((look.secondary(c, "Save budget", .{ .disabled = !can_save }) or (res.submitted and can_save))) {
+            a.saveSetting("listing_budget_usdc_per_day", .{ .float = parsed.? });
+        }
+        if (budget != null and look.ghost(c, "Unlimited", .{})) {
+            a.saveSetting("listing_budget_usdc_per_day", .null);
+            a.listing_budget_field.clear();
+            a.listing_budget_seen.set("");
+        }
+    }
+    if (a.store.get(.share_status)) |st| {
+        if (budget != null or st.listing_spent_today_usdc > 0) {
+            look.small(c, c.print("Spent ${d:.2} today", .{st.listing_spent_today_usdc}));
+        }
+    }
 }
 
 /// The most the node pays to fetch one route another contributor lists. Agents spend up to it on their own: nothing
@@ -395,6 +372,14 @@ pub fn sharePct(text: []const u8) ?u32 {
 /// A per-fetch maximum the owner typed: a sum of USDC, zero or more; anything else is none.
 pub fn maxFetch(text: []const u8) ?f64 {
     const v = std.fmt.parseFloat(f64, std.mem.trim(u8, text, " \t")) catch return null;
+    return if (std.math.isFinite(v) and v >= 0) v else null;
+}
+
+/// An optional daily route-listing USDC budget the owner typed: a finite sum of USDC >= 0 (accepts leading `$`).
+pub fn listingBudget(text: []const u8) ?f64 {
+    const trimmed = std.mem.trim(u8, text, " \t$");
+    if (trimmed.len == 0) return null;
+    const v = std.fmt.parseFloat(f64, trimmed) catch return null;
     return if (std.math.isFinite(v) and v >= 0) v else null;
 }
 
@@ -502,6 +487,12 @@ const Section = struct {
         s.row.end();
     }
 };
+
+fn telemetrySection(a: *App, c: *ui.Context, on: bool) void {
+    const sec = section(c, "Usage telemetry", "Anonymous tool counts and errors that help improve Unbrowse. Never sends URLs, page content, or logins.");
+    defer sec.end();
+    toggle(a, c, "Send usage telemetry", "Turning this off stops sending usage counts right away.", on, "telemetry");
+}
 
 fn toggle(a: *App, c: *ui.Context, t: []const u8, hint: []const u8, on: bool, key: []const u8) void {
     ui.key(c, key);

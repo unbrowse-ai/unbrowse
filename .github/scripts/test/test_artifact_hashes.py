@@ -20,7 +20,7 @@ class PublishedArtifactsTest(unittest.TestCase):
             files = {
                 "unbrowse-13.20.0.tgz": b"top-level npm package",
                 "unbrowse-linux-x64-13.20.0.tgz": b"platform package",
-                "unbrowse-13.20.0-py3-none-any.whl": b"portable wheel",
+                "unbrowse_py-13.20.0-py3-none-any.whl": b"portable wheel",
             }
             for name, contents in files.items():
                 (built / name).write_bytes(contents)

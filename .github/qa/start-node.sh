@@ -4,7 +4,7 @@
 #   sh .github/qa/start-node.sh <unbrowse-node> <unb> <home>
 #
 # An agent key, a login in the vault for the sign-in check, telemetry and reports on but sent to an address nothing
-# answers (the node is off the network: no QA run ever files a real issue), and a browser (the node downloads Chrome for
+# answers (discard port 9, and agent reports wait for the owner: no QA run ever files a real issue), and a browser (the node downloads Chrome for
 # Testing when the runner has none). Writes, under <home>: token (the agent key, 0600), mcp.json (`unb mcp` signing
 # with it, as a shipped setup gives it), chromium (the browser's path), node.log and node.pid. On GitHub it masks the
 # token and sets UNBROWSE_HOME, UNB, UNBROWSE_NODE, VAULT_READY and QA_CHROME for later steps. Holds no secret of the
@@ -31,9 +31,11 @@ if curl -sf -m 3 -o /dev/null "$UNBROWSE_NODE/v1/health"; then
 fi
 
 # A setting written at its current value makes the node write its whole settings file, at the format's own version;
-# then only the port changes. `agent bearer off` is already the default and asks no one.
+# check 26 also needs Advanced mode to expose all ten screens on its scratch node.
 "$node" agent bearer off > /dev/null
-jq --argjson port "$port" '.api_port = $port' "$home/settings.json" > "$home/settings.json.new"
+jq --argjson port "$port" --arg layout "${4:-default}" \
+  '.api_port = $port | if $layout == "advanced" then .advanced = true else . end' \
+  "$home/settings.json" > "$home/settings.json.new"
 mv "$home/settings.json.new" "$home/settings.json"
 [ "$(jq -r .api_port "$home/settings.json")" = "$port" ] || { echo "::error::the node's settings don't hold port $port"; exit 1; }
 

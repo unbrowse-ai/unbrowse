@@ -33,6 +33,13 @@ const BODY_LIMIT: usize = 8 * 1024 * 1024;
 /// The most of a socket frame's payload kept: a socket can stream large updates, and what an agent sends is small.
 const FRAME_LIMIT: usize = 64 * 1024;
 
+/// Within this many appended bytes of the last copy of a `Script` URL's body (kept strictly under the node learner's
+/// 4 MiB reread overlap), skip fetching duplicate bodies of the same script URL.
+const SCRIPT_DEDUP_WINDOW: u64 = 2 * 1024 * 1024;
+
+/// Upper bound on script URLs tracked for in-window body deduplication.
+const SCRIPT_DEDUP_CAP: usize = 2048;
+
 type Headers = Vec<(String, String)>;
 
 /// One request of a chain of redirects, from sent to answered.
@@ -85,6 +92,48 @@ pub struct Capture {
     lines: Vec<Value>,
     /// When the latest step the log records began: what has gone out since is what the step set off.
     step_at: f64,
+    /// Last log byte offset at which each `Script` URL's response body was captured (reset when the log is compacted).
+    script_bodies_at: HashMap<String, u64>,
+    /// Last observed `CaptureLog::rewrites()` count so compaction resets `script_bodies_at`.
+    seen_rewrites: u64,
+}
+
+fn should_fetch_body_with(
+    script_bodies_at: &mut HashMap<String, u64>,
+    seen_rewrites: &mut u64,
+    resource_type: &str,
+    mime_type: &str,
+    url: &str,
+    log_len: u64,
+    rewrites: u64,
+) -> bool {
+    if rewrites != *seen_rewrites {
+        script_bodies_at.clear();
+        *seen_rewrites = rewrites;
+    }
+    if matches!(resource_type, "Stylesheet" | "Image" | "Font" | "Media" | "Ping") {
+        return false;
+    }
+    if !mime_is_text(mime_type) {
+        return false;
+    }
+    if resource_type == "Script" && !url.is_empty() {
+        if script_bodies_at.get(url).is_some_and(|&at| log_len >= at && log_len - at < SCRIPT_DEDUP_WINDOW) {
+            return false;
+        }
+        if script_bodies_at.len() >= SCRIPT_DEDUP_CAP {
+            script_bodies_at.clear();
+        }
+        script_bodies_at.insert(url.to_string(), log_len);
+    }
+    true
+}
+
+impl Capture {
+    #[cfg(test)]
+    fn should_fetch_body(&mut self, resource_type: &str, mime_type: &str, url: &str, log_len: u64, rewrites: u64) -> bool {
+        should_fetch_body_with(&mut self.script_bodies_at, &mut self.seen_rewrites, resource_type, mime_type, url, log_len, rewrites)
+    }
 }
 
 impl Capture {
@@ -307,7 +356,9 @@ pub async fn after_drain(state: &mut DaemonState) {
     if let Some(mgr) = state.browser.as_ref() {
         let client = mgr.client.clone();
         let active = mgr.active_session_id().ok().map(String::from);
-        for hop in state.unbrowse.capture.open.iter_mut() {
+        let cap = &mut state.unbrowse.capture;
+        let (log_len, rewrites) = cap.log.as_ref().map(|l| (l.byte_len(), l.rewrites())).unwrap_or((0, 0));
+        for hop in cap.open.iter_mut() {
             let Some(session) = hop.session.clone().or_else(|| active.clone()) else { continue };
             if hop.needs_post_data {
                 // Asked once: an answer that says no won't change.
@@ -315,7 +366,13 @@ pub async fn after_drain(state: &mut DaemonState) {
                 let asked = client.send_command("Network.getRequestPostData", Some(json!({ "requestId": hop.chain })), Some(&session)).await;
                 hop.post_data = asked.ok().and_then(|r| agent_browser_core::capture::held_back_body(&r));
             }
-            if hop.finished && !hop.queued && hop.body.is_none() && hop.status.is_some_and(|s| s != 0) && hop.redirect_url.is_empty() && mime_is_text(&hop.mime_type) {
+            let fetch_body = hop.finished
+                && !hop.queued
+                && hop.body.is_none()
+                && hop.status.is_some_and(|s| s != 0)
+                && hop.redirect_url.is_empty()
+                && should_fetch_body_with(&mut cap.script_bodies_at, &mut cap.seen_rewrites, &hop.resource_type, &hop.mime_type, &hop.url, log_len, rewrites);
+            if fetch_body {
                 let asked = client.send_command("Network.getResponseBody", Some(json!({ "requestId": hop.chain })), Some(&session)).await;
                 if let Ok(said) = asked {
                     let body = said.get("body").and_then(Value::as_str).unwrap_or_default();
@@ -864,6 +921,23 @@ mod tests {
         let lines = written(&mut state, dir.path());
         assert!(lines.iter().any(|l| l["entry"]["request"]["url"].as_str().is_some_and(|u| u.contains("/api/search"))));
         assert_eq!(std::fs::read_to_string(dir.path().join("walk.open")).unwrap(), "", "written, it is no longer coming");
+    }
+
+    #[test]
+    fn asset_body_skips_stylesheets_images_and_dedups_recent_scripts() {
+        let mut cap = Capture::default();
+        assert!(!cap.should_fetch_body("Stylesheet", "text/css", "https://cdn.example/app.css", 0, 0));
+        assert!(!cap.should_fetch_body("Image", "image/svg+xml", "https://cdn.example/icon.svg", 0, 0));
+        assert!(!cap.should_fetch_body("Font", "text/plain", "https://cdn.example/a.woff2", 0, 0));
+        assert!(!cap.should_fetch_body("Ping", "text/plain", "https://cdn.example/ping", 0, 0));
+        assert!(cap.should_fetch_body("Fetch", "application/json", "https://api.example/items", 0, 0));
+        assert!(cap.should_fetch_body("Fetch", "application/json", "https://api.example/items", 1024, 0), "data calls are never deduped");
+        let js = "https://cdn.example/bundle.js";
+        assert!(cap.should_fetch_body("Script", "application/javascript", js, 100, 0), "first script load kept");
+        assert!(!cap.should_fetch_body("Script", "application/javascript", js, 500_000, 0), "repeat inside window skipped");
+        assert!(cap.should_fetch_body("Script", "application/javascript", js, 100 + SCRIPT_DEDUP_WINDOW, 0), "repeat past window kept again");
+        assert!(!cap.should_fetch_body("Script", "application/javascript", js, 200 + SCRIPT_DEDUP_WINDOW, 0));
+        assert!(cap.should_fetch_body("Script", "application/javascript", js, 1024, 1), "compaction rewrite resets dedup table");
     }
 
     /// A body Chrome held back from the event comes from `Network.getRequestPostData`, in base64 when it says so, and

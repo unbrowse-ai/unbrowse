@@ -190,7 +190,7 @@ exactly the amount it is about to take.
 | Claim what a stake earned | `CoinStakes.claim(coin)` | | USDC, paid at once: nothing vests | Owner (`coin_claim`, or `collect_earnings` for everything waiting) |
 | Take the route shares owed as a contributor | `CoinFetch.withdraw` | | USDC | Owner (`collect_earnings`): the route share of lines on the wallet's entries that had no coin to buy |
 | Complete a held buy | `CoinFetch.completeBuy(coin, payer)` | | none of the caller's; the coins are staked for the payer | The node, for its own owner's held buys on each claim pass; anyone may for anyone |
-| Sample a coin's price | `CoinFetch.poke(coin)` | | | The node, when a sample is due, for the coins its owner holds, so the next fetch's buy has a price to be held to |
+| Sample a coin's price | `CoinFetch.poke(coin)` | | | The node, only when a parked buy of its owner's, or a bounty's release into the coin, was refused because of that price, and once a window at most: a coin nobody trades needs no sample |
 | Prove a domain's wallet | `Domains.claimEscrow(domain, proof)` | 571,405 for a four-set chain (forge, a signed test zone); more for a longer one | | Anyone, with the domain's DNSSEC proof (R4.14). A domain without DNSSEC can't be proven |
 | Release a domain's escrow | `Domains.releaseEscrow(domain)` | 71,504 median (forge) | the escrow, Settlement USDC, to the domain's wallet | Anyone, 14 epochs after the proof (`escrowWait`) |
 
@@ -361,8 +361,8 @@ credits the body's entry to its contributor. A wallet with no gas lists, and is 
 (R3.22). `share_routes` has three modes:
 
 - **`used`** (the default): the node lists only routes its agents keep using. A route has to have run successfully on
-  3 different days, or 5 times (`DAYS_EARNED`, `RUNS_EARNED`). The most used go first, at most 5 listings a day.
-- **`all`** (opt-in): every learned route is listed after its first successful run, at most 20 a day.
+  3 different days, or 5 times (`DAYS_EARNED`, `RUNS_EARNED`). The most used go first, with no daily limit unless you set `list_per_day`.
+- **`all`** (opt-in): every learned route is listed after its first successful run, with no daily limit unless you set `list_per_day`.
 - **`off`**: nothing is listed. Turning sharing off delists nothing; `delist_route` delists one route, `delist_all`
   every one.
 
@@ -377,9 +377,12 @@ which costs more gas than a plain claim, once (about 130,000 more before the rou
 paid by whoever sends it.
 
 **What the listing's first buy costs.** When a listing of the wallet's is credited, the node launches its coin with 1%
-of the wallet's UNB at that moment and stakes the coins for the owner (`coin_dev_buy`; 0 turns it off). The launch is
-one write, about 309,000 gas (0.0077 USDC), and the UNB it spends becomes coins the owner holds. A wallet with no UNB
-launches nothing, and the route still lists and earns its contributor the route share.
+of spendable wallet balance (UNB plus USDC above the gas reserve) and stakes the coins for the owner (`coin_dev_buy`;
+0 turns it off). The owner may opt in to a daily USDC route-listing budget (`listing_budget_usdc_per_day`, unset /
+unlimited by default, `decide.listing-budget-opt-in`) that caps combined daily dev-buy and listing gas spend. A wallet
+with `$0` — or one whose opt-in daily listing budget is spent (including `$0`) — skips eager `Listings.show` and
+`coin.dev-buy` and still lists routes for free so the contributor earns USDC whole from paid fetches
+(`Listings.showAndClaim`, R2.18).
 
 | Mode | A day at the cap | A typical day (assumed) |
 |---|---|---|

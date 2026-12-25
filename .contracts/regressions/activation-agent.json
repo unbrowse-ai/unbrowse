@@ -1,0 +1,17 @@
+{
+  "claim": "Agent receives two different search results and a correction for a mistyped input",
+  "test": [
+    "python3",
+    ".contracts/regressions/activation-agent.py"
+  ],
+  "inputs": [
+    ".contracts/regressions/activation-agent.py"
+  ],
+  "role": "agentic",
+  "against": "11821796",
+  "qualified": {
+    "at": "2026-12-12T18:10:12.414563+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

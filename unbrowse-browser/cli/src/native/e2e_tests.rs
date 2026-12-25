@@ -7241,6 +7241,184 @@ async fn e2e_snapshot_cursor_interactive() {
     assert_success(&resp);
 }
 
+/// Regression test (PR #57 review): fast interactive snapshots (`snapshot -i`)
+/// must detect stylesheet-defined `cursor: pointer`, JS-assigned `el.onclick`,
+/// and a stylesheet `cursor: pointer` parent wrapping an inline `cursor: pointer`
+/// child, while skipping hidden/zero-size nodes and capping cursor-interactive
+/// items without starving native controls.
+#[tokio::test]
+#[ignore]
+async fn e2e_snapshot_cursor_stylesheet_and_js_onclick() {
+    let mut state = DaemonState::new();
+
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let html = concat!(
+        "<!doctype html><html><head><style>",
+        ".css-pointer { cursor: pointer; }",
+        "</style></head><body>",
+        "<div class='css-pointer'>CssPointerCard</div>",
+        "<div id='js-only'>JsOnclickDiv</div>",
+        "<div id='css-and-js' class='css-pointer'>CssAndJsDiv</div>",
+        "<div class='css-pointer'><span style='cursor:pointer'>NestedPointerChild</span></div>",
+        "<div class='css-pointer'>ParentRow <span id='child-js'>ChildAction</span></div>",
+        "<div class='css-pointer' style='display:none'>HiddenCss</div>",
+        "<div class='css-pointer' style='width:0;height:0;overflow:hidden'>ZeroSizeCss</div>",
+        "<div tabindex='-1'>NegTabindex</div>",
+        "<script>",
+        "document.getElementById('js-only').onclick = function() { this.textContent = 'JsClicked'; };",
+        "document.getElementById('css-and-js').onclick = function() {};",
+        "document.getElementById('child-js').onclick = function() {};",
+        "</script>",
+        "</body></html>",
+    );
+
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "setcontent", "html": html }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(
+        &json!({ "id": "3", "action": "snapshot", "interactive": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let snapshot = get_data(&resp)["snapshot"].as_str().unwrap();
+
+    assert!(
+        snapshot
+            .lines()
+            .any(|l| l.contains("clickable \"CssPointerCard\"") && l.contains("[cursor:pointer]")),
+        "Expected stylesheet cursor:pointer control in fast snapshot:\n{snapshot}",
+    );
+    assert!(
+        snapshot
+            .lines()
+            .any(|l| l.contains("clickable \"JsOnclickDiv\"") && l.contains("[onclick]")),
+        "Expected JS-assigned el.onclick control in fast snapshot:\n{snapshot}",
+    );
+    assert!(
+        snapshot.lines().any(|l| {
+            l.contains("clickable \"CssAndJsDiv\"") && l.contains("[cursor:pointer, onclick]")
+        }),
+        "Expected combined stylesheet cursor:pointer + JS el.onclick control:\n{snapshot}",
+    );
+
+    let nested_lines: Vec<&str> = snapshot
+        .lines()
+        .filter(|l| l.contains("NestedPointerChild"))
+        .collect();
+    assert_eq!(
+        nested_lines.len(),
+        1,
+        "Expected CSS-pointer parent wrapping inline-pointer child exactly once:\n{snapshot}",
+    );
+    assert!(
+        nested_lines[0].contains("clickable") && nested_lines[0].contains("[cursor:pointer]"),
+        "Unexpected line for nested pointer parent:\n{}",
+        nested_lines[0],
+    );
+
+    assert!(
+        snapshot
+            .lines()
+            .any(|l| l.contains("clickable \"ChildAction\"") && l.contains("[cursor:pointer, onclick]")),
+        "Expected JS-onclick child inside CSS-pointer parent:\n{snapshot}",
+    );
+
+    for excluded in ["HiddenCss", "ZeroSizeCss", "NegTabindex"] {
+        assert!(
+            !snapshot.contains(excluded),
+            "Hidden, zero-size, or tabindex=-1 node '{excluded}' should be excluded:\n{snapshot}",
+        );
+    }
+
+    // Verify the deferred data-unb-fast ref resolves and fires the JS onclick handler.
+    let js_ref = get_data(&resp)["refs"]
+        .as_object()
+        .and_then(|refs| {
+            refs.iter()
+                .find(|(_, v)| v["name"].as_str() == Some("JsOnclickDiv"))
+                .map(|(k, _)| format!("@{k}"))
+        })
+        .expect("JsOnclickDiv should be registered in refs");
+    let resp = execute_command(
+        &json!({ "id": "4", "action": "click", "selector": js_ref }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(
+        &json!({ "id": "5", "action": "snapshot", "interactive": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let after_click = get_data(&resp)["snapshot"].as_str().unwrap();
+    assert!(
+        after_click.contains("clickable \"JsClicked\""),
+        "Expected clicking fast ref to trigger JS el.onclick:\n{after_click}",
+    );
+
+    // Upper safety cap on cursor-interactive items (>100 allowed, bounded on large pages,
+    // and native controls after the cap are never starved).
+    let mut big_html = String::from(
+        "<!doctype html><html><head><style>.css-pointer { cursor: pointer; }</style></head><body>",
+    );
+    for i in 1..=250 {
+        big_html.push_str(&format!("<div class='css-pointer'>CapItem {i}</div>"));
+    }
+    big_html.push_str("<button style='position:fixed;top:0;right:0'>FixedBtn</button></body></html>");
+
+    let resp = execute_command(
+        &json!({ "id": "6", "action": "setcontent", "html": big_html }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let start = std::time::Instant::now();
+    let resp = execute_command(
+        &json!({ "id": "7", "action": "snapshot", "interactive": true }),
+        &mut state,
+    )
+    .await;
+    let elapsed = start.elapsed();
+    assert_success(&resp);
+
+    let big_snapshot = get_data(&resp)["snapshot"].as_str().unwrap();
+    assert!(
+        big_snapshot.contains("\"CapItem 1\"") && big_snapshot.contains("\"CapItem 200\""),
+        "Expected first 200 stylesheet cursor-interactive items:\n{big_snapshot}",
+    );
+    assert!(
+        !big_snapshot.contains("\"CapItem 201\"") && !big_snapshot.contains("\"CapItem 250\""),
+        "Expected cursor-interactive items to be capped at 200:\n{big_snapshot}",
+    );
+    assert!(
+        big_snapshot.contains("button \"FixedBtn\""),
+        "Cursor-interactive cap must not starve native controls:\n{big_snapshot}",
+    );
+    assert!(
+        elapsed.as_secs() < 5,
+        "snapshot on 250 cursor items took {:?}, expected < 5s",
+        elapsed,
+    );
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
 /// Interactive snapshots hint ambiguously named or empty controls after the ref brackets.
 #[tokio::test]
 #[ignore]
@@ -7587,6 +7765,16 @@ async fn e2e_snapshot_cursor_many_elements() {
         snapshot.contains("Item 1") && snapshot.contains("Item 100"),
         "Expected all 100 cursor-interactive items in output",
     );
+
+    for i in 1..=100 {
+        let label = format!("\"Item {i}\"");
+        assert!(
+            snapshot
+                .lines()
+                .any(|line| line.contains(&label) && line.contains("[cursor:pointer, onclick]")),
+            "missing item or combined hints for {label}",
+        );
+    }
 
     // All should have v0.19.0-format hints
     assert!(
@@ -13294,10 +13482,22 @@ const REACT_FIXTURE_HTML: &str = r#"<!doctype html>
 "#;
 
 fn react_fixture_url() -> String {
-    format!(
-        "data:text/html;base64,{}",
-        STANDARD.encode(REACT_FIXTURE_HTML)
-    )
+    let mut html = REACT_FIXTURE_HTML.to_owned();
+    // The Deck runner has no network. Exercise the real UMD builds with the same
+    // opaque page origin, without granting a data URL access to loopback.
+    if let Some(dir) = std::env::var_os("UNBROWSE_TEST_REACT_DIR") {
+        let dir = std::path::Path::new(&dir);
+        for name in ["react", "react-dom"] {
+            let script = std::fs::read(dir.join(format!("{name}.js"))).expect("React fixture");
+            let url = format!("https://unpkg.com/{name}@18/umd/{name}.production.min.js");
+            assert!(html.contains(&url));
+            html = html.replace(
+                &url,
+                &format!("data:text/javascript;base64,{}", STANDARD.encode(script)),
+            );
+        }
+    }
+    format!("data:text/html;base64,{}", STANDARD.encode(html))
 }
 
 #[tokio::test]
@@ -13685,7 +13885,47 @@ async fn e2e_recording_cursor_uses_page_coordinates_for_oopif() {
         )
         .await,
     );
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Guarantee a live screencast frame captured strictly AFTER `hover` reaches the recorder:
+    // drain any in-flight pre-hover frame for 200ms while nudging fire-and-forget repaints,
+    // snapshot `after_settle`, then wait for a fresh post-settle frame before holding 200ms
+    // so FFmpeg's `-sseof -0.1` always inspects a post-hover cursor frame.
+    let main_session = state
+        .browser
+        .as_ref()
+        .unwrap()
+        .active_session_id()
+        .ok()
+        .map(str::to_string);
+    let hover_done = std::time::Instant::now();
+    let mut after_settle: Option<u64> = None;
+    let mut tick = 0usize;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if after_settle.is_none() && hover_done.elapsed() >= std::time::Duration::from_millis(200) {
+                after_settle = Some(captured.load(Ordering::Relaxed));
+            }
+            if after_settle.is_some_and(|n| captured.load(Ordering::Relaxed) > n) {
+                break;
+            }
+            let color = if tick % 2 == 0 { "#fcfcfc" } else { "#ffffff" };
+            tick += 1;
+            let _ = state
+                .browser
+                .as_ref()
+                .unwrap()
+                .client
+                .send_command_no_wait(
+                    "Runtime.evaluate",
+                    Some(json!({"expression": format!("document.body.style.background = '{color}'")})),
+                    main_session.as_deref(),
+                )
+                .await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("post-hover screencast frame with OOPIF cursor should reach the recorder");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let stopped = execute_command(&json!({"action":"recording_stop"}), &mut state).await;
     assert_success(&execute_command(&json!({"action": "close"}), &mut state).await);
     server.abort();

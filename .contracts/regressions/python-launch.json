@@ -1,0 +1,16 @@
+{
+  "claim": "Python CLI reports version without importing client or generated types and preserves SDK exports",
+  "test": [
+    "sh",
+    ".contracts/regressions/python-launch.sh"
+  ],
+  "inputs": [
+    "unbrowse-sdk/python/src/unbrowse/*.py",
+    "unbrowse-sdk/python/tests/test_launch.py"
+  ],
+  "qualified": {
+    "at": "2026-12-12T03:48:03.283078+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

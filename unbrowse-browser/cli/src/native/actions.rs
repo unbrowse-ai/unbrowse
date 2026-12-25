@@ -6711,15 +6711,19 @@ async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
 
+    let interactive = cmd
+        .get("interactive")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let full = cmd.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
+    let ax = cmd.get("ax").and_then(|v| v.as_bool()).unwrap_or(false);
+    let cursor = cmd.get("cursor").and_then(|v| v.as_bool()).unwrap_or(false);
     let options = SnapshotOptions {
         selector: cmd
             .get("selector")
             .and_then(|v| v.as_str())
             .map(String::from),
-        interactive: cmd
-            .get("interactive")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
+        interactive,
         compact: cmd
             .get("compact")
             .and_then(|v| v.as_bool())
@@ -6729,6 +6733,10 @@ async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
             .and_then(|v| v.as_u64())
             .map(|d| d as usize),
         urls: cmd.get("urls").and_then(|v| v.as_bool()).unwrap_or(false),
+        fast: cmd
+            .get("fast")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(interactive && !full && !ax && !cursor),
     };
 
     let previous_refs = state.ref_map.ref_ids();
@@ -8042,6 +8050,11 @@ async fn handle_cookies_get(cmd: &Value, state: &DaemonState) -> Result<Value, S
     }
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
+
+    if cmd.get("all").and_then(|v| v.as_bool()) == Some(true) {
+        let cookies_list = cookies::get_all_cookies(&mgr.client, &session_id).await?;
+        return Ok(json!({ "cookies": cookies_list }));
+    }
 
     let urls = cmd.get("urls").and_then(|v| v.as_array()).map(|arr| {
         arr.iter()

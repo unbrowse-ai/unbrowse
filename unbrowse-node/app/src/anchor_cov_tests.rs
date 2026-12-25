@@ -21,8 +21,8 @@ impl Headers for Always {
         Ok(Some(self.0.clone()))
     }
 
-    async fn by_numbers(&self, _low: u64, _high: u64) -> Result<Vec<Option<Header>>, String> {
-        Err("no batches here".into())
+    async fn by_numbers(&self, _low: u64, _high: u64) -> Result<Vec<Option<Header>>, NoBatch> {
+        Ok(vec![])
     }
 }
 
@@ -34,7 +34,7 @@ impl Headers for Empty {
         Ok(None)
     }
 
-    async fn by_numbers(&self, _low: u64, _high: u64) -> Result<Vec<Option<Header>>, String> {
+    async fn by_numbers(&self, _low: u64, _high: u64) -> Result<Vec<Option<Header>>, NoBatch> {
         Ok(vec![])
     }
 }

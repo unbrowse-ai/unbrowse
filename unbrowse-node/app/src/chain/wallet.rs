@@ -78,17 +78,48 @@ pub(crate) fn epoch_ends_in(epoch: u64, head: u64, length: u64) -> u64 {
     epoch.saturating_add(1).saturating_mul(length).saturating_sub(head).saturating_mul(EPOCH) / length.max(1)
 }
 
+/// Default detail fee (USDC) applied when a contributor hasn't set a custom fee on chain (`fees.suggested_detail`).
+pub const DEFAULT_FEE_USDC: f64 = 0.01;
+
+/// Effective detail fee for a contributor: the on-chain fee when set, else [`DEFAULT_FEE_USDC`].
+pub fn effective_fee(on_chain: f64) -> f64 {
+    if on_chain > 0.0 { on_chain } else { DEFAULT_FEE_USDC }
+}
+
+/// Current wallet `(usdc, unb, native_wei)` balances used to detect external wallet transfers without waiting for the
+/// 60-second background poll (`decide.delist-on-failure-and-backfill-listing`).
+pub async fn wallet_token_balances(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Option<(U256, U256, U256)> {
+    let d = chain.deployed().ok()?;
+    let me = owner_signer(keys).ok()?.address();
+    let p = ProviderBuilder::new().connect_http(url());
+    let usdc_c = USDC::new(d.usdc, &p);
+    let unb_c = UNB::new(d.unb, &p);
+    let (usdc, unb, native) = tokio::try_join!(
+        async { usdc_c.balanceOf(me).call().await.ok().ok_or(()) },
+        async { unb_c.balanceOf(me).call().await.ok().ok_or(()) },
+        async { p.get_balance(me).await.ok().ok_or(()) },
+    )
+    .ok()?;
+    Some((usdc, unb, native))
+}
+
 pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<WalletView, String> {
     let d = chain.deployed()?;
     let me = owner_signer(keys)?.address();
     let p = ProviderBuilder::new().connect_http(url());
     let s = LeanSettlement::new(d.settlement, &p);
-    let epoch: u64 = s.epoch().call().await.map_err(|e| e.to_string())?;
-    let acct = s.account(me).call().await.map_err(|e| e.to_string())?;
-    let held = USDC::new(d.usdc, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
-    let unb_held = UNB::new(d.unb, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
-    let block = p.get_block_number().await.map_err(|e| e.to_string())?;
-    let earnings = crate::earnings::of(chain, me).await.ok();
+    let usdc_c = USDC::new(d.usdc, &p);
+    let unb_c = UNB::new(d.unb, &p);
+    let (epoch, acct, held, unb_held, block, fee_raw, earnings, earned_val) = tokio::try_join!(
+        async { s.epoch().call().await.map_err(|e| e.to_string()) },
+        async { s.account(me).call().await.map_err(|e| e.to_string()) },
+        async { usdc_c.balanceOf(me).call().await.map_err(|e| e.to_string()) },
+        async { unb_c.balanceOf(me).call().await.map_err(|e| e.to_string()) },
+        async { p.get_block_number().await.map_err(|e| e.to_string()) },
+        async { s.feeOf(me).call().await.map_err(|e| e.to_string()) },
+        async { Ok::<_, String>(crate::earnings::of(chain, me).await.ok()) },
+        async { Ok::<_, String>(earned(&p, &d, me).await.unwrap_or_default()) },
+    )?;
     Ok(WalletView {
         address: format!("{me:#x}"),
         chain_id: d.chain_id,
@@ -103,9 +134,9 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
         deposit: d.usdc_f(acct.balance),
         pending_withdrawal: d.usdc_f(acct.pending),
         withdraw_epoch: acct.availableAt,
-        earned: earned(&p, &d, me).await.unwrap_or_default(),
+        earned: earned_val,
         to_claim: earnings.as_ref().map_or(0.0, |e| e.to_claim),
-        fee: d.usdc_f(s.feeOf(me).call().await.map_err(|e| e.to_string())?),
+        fee: effective_fee(d.usdc_f(fee_raw)),
         pricing: store::load_pricing(),
         split: SPLIT,
     })
@@ -813,5 +844,13 @@ mod allowance_tests {
         assert_eq!(allowance_to_set(U256::MAX, five), Some(five), "an unlimited allowance is brought down");
         assert_eq!(allowance_to_set(U256::ZERO, five), Some(five));
         assert_eq!(allowance_to_set(five, five), None, "already exactly it");
+    }
+
+    #[test]
+    fn default_fee_applies_without_setting_one_on_chain() {
+        assert_eq!(DEFAULT_FEE_USDC, 0.01);
+        assert_eq!(effective_fee(0.0), 0.01, "default fee applies when on-chain feeOf is 0");
+        assert_eq!(effective_fee(-1.0), 0.01, "non-positive falls back to default fee");
+        assert_eq!(effective_fee(0.25), 0.25, "explicit on-chain fee wins over default");
     }
 }

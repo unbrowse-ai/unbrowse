@@ -228,8 +228,8 @@ class OnePlaceJobTest(unittest.TestCase):
 
     def test_the_slice_is_placed_by_qa_and_handed_to_the_gate_bank(self):
         text = WORKFLOW.read_text()
-        # The slice first, on the free Linux pool (Lewis, 1 Dec 2026: "make it not run on my mac").
-        self.assertIn("place_jobs.py slice=linux ", text)
+        # The slice first, strictly on Lewis's residential Linux pool (never datacenter Boat IP, never Lewis's Mac).
+        self.assertIn("place_jobs.py slice=linux-only ", text)
         self.assertIn("      slice: ${{ steps.place.outputs.slice }}\n", text)
         bank = text.split("\n  bank:\n", 1)[1].split("\n  report:\n", 1)[0]
         self.assertIn("runs_on: ${{ needs.place.outputs.slice }}", bank)
@@ -238,7 +238,7 @@ class OnePlaceJobTest(unittest.TestCase):
         self.assertIn("PLACED: ${{ inputs.runs_on }}", gate)
         self.assertIn('echo "bank=$PLACED" >> "$GITHUB_OUTPUT"', gate)
         self.assertIn("python3 -I .github/scripts/place_jobs.py bank=mac\n", gate)
-        self.assertIn("python3 -I .github/scripts/place_jobs.py bank=linux\n", gate)
+        self.assertIn("python3 -I .github/scripts/place_jobs.py bank=linux-only\n", gate)
 
     def test_only_the_nightly_run_uses_the_mac(self):
         # A push has 15 minutes; the Mac took 9 min 36 s to download the build on dispatch 44948600956.

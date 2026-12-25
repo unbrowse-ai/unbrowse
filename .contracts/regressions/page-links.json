@@ -1,0 +1,18 @@
+{
+  "claim": "Reading links stops after 150 distinct results, preserves main-first order and avoids entire-page copies",
+  "test": [
+    "sh",
+    ".contracts/regressions/page-links.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/crates/learn/src/page.rs",
+    ".contracts/regressions/page-links.sh"
+  ],
+  "role": "source",
+  "against": "c3d58463",
+  "qualified": {
+    "at": "2026-12-12T04:07:34.948005+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

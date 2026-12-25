@@ -1521,6 +1521,273 @@ fn main() {
         return;
     }
 
+    // Handle electron subcommand (`agent-browser electron list [--json]`)
+    if clean.first().map(|s| s.as_str()) == Some("electron") {
+        let sub = clean.get(1).map(|s| s.as_str()).unwrap_or("list");
+        match sub {
+            "list" | "ls" => {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("failed to create tokio runtime");
+                let apps = rt.block_on(native::cdp::electron::discover_electron_apps_with_status());
+                if flags.json {
+                    let payload = serde_json::json!({
+                        "success": true,
+                        "data": { "apps": apps },
+                    });
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
+                    );
+                } else if apps.is_empty() {
+                    println!("No Electron apps discovered. You can still target any app directly with `--electron /path/to/App.app`.");
+                } else {
+                    for app in &apps {
+                        let persisted = if app.has_persisted_session { "persisted" } else { "new" };
+                        let running = if app.running_cdp_url.is_some() { " [running CDP]" } else { "" };
+                        println!(
+                            "{} (session: {}, {}, {}{})",
+                            app.name,
+                            app.session_name,
+                            persisted,
+                            app.executable_path.display(),
+                            running
+                        );
+                    }
+                }
+                return;
+            }
+            "apis" => {
+                let Some(app_query) = clean.get(2) else {
+                    eprintln!("Usage: agent-browser electron apis <app-name-or-path> [--json]");
+                    exit(1);
+                };
+                match native::cdp::electron::extract_captured_apis_for_app(app_query) {
+                    Ok((app, apis)) => {
+                        if flags.json {
+                            let payload = serde_json::json!({
+                                "success": true,
+                                "data": {
+                                    "app": app.name,
+                                    "slug": app.slug,
+                                    "captureDir": native::cdp::electron::electron_capture_dir(&app.slug),
+                                    "apis": apis,
+                                },
+                            });
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
+                            );
+                        } else if apis.is_empty() {
+                            println!(
+                                "No captured HTTP/HTTPS API calls yet for '{}'. Drive it first with `agent-browser --electron \"{}\" snapshot -i`.",
+                                app.name, app.name
+                            );
+                        } else {
+                            for ep in &apis {
+                                let keys = if ep.json_keys.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" keys=[{}]", ep.json_keys.join(","))
+                                };
+                                let auth = if ep.auth_headers.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" auth=[{}]", ep.auth_headers.join(","))
+                                };
+                                println!(
+                                    "{} https://{}{} (status={}, x{}{}{})",
+                                    ep.method, ep.host, ep.path, ep.status, ep.count, keys, auth
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {}", e);
+                        exit(1);
+                    }
+                }
+                return;
+            }
+            "learn" => {
+                let Some(app_query) = clean.get(2) else {
+                    eprintln!("Usage: agent-browser electron learn <app-name-or-path> [--goal \"<what>\"] [--host <host>] [--method <M>] [--path <p>] [--json]");
+                    exit(1);
+                };
+                let mut goal: Option<String> = None;
+                let mut host_filter: Option<String> = None;
+                let mut method_filter: Option<String> = None;
+                let mut path_filter: Option<String> = None;
+                let mut idx = 3;
+                while idx < clean.len() {
+                    match clean[idx].as_str() {
+                        "--goal" if idx + 1 < clean.len() => {
+                            goal = Some(clean[idx + 1].clone());
+                            idx += 2;
+                        }
+                        "--host" if idx + 1 < clean.len() => {
+                            host_filter = Some(clean[idx + 1].clone());
+                            idx += 2;
+                        }
+                        "--method" if idx + 1 < clean.len() => {
+                            method_filter = Some(clean[idx + 1].clone());
+                            idx += 2;
+                        }
+                        "--path" if idx + 1 < clean.len() => {
+                            path_filter = Some(clean[idx + 1].clone());
+                            idx += 2;
+                        }
+                        other if goal.is_none() && !other.starts_with("--") => {
+                            goal = Some(other.to_string());
+                            idx += 1;
+                        }
+                        _ => {
+                            idx += 1;
+                        }
+                    }
+                }
+                match native::cdp::electron::learn_electron_api(
+                    app_query,
+                    goal.as_deref(),
+                    host_filter.as_deref(),
+                    method_filter.as_deref(),
+                    path_filter.as_deref(),
+                ) {
+                    Ok(summary) => {
+                        if flags.json {
+                            let payload = serde_json::json!({
+                                "success": true,
+                                "data": { "route": summary },
+                            });
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
+                            );
+                        } else {
+                            println!(
+                                "Learned Electron API route `{}` for {}: {} https://{}{} (saved: {})",
+                                summary.id,
+                                summary.app_name,
+                                summary.method,
+                                summary.host,
+                                summary.path,
+                                summary.route_file.display()
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {}", e);
+                        exit(1);
+                    }
+                }
+                return;
+            }
+            "routes" => {
+                let Some(app_query) = clean.get(2) else {
+                    eprintln!("Usage: agent-browser electron routes <app-name-or-path> [--json]");
+                    exit(1);
+                };
+                let routes = native::cdp::electron::list_learned_electron_routes(app_query);
+                if flags.json {
+                    let payload = serde_json::json!({
+                        "success": true,
+                        "data": { "routes": routes },
+                    });
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
+                    );
+                } else if routes.is_empty() {
+                    println!("No learned API routes yet for '{}'. Run `agent-browser electron learn \"{}\"` after driving it.", app_query, app_query);
+                } else {
+                    for r in &routes {
+                        println!(
+                            "{} | {} https://{}{} | keys=[{}]",
+                            r.id,
+                            r.method,
+                            r.host,
+                            r.path,
+                            r.json_keys.join(",")
+                        );
+                    }
+                }
+                return;
+            }
+            "call" => {
+                let (Some(app_query), Some(route_id)) = (clean.get(2), clean.get(3)) else {
+                    eprintln!("Usage: agent-browser electron call <app-name-or-path> <route-id> [--param k=v ...] [--body '<json>'] [--json]");
+                    exit(1);
+                };
+                let mut params: Vec<(String, String)> = Vec::new();
+                let mut body_override: Option<String> = None;
+                let mut idx = 4;
+                while idx < clean.len() {
+                    match clean[idx].as_str() {
+                        "--param" | "-p" if idx + 1 < clean.len() => {
+                            if let Some((k, v)) = clean[idx + 1].split_once('=') {
+                                params.push((k.to_string(), v.to_string()));
+                            }
+                            idx += 2;
+                        }
+                        "--body" if idx + 1 < clean.len() => {
+                            body_override = Some(clean[idx + 1].clone());
+                            idx += 2;
+                        }
+                        _ => {
+                            idx += 1;
+                        }
+                    }
+                }
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("failed to create tokio runtime");
+                match rt.block_on(native::cdp::electron::replay_learned_electron_route(
+                    app_query,
+                    route_id,
+                    &params,
+                    body_override.as_deref(),
+                )) {
+                    Ok(res) => {
+                        if flags.json {
+                            let payload = serde_json::json!({
+                                "success": res.ok,
+                                "data": res,
+                            });
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
+                            );
+                        } else if let Some(j) = res.json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&j).unwrap_or_else(|_| "{}".to_string())
+                            );
+                        } else {
+                            println!("{}", res.text.unwrap_or_default());
+                        }
+                        if !res.ok {
+                            exit(1);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {}", e);
+                        exit(1);
+                    }
+                }
+                return;
+            }
+            other => {
+                eprintln!(
+                    "Unknown electron subcommand '{}'. Use `agent-browser electron list|apis|learn|routes|call` or `agent-browser --electron <app> <command>`.",
+                    other
+                );
+                exit(1);
+            }
+        }
+    }
+
     // Handle install separately
     if clean.first().map(|s| s.as_str()) == Some("install") {
         let with_deps = args.iter().any(|a| a == "--with-deps" || a == "-d");
@@ -1886,6 +2153,7 @@ fn main() {
         action_policy: flags.action_policy.as_deref(),
         confirm_actions: flags.confirm_actions.as_deref(),
         engine: flags.engine.as_deref(),
+        electron: flags.electron.as_deref(),
         auto_connect: flags.auto_connect,
         pin_tab: flags.pin_tab,
         idle_timeout: flags.idle_timeout.as_deref(),

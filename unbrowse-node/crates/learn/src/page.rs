@@ -21,7 +21,8 @@ pub fn is_html(body: &str) -> bool {
 /// for what its HTML holds is read the same way when it is called.
 pub fn is_markup(content_type: &str, body: &str) -> bool {
     let ct = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
-    is_html(body) || (matches!(ct.as_str(), "text/html" | "application/xhtml+xml") && body.trim_start().starts_with('<'))
+    let html = matches!(ct.as_str(), "text/html" | "application/xhtml+xml") || ct.ends_with("+html");
+    is_html(body) || (html && body.trim_start().starts_with('<'))
 }
 
 /// The page, read: `{ title, state, text, links }`. `state` is the largest JSON object the page embeds for its own
@@ -33,15 +34,23 @@ pub fn is_markup(content_type: &str, body: &str) -> bool {
 /// time before its first reply (seven reads of one 350 KB page). The last few pages read are kept, by their bytes and
 /// address, so a second read of one is a copy.
 pub fn read(body: &str, base: &url::Url) -> Value {
+    #[cfg(test)]
+    FULL_READS.with(|n| n.set(n.get() + 1));
+    cached_page(body, base).as_ref().clone()
+}
+
+// Share immutable reads. A caller needing only links should never copy the embedded state,
+// and cloning an owned result must not hold the cache lock.
+fn cached_page(body: &str, base: &url::Url) -> std::sync::Arc<Value> {
     use std::hash::{Hash, Hasher};
-    static READ: std::sync::Mutex<Vec<(u64, Value)>> = std::sync::Mutex::new(Vec::new());
+    static READ: std::sync::Mutex<Vec<(u64, std::sync::Arc<Value>)>> = std::sync::Mutex::new(Vec::new());
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (body.len(), body, base.as_str()).hash(&mut h);
     let key = h.finish();
     if let Some((_, v)) = READ.lock().ok().and_then(|kept| kept.iter().find(|(k, _)| *k == key).cloned()) {
         return v;
     }
-    let v = read_once(body, base);
+    let v = std::sync::Arc::new(read_once(body, base));
     if let Ok(mut kept) = READ.lock() {
         if kept.len() >= PAGES_KEPT {
             kept.remove(0);
@@ -56,6 +65,8 @@ const PAGES_KEPT: usize = 8;
 
 #[cfg(test)]
 thread_local! {
+    static ANCHORS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FULL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The pages this thread has parsed, for a test to count.
     static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -85,7 +96,7 @@ fn read_once(body: &str, base: &url::Url) -> Value {
     // The page's chrome is not its answer: a search's results sit below a header's menu and a footer's links, and a
     // menu of a hundred labels would spend the text budget before the results are reached (Food Network's search
     // answered with its own navigation). Scripts and styles were already out; nav, header, footer and aside go too.
-    let skipped = chrome(&doc, CHROME);
+    let skipped = with_bylines(&doc, frame_nodes(doc.tree.nodes()));
     let text_under = |root: scraper::ElementRef<'_>| {
         let mut text = String::new();
         for node in root.descendants() {
@@ -121,15 +132,24 @@ fn read_once(body: &str, base: &url::Url) -> Value {
     let mut seen = std::collections::HashSet::new();
     // The content region's own links before the page's: a search's results are its main region's anchors, and a menu's
     // hundred links would fill the budget first.
-    let mut anchors: Vec<_> = doc.select(&sel("a[href]")).collect();
-    if let Some(id) = main {
-        anchors.sort_by_key(|a| if a.ancestors().any(|n| n.id() == id) { 0 } else { 1 });
-    }
-    for a in anchors {
-        // A chrome link (a menu's, a footer's) is not a result.
-        if skipped.contains(&a.id()) {
-            continue;
+    let selector = sel("a[href]");
+    let anchors = doc.select(&selector);
+    #[cfg(test)]
+    let anchors = anchors.inspect(|_| ANCHORS.with(|n| n.set(n.get() + 1)));
+    // Stable partition on demand. Stop scanning as soon as enough distinct links have
+    // been accepted. Only keep the outside links that may still be needed as a fallback.
+    let mut anchors = anchors.filter(|a| !skipped.contains(&a.id())).fuse();
+    let mut outside = std::collections::VecDeque::new();
+    let ordered = std::iter::from_fn(|| {
+        for a in anchors.by_ref() {
+            if main.is_none_or(|id| a.ancestors().any(|n| n.id() == id)) {
+                return Some(a);
+            }
+            outside.push_back(a);
         }
+        outside.pop_front()
+    });
+    for a in ordered {
         // What the link says, never what styles or scripts it: a card drawn as a component carries its stylesheet
         // inside the anchor, and that is no part of its name.
         let label = squash(&a.descendants().filter(|n| !skipped.contains(&n.id())).filter_map(|n| n.value().as_text().map(|t| t.to_string())).collect::<Vec<_>>().join(" "));
@@ -143,13 +163,31 @@ fn read_once(body: &str, base: &url::Url) -> Value {
         }
     }
     let text = text.trim_end();
-    let state = state.filter(|v| holds_the_page(v, text));
-    json!({ "title": title, "state": state, "text": text, "links": links })
+    let state = state.filter(|v| holds_the_page(v, text)).or_else(|| custom_element_records(&doc, &skipped, text));
+    // Move the parsed values into the result instead of serializing them a second time.
+    Value::Object([
+        ("title".into(), Value::String(title)),
+        ("state".into(), state.unwrap_or(Value::Null)),
+        ("text".into(), Value::String(text.into())),
+        ("links".into(), Value::Array(links)),
+    ].into_iter().collect())
 }
 
 /// What frames a page rather than says it: its scripts and styles, and the navigation, header, footer and asides
 /// every page of the site repeats.
-const CHROME: &str = "script, style, noscript, template, svg, nav, header, footer, aside, [role=navigation], [role=banner], [role=contentinfo]";
+fn frame_nodes<'a>(nodes: impl Iterator<Item = ego_tree::NodeRef<'a, scraper::Node>>) -> std::collections::HashSet<ego_tree::NodeId> {
+    let mut skipped = std::collections::HashSet::new();
+    for node in nodes {
+        let Some(el) = node.value().as_element() else { continue };
+        let is_frame = matches!(el.name(), "script" | "style" | "noscript" | "template" | "svg" | "nav" | "header" | "footer" | "aside")
+            || matches!(el.attr("role"), Some("navigation" | "banner" | "contentinfo"));
+        // A nested menu or footer under an already visited frame adds no new nodes.
+        if is_frame && node.parent().is_some() && !skipped.contains(&node.id()) {
+            skipped.extend(node.descendants().map(|n| n.id()));
+        }
+    }
+    skipped
+}
 
 /// The page's controls: what a reader works rather than reads (a form's fields, their labels, its buttons).
 const CONTROLS: &str = "label, option, select, button, textarea, input";
@@ -157,17 +195,68 @@ const CONTROLS: &str = "label, option, select, button, textarea, input";
 /// The elements a page sets its text in blocks of: one block is one thing it says (a line of a result, a heading).
 const BLOCKS: [&str; 26] = ["p", "li", "h1", "h2", "h3", "h4", "h5", "h6", "td", "th", "dd", "dt", "div", "section", "article", "tr", "ul", "ol", "table", "main", "figure", "figcaption", "blockquote", "pre", "dl", "form"];
 
-/// Every node under an element `selector` names.
-fn chrome(doc: &Html, selector: &str) -> std::collections::HashSet<ego_tree::NodeId> {
-    let sel = Selector::parse(selector).expect("static selector");
-    doc.select(&sel).flat_map(|e| e.descendants().map(|n| n.id())).collect()
+/// The sections a page's site names in its own links, menus and footers included: the first piece of the path of each
+/// link to the page's own site (`/flights`, `/hotels`, `/attractions/index.html`), when it is one word of letters, four
+/// or more, lowercased and without a plural `s`. A site that sells several things links to each of them; a word of one
+/// of them in a call's own address says which of them the call is about.
+pub fn sections(body: &str, base: &url::Url) -> std::collections::BTreeSet<String> {
+    let doc = Html::parse_document(body);
+    let sel = Selector::parse("a[href]").expect("static selector");
+    let host = base.host_str().unwrap_or_default();
+    doc.select(&sel)
+        .filter_map(|a| base.join(a.value().attr("href")?).ok())
+        .filter(|u| u.host_str().is_some_and(|h| crate::identity::same_site(h, host)))
+        .filter_map(|u| {
+            let first = u.path_segments()?.find(|p| !p.is_empty())?.to_lowercase();
+            let word = first.strip_suffix(".html").or_else(|| first.strip_suffix(".htm")).unwrap_or(&first).to_string();
+            (word.chars().count() >= 4 && word.chars().all(|c| c.is_ascii_alphabetic())).then(|| singular(&word))
+        })
+        .collect()
 }
 
-/// The page's main region: `main`, its ARIA role, the ids pages use for it, or an article, the first that sits outside
-/// the page's chrome (`skipped`) and reads something. None when the page names none.
+/// A word without its plural `s` (`hotels`, `attractions`), as [`sections`] and its readers compare words.
+pub fn singular(word: &str) -> String {
+    match word.strip_suffix('s') {
+        Some(stem) if !word.ends_with("ss") && stem.chars().count() >= 3 => stem.to_string(),
+        _ => word.to_string(),
+    }
+}
+
+/// `skipped` less an article's own aside that holds its byline: an `<address>` there names the article's author (the
+/// HTML standard's contact for its nearest article), and its dateline sits beside it. That aside is the article's, not
+/// the frame every page of the site repeats; what is chrome inside it (a share bar's nav, a script) stays out. A news
+/// article set its author and date there, and the page read as holding no date (4 Dec 2026 fresh-install benchmark,
+/// T24).
+fn with_bylines(doc: &Html, mut skipped: std::collections::HashSet<ego_tree::NodeId>) -> std::collections::HashSet<ego_tree::NodeId> {
+    if skipped.is_empty() { return skipped; }
+    let asides = Selector::parse("article aside").expect("static selector");
+    let byline = Selector::parse("address").expect("static selector");
+    for aside in doc.select(&asides) {
+        let framed = aside.parent().is_some_and(|p| skipped.contains(&p.id()));
+        if framed || aside.select(&byline).next().is_none() {
+            continue;
+        }
+        let nested = frame_nodes(aside.descendants().skip(1));
+        for n in aside.descendants().filter(|n| !nested.contains(&n.id())) {
+            skipped.remove(&n.id());
+        }
+    }
+    skipped
+}
+
+/// The page's main region: `main`, its ARIA role, or the ids pages use for it, the first that sits outside the page's
+/// chrome (`skipped`) and reads something; or a sole `article` outside chrome when the page names no main region (a
+/// feed of several `article` elements belongs to the body rather than to its first item). None when the page names none.
 fn main_region<'d>(doc: &'d Html, skipped: &std::collections::HashSet<ego_tree::NodeId>) -> Option<scraper::ElementRef<'d>> {
-    let sel = Selector::parse("main, [role=main], #main, #content, #main-content, [id*=main], article").expect("static selector");
-    doc.select(&sel).filter(|e| !skipped.contains(&e.id())).find(|e| e.descendants().any(|n| !skipped.contains(&n.id()) && n.value().as_text().is_some_and(|t| !t.trim().is_empty())))
+    let has_text = |e: &scraper::ElementRef<'d>| e.descendants().any(|n| !skipped.contains(&n.id()) && n.value().as_text().is_some_and(|t| !t.trim().is_empty()));
+    let main = Selector::parse("main, [role=main], #main, #content, #main-content, [id*=main]").expect("static selector");
+    if let Some(found) = doc.select(&main).filter(|e| !skipped.contains(&e.id())).find(has_text) {
+        return Some(found);
+    }
+    let articles = Selector::parse("article").expect("static selector");
+    let mut found = doc.select(&articles).filter(|e| !skipped.contains(&e.id()) && has_text(e));
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
 }
 
 /// Whether a page, as served, says nothing but the ask back: in its content (its main region where it marks one,
@@ -183,8 +272,9 @@ pub fn says_only_the_ask(body: &str, asked: &[&str]) -> bool {
         return false;
     }
     let doc = Html::parse_document(body);
-    let skipped = chrome(&doc, CHROME);
-    let controls = chrome(&doc, CONTROLS);
+    let skipped = frame_nodes(doc.tree.nodes());
+    let controls: std::collections::HashSet<_> = doc.select(&Selector::parse(CONTROLS).expect("static selector"))
+        .flat_map(|e| e.descendants().map(|n| n.id())).collect();
     let hidden = |id: ego_tree::NodeId| skipped.contains(&id) || controls.contains(&id);
     let Some(region) = main_region(&doc, &skipped).or_else(|| doc.select(&Selector::parse("body").expect("static selector")).next()) else { return false };
     let is = |n: &ego_tree::NodeRef<'_, scraper::Node>, names: &[&str]| n.value().as_element().is_some_and(|e| names.contains(&e.name()));
@@ -231,9 +321,17 @@ const JUDGED_WORDS: usize = 60;
 /// navigation's config) shares only the labels around the content, never the content, and answering with it would
 /// answer with everything but what the page shows. A page whose text is too short to judge keeps its state.
 pub fn holds_the_page(state: &Value, text: &str) -> bool {
+    holds_share_of_page(state, text, 1, 2)
+}
+
+fn holds_share_of_page(state: &Value, text: &str, min_num: usize, min_den: usize) -> bool {
     if text.split_whitespace().count() < JUDGED_WORDS {
         return true;
     }
+    holds_share_of_lines(state, text, min_num, min_den)
+}
+
+fn holds_share_of_lines(state: &Value, text: &str, min_num: usize, min_den: usize) -> bool {
     let mut values = Vec::new();
     strings(state, &mut values, 0);
     let values: Vec<String> = values.into_iter().map(|v| v.to_lowercase()).collect();
@@ -246,7 +344,16 @@ pub fn holds_the_page(state: &Value, text: &str) -> bool {
     // A line is held as a value of its own, or inside a longer one (a sentence of a description); a short line is
     // looked for whole only, since any text holds a number or a short word somewhere.
     let held: usize = lines.iter().filter(|l| whole.contains(l.as_str()) || (l.len() >= 8 && joined.contains(l.as_str()))).map(|l| l.len()).sum();
-    held * 2 >= all
+    held * min_den >= all * min_num
+}
+
+/// Whether a JSON value lists a record anywhere in it: a list that holds an object.
+fn lists_a_record(v: &Value) -> bool {
+    match v {
+        Value::Array(a) => a.iter().any(|x| x.is_object() || lists_a_record(x)),
+        Value::Object(m) => m.values().any(lists_a_record),
+        _ => false,
+    }
 }
 
 /// Every text and number in a JSON value, as text.
@@ -291,29 +398,53 @@ pub fn answer_asked(body: &str, base: &url::Url, asked: &[&str]) -> (Value, bool
 /// The same, for a route that recorded its answer's shape (`like`): the state blob shaped like it, which stands as
 /// the answer even when it holds little of the page (a search with no results is still that search's state).
 pub fn answer_like(body: &str, base: &url::Url, like: Option<&Value>, asked: &[&str]) -> (Value, bool) {
-    let page = read(body, base);
+    let page = cached_page(body, base);
+    let as_page = || (page.as_ref().clone(), true);
     let shaped = like.filter(|l| l.as_object().is_some_and(|o| !o.is_empty()));
     let embedded = crate::trace::embedded_json_value_like(body, shaped);
     let like_it = |state: &Value| shaped.is_some_and(|l| crate::trace::shares_top_keys(state, l));
     let said = format!("{}\n{}", page["title"].as_str().unwrap_or_default(), page["text"].as_str().unwrap_or_default());
+    let named: Vec<&str> = asked.iter().copied().filter(|v| v.trim().chars().count() >= 3 && !crate::slots::is_flag(v)).collect();
     let drawn_from = |state: &Value| {
+        if named.is_empty() { return false; }
         let state = state.to_string();
-        asked.iter().filter(|v| v.trim().chars().count() >= 3 && !crate::slots::is_flag(v)).any(|v| crate::trace::carries_text(&state, v) && !says_most_of(&said, v))
+        named.iter().any(|v| crate::trace::carries_text(&state, v) && !says_most_of(&said, v))
+    };
+    // A page that says the ask back is about it. A state that never says it and lists no record is something else the
+    // page carries (a shop's checkout settings, its feature flags), however little the page says beside it: the page
+    // answers. An app shell says nothing of the ask, and a state that lists records may name them in its own words, so
+    // both keep their state.
+    let deaf_to_the_ask = |state: &Value| {
+        if named.is_empty() || lists_a_record(state) || !named.iter().any(|v| says_most_of(&said, v)) {
+            return false;
+        }
+        let mut values = Vec::new();
+        strings(state, &mut values, 0);
+        // An echoed sentence in request metadata is not evidence of a price result.
+        // Keep independent matches and any state that gives prices of its own.
+        if named.iter().any(|v| v.split_whitespace().nth(1).is_some())
+            && said.lines().any(crate::goal::money)
+            && !values.iter().any(|s| crate::goal::money(s))
+        {
+            values.retain(|s| !named.iter().any(|v| v.split_whitespace().nth(1).is_some() && s.eq_ignore_ascii_case(v)));
+        }
+        let held = values.join("\n");
+        !named.iter().any(|v| says_most_of(&held, v))
     };
     match embedded {
         Some(state) if like_it(&state) => (state, false),
         // A reader sees the page's prices. A state that holds the page's words and none of the prices its text shows is
         // the frame the page drew them in, and the text answers.
-        Some(state) if prices_only_in_text(&state, page["text"].as_str().unwrap_or_default()) => (page, true),
+        Some(state) if prices_only_in_text(&state, page["text"].as_str().unwrap_or_default()) => as_page(),
+        Some(state) if deaf_to_the_ask(&state) => as_page(),
         Some(state) if holds_the_page(&state, page["text"].as_str().unwrap_or_default()) || drawn_from(&state) => (state, false),
-        _ => (page, true),
+        _ => as_page(),
     }
 }
 
 /// The links the received markup actually rendered. Preserve distinct query strings and the first text for a URL.
 pub(crate) fn rendered_links(body: &str, base: &url::Url) -> Vec<Value> {
-    let mut page = read(body, base);
-    std::mem::take(page["links"].as_array_mut().expect("a page read has links"))
+    cached_page(body, base)["links"].as_array().expect("a page read has links").clone()
 }
 
 /// The links from a document whose structured answer does not already carry a link view.
@@ -342,7 +473,8 @@ pub fn says_most_of(text: &str, value: &str) -> bool {
     if words.len() <= 1 {
         return crate::trace::carries_text(text, value);
     }
-    let said = words.iter().filter(|w| crate::trace::carries_whole(text, w)).count();
+    let readings = crate::trace::Readings::of(text);
+    let said = words.iter().filter(|w| readings.carries_whole(w)).count();
     said * 2 >= words.len()
 }
 
@@ -604,11 +736,99 @@ fn string_literal(src: &str) -> Option<(String, usize)> {
 fn attribute_states(doc: &Html) -> Vec<(usize, Value)> {
     doc.root_element()
         .descendants()
-        .filter_map(|n| n.value().as_element().map(|e| e.attrs().map(|(_, v)| v).collect::<Vec<_>>()))
-        .flatten()
+        .filter_map(|n| n.value().as_element())
+        .flat_map(|e| e.attrs().map(|(_, v)| v))
         .filter(|v| v.len() > SMALLEST_STATE && v.trim_start().starts_with(['{', '[']))
         .filter_map(|v| serde_json::from_str::<Value>(v).ok().map(|parsed| (v.len(), parsed)))
         .collect()
+}
+
+/// Records carried directly on repeated custom HTML elements (`<feed-post title="…" score="…">`): web-component
+/// fragments often ship per-item fields (titles, scores, authors, permalinks) in element attributes rather than in a
+/// JSON script. Only attributes whose values vary across the repeated elements are kept, omitting shared layout flags.
+/// UI controls and hydration islands (`variant="primary"`, `name="LightboxLayout"`) carry only single-token codes,
+/// IDs, or URLs and none of the page's visible prose, so a tag must carry at least one varying multi-word text field
+/// and account for a meaningful share of the page's readable text to count as page state.
+fn custom_element_records(doc: &Html, skipped: &std::collections::HashSet<ego_tree::NodeId>, text: &str) -> Option<Value> {
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    const CHROME_ATTRS: &[&str] = &["class", "style", "slot", "part", "dir", "tabindex", "role", "hidden", "draggable", "lang"];
+    let is_prose_label = |v: &str| {
+        !v.starts_with("http://")
+            && !v.starts_with("https://")
+            && !v.starts_with('/')
+            && v.split_whitespace().filter(|w| w.chars().any(char::is_alphabetic)).count() >= 2
+    };
+    let mut by_tag: HashMap<String, Vec<Vec<(String, String)>>> = HashMap::new();
+    for node in doc.root_element().descendants() {
+        let Some(el) = node.value().as_element() else { continue };
+        if !el.name().contains('-') || skipped.contains(&node.id()) {
+            continue;
+        }
+        let tag = el.name().to_ascii_lowercase();
+        let attrs: Vec<(String, String)> = el
+            .attrs()
+            .filter_map(|(k, v)| {
+                let key = k.to_ascii_lowercase();
+                let val = squash(v);
+                if val.is_empty()
+                    || val.len() > 2000
+                    || val.starts_with(['{', '['])
+                    || CHROME_ATTRS.contains(&key.as_str())
+                    || key.starts_with("on")
+                    || key.starts_with("aria-")
+                {
+                    return None;
+                }
+                Some((key, val))
+            })
+            .collect();
+        if !attrs.is_empty() {
+            by_tag.entry(tag).or_default().push(attrs);
+        }
+    }
+    let mut best: Option<((usize, usize), Value)> = None;
+    for elements in by_tag.values() {
+        if elements.len() < 3 {
+            continue;
+        }
+        let mut distinct: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for attrs in elements {
+            for (k, v) in attrs {
+                distinct.entry(k.as_str()).or_default().insert(v.as_str());
+            }
+        }
+        let has_prose = distinct.values().any(|vals| vals.len() >= 2 && vals.iter().filter(|v| is_prose_label(v)).count() * 2 >= vals.len());
+        if !has_prose {
+            continue;
+        }
+        let varying: HashSet<&str> = distinct.into_iter().filter(|(_, vals)| vals.len() >= 2).map(|(k, _)| k).collect();
+        if varying.len() < 2 {
+            continue;
+        }
+        let records: Vec<Value> = elements
+            .iter()
+            .filter_map(|attrs| {
+                let map: BTreeMap<String, Value> = attrs
+                    .iter()
+                    .filter(|(k, _)| varying.contains(k.as_str()))
+                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                    .collect();
+                (!map.is_empty()).then(|| Value::Object(map.into_iter().collect()))
+            })
+            .collect();
+        if records.len() >= 3 {
+            let count = records.len();
+            let candidate = Value::Array(records);
+            if !holds_share_of_page(&candidate, text, 1, 4) {
+                continue;
+            }
+            let score = (count.min(20) * varying.len(), count);
+            if best.as_ref().is_none_or(|(b, _)| score > *b) {
+                best = Some((score, candidate));
+            }
+        }
+    }
+    best.map(|(_, records)| records)
 }
 
 fn squash(s: &str) -> String {
@@ -656,6 +876,91 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn frame_nodes_match_the_original_selector_including_nested_frames() {
+        let doc = Html::parse_document(r#"<html><body><header><nav>Menu</nav></header>
+            <div role="banner">Top</div><div role="navigation">Links</div><div role="contentinfo">Info</div>
+            <article><aside><address>Writer</address><nav>Share</nav></aside><p>Text</p></article>
+            <svg><title>Icon</title></svg><footer>Footer</footer><template>Template</template>
+            <noscript>Fallback</noscript><script>run()</script><style>p{}</style></body></html>"#);
+        let selector = Selector::parse("script, style, noscript, template, svg, nav, header, footer, aside, [role=navigation], [role=banner], [role=contentinfo]").unwrap();
+        let expected = doc.select(&selector).flat_map(|el| el.descendants().map(|n| n.id())).collect();
+        assert_eq!(frame_nodes(doc.tree.nodes()), expected);
+    }
+
+    #[test]
+    fn links_stop_at_the_budget_and_keep_main_first() {
+        let base = url::Url::parse("https://example.org/library/").unwrap();
+        let mut body = String::from("<html><body><a href='0'>Outside duplicate</a><a href='early'>Early</a><main>");
+        body.push_str("<a href='skip'> </a><a href='0'>First <em>book</em></a><a href='0'>Duplicate</a>");
+        for n in 1..=LINK_LIMIT * 2 {
+            body.push_str(&format!("<a href='{n}'>Book {n}</a>"));
+        }
+        body.push_str("</main></body></html>");
+        let start = ANCHORS.with(|n| n.get());
+        let links = rendered_links(&body, &base);
+        assert_eq!(links.len(), LINK_LIMIT);
+        assert_eq!(links[0], json!({"url":"https://example.org/library/0", "text":"First book"}));
+        assert_eq!(links[LINK_LIMIT - 1]["text"], format!("Book {}", LINK_LIMIT - 1));
+        assert_eq!(ANCHORS.with(|n| n.get()) - start, LINK_LIMIT + 4, "stop visiting anchors once the main region fills the budget");
+
+        let short = "<html><a href='a'>Before</a><main><a href='b'>Middle</a></main><a href='c'>After</a></html>";
+        let links = rendered_links(short, &base);
+        assert_eq!(links.iter().map(|l| l["text"].as_str().unwrap()).collect::<Vec<_>>(), ["Middle", "Before", "After"]);
+    }
+
+    #[test]
+    fn links_do_not_copy_the_whole_page() {
+        let base = url::Url::parse("https://example.org/library/").unwrap();
+        let body = r#"<html><script type="application/json">{"items":[1,2,3]}</script><main><a href="a">A</a></main></html>"#;
+        let mut owned = read(body, &base);
+        assert_eq!(owned["state"]["items"][2], 3);
+        owned["links"][0]["text"] = json!("changed");
+        let before = FULL_READS.with(|n| n.get());
+        let mut links = links_beside_state(body, &base, &json!({}));
+        assert_eq!(links[0]["text"], "A");
+        links.clear();
+        assert_eq!(rendered_links(body, &base)[0]["text"], "A");
+        assert_eq!(FULL_READS.with(|n| n.get()), before, "links should not materialize the page's text and embedded state");
+    }
+
+
+
+    /// An article's own aside that holds its byline (`<address>`) is the article's, read with it; the share bar inside
+    /// it and the site's sidebar outside the article stay out (4 Dec 2026 fresh-install benchmark, T24: the Guardian's
+    /// byline and dateline sat in the article's aside and the page read as holding no date).
+    #[test]
+    fn an_articles_own_byline_aside_is_read_with_the_article() {
+        let base = url::Url::parse("https://news.example/tech/2026/dec/04/a-story").unwrap();
+        let body = r#"<html><head><title>A story</title></head><body><main><article>
+            <h1>A story headline</h1>
+            <aside><address>By Jo Writer</address><details><summary>Thu 4 Dec 2026 10.00 GMT</summary></details>
+              <nav>Share on Facebook</nav></aside>
+            <p>The story's first paragraph.</p>
+            </article></main><aside>Most viewed elsewhere</aside></body></html>"#;
+        let text = read(body, &base)["text"].as_str().unwrap_or_default().to_string();
+        assert!(text.contains("By Jo Writer") && text.contains("Thu 4 Dec 2026"), "{text}");
+        assert!(text.contains("first paragraph"), "{text}");
+        assert!(!text.contains("Share on Facebook"), "the share bar is chrome: {text}");
+        assert!(!text.contains("Most viewed"), "the site's sidebar is chrome: {text}");
+        let plain = r#"<html><body><main><article><h1>Another</h1><aside>Related links</aside><p>Body.</p></article></main></body></html>"#;
+        assert!(!read(plain, &base)["text"].as_str().unwrap_or_default().contains("Related links"), "an aside with no byline stays out");
+    }
+
+    /// A site's sections are the first path pieces of its own links, singular, words of four letters or more; another
+    /// site's links, numbers and short pieces are none.
+    #[test]
+    fn a_sites_sections_are_read_off_its_own_links() {
+        let base = url::Url::parse("https://www.travel.example/transport/flights/sin/bkk/").unwrap();
+        let body = r#"<html><body><nav><a href="/flights">Flights</a><a href="/hotels/">Hotels</a>
+            <a href="https://www.travel.example/carhire">Car hire</a><a href="/attractions/index.html">Things to do</a>
+            <a href="/en/help">Help</a><a href="/2026">Archive</a><a href="https://other.example/news">News</a></nav></body></html>"#;
+        let got: Vec<String> = sections(body, &base).into_iter().collect();
+        assert_eq!(got, vec!["attraction", "carhire", "flight", "hotel"]);
+        assert_eq!(singular("class"), "class");
+        assert_eq!(singular("bus"), "bus");
+    }
 
     /// A page asked about twice is parsed once, and the second answer is the first's; another page, or the same page at
     /// another address, is read for itself.
@@ -744,6 +1049,50 @@ mod tests {
         assert!(says_most_of("SIN to HND, one way", "flights from SIN to TYO one way"));
         assert!(!says_most_of("Welcome to our site", "flights from SIN to TYO one way"));
         assert_eq!(says_most_of("bangkok hotels", "bangkok"), crate::trace::carries_text("bangkok hotels", "bangkok"));
+    }
+
+    #[test]
+    fn a_price_or_independent_match_in_the_state_survives_an_echo() {
+        let base = url::Url::parse("https://example.org/catalog").unwrap();
+        let page = |extra: &str| format!(r#"<html><main>Blue linen shirt $19</main>
+            <script type="application/json">{{"query":"blue linen shirt","details":"{extra}","pad":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}</script></html>"#);
+        let ask = ["blue linen shirt"];
+        assert!(answer_asked(&page("settings"), &base, &ask).1);
+        assert!(!answer_asked(&page("$19"), &base, &ask).1);
+        assert!(!answer_asked(&page("linen shirt"), &base, &ask).1);
+        assert!(!answer_like(&page("settings"), &base, Some(&json!({"query":"", "details":"", "pad":""})), &ask).1);
+    }
+
+    /// A shop's search page that found one thing, or nothing, says little: too little to judge a state against. It
+    /// embeds the shop's payment settings and its feature flags as JSON scripts, which say nothing of the search and
+    /// list no record. The page says the ask back ("1 result for a620"), so the page is the answer, never the
+    /// settings. An app shell, whose text says nothing of the ask, still answers with its state, and a short page's
+    /// state that lists records still answers.
+    #[test]
+    fn a_short_page_that_says_the_ask_answers_over_a_state_that_never_does() {
+        let page = |title: &str, body: &str, state: &str| format!(
+            r#"<html><head><title>{title}</title>
+            <script id="payments" type="application/json">{{"shopId":101,"countryCode":"SG","currencyCode":"SGD","merchantCapabilities":["supports3DS"],"merchantName":"The Shop Pte Ltd","requiredBillingContactFields":["postalAddress","email","phone"],"shippingType":"shipping","supportedNetworks":["visa","masterCard","amex"],"total":{{"type":"pending","label":"The Shop Pte Ltd","amount":"1.00"}}}}</script>
+            <script id="features" type="application/json">{{"betas":["rich-media-storefront"],"locale":"en"}}</script>{state}</head>
+            <body><main>{body}</main></body></html>"#
+        );
+        let one = page("Search: 1 results found for \"a620\"", r#"<h1>Results for "a620"</h1><a href="/products/board-a620m">Prime A620M board</a> $129.00"#, "");
+        let base = url::Url::parse("https://shop.example/search?q=a620").unwrap();
+        let (v, is_read) = answer_asked(&one, &base, &["a620"]);
+        assert!(is_read, "the page answers, not its payment settings: {v}");
+        assert!(v["text"].as_str().unwrap().contains("Prime A620M board"), "{v}");
+        let none = page("Search: 0 results found for \"arc b580\"", r#"<h1>No results for "arc b580"</h1>"#, "");
+        let base = url::Url::parse("https://shop.example/search?q=arc+b580").unwrap();
+        let (v, is_read) = answer_like(&none, &base, None, &["arc b580"]);
+        assert!(is_read && v.get("merchantName").is_none(), "a search that found nothing answers with its page: {v}");
+
+        let shell = page("Shop", "Loading…", r#"<script id="state" type="application/json">{"query":{"q":"a620"},"products":[{"name":"Prime A620M board","price":"129.00"}],"pad":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}</script>"#);
+        let base = url::Url::parse("https://shop.example/search?q=a620").unwrap();
+        let (v, is_read) = answer_asked(&shell, &base, &["a620"]);
+        assert!(!is_read && v["products"][0]["name"] == "Prime A620M board", "an app shell's state answers: {v}");
+        let listed = page("Search: 1 results found for \"a620\"", r#"<h1>Results for "a620"</h1>"#, r#"<script id="results" type="application/json">{"products":[{"name":"Prime board","price":"129.00"},{"name":"Prime board II","price":"139.00"}],"pad":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}</script>"#);
+        let (v, is_read) = answer_asked(&listed, &base, &["a620"]);
+        assert!(!is_read && v["products"].as_array().is_some_and(|p| p.len() == 2), "a state that lists records answers: {v}");
     }
 
     #[test]
@@ -1089,6 +1438,93 @@ mod tests {
         let text = read["links"][0]["text"].as_str().unwrap();
         assert!(text.contains("Wool scarf, hand knitted") && text.contains("$12.00"), "{text}");
         assert!(!text.contains("box-sizing") && !text.contains("color:red"), "{text}");
+    }
+
+    /// 5 Dec 2026 benchmark rerun (T15, UNB-385): a partial HTML fragment served with a vendor `+html` media type
+    /// (`text/vnd.forum.partial+html`) must be recognised as markup and parsed cleanly (including repeated custom
+    /// element records such as titles and scores), never returned as raw `<loader>` HTML text.
+    #[test]
+    fn a_vendor_partial_html_fragment_with_custom_elements_is_parsed_as_markup_with_its_records() {
+        let base: url::Url = "https://www.forum.example/r/city/top/?t=week".parse().unwrap();
+        let fragment = r#" <widget-loader name="Feed_1" src="concat:a,b,c">
+            <feed-post post-title="Good air quality today" score="623" author="alice" permalink="/r/city/comments/1/good-air/" view-type="card">
+                <a href="/r/city/comments/1/good-air/">Good air quality today</a>
+            </feed-post>
+            <feed-post post-title="New MRT line opens early" score="478" author="bob" permalink="/r/city/comments/2/mrt-line/" view-type="card">
+                <a href="/r/city/comments/2/mrt-line/">New MRT line opens early</a>
+            </feed-post>
+            <feed-post post-title="Hawker stall wins heritage award" score="414" author="carol" permalink="/r/city/comments/3/hawker-award/" view-type="card">
+                <a href="/r/city/comments/3/hawker-award/">Hawker stall wins heritage award</a>
+            </feed-post>
+        </widget-loader>"#;
+        assert!(
+            is_markup("text/vnd.forum.partial+html; charset=utf-8", fragment),
+            "+html partial media type starting with '<' must be read as markup"
+        );
+        let parsed = read(fragment, &base);
+        let text = parsed["text"].as_str().unwrap_or_default();
+        assert!(!text.contains("<widget-loader") && text.contains("Good air quality today"), "{text}");
+        assert_eq!(parsed["links"].as_array().map(Vec::len), Some(3), "{parsed}");
+        let items = parsed["state"].as_array().expect("repeated custom elements should populate state records");
+        assert_eq!(items.len(), 3, "{items:?}");
+        assert_eq!(items[0]["post-title"], "Good air quality today");
+        assert_eq!(items[0]["score"], "623");
+        assert!(items[0].get("view-type").is_none(), "constant attributes across all cards should be omitted: {:?}", items[0]);
+    }
+
+    /// UI buttons and hydration islands (`<wt-button variant="primary" data-listing-id="…">`, `<ui-island name="…">`)
+    /// are custom elements too, but carry only single-token codes/IDs/URLs and none of the page's visible prose; they
+    /// must never displace a page's real text or article content as `state`.
+    #[test]
+    fn custom_ui_control_and_island_elements_never_become_page_state() {
+        let base: url::Url = "https://www.news.example/article/1".parse().unwrap();
+        let article = r#"<html><head><title>Central bank holds rates steady</title></head><body>
+            <article>
+                <h1>Central bank holds rates steady amid cooling inflation</h1>
+                <p>Economists surveyed across twelve institutions expected the policy committee to keep benchmark borrowing costs unchanged through the first quarter while headline inflation eases toward its medium-term target band and manufacturing output recovers steadily across regional trading hubs.</p>
+                <ui-island name="LightboxLayout" defer="visible"></ui-island>
+                <ui-island name="ShareButton" defer="idle"></ui-island>
+                <ui-island name="Metrics" defer="visible"></ui-island>
+                <ui-island name="AlreadyVisited" defer="idle"></ui-island>
+                <wt-button variant="primary" data-listing-id="101" data-shop-url="https://www.shop.example/a"></wt-button>
+                <wt-button variant="secondary" data-listing-id="102" data-shop-url="https://www.shop.example/b"></wt-button>
+                <wt-button variant="tertiary" data-listing-id="103" data-shop-url="https://www.shop.example/c"></wt-button>
+            </article>
+        </body></html>"#;
+        let parsed = read(article, &base);
+        assert!(parsed["state"].is_null(), "UI islands/buttons must not become page state: {}", parsed["state"]);
+        assert!(parsed["text"].as_str().unwrap_or_default().contains("Central bank holds rates steady"));
+    }
+
+    /// A feed fragment made of several `<article>` items must read all items (never cut to the first `<article>`), so
+    /// an embedded ad attribute carrying a small JSON list fails `holds_the_page` and falls through to the repeated
+    /// `<feed-post>` records that actually match the feed's titles.
+    #[test]
+    fn a_multi_article_feed_reads_every_post_and_skips_unrelated_ad_attribute_state() {
+        let base: url::Url = "https://www.forum.example/r/city/top/?t=week".parse().unwrap();
+        let ad_items = r#"[{"id":"1","outboundUrl":"https://ads.example/1","callToAction":"Learn More","caption":"Buy widget one"},{"id":"2","outboundUrl":"https://ads.example/2","callToAction":"Sign Up","caption":"Buy widget two"},{"id":"3","outboundUrl":"https://ads.example/3","callToAction":"Shop Now","caption":"Buy widget three"}]"#;
+        let fragment = format!(
+            r#"<div ad-carousel='{ad_items}'></div>
+            <article><feed-post post-title="Good air quality across the island today" score="623" author="alice" permalink="/r/city/comments/1/">
+                <a href="/r/city/comments/1/">Good air quality across the island today</a>
+                <p>Clear blue skies reported from west coast to east coast all morning with visibility over twenty kilometres.</p>
+            </feed-post></article>
+            <article><feed-post post-title="New underground rail station opens ahead of schedule" score="478" author="bob" permalink="/r/city/comments/2/">
+                <a href="/r/city/comments/2/">New underground rail station opens ahead of schedule</a>
+                <p>Commuters welcomed the shorter transfer times along the eastern corridor during the Monday rush hour.</p>
+            </feed-post></article>
+            <article><feed-post post-title="Neighbourhood hawker stall wins national heritage award" score="414" author="carol" permalink="/r/city/comments/3/">
+                <a href="/r/city/comments/3/">Neighbourhood hawker stall wins national heritage award</a>
+                <p>The family-run noodle stall has operated continuously from the same corner unit for fifty-two years.</p>
+            </feed-post></article>"#
+        );
+        let parsed = read(&fragment, &base);
+        let text = parsed["text"].as_str().unwrap_or_default();
+        assert!(text.contains("Good air quality") && text.contains("heritage award"), "multi-article feed must read all articles: {text}");
+        let items = parsed["state"].as_array().expect("feed posts should win over unrelated ad carousel");
+        assert_eq!(items.len(), 3, "{items:?}");
+        assert_eq!(items[0]["post-title"], "Good air quality across the island today");
+        assert_eq!(items[2]["score"], "414");
     }
 
 }

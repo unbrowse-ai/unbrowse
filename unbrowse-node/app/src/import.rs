@@ -24,20 +24,47 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_browser_core::cdp::client::CdpClient;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use unbrowse_learn::identity::site_of;
 
 use crate::store::{self, Activity};
 use crate::{browse, browsers};
 
-/// The files a Chromium profile keeps its cookies and their key in, under the user-data-dir. Copying these alone (not
-/// the whole profile, which holds history, the cache and everything else) is enough for the browser to read the
-/// cookies from the copy.
-const COOKIE_FILES: &[&str] = &["Local State", "Default/Cookies", "Default/Network/Cookies"];
+/// Profile subdirectories inside a Chromium user-data-dir that hold a cookie database (`Default` first,
+/// followed by sorted `Profile *` directories).
+pub(crate) fn profile_subdirs(root: &Path) -> Vec<String> {
+    let has_cookies = |sub: &str| {
+        root.join(sub).join("Cookies").is_file() || root.join(sub).join("Network/Cookies").is_file()
+    };
+    let mut out = Vec::new();
+    if has_cookies("Default") {
+        out.push("Default".into());
+    }
+    if let Ok(entries) = std::fs::read_dir(root) {
+        let mut extra: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_str()?.to_string();
+                (name.starts_with("Profile ") && e.file_type().ok()?.is_dir() && has_cookies(&name)).then_some(name)
+            })
+            .collect();
+        extra.sort();
+        out.extend(extra);
+    }
+    out
+}
+
+/// Scores a candidate browser's cookies for a host so a real authenticated session (carrying `HttpOnly`
+/// and `Secure` cookies) beats a single stale non-`HttpOnly` analytics/tracking cookie left in another browser.
+fn session_score(cookies: &[Cookie]) -> (usize, usize, usize) {
+    let http_only = cookies.iter().filter(|c| c.http_only).count();
+    let secure = cookies.iter().filter(|c| c.secure).count();
+    (http_only, secure, cookies.len())
+}
 
 /// One cookie, with what a browser needs to send it only where it was set for.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Cookie {
     pub name: String,
     pub value: String,
@@ -67,7 +94,7 @@ impl Cookie {
 
     /// The cookie as DevTools sets it (`Network.CookieParam`). A host-only cookie is set through a URL on its host,
     /// so the browser keeps it host-only; a domain cookie names its domain.
-    fn to_cdp(&self) -> Value {
+    pub(crate) fn to_cdp(&self) -> Value {
         let mut c = json!({ "name": self.name, "value": self.value, "path": self.path, "secure": self.secure, "httpOnly": self.http_only });
         if self.host_only {
             c["url"] = json!(format!("https://{}{}", self.domain, self.path));
@@ -98,9 +125,14 @@ pub struct Kept {
     pub profile_error: Option<String>,
 }
 
-/// The cookie stores of the browsers this node doesn't drive (Firefox, Safari), under the user's home.
+/// The cookie stores of the browsers this node doesn't drive (Firefox, Safari, and macOS default HTTPS WebKit
+/// browsers), under the user's home.
 fn other_stores() -> Vec<other::Store> {
-    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|h| other::stores(Path::new(&h))).unwrap_or_default()
+    let default_bundle = browsers::default_https_browser_bundle_id();
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|h| other::stores_with_default(Path::new(&h), default_bundle.as_deref()))
+        .unwrap_or_default()
 }
 
 /// Whether this machine has an ordinary browser that could hold a session at all: its stores are listed, nothing in
@@ -135,62 +167,366 @@ pub fn session(host: &str) -> Result<Kept, String> {
     let import = store::home().join("import");
     leave_no_copies(&import, std::process::id());
 
-    let mut held = Vec::new();
+    let mut best_chromium: Vec<Cookie> = Vec::new();
+    let mut best_chromium_name = String::new();
     let mut had_store: Vec<String> = Vec::new();
     let mut unread: Vec<String> = Vec::new();
+    let now = store::now() as f64;
     for (name, exe, profile) in &sources {
-        let work = import.join(format!("{}-{}-{}", session_name(&host), session_name(name), std::process::id()));
-        let _ = std::fs::remove_dir_all(&work);
-        match copy_cookie_store(profile, &work.join("profile")) {
-            Ok(true) => {
-                had_store.push(name.clone());
-                match read_cookies(exe, &work) {
-                    Ok(cookies) => held.extend(cookies),
-                    Err(e) => unread.push(format!("{name}: {e}")),
+        let subdirs = {
+            let found = profile_subdirs(profile);
+            if found.is_empty() { vec!["Default".to_string()] } else { found }
+        };
+        for sub in subdirs {
+            let label = if sub == "Default" { name.clone() } else { format!("{name} ({sub})") };
+            let work = import.join(format!("{}-{}-{}", session_name(&host), session_name(&label), std::process::id()));
+            let _ = std::fs::remove_dir_all(&work);
+            let mut got = Vec::new();
+            match copy_profile_cookie_store(profile, &sub, &work.join("profile")) {
+                Ok(true) => {
+                    had_store.push(label.clone());
+                    match read_cookies(exe, &work) {
+                        Ok(cookies) => got = for_host(&host, cookies, now),
+                        Err(e) => unread.push(format!("{label}: {e}")),
+                    }
+                    #[cfg(target_os = "macos")]
+                    if got.is_empty() {
+                        match direct::read_subdir(exe, profile, &sub, &host) {
+                            Ok(cookies) => got = for_host(&host, cookies, now),
+                            Err(e) => unread.push(format!("{label}, read directly: {e}")),
+                        }
+                    }
                 }
+                Ok(false) => {}
+                Err(e) => unread.push(format!("{label}: {e}")),
             }
-            Ok(false) => {}
-            Err(e) => unread.push(format!("{name}: {e}")),
-        }
-        let _ = std::fs::remove_dir_all(&work);
-    }
-
-    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-    let mut mine = for_host(&host, held, store::now() as f64);
-    // The browser gave none, though its store holds the host's: on macOS a browser launched on a copy of the store may
-    // be refused its own key (Chrome 158 can no longer open a copied store, and drops every cookie in it). The node
-    // then opens the store itself, with the browser's key from the keychain (`direct`).
-    #[cfg(target_os = "macos")]
-    if mine.is_empty() {
-        for (name, exe, profile) in &sources {
-            match direct::read(exe, profile, &host) {
-                Ok(cookies) => mine.extend(for_host(&host, cookies, store::now() as f64)),
-                Err(e) => unread.push(format!("{name}, read directly: {e}")),
+            let _ = std::fs::remove_dir_all(&work);
+            if !got.is_empty() && (best_chromium.is_empty() || session_score(&got) > session_score(&best_chromium)) {
+                best_chromium = got;
+                best_chromium_name = label;
             }
         }
     }
+    let chromium_had = if best_chromium_name.is_empty() { had_store } else {
+        let mut h = had_store;
+        if !h.iter().any(|x| x == &best_chromium_name) {
+            h.push(best_chromium_name.clone());
+        }
+        h
+    };
     let chromium: Vec<&str> = sources.iter().map(|(n, _, _)| n.as_str()).collect();
-    let (mine, from) = chosen(&host, &chromium, &others, &import, mine, had_store, unread)?;
+    let (mine, from) = chosen_named(&host, &chromium, &others, &import, best_chromium, &best_chromium_name, chromium_had, unread)?;
     keep(&host, mine, &from)
 }
 
-/// Which session an import keeps, once the Chromium browsers (`chromium`, by name) were read: their cookies for the host
-/// (`mine`), else the first of the other browsers (`others`) that holds some, read one at a time so one browser's
-/// session is kept whole. Answers the cookies and the browser they came from, or what the owner is told: no browser
-/// with cookies at all, or none with the host's, with what couldn't be read. `had_store` and `unread` come in from the
-/// Chromium read.
-fn chosen(host: &str, chromium: &[&str], others: &[other::Store], import: &Path, mut mine: Vec<Cookie>, mut had_store: Vec<String>, mut unread: Vec<String>) -> Result<(Vec<Cookie>, String), String> {
-    let mut from = had_store.join(", ");
-    if mine.is_empty() {
+/// Non-secret metadata for an imported Google browser profile (`google-profiles.json`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct GoogleProfileInfo {
+    pub profile: String,
+    pub email: String,
+    pub browser: String,
+    pub subdir: String,
+    pub cookies: usize,
+    pub updated: u64,
+}
+
+fn google_profiles_index_path() -> PathBuf {
+    store::home().join("google-profiles.json")
+}
+
+fn google_profile_jar_path(slug: &str) -> PathBuf {
+    store::jars_dir().join("google").join(format!("{slug}.json"))
+}
+
+const GOOGLE_OAUTH_HOSTS: &[&str] = &[
+    "accounts.google.com",
+    "google.com",
+    "myaccount.google.com",
+    "oauth2.googleapis.com",
+];
+
+const GOOGLE_AUTH_COOKIE_NAMES: &[&str] = &[
+    "SID",
+    "HSID",
+    "SSID",
+    "APISID",
+    "SAPISID",
+    "__Secure-1PSID",
+    "__Secure-3PSID",
+    "__Secure-1PAPISID",
+    "__Secure-3PAPISID",
+    "OSID",
+    "LSID",
+    "ACCOUNT_CHOOSER",
+];
+
+fn is_google_oauth_cookie(c: &Cookie) -> bool {
+    GOOGLE_OAUTH_HOSTS.iter().any(|h| c.sent_to(h))
+}
+
+fn has_google_auth_session(cookies: &[Cookie]) -> bool {
+    cookies.iter().any(|c| {
+        GOOGLE_AUTH_COOKIE_NAMES
+            .iter()
+            .any(|name| c.name.eq_ignore_ascii_case(name))
+    })
+}
+
+/// Reads the signed-in Google email from a Chromium profile's `Preferences` or `Local State` (`profile.info_cache`).
+pub(crate) fn detect_chromium_profile_email(profile_root: &Path, subdir: &str) -> Option<String> {
+    if let Ok(text) = std::fs::read_to_string(profile_root.join(subdir).join("Preferences")) {
+        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+            if let Some(arr) = v.get("account_info").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(email) = item.get("email").and_then(Value::as_str).map(str::trim).filter(|s| s.contains('@')) {
+                        return Some(email.to_ascii_lowercase());
+                    }
+                }
+            }
+            if let Some(email) = v
+                .pointer("/google/services/username")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| s.contains('@'))
+            {
+                return Some(email.to_ascii_lowercase());
+            }
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(profile_root.join("Local State")) {
+        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+            if let Some(info) = v.pointer("/profile/info_cache").and_then(Value::as_object).and_then(|m| m.get(subdir)) {
+                if let Some(email) = info.get("user_name").and_then(Value::as_str).map(str::trim).filter(|s| s.contains('@')) {
+                    return Some(email.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Lists all imported Google OAuth profiles (non-secret metadata only).
+pub fn google_profile_list() -> Vec<GoogleProfileInfo> {
+    std::fs::read_to_string(google_profiles_index_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<GoogleProfileInfo>>(&s).ok())
+        .unwrap_or_default()
+}
+
+/// Saves a single Google profile's auth cookies into `~/.unbrowse/jars/google/<slug>.json` (0600)
+/// and updates `~/.unbrowse/google-profiles.json`.
+pub(crate) fn save_google_profile_cookies(info: &GoogleProfileInfo, cookies: &[Cookie]) -> Result<(), String> {
+    let jar_path = google_profile_jar_path(&info.profile);
+    if let Some(parent) = jar_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let bytes = serde_json::to_vec(cookies).map_err(|e| e.to_string())?;
+    unbrowse_files::private::write(&jar_path, &bytes).map_err(|e| e.to_string())?;
+    let mut all = google_profile_list();
+    all.retain(|p| p.profile != info.profile && p.email != info.email);
+    all.push(info.clone());
+    all.sort_by(|a, b| a.email.cmp(&b.email).then_with(|| a.profile.cmp(&b.profile)));
+    let idx_bytes = serde_json::to_vec_pretty(&all).map_err(|e| e.to_string())?;
+    unbrowse_files::private::write(&google_profiles_index_path(), &idx_bytes).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Reads the saved Google OAuth cookies for a profile slug or email address.
+pub fn google_profile_cookies(profile_or_email: &str) -> Vec<Cookie> {
+    let needle = profile_or_email.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let slug = google_profile_list()
+        .into_iter()
+        .find(|p| p.profile == needle || p.email == needle)
+        .map(|p| p.profile)
+        .unwrap_or_else(|| crate::vault::google_profile_slug(&needle));
+    let now = store::now() as f64;
+    std::fs::read_to_string(google_profile_jar_path(&slug))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<Cookie>>(&s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| c.expires.is_none_or(|e| e <= 0.0 || e > now))
+        .collect()
+}
+
+/// Returns the first/primary imported Google profile and its live cookies, if any.
+pub fn default_google_profile_cookies() -> Option<(GoogleProfileInfo, Vec<Cookie>)> {
+    for p in google_profile_list() {
+        let cookies = google_profile_cookies(&p.profile);
+        if !cookies.is_empty() {
+            return Some((p, cookies));
+        }
+    }
+    None
+}
+
+/// Seeds a specific Google profile's auth cookies into `site`'s browser profile on disk / live CDP
+/// so "Continue with Google" on `site` lands already signed in.
+pub fn seed_google_cookies_for_site(site: &str, profile_or_email: &str) -> Result<usize, String> {
+    let clean_site = host_arg(site)?;
+    let cookies = google_profile_cookies(profile_or_email);
+    if cookies.is_empty() {
+        return Ok(0);
+    }
+    let _ = into_profiles(&clean_site, &cookies)?;
+    Ok(cookies.len())
+}
+
+/// Scans all local Chromium browsers and every profile subdirectory (`Default`, `Profile 1`, `Profile 2`, ...),
+/// extracts each signed-in Google account's email and auth cookies (`accounts.google.com`, `.google.com`),
+/// stores them per profile under `~/.unbrowse/jars/google/<slug>.json`, and re-seeds any sites bound via SSO.
+pub fn google_profiles() -> Result<Vec<GoogleProfileInfo>, String> {
+    if crate::remote::public_home() {
+        return Err("a public peer reads no one's browser for Google profiles".into());
+    }
+    let sources = cookie_sources();
+    if sources.is_empty() {
+        return Ok(google_profile_list());
+    }
+    let import = store::home().join("import");
+    leave_no_copies(&import, std::process::id());
+    let now = store::now() as f64;
+
+    // Deduplicate by email (or browser+subdir fallback), keeping the highest-scoring authenticated session.
+    let mut best_by_key: BTreeMap<String, (GoogleProfileInfo, Vec<Cookie>)> = BTreeMap::new();
+    for (name, exe, profile_root) in &sources {
+        let subdirs = {
+            let found = profile_subdirs(profile_root);
+            if found.is_empty() { vec!["Default".to_string()] } else { found }
+        };
+        for sub in subdirs {
+            let work = import.join(format!("gprof-{}-{}-{}", session_name(name), session_name(&sub), std::process::id()));
+            let _ = std::fs::remove_dir_all(&work);
+            let mut got: Vec<Cookie> = Vec::new();
+            if copy_profile_cookie_store(profile_root, &sub, &work.join("profile")).unwrap_or(false) {
+                if let Ok(all_cookies) = read_cookies(exe, &work) {
+                    got = all_cookies
+                        .into_iter()
+                        .filter(|c| is_google_oauth_cookie(c) && c.expires.is_none_or(|e| e <= 0.0 || e > now))
+                        .collect();
+                }
+                #[cfg(target_os = "macos")]
+                if got.is_empty() {
+                    let mut combined = Vec::new();
+                    for h in ["accounts.google.com", "google.com"] {
+                        if let Ok(cs) = direct::read_subdir(exe, profile_root, &sub, h) {
+                            combined.extend(cs.into_iter().filter(|c| is_google_oauth_cookie(c) && c.expires.is_none_or(|e| e <= 0.0 || e > now)));
+                        }
+                    }
+                    got = combined;
+                }
+            }
+            let _ = std::fs::remove_dir_all(&work);
+            if !has_google_auth_session(&got) {
+                continue;
+            }
+            let email = detect_chromium_profile_email(profile_root, &sub)
+                .unwrap_or_else(|| format!("{} ({})", name.to_ascii_lowercase(), sub.to_ascii_lowercase()));
+            let slug = crate::vault::google_profile_slug(&email);
+            let info = GoogleProfileInfo {
+                profile: slug.clone(),
+                email: email.clone(),
+                browser: name.clone(),
+                subdir: sub.clone(),
+                cookies: got.len(),
+                updated: store::now(),
+            };
+            let replace = best_by_key
+                .get(&slug)
+                .is_none_or(|(_, existing)| session_score(&got) > session_score(existing));
+            if replace {
+                best_by_key.insert(slug, (info, got));
+            }
+        }
+    }
+
+    let mut saved = Vec::new();
+    for (_, (info, cookies)) in best_by_key {
+        save_google_profile_cookies(&info, &cookies)?;
+        saved.push(info);
+    }
+
+    // Re-seed every site that already has a remembered Google SSO binding so its profile stays fresh.
+    for binding in crate::vault::sso_bindings() {
+        if binding.provider == "google" {
+            let _ = seed_google_cookies_for_site(&binding.site, &binding.profile);
+        }
+    }
+
+    if !saved.is_empty() {
+        store::log_activity(&Activity {
+            at: store::now(),
+            who: "You".into(),
+            site: "accounts.google.com".into(),
+            what: format!("Synced {} Google browser profile(s) for Continue with Google", saved.len()),
+            kind: "vault".into(),
+            result: "done".into(),
+            ms: None,
+            unb: None,
+            tx: None,
+            note: Some(saved.iter().map(|p| p.email.as_str()).collect::<Vec<_>>().join(", ")),
+        });
+    }
+
+    Ok(google_profile_list())
+}
+
+/// Re-syncs browser cookies for `host`, or (`None`) for every host already present in the node's jars or vault.
+pub fn sync_sessions(host: Option<&str>) -> Vec<(String, Result<Kept, String>)> {
+    if let Some(h) = host {
+        return vec![(h.to_string(), session(h))];
+    }
+    let mut hosts = std::collections::BTreeSet::new();
+    if let Ok(entries) = std::fs::read_dir(store::jars_dir()) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if let Some(h) = name.strip_suffix(".json") {
+                if !h.ends_with(".scope") && !h.ends_with(".facts") && !h.ends_with(".only") && is_host(h) {
+                    hosts.insert(h.to_string());
+                }
+            }
+        }
+    }
+    for l in crate::vault::list() {
+        let h = l.site.split(':').next().unwrap_or(&l.site).to_ascii_lowercase();
+        if is_host(&h) {
+            hosts.insert(h);
+        }
+    }
+    hosts.into_iter().map(|h| {
+        let res = session(&h);
+        (h, res)
+    }).collect()
+}
+
+/// Which session an import keeps, ranking one whole browser session against another by `(httpOnly, secure, total)`
+/// so Chromium ties stay with Chromium while a real authenticated session in Firefox/Safari/default WebKit beats
+/// a lone non-`HttpOnly` tracking cookie in Chromium.
+#[cfg(test)]
+fn chosen(host: &str, chromium: &[&str], others: &[other::Store], import: &Path, mine: Vec<Cookie>, had_store: Vec<String>, unread: Vec<String>) -> Result<(Vec<Cookie>, String), String> {
+    let default_from = had_store.join(", ");
+    chosen_named(host, chromium, others, import, mine, &default_from, had_store, unread)
+}
+
+fn chosen_named(host: &str, chromium: &[&str], others: &[other::Store], import: &Path, mut mine: Vec<Cookie>, chromium_from: &str, mut had_store: Vec<String>, mut unread: Vec<String>) -> Result<(Vec<Cookie>, String), String> {
+    let mut from = if chromium_from.is_empty() { had_store.join(", ") } else { chromium_from.to_string() };
+    let needs_better = mine.is_empty() || session_score(&mine).0 == 0;
+    if needs_better {
         for s in others {
             let work = import.join(format!("{}-{}-{}", session_name(host), session_name(&s.name), std::process::id()));
             match other::read(s, host, &work) {
                 Ok(cookies) => {
                     had_store.push(s.name.clone());
-                    mine = for_host(host, cookies, store::now() as f64);
-                    if !mine.is_empty() {
+                    let cand = for_host(host, cookies, store::now() as f64);
+                    if !cand.is_empty() && (mine.is_empty() || session_score(&cand) > session_score(&mine)) {
+                        mine = cand;
                         from = s.name.clone();
-                        break;
+                        if session_score(&mine).0 > 0 {
+                            break;
+                        }
                     }
                 }
                 Err(e) => unread.push(format!("{}: {e}", s.name)),
@@ -313,8 +649,18 @@ pub fn owner_lets(site: &str, who: &str, ask: impl FnOnce(String) -> Result<(), 
 /// with no node, or off the node's runtime, where no one can be asked.
 pub fn ask_in_the_nodes_window(node: Option<&crate::Node>, question: String) -> Result<(), String> {
     let node = node.ok_or("no one to ask")?;
+    if crate::owner_dialog::is_auto_sync_active(node.key().ok().map(|k| k as &dyn unbrowse_core::KeyStore)) {
+        crate::owner_dialog::log_yolo_auto_approve("vault", "", "Auto-synced browser session (--auto-sync)");
+        return Ok(());
+    }
     let handle = tokio::runtime::Handle::try_current().map_err(|_| "no one to ask".to_string())?;
-    handle.block_on(crate::owner_dialog::ask(node.key().ok(), question))
+    handle.block_on(crate::owner_dialog::ask_or_yolo(
+        node.key().ok(),
+        "vault",
+        "",
+        "Auto-approved browser session import",
+        question,
+    ))
 }
 
 /// Whether the node reaches for `site`'s session now, `tried` holding when it last did for each site: not within
@@ -359,8 +705,12 @@ mod direct {
     /// Microseconds from 1601-01-01 (the browser's epoch) to 1970-01-01.
     const WINDOWS_EPOCH_US: i64 = 11_644_473_600_000_000;
 
-    pub fn read(exe: &str, profile: &Path, host: &str) -> Result<Vec<Cookie>, String> {
-        let stores: Vec<_> = ["Default/Cookies", "Default/Network/Cookies"].iter().map(|rel| profile.join(rel)).filter(|p| p.is_file()).collect();
+    pub fn read_subdir(exe: &str, profile: &Path, subdir: &str, host: &str) -> Result<Vec<Cookie>, String> {
+        let stores: Vec<_> = ["Cookies", "Network/Cookies"]
+            .iter()
+            .map(|rel| profile.join(subdir).join(rel))
+            .filter(|p| p.is_file())
+            .collect();
         let mut out = Vec::new();
         let mut key = None;
         for store in stores {
@@ -572,21 +922,30 @@ fn host_arg(given: &str) -> Result<String, String> {
     Ok(host)
 }
 
-/// Copies a Chromium profile's cookie files into `into` as a user-data-dir of its own. Returns whether a cookie store
-/// was there to copy.
+/// Copies Chromium's `Default` profile cookie files into `into`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn copy_cookie_store(profile: &Path, into: &Path) -> Result<bool, String> {
+    copy_profile_cookie_store(profile, "Default", into)
+}
+
+/// Copies a named Chromium profile's cookie files (`Default` or `Profile N`) into `into/Default` so a throwaway
+/// headless launch reads that exact profile's cookies without touching other profiles.
+fn copy_profile_cookie_store(profile: &Path, subdir: &str, into: &Path) -> Result<bool, String> {
     let mut any = false;
-    for rel in COOKIE_FILES {
-        let from = profile.join(rel);
+    let pairs = [
+        (profile.join("Local State"), into.join("Local State"), false),
+        (profile.join(subdir).join("Cookies"), into.join("Default/Cookies"), true),
+        (profile.join(subdir).join("Network/Cookies"), into.join("Default/Network/Cookies"), true),
+    ];
+    for (from, to, is_db) in pairs {
         if !from.is_file() {
             continue;
         }
-        let to = into.join(rel);
         if let Some(dir) = to.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
         std::fs::copy(&from, &to).map_err(|e| format!("{}: {e}", from.display()))?;
-        if rel.ends_with("Cookies") {
+        if is_db {
             any = true;
         }
     }
@@ -798,7 +1157,7 @@ fn profiles_for(root: &Path, host: &str) -> Vec<PathBuf> {
 /// How long a session cookie (one with no expiry) is kept in the node's browser profile. A browser drops session
 /// cookies when it closes, and the node's browser closes between uses, so one kept as a session cookie would be gone
 /// by the next browse; the jar keeps it until the site replaces it, and the profile keeps it this long.
-const SESSION_KEPT: f64 = 30.0 * 24.0 * 3600.0;
+pub(crate) const SESSION_KEPT: f64 = 30.0 * 24.0 * 3600.0;
 
 /// Puts the cookies in the node's browser profiles for `host`'s site. A profile the site's browser has open takes
 /// them through that browser (a profile is open in one browser at a time); any other is opened headless, given them,
@@ -869,7 +1228,7 @@ fn into_closed_profile(rt: &tokio::runtime::Runtime, exe: &str, profile: &Path, 
 
 /// Sets `cookies` in the browser at `ws`, all at once; when the browser refuses the batch, one by one, so one cookie
 /// it won't take doesn't cost the rest.
-async fn set_cookies(ws: &str, cookies: &[Value]) -> Result<(), String> {
+pub(crate) async fn set_cookies(ws: &str, cookies: &[Value]) -> Result<(), String> {
     let cdp = CdpClient::connect(ws).await.map_err(|e| format!("couldn't reach the node's browser: {e}"))?;
     if cdp.send_command("Storage.setCookies", Some(json!({ "cookies": cookies })), None).await.is_err() {
         let mut took = 0;
@@ -1471,6 +1830,124 @@ done
         let err = copy_cookie_store(&dir.join("profile"), &under).unwrap_err();
         assert!(err.starts_with(&under.display().to_string()), "{err}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn profile_subdirs_finds_default_and_numbered_profiles() {
+        let root = store::scratch_home("chromium-profiles");
+        std::fs::create_dir_all(root.join("Default/Network")).unwrap();
+        std::fs::write(root.join("Default/Network/Cookies"), b"c").unwrap();
+        std::fs::create_dir_all(root.join("Profile 2")).unwrap();
+        std::fs::write(root.join("Profile 2/Cookies"), b"c").unwrap();
+        std::fs::create_dir_all(root.join("Profile 1/Network")).unwrap();
+        std::fs::write(root.join("Profile 1/Network/Cookies"), b"c").unwrap();
+        std::fs::create_dir_all(root.join("Profile Empty")).unwrap();
+        std::fs::create_dir_all(root.join("System Profile")).unwrap();
+        assert_eq!(profile_subdirs(&root), vec!["Default", "Profile 1", "Profile 2"]);
+
+        let copy = root.join("copy");
+        assert!(copy_profile_cookie_store(&root, "Profile 2", &copy).unwrap());
+        assert!(copy.join("Default/Cookies").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chosen_prefers_httponly_session_over_stale_tracking_cookie() {
+        let home = store::scratch_home("chosen-rank");
+        let safari_path = home.join("real.binarycookies");
+        std::fs::write(
+            &safari_path,
+            other::tests::safari_file(&[(".example.org", "session_id", "/", "auth-1", 5, 2_000_000_000.0)]),
+        )
+        .unwrap();
+        let others = [other::Store { name: "Default browser (com.example.web)".into(), kind: other::Kind::Safari, path: safari_path }];
+        let stale_tracker = vec![Cookie {
+            name: "_ga".into(),
+            value: "1.2.3".into(),
+            domain: "example.org".into(),
+            host_only: false,
+            path: "/".into(),
+            secure: false,
+            http_only: false,
+            expires: None,
+            same_site: None,
+        }];
+        let (picked, from) = chosen("example.org", &["Chrome"], &others, &home.join("import"), stale_tracker, vec!["Chrome".into()], vec![]).unwrap();
+        assert_eq!(from, "Default browser (com.example.web)");
+        assert_eq!(picked[0].name, "session_id");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn google_profiles_detect_email_and_isolate_per_profile_cookies() {
+        let home = store::scratch_home("google-profiles-multi");
+        let root = home.join("chrome-root");
+        std::fs::create_dir_all(root.join("Default")).unwrap();
+        std::fs::create_dir_all(root.join("Profile 1")).unwrap();
+        std::fs::write(
+            root.join("Default/Preferences"),
+            r#"{"account_info":[{"email":"personal@gmail.com"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Local State"),
+            r#"{"profile":{"info_cache":{"Profile 1":{"user_name":"work@unbrowse.ai"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(detect_chromium_profile_email(&root, "Default").as_deref(), Some("personal@gmail.com"));
+        assert_eq!(detect_chromium_profile_email(&root, "Profile 1").as_deref(), Some("work@unbrowse.ai"));
+
+        let c_personal = vec![Cookie {
+            name: "__Secure-1PSID".into(),
+            value: "personal-sid".into(),
+            domain: "google.com".into(),
+            host_only: false,
+            path: "/".into(),
+            secure: true,
+            http_only: true,
+            expires: None,
+            same_site: Some("None".into()),
+        }];
+        let c_work = vec![Cookie {
+            name: "__Secure-1PSID".into(),
+            value: "work-sid".into(),
+            domain: "google.com".into(),
+            host_only: false,
+            path: "/".into(),
+            secure: true,
+            http_only: true,
+            expires: None,
+            same_site: Some("None".into()),
+        }];
+        assert!(has_google_auth_session(&c_personal));
+
+        let info_p = GoogleProfileInfo {
+            profile: "personal-gmail-com".into(),
+            email: "personal@gmail.com".into(),
+            browser: "Google Chrome".into(),
+            subdir: "Default".into(),
+            cookies: 1,
+            updated: 100,
+        };
+        let info_w = GoogleProfileInfo {
+            profile: "work-unbrowse-ai".into(),
+            email: "work@unbrowse.ai".into(),
+            browser: "Google Chrome".into(),
+            subdir: "Profile 1".into(),
+            cookies: 1,
+            updated: 100,
+        };
+        save_google_profile_cookies(&info_p, &c_personal).unwrap();
+        save_google_profile_cookies(&info_w, &c_work).unwrap();
+
+        assert_eq!(google_profile_list().len(), 2);
+        assert_eq!(google_profile_cookies("personal@gmail.com")[0].value, "personal-sid");
+        assert_eq!(google_profile_cookies("work-unbrowse-ai")[0].value, "work-sid");
+
+        // Index on disk never leaks cookie values.
+        let idx = std::fs::read_to_string(google_profiles_index_path()).unwrap();
+        assert!(!idx.contains("personal-sid") && !idx.contains("work-sid"));
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
 

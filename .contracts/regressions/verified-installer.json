@@ -1,0 +1,17 @@
+{
+  "claim": "Only verified releases publish the versioned readiness marker",
+  "test": [
+    "bash",
+    ".contracts/regressions/verified-installer.sh"
+  ],
+  "inputs": [
+    "scripts/local-ci/release.sh",
+    "scripts/local-ci/release_checks.sh",
+    ".contracts/regressions/verified-installer.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-12T23:06:50.795560+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

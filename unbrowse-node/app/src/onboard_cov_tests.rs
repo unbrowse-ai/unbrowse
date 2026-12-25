@@ -8,6 +8,19 @@ fn a_word_onboard_does_not_know_is_said_with_its_usage_and_exits_2() {
     assert_eq!(cli(&["--website".to_string(), "--key-file".to_string(), "k".to_string()]), 2, "two ways to sign in");
 }
 
+#[test]
+fn onboard_help_exits_0_and_non_tty_terms_names_terms_accept() {
+    for flag in ["--help", "-h", "help"] {
+        assert_eq!(cli(&[flag.to_string()]), 0, "{flag}");
+    }
+    store::scratch_home("onboard-cov-non-tty-terms");
+    assert!(say("setup note\n").is_ok());
+    if !terminal() {
+        let err = terms_step(false, false).unwrap_err();
+        assert!(err.contains("unbrowse terms accept"), "{err}");
+    }
+}
+
 /// The terms are acknowledged on the command line's own yes, and the owner's earlier answer on the network stands.
 #[test]
 fn the_terms_a_command_line_accepts_are_acknowledged_with_the_network_as_chosen() {

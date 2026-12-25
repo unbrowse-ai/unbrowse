@@ -129,6 +129,14 @@ pub struct Recording {
     sent: Vec<Sent>,
 }
 
+impl Recording {
+    /// Approximate heap bytes held by this recording's script bodies and metadata.
+    pub fn approx_bytes(&self) -> usize {
+        self.bodies.values().map(Vec::len).sum::<usize>()
+            + self.scripts.iter().map(|s| s.url.len()).sum::<usize>()
+    }
+}
+
 #[derive(Deserialize)]
 struct ScriptLine {
     #[serde(rename = "scriptId", default)]

@@ -27,8 +27,10 @@ pub const Settings = struct {
     share_routes: []const u8 = "used",
     /// The owner has seen, once, that the node shares what it learns and how to stop it.
     share_notice_seen: bool = false,
-    /// The most routes listed by itself in a day; null is the mode's own.
+    /// The most routes listed by itself in a day; null is unlimited (no daily limit).
     list_per_day: ?f64 = null,
+    /// Optional daily USDC budget for route-listing spend (coin dev-buy + listing gas); null is unlimited (default).
+    listing_budget_usdc_per_day: ?f64 = null,
     /// Calls may follow a public name to an address inside this network.
     private_network: bool = false,
     /// The version of the terms the owner acknowledged.
@@ -57,6 +59,8 @@ pub const Settings = struct {
     /// The vault keeps cards' security codes, so agents pay where a checkout asks for one without the owner: off until
     /// the owner turns it on (#185), through its own command (`keep_card_codes`), never a settings save.
     keep_card_codes: bool = false,
+    /// Usage telemetry (`telemetry.json`): on by default; toggled hidden under Advanced Settings.
+    telemetry: bool = true,
 };
 
 /// Where the node's updates stand (update.rs).
@@ -259,6 +263,8 @@ pub const HandsBrowser = wire.HandsBrowser;
 pub const HandsPay = wire.HandsAsk.Pay;
 /// A login an agent asks the owner to add to the vault (`vault:ask:`): its site and account, never a password.
 pub const HandsLogin = wire.HandsAsk.HandsAskLogin;
+/// A one-time code (OTP/2FA) an agent asks the owner to inject (`wait_otp` or `fill <ref> vault:otp`).
+pub const HandsOtp = wire.HandsAsk.Otp;
 /// An agent asking for the owner on a site's page (`ask_owner`): what it needs, and until when it waits. `pay` when
 /// it asks them to approve a payment.
 pub const HandsAsk = wire.HandsAsk;
@@ -283,7 +289,7 @@ pub const ShareRoute = struct {
     reason: std.json.Value = .null,
     @"error": []const u8 = "",
 };
-pub const ShareStatus = struct { mode: []const u8 = "used", per_day: f64 = 0, listed_today: f64 = 0, routes: []const ShareRoute = &.{} };
+pub const ShareStatus = struct { mode: []const u8 = "used", per_day: ?f64 = null, listed_today: f64 = 0, listing_budget_usdc_per_day: ?f64 = null, listing_spent_today_usdc: f64 = 0, routes: []const ShareRoute = &.{} };
 /// What the node's key lacks for gas on a live chain.
 pub const GasShort = wire.GasShort;
 /// What the node's own key needs in USDC on a live chain (no sponsor, spec §76): `short` is null on the devnet and
@@ -305,6 +311,9 @@ pub const CoinLot = struct { delay: f64 = 0, earning: f64 = 0, pending: f64 = 0,
 pub const Holding = struct {
     coin: []const u8 = "",
     entry: []const u8 = "",
+    site: ?[]const u8 = null,
+    what: ?[]const u8 = null,
+    route_id: ?[]const u8 = null,
     state: []const u8 = "",
     held: f64 = 0,
     lots: []const CoinLot = &.{},

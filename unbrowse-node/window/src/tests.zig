@@ -27,7 +27,7 @@ test {
 
 const canned = .{
     .{ .node_info, "{\"name\":\"studio-mac\",\"version\":\"0.1.0\",\"api_port\":7788,\"dev\":true,\"terms_version\":\"2026-11-01\"}" },
-    .{ .settings, "{\"map_while_browsing\":true,\"hold_routes\":false,\"signed_in_calls\":false,\"paused\":false,\"api_port\":7788,\"storage_gb\":5,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"terms_accepted\":\"2026-11-01\"}" },
+    .{ .settings, "{\"map_while_browsing\":true,\"hold_routes\":false,\"signed_in_calls\":false,\"paused\":false,\"api_port\":7788,\"storage_gb\":5,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"terms_accepted\":\"2026-11-01\",\"advanced\":true}" },
     .{ .chain_status, "{\"up\":true,\"error\":null,\"rpc\":\"http://127.0.0.1:8545\",\"deployment\":null,\"payments\":\"test\"}" },
     .{ .routes, "[{\"id\":\"r1\",\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"method\":\"GET\",\"path\":\"/api/v1/crates?q={q}\",\"root\":\"crates.io\",\"inputs\":[{\"name\":\"q\",\"secret\":false,\"default\":null}],\"steps\":1,\"browser_assisted\":false,\"write\":false,\"provisional\":false,\"learned_at\":1,\"stats\":{\"calls\":7,\"passed\":7,\"last_ms\":420,\"last_at\":1,\"last_error\":null},\"listing\":null}," ++
         "{\"id\":\"r2\",\"site\":\"www.npmjs.com\",\"what\":\"search npm packages\",\"method\":\"GET\",\"path\":\"/search?q={q}\",\"root\":\"www.npmjs.com\",\"inputs\":[],\"steps\":1,\"browser_assisted\":false,\"write\":false,\"provisional\":false,\"learned_at\":1,\"stats\":{\"calls\":3,\"passed\":1,\"last_ms\":311,\"last_at\":1,\"last_error\":\"the target answered, but not in the recorded shape\"},\"listing\":null}]" },
@@ -56,36 +56,41 @@ const settings_off = "{\"map_while_browsing\":true,\"hold_routes\":false,\"signe
 
 const settings_basic = "{\"map_while_browsing\":true,\"hold_routes\":false,\"signed_in_calls\":false,\"paused\":false,\"api_port\":7788,\"storage_gb\":5,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"terms_accepted\":\"2026-11-01\",\"advanced\":false}";
 
-test "a newcomer's sidebar lists the basic screens, and the advanced ones come with the owner's switch" {
+test "a newcomer's sidebar lists the Access-like basic screens, and Advanced mode is tucked inside Settings" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
     defer a.deinit();
     load(a);
     a.store.put(.settings, settings_basic);
+    a.store.put(.money, "{\"balance\":\"12.50\",\"add_funds_url\":\"https://unbrowse.ai/topup\"}");
     a.finish_due = false;
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
     defer t.deinit();
     a.go(.access);
     t.settle(1);
-    for ([_][]const u8{ "Agents", "Money", "Logins & Cards", "Settings" }) |shown| try std.testing.expect(t.hasText(shown));
-    for ([_][]const u8{ "Node", "Live", "My routes", "Activity", "Leaderboard", "Browser" }) |hidden| try std.testing.expect(!t.hasText(hidden));
+    for ([_][]const u8{ "AI Apps", "Passwords", "Activity", "Settings" }) |shown| try std.testing.expect(t.hasText(shown));
+    for ([_][]const u8{ "Agents", "Node", "Live", "My routes", "Money", "Logins & Cards", "Leaderboard", "Browser", "More screens", "$12.50" }) |hidden| try std.testing.expect(!t.hasText(hidden));
     snap(&t, "test-sidebar-basic");
     // A screen's shortcut still opens it, and it is listed while it shows.
     a.go(.routes);
     t.settle(1);
     try std.testing.expect(t.hasText("My routes"));
-    // More screens, under the basic ones, turns the rest on; the switch in Settings is the same choice.
-    try t.clickText("More screens");
-    try std.testing.expect(std.mem.containsAtLeast(u8, a.store.lastLog(), 1, "\"advanced\":true"));
+    // Advanced mode is hidden inside Settings under the collapsed Advanced disclosure.
     a.go(.settings);
     t.settle(1);
+    try std.testing.expect(!t.hasText("Advanced mode"));
+    try t.clickText("Advanced  ›");
+    t.settle(1);
     try std.testing.expect(t.hasText("Advanced mode"));
+    snap(&t, "test-settings-basic-expanded");
+    // Turning Advanced mode on switches to the full power-user Unbrowse UI.
     a.store.put(.settings, canned[1][1]);
     t.settle(1);
-    for ([_][]const u8{ "Node", "Live", "My routes", "Activity", "Leaderboard" }) |shown| try std.testing.expect(t.hasText(shown));
+    for ([_][]const u8{ "Agents", "Node", "Live", "My routes", "Money", "Logins & Cards", "Activity", "Leaderboard" }) |shown| try std.testing.expect(t.hasText(shown));
     try std.testing.expect(!t.hasText("More screens"));
+    snap(&t, "test-sidebar-advanced");
 }
 
 test "a newcomer's home says what Unbrowse does in plain words, and keeps keys, fees and addresses for the advanced screens" {
@@ -105,10 +110,10 @@ test "a newcomer's home says what Unbrowse does in plain words, and keeps keys, 
     a.clients_known = false;
     t.settle(1);
     // Still looking: no count that the list under it contradicts.
+    try std.testing.expect(!t.containsText("0 apps found"));
     try std.testing.expect(!t.containsText("0 agents found"));
-    // No route fees, vouchers, MCP or shell for a newcomer: one line on what an answer can cost.
-    try std.testing.expect(t.containsText("Some sites charge for an answer"));
-    for ([_][]const u8{ "contributor", "voucher", "unb mcp", "Any other agent", "this node", "This node", "The node" }) |w| {
+    // No route fees, Money references, vouchers, MCP or shell for a newcomer.
+    for ([_][]const u8{ "Some sites charge", "(Money)", "contributor", "voucher", "unb mcp", "Any other agent", "this node", "This node", "The node" }) |w| {
         if (t.containsText(w)) {
             std.debug.print("a newcomer's home still says {s}\n", .{w});
             return error.TestUnexpectedResult;
@@ -128,19 +133,20 @@ test "a newcomer's home says what Unbrowse does in plain words, and keeps keys, 
     snap(&t, "test-home-basic-words");
 }
 
-test "a new node's window chooses the basic screens once, and a node from before keeps them all" {
+test "unset advanced setting defaults to Simple UI, and explicit advanced=true enables the full UI" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
     defer a.deinit();
     load(a);
-    // From before the choice: every screen, and nothing saved.
+    // Explicit advanced=true enables the full UI.
     try std.testing.expect(a.advanced());
     a.noteNewNode();
     try std.testing.expect(!std.mem.containsAtLeast(u8, a.store.lastLog(), 1, "advanced"));
-    // A new node: the basic screens, kept by the node.
+    // Unset advanced defaults to Simple UI.
     a.new_node = null;
     a.store.put(.settings, settings_new);
+    try std.testing.expect(!a.advanced());
     a.noteNewNode();
     try std.testing.expect(std.mem.containsAtLeast(u8, a.store.lastLog(), 1, "\"advanced\":false"));
 }
@@ -196,7 +202,7 @@ test "keeping the node off on the first-run screen is the answer the node gets" 
     t.settle(1);
     try t.clickText("Share what my Unbrowse learns with other Unbrowse users");
     t.settle(1);
-    try std.testing.expect(t.containsText("Everything stays on this computer"));
+    try std.testing.expect(t.containsText("Your routes stay on this computer"));
     try t.clickText("Agree and continue");
     try std.testing.expectEqualStrings("accept_terms {\"keep_off\":true}", a.store.lastLog());
 }
@@ -240,7 +246,7 @@ fn answeredNew(a: *App, t: *ui.Tester, height: f32) !void {
     t.settle(1);
 }
 
-test "a new node's owner is asked to sign in once the terms are answered, and signing in lets them through" {
+test "a new node's owner is offered optional sign up and log in once the terms are answered, and linking lets them through" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
@@ -249,30 +255,41 @@ test "a new node's owner is asked to sign in once the terms are answered, and si
     try answeredNew(a, &t, 780);
     defer t.deinit();
     try std.testing.expect(!t.hasText("The short version"));
-    try std.testing.expect(t.hasText("Sign in"));
-    try std.testing.expect(t.hasText("Skip for now"));
+    try std.testing.expect(t.hasText("Sign in with your email"));
+    try std.testing.expect(t.hasText("Sign up with email"));
+    try std.testing.expect(t.hasText("Log in"));
+    try std.testing.expect(!t.hasText("Skip for now"));
     // Nothing behind it yet: no sidebar, no node card.
     try std.testing.expect(!t.hasText("Online"));
     try std.testing.expect(!t.hasText("My routes"));
     snap(&t, "test-sign-in");
-    // Seeing it sends nothing; Sign in opens the page through the node, as Money's Link a wallet does.
+    // Seeing it sends nothing; Sign up opens the page in signup mode, Log in in login mode.
     try std.testing.expectEqualStrings("accept_terms {\"keep_off\":false}", a.store.lastLog());
-    try t.clickText("Continue in your browser");
-    try std.testing.expectEqualStrings("link_start {}", a.store.lastLog());
+    try t.clickText("Sign up with email");
+    try std.testing.expectEqualStrings("link_start {\"mode\":\"signup\"}", a.store.lastLog());
     // The node couldn't open the browser: the page is there to copy, while the node waits on it.
     var arena = scratch();
     defer arena.deinit();
-    a.done(.{ .tag = .link_start, .label = "link_start", .ok = true, .text = "{\"url\":\"https://unbrowse.ai/link?nonce=n1\",\"opened\":false}", .arena = arena.allocator() });
+    a.done(.{ .tag = .link_start, .label = "link_start", .ok = true, .text = "{\"url\":\"https://unbrowse.ai/link#node=0x1&nonce=n1&mode=signup\",\"opened\":false}", .arena = arena.allocator() });
+    a.store.running_n = 0;
     a.store.put(.link_status, "{\"owner\":null,\"waiting\":true,\"error\":null}");
     t.settle(1);
     try std.testing.expect(t.hasText("Waiting for you to finish in your browser…"));
-    try std.testing.expect(t.hasText("https://unbrowse.ai/link?nonce=n1"));
-    try std.testing.expect(t.hasText("Start again"));
+    try std.testing.expect(t.hasText("https://unbrowse.ai/link#node=0x1&nonce=n1&mode=signup"));
+    try std.testing.expect(t.hasText("Open sign-up again"));
+    // Clicking Log in switches to login mode cleanly.
+    try t.clickText("Log in");
+    try std.testing.expectEqualStrings("link_start {\"mode\":\"login\"}", a.store.lastLog());
+    a.done(.{ .tag = .link_start, .label = "link_start", .ok = true, .text = "{\"url\":\"https://unbrowse.ai/link#node=0x1&nonce=n2&mode=login\",\"opened\":true}", .arena = arena.allocator() });
+    a.store.running_n = 0;
+    t.settle(1);
+    try std.testing.expect(t.hasText("Open login again"));
+    try std.testing.expect(t.hasText("Copy link"));
     // Why the last one failed shows where it was asked for.
     a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":\"the sign-in wasn't finished in 15 minutes; start it again\"}");
     t.settle(1);
     try std.testing.expect(t.hasText("the sign-in wasn't finished in 15 minutes; start it again"));
-    try std.testing.expect(!t.hasText("https://unbrowse.ai/link?nonce=n1"));
+    try std.testing.expect(!t.hasText("Copy link"));
     // The wallet lands (the node's identity event reads link_status again): the window, signed in.
     a.store.put(.link_status, "{\"owner\":\"0xfeedfacefeedfacefeedfacefeedfacefeedface\",\"waiting\":false,\"error\":null}");
     t.settle(2);
@@ -290,32 +307,34 @@ test "a new node's owner is asked to sign in once the terms are answered, and si
     try std.testing.expect(!t.hasText("Skip for now"));
 }
 
-test "skipping the first-run sign-in lands on the window with no wallet linked, and Money still links one" {
+test "first-run email sign-in cannot be skipped, and telemetry toggle is hidden in Advanced settings" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
     defer a.deinit();
     var t: ui.Tester = undefined;
-    try answeredNew(a, &t, 3200);
+    try answeredNew(a, &t, 5200);
     defer t.deinit();
-    try t.clickText("Skip for now");
-    t.settle(1);
-    // Skipping asks the node for nothing: it is as it was, on its own wallet.
-    try std.testing.expectEqualStrings("accept_terms {\"keep_off\":false}", a.store.lastLog());
+    // Email sign-in is required on first onboarding: no Skip button.
+    try std.testing.expect(t.hasText("Sign in with your email"));
     try std.testing.expect(!t.hasText("Skip for now"));
+    try std.testing.expect(a.signInDue());
+    // Completing sign-in on the webpage advances onboarding.
+    a.store.put(.link_status, "{\"owner\":\"0xfeedfacefeedfacefeedfacefeedfacefeedface\",\"waiting\":false,\"error\":null}");
+    t.settle(2);
+    try std.testing.expect(!a.signInDue());
     try std.testing.expect(t.hasText("You're set"));
     try t.clickText("Open Unbrowse");
     t.settle(1);
-    try std.testing.expect(t.hasText("Online"));
-    try std.testing.expect(t.hasText("My routes"));
-    try std.testing.expect(a.screen == .access);
-    try std.testing.expect(!a.signInDue());
-    a.go(.wallet);
-    a.money_advanced = true;
+    // Telemetry is hidden in Simple Settings and collapsed in Advanced Settings until expanded.
+    a.go(.settings);
     t.settle(1);
-    try std.testing.expect(t.hasText("None, and none is needed: your node uses its own wallet"));
-    try t.clickText("Sign in");
-    try std.testing.expectEqualStrings("link_start {}", a.store.lastLog());
+    try std.testing.expect(!t.hasText("Send usage telemetry"));
+    a.settings_advanced = true;
+    // Still hidden in Simple mode until Advanced mode is on (`canned[1][1]` has advanced=true & current terms).
+    a.store.put(.settings, canned[1][1]);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Send usage telemetry"));
 }
 
 test "only a new node is asked to sign in: newer terms, or a wallet already linked, go straight to the window" {
@@ -781,6 +800,36 @@ test "the per-fetch maximum shows in Settings and saves into the node's own sett
     try std.testing.expectEqual(@as(?f64, null), @import("screens/settings.zig").maxFetch("lots"));
 }
 
+test "daily route-listing budget is opt-in (unlimited by default) in Settings and saves or clears cleanly" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1600 });
+    defer t.deinit();
+    a.go(.settings);
+    t.settle(1);
+    try std.testing.expectEqual(@as(?f64, null), a.store.get(.settings).?.listing_budget_usdc_per_day);
+    try std.testing.expect(t.hasText("Daily route-listing budget, $ (optional)"));
+    try std.testing.expectEqualStrings("", a.listing_budget_field.text());
+
+    // Opting in to $5/day saves listing_budget_usdc_per_day into settings.
+    a.listing_budget_field.set("5");
+    t.settle(1);
+    try t.clickText("Save budget");
+    const saved = a.store.lastLog();
+    try std.testing.expect(std.mem.startsWith(u8, saved, "save_settings {\"settings\":{"));
+    try std.testing.expect(std.mem.indexOf(u8, saved, "\"listing_budget_usdc_per_day\":5") != null);
+
+    // Invalid inputs never parse as a budget.
+    try std.testing.expectEqual(@as(?f64, 0), @import("screens/settings.zig").listingBudget("0"));
+    try std.testing.expectEqual(@as(?f64, 2.5), @import("screens/settings.zig").listingBudget("$2.5"));
+    try std.testing.expectEqual(@as(?f64, null), @import("screens/settings.zig").listingBudget(""));
+    try std.testing.expectEqual(@as(?f64, null), @import("screens/settings.zig").listingBudget("-1"));
+}
+
 test "a new agent key's setup is shown once and wiped on close" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
@@ -1173,6 +1222,26 @@ test "an agent's ask stays in its note for as long as it waits, and goes when it
     try std.testing.expectEqual(@as(f32, 300), @import("app.zig").askNoteSeconds(.{ .expires_at = 1300 }, 1000));
 }
 
+test "pending ask toast and topbar fit long hostnames without clipping" {
+    var t: ui.Tester = undefined;
+    const a = try liveApp(1180, 780, &t);
+    defer freeApp(a);
+    defer t.deinit();
+    var arena = scratch();
+    defer arena.deinit();
+    const s = arena.allocator();
+    a.now = 1000;
+    a.store.put(.node_info, "{\"name\":\"box-node-b64518d2f9159d5c\",\"version\":\"1.0.0\",\"api_port\":17830,\"dev\":true,\"terms_version\":\"2026-11-01\"}");
+    a.store.put(.chain_status, "{\"network\":\"arc-testnet\",\"up\":true,\"payments\":\"not_open\"}");
+    a.store.put(.money, "{\"balance\":\"0.00\"}");
+    const ask = "{\"id\":\"ask-27\",\"site\":\"the-internet.herokuapp.com\",\"why\":\"qa: please sign in (no one will answer)\",\"agent\":\"qa\",\"asked_at\":1000,\"expires_at\":1030}";
+    a.store.put(.hands, "{\"browsers\":[],\"asks\":[" ++ ask ++ "],\"watching\":null}");
+    a.event("hands", "{\"kind\":\"ask\",\"site\":\"the-internet.herokuapp.com\",\"ask\":" ++ ask ++ "}", s);
+    t.settle(1);
+    try std.testing.expect(a.toaster.width >= 440);
+    try std.testing.expect(t.hasText("qa needs you on the-internet.herokuapp.com"));
+}
+
 test "an agent's ask for a login opens the vault's own form, never the agent's chat" {
     var t: ui.Tester = undefined;
     const a = try liveApp(1180, 860, &t);
@@ -1203,6 +1272,46 @@ test "an agent's ask for a login opens the vault's own form, never the agent's c
     try t.clickText("Can't do it");
     t.settle(0.5);
     try std.testing.expectEqualStrings("hands_give_back {\"site\":\"ticketing.example\",\"done\":false}", a.store.lastLog());
+}
+
+test "a wait_otp ask opens an auto-focused OTP input field that immediately injects and wipes the code" {
+    var t: ui.Tester = undefined;
+    const a = try liveApp(1180, 860, &t);
+    defer freeApp(a);
+    defer t.deinit();
+    var arena = scratch();
+    defer arena.deinit();
+    const s = arena.allocator();
+    a.now = 1000;
+    const ask = "{\"id\":\"ask-otp-1\",\"site\":\"stripe.com\",\"why\":\"Stripe 2FA\",\"agent\":\"Claude Code\",\"asked_at\":990,\"expires_at\":1290,\"otp\":{\"target\":\"@e5\",\"field\":\"@e5\",\"submit\":true}}";
+    a.store.put(.hands, "{\"browsers\":[{\"site\":\"stripe.com\",\"url\":\"https://dashboard.stripe.com/login\",\"held\":false,\"walk\":\"hands:stripe.com\"}],\"asks\":[" ++ ask ++ "],\"watching\":null}");
+    a.event("hands", "{\"kind\":\"ask\",\"site\":\"stripe.com\",\"ask\":" ++ ask ++ "}", s);
+    t.settle(1);
+    // An explicit OTP ask jumps straight to Browser with the OTP input focused.
+    try std.testing.expect(a.screen == .hands);
+    try std.testing.expect(t.hasText("Claude Code is waiting for a one-time code on stripe.com"));
+    try std.testing.expect(t.containsText("target @e5"));
+    // Typing the OTP and pressing Enter injects immediately and wipes the buffer.
+    t.typeText("461691");
+    t.key(.enter);
+    t.settle(0.5);
+    try std.testing.expectEqualStrings("hands_answer {\"site\":\"stripe.com\",\"ask\":\"ask-otp-1\",\"text\":\"461691\",\"submit\":true,\"via\":\"window\"}", a.store.lastLog());
+    try std.testing.expectEqualStrings("", a.hands_otp.text());
+
+    // A second OTP ask with submit=false respects submit:false when clicked via Inject OTP, and Can't do it declines.
+    const ask2 = "{\"id\":\"ask-otp-2\",\"site\":\"stripe.com\",\"why\":\"SMS code\",\"agent\":\"Claude Code\",\"asked_at\":1001,\"expires_at\":1301,\"otp\":{\"submit\":false}}";
+    a.store.put(.hands, "{\"browsers\":[{\"site\":\"stripe.com\",\"url\":\"https://dashboard.stripe.com/login\",\"held\":false,\"walk\":\"hands:stripe.com\"}],\"asks\":[" ++ ask2 ++ "],\"watching\":\"stripe.com\"}");
+    t.settle(0.5);
+    t.typeText("998877");
+    t.settle(0.2);
+    try t.clickText("Inject OTP");
+    t.settle(0.5);
+    try std.testing.expectEqualStrings("hands_answer {\"site\":\"stripe.com\",\"ask\":\"ask-otp-2\",\"text\":\"998877\",\"submit\":false,\"via\":\"window\"}", a.store.lastLog());
+    try std.testing.expectEqualStrings("", a.hands_otp.text());
+
+    try t.clickText("Can't do it");
+    t.settle(0.5);
+    try std.testing.expectEqualStrings("hands_give_back {\"site\":\"stripe.com\",\"done\":false,\"ask\":\"ask-otp-2\"}", a.store.lastLog());
 }
 
 test "Browser with no browser open says how one opens" {
@@ -1734,7 +1843,7 @@ test "Add card sends the card to the node once and wipes its fields; the securit
     }
 
     // Kept codes on: the dialog asks for the code, masked, and sends it.
-    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"keep_card_codes\":true}");
+    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"keep_card_codes\":true,\"advanced\":true}");
     a.open(.add_card);
     t.settle(1);
     try std.testing.expect(t.containsText(code_hint));
@@ -1808,7 +1917,7 @@ test "a payment ask shows the card and the site it goes to, and Approve answers 
     try std.testing.expect(t.containsText("Check the amount on the page below"));
     try t.clickText("Approve payment");
     t.settle(0.5);
-    try std.testing.expectEqualStrings("hands_give_back {\"site\":\"shop.example\",\"done\":true}", a.store.lastLog());
+    try std.testing.expectEqualStrings("hands_give_back {\"site\":\"shop.example\",\"done\":true,\"ask\":\"ask-2\"}", a.store.lastLog());
 }
 
 test "a route call's payment has no page: the ask shows what the call sends, and no picture is asked for" {
@@ -1833,7 +1942,37 @@ test "a route call's payment has no page: the ask shows what the call sends, and
     try std.testing.expect(!t.hasText("Waiting for the page's picture."));
     try t.clickText("Decline");
     t.settle(0.5);
-    try std.testing.expectEqualStrings("hands_give_back {\"site\":\"shop.example\",\"done\":false}", a.store.lastLog());
+    try std.testing.expectEqualStrings("hands_give_back {\"site\":\"shop.example\",\"done\":false,\"ask\":\"ask-3\"}", a.store.lastLog());
+}
+
+test "a long page URL clips without hiding Give back, and wheel over the picture still scrolls the page" {
+    var t: ui.Tester = undefined;
+    const a = try liveApp(960, 620, &t);
+    defer freeApp(a);
+    defer t.deinit();
+    var arena = scratch();
+    defer arena.deinit();
+    const s = arena.allocator();
+    a.now = 1000;
+    const seg = "permissions=write&scope=checkout_sessions&";
+    const long_url = "https://dashboard.example.test/apikeys/create?" ++ seg ++ seg ++ seg ++ seg ++ seg ++ seg ++ seg ++ seg ++ seg ++ seg;
+    const ask = "{\"id\":\"ask-login\",\"site\":\"example.test\",\"why\":\"add login\",\"agent\":\"Claude Code\",\"asked_at\":990,\"expires_at\":1290,\"login\":{\"site\":\"example.test\",\"account\":\"me@example.test\"}}";
+    a.store.put(.hands, try std.fmt.allocPrint(s, "{{\"browsers\":[{{\"site\":\"example.test\",\"url\":\"{s}\",\"held\":true,\"walk\":\"hands:example.test\"}}],\"asks\":[{s}],\"watching\":\"example.test\"}}", .{ long_url, ask }));
+    a.go(.hands);
+    t.settle(1);
+    const d = try @import("picture.zig").decode(std.testing.allocator, @import("picture.zig").test_frame);
+    a.hands_pic.put("hands:example.test", 1, false, d.bgra, d.w, d.h);
+    t.settle(1);
+    const r = pictureRect(&t) orelse return error.NoPicture;
+    t.click(r.x + r.w * 0.5, r.y + r.h * 0.5);
+    t.settle(0.1);
+    t.scroll(r.x + r.w * 0.5, r.y + r.h * 0.5, -30);
+    try std.testing.expect(std.mem.indexOf(u8, a.store.lastLog(), "\"kind\":\"scroll\"") != null);
+    const give_back = t.findText("Give back") orelse return error.MissingGiveBack;
+    try std.testing.expect(give_back.x + give_back.w <= 960);
+    try t.clickText("Give back");
+    t.settle(0.2);
+    try std.testing.expectEqualStrings("hands_give_back {\"site\":\"example.test\",\"done\":true}", a.store.lastLog());
 }
 
 test "a node with no linked wallet says it is on the network with its own, and offers linking one as optional" {
@@ -1884,7 +2023,7 @@ test "the first buy starts at 0, goes up only with a number the owner gives, and
     a.init(std.testing.allocator, null, null);
     defer a.deinit();
     load(a);
-    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"coin_dev_buy_bps\":100}");
+    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"coin_dev_buy_bps\":100,\"advanced\":true}");
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2800 });
     defer t.deinit();
@@ -1909,7 +2048,7 @@ test "the first buy starts at 0, goes up only with a number the owner gives, and
     try t.clickText("Save first buy");
     try std.testing.expectEqualStrings("coin_dev_buy {\"bps\":250}", a.store.lastLog());
     // The node's answer: a larger share, and it says plainly that the node spends it by itself, for each new entry.
-    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"coin_dev_buy_bps\":250}");
+    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"coin_dev_buy_bps\":250,\"advanced\":true}");
     a.store.running_n = 0;
     t.settle(1);
     try std.testing.expect(t.containsText("a first buy of 2.5% of the UNB your wallet holds then"));
@@ -1926,7 +2065,7 @@ test "Keeping card security codes is off until the owner turns it on, and says w
     a.init(std.testing.allocator, null, null);
     defer a.deinit();
     load(a);
-    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true}");
+    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"advanced\":true}");
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2400 });
     defer t.deinit();
@@ -1939,7 +2078,7 @@ test "Keeping card security codes is off until the owner turns it on, and says w
     // Its own command, never a settings save: the node asks the owner before it goes on.
     try t.clickText("Keep the codes");
     try std.testing.expectEqualStrings("keep_card_codes {\"on\":true}", a.store.lastLog());
-    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"keep_card_codes\":true}");
+    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"keep_card_codes\":true,\"advanced\":true}");
     a.store.running_n = 0;
     t.settle(1);
     try std.testing.expect(t.hasText(@import("screens/settings.zig").codesCost));
@@ -1997,6 +2136,7 @@ test "earnings show staking and contributing apart, paid whole, and Cash out tak
 
 const entry_one = "0x1111111111111111111111111111111111111111111111111111111111111111";
 const holdings_some = "{\"wallet\":\"0xabcdef0123456789abcdef0123456789abcdef01\",\"coins\":[{\"coin\":\"0x00000000000000000000000000000000000c0101\",\"entry\":\"" ++ entry_one ++ "\"," ++
+    "\"site\":\"crates.io\",\"what\":\"Search Rust crates\",\"route_id\":\"r1\"," ++
     "\"state\":\"trading\",\"held\":250,\"lots\":[{\"delay\":86400,\"earning\":1200,\"pending\":300,\"unstaking\":0,\"ready_at\":0}," ++
     "{\"delay\":604800,\"earning\":0,\"pending\":0,\"unstaking\":400,\"ready_at\":1000}],\"owed_usdc\":0.012," ++
     "\"parked_usdc\":0.5,\"checked\":true,\"latest_passed\":true,\"price\":0.002,\"value_unb\":4.3,\"value_usd\":2.15}],\"owed_as_contributor_usdc\":0.0033,\"fetch_delay\":86400,\"unb_usd\":0.5}";
@@ -2021,10 +2161,11 @@ test "route coins are listed under Advanced in place of the security hold: what 
     try std.testing.expect(t.hasText("4.30"));
     // Beside their UNB, an estimate in dollars at the UNB pool's steady price (R1.30).
     try std.testing.expect(t.hasText("1 route coin, staked or not, at today's prices, about $2.15. Their value can change"));
-    try std.testing.expect(!t.hasText("0x1111…1111"));
+    try std.testing.expect(!t.containsText("0x1111…1111"));
     a.money_advanced = true;
     t.settle(1);
-    try std.testing.expect(t.hasText("0x1111…1111"));
+    try std.testing.expect(t.hasText("Search Rust crates"));
+    try std.testing.expect(t.hasText("crates.io  0x1111…1111"));
     try std.testing.expect(t.hasText("Trading"));
     try std.testing.expect(t.containsText("4.30 UNB at today's prices, about $2.15"));
     try std.testing.expect(t.hasText("250.00 coins not staked"));
@@ -2053,6 +2194,47 @@ test "route coins are listed under Advanced in place of the security hold: what 
     try std.testing.expect(t.containsText("Not earning: its stake earns once you have checked the entry"));
     // With no steady price from the UNB pool there is no dollar estimate: nothing is guessed.
     try std.testing.expect(!t.containsText("about $"));
+    // Without route metadata, the entry falls back cleanly to the short entry hash.
+    try std.testing.expect(t.hasText("0x1111…1111"));
+}
+
+test "listing uses the default fee without setting one on chain and settings show no 5-per-day cap" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.routes, "[{\"id\":\"r1\",\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"method\":\"GET\",\"path\":\"/q\",\"root\":\"crates.io\",\"inputs\":[],\"steps\":1,\"yours\":false,\"browser_assisted\":false,\"write\":false,\"provisional\":false,\"learned_at\":1,\"stats\":{\"calls\":7,\"passed\":7,\"last_ms\":420,\"last_at\":1,\"last_error\":null},\"listing\":null}]");
+    a.store.put(.routes_on_chain, "[]");
+    a.store.put(.chain_status, "{\"up\":true,\"error\":null}");
+    a.store.put(.wallet, "{\"fee\":0,\"pricing\":{\"auto\":true,\"floor\":0.0001,\"ceiling\":1,\"lines\":0},\"split\":{\"contributor\":65,\"site\":30,\"burn\":5}}");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1400, .height = 2400 });
+    defer t.deinit();
+
+    // My routes -> List dialog enables List it immediately with default $0.010 fee.
+    a.go(.routes);
+    t.settle(1);
+    try t.clickText("List");
+    t.settle(1);
+    try std.testing.expect(t.containsText("$0.010 a fetch (default)"));
+    try std.testing.expect(!t.containsText("Your node has no fee yet"));
+    try t.clickText("List it");
+    try std.testing.expectEqualStrings("list_route {\"id\":\"r1\"}", a.store.lastLog());
+
+    // Money -> Advanced -> Your price shows default 0.010 USDC instead of "No fee set on the chain".
+    a.go(.wallet);
+    a.money_advanced = true;
+    a.store.put(.wallet, "{\"fee\":0,\"pricing\":{\"auto\":true,\"floor\":0.0001,\"ceiling\":1,\"lines\":0},\"split\":{\"contributor\":65,\"site\":30,\"burn\":5}}");
+    t.settle(1);
+    try std.testing.expect(t.containsText("0.010 USDC a fetch (default)"));
+    try std.testing.expect(!t.containsText("No fee set on the chain"));
+
+    // Settings -> Share routes I learn shows no 5-per-day cap by default.
+    a.go(.settings);
+    t.settle(1);
+    try std.testing.expect(!t.containsText("At most 5 a day"));
+    try std.testing.expect(!t.containsText("bounded number a day"));
 }
 
 test "before the account's permission runs out, Money's Advanced asks to renew it in one step" {
@@ -2830,11 +3012,11 @@ test "after the node answers, each row says what happened in plain words" {
     // back.
     try t.clickText("Next");
     t.settle(1);
-    try std.testing.expect(t.hasText("Use ChatGPT or Claude on the web?"));
+    try std.testing.expect(t.hasText("Use ChatGPT, Claude or Gemini on the web?"));
     try std.testing.expect(!t.hasText("Connect your AI apps"));
     try t.clickText("Not now");
     t.settle(1);
-    try std.testing.expect(!t.hasText("Use ChatGPT or Claude on the web?"));
+    try std.testing.expect(!t.hasText("Use ChatGPT, Claude or Gemini on the web?"));
     // Setting up closes on You're set, with the first thing to try, and Open Unbrowse goes to the window.
     try std.testing.expect(t.hasText("You're set"));
     try t.clickText("Open Unbrowse");
@@ -2905,10 +3087,10 @@ test "with no agent found the connect screen says so in a line and goes on to Ch
     try std.testing.expect(!t.hasText("Connect"));
     try t.clickText("Next");
     t.settle(1);
-    try std.testing.expect(t.hasText("Use ChatGPT or Claude on the web?"));
+    try std.testing.expect(t.hasText("Use ChatGPT, Claude or Gemini on the web?"));
     try t.clickText("Not now");
     t.settle(1);
-    try std.testing.expect(!t.hasText("Connect your AI apps") and !t.hasText("Use ChatGPT or Claude on the web?"));
+    try std.testing.expect(!t.hasText("Connect your AI apps") and !t.hasText("Use ChatGPT, Claude or Gemini on the web?"));
     try std.testing.expect(t.hasText("You're set"));
     try t.clickText("Open Unbrowse");
     t.settle(1);
@@ -2938,7 +3120,7 @@ test "an agent set up per project is named with how, never ticked or sent" {
 const remote_off = "{\"on\":false,\"public\":false,\"gateway\":\"https://unbrowse.ai\",\"url\":\"https://unbrowse.ai/p/12D3KooWExampleNodePeer/mcp\",\"peer\":\"12D3KooWExampleNodePeer\",\"keys\":[]}";
 const remote_on = "{\"on\":true,\"public\":false,\"gateway\":\"https://unbrowse.ai\",\"url\":\"https://unbrowse.ai/p/12D3KooWExampleNodePeer/mcp\",\"peer\":\"12D3KooWExampleNodePeer\",\"keys\":[]}";
 
-test "the first run's web step turns the address on, then gives it with Claude's and ChatGPT's steps" {
+test "the first run's web step turns the address on, then gives it with Claude's, ChatGPT's and Gemini's steps" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
@@ -2953,8 +3135,8 @@ test "the first run's web step turns the address on, then gives it with Claude's
     // Skipping the agents on this Mac goes on to the web, not out.
     try t.clickText("Skip");
     t.settle(1);
-    try std.testing.expect(t.hasText("Use ChatGPT or Claude on the web?"));
-    try std.testing.expect(t.containsText("If you chat with ChatGPT or Claude in a browser or on your phone"));
+    try std.testing.expect(t.hasText("Use ChatGPT, Claude or Gemini on the web?"));
+    try std.testing.expect(t.containsText("If you chat with ChatGPT, Claude or Gemini in a browser or on your phone"));
     // Off: one button, and the address isn't shown until it is on.
     try std.testing.expect(!t.containsText("12D3KooWExampleNodePeer"));
     snap(&t, "test-connect-web-off");
@@ -2975,6 +3157,13 @@ test "the first run's web step turns the address on, then gives it with Claude's
     try std.testing.expect(t.containsText("Business, Enterprise and Edu"));
     try std.testing.expect(!t.hasText("Click +, then Add custom connector."));
     snap(&t, "test-connect-web-chatgpt");
+    try t.clickText("Gemini");
+    t.settle(1);
+    try std.testing.expect(t.hasText("Click Create custom app."));
+    try std.testing.expect(t.hasText("Gemini opens a sign-in: allow it when Unbrowse asks on this Mac."));
+    try std.testing.expect(t.containsText("Google AI Pro or Ultra"));
+    try std.testing.expect(!t.hasText("Click +, then Add custom MCP server."));
+    snap(&t, "test-connect-web-gemini");
     // The node can be linked to the owner's Unbrowse account instead, so ChatGPT and Claude signed in to Unbrowse reach
     // it with no address to paste; it lets a sign-in ask too, for an owner who comes back to it later.
     try t.clickText("Link to my Unbrowse account");
@@ -2988,7 +3177,7 @@ test "the first run's web step turns the address on, then gives it with Claude's
     t.settle(1);
     // Open Unbrowse lands on the home screen, Agents, which holds the same panel.
     try std.testing.expectEqual(@import("app.zig").Screen.access, a.screen);
-    try std.testing.expect(t.hasText("ChatGPT and Claude on the web"));
+    try std.testing.expect(t.hasText("ChatGPT, Claude and Gemini on the web"));
     try std.testing.expect(t.hasText("Address on"));
 }
 
@@ -3008,13 +3197,13 @@ test "the window opens on Agents: the agents on this Mac, ChatGPT and Claude on 
     try std.testing.expect(t.hasText("Agents"));
     try std.testing.expect(t.hasText("On this Mac"));
     try std.testing.expect(t.hasText("1 agent found"));
-    try std.testing.expect(t.hasText("ChatGPT and Claude on the web"));
+    try std.testing.expect(t.hasText("ChatGPT, Claude and Gemini on the web"));
     try std.testing.expect(t.hasText("Address off"));
     try std.testing.expect(t.hasText("Turn on the address"));
     try std.testing.expect(t.hasText("Any other agent"));
     // The panels come in that order, top to bottom.
     const mac = t.findText("On this Mac").?.y;
-    const web = t.findText("ChatGPT and Claude on the web").?.y;
+    const web = t.findText("ChatGPT, Claude and Gemini on the web").?.y;
     const other = t.findText("Any other agent").?.y;
     try std.testing.expect(mac < web and web < other);
     snap(&t, "test-home-agents");
@@ -3050,13 +3239,13 @@ test "the window stands the move, the terms, signing in and Connect in that orde
     try std.testing.expectEqual(Front.terms, shell.front(a));
     a.store.put(.settings, canned[1][1]);
     try std.testing.expectEqual(Front.connect, shell.front(a));
-    // A new node, its terms answered for the first time: signing in stands before Connect; skipped, Connect follows.
+    // A new node, its terms answered for the first time: signing in stands before Connect; once linked, Connect follows.
     a.store.put(.link_status, unlinked);
     a.store.put(.settings, settings_new);
     a.acceptTerms();
     a.store.put(.settings, canned[1][1]);
     try std.testing.expectEqual(Front.sign_in, shell.front(a));
-    a.skipSignIn();
+    a.store.put(.link_status, "{\"owner\":\"0xfeedfacefeedfacefeedfacefeedfacefeedface\",\"waiting\":false,\"error\":null}");
     try std.testing.expectEqual(Front.connect, shell.front(a));
     // An agent already connected means nothing is asked.
     putClients(a, clients_one_connected);
@@ -3188,7 +3377,7 @@ test "setting up a new node goes step by step, its stepper filling and each step
     // Welcome first: what Unbrowse does for the owner and how long setting up takes, with the steps ahead.
     try std.testing.expect(t.hasText("Let your AI use any website"));
     try std.testing.expect(t.containsText("about two minutes"));
-    for ([_][]const u8{ "Welcome", "Terms", "Sign in", "Your AI apps", "ChatGPT and Claude", "Done" }) |step| try std.testing.expect(t.hasText(step));
+    for ([_][]const u8{ "Welcome", "Terms", "Account", "Your AI apps", "ChatGPT and Claude", "Done" }) |step| try std.testing.expect(t.hasText(step));
     snap(&t, "test-onboard-welcome");
     try t.clickText("Get started");
     t.frame();
@@ -3211,10 +3400,13 @@ test "setting up a new node goes step by step, its stepper filling and each step
     try std.testing.expectEqualStrings("accept_terms {\"keep_off\":false}", a.store.lastLog());
     a.store.put(.settings, canned[1][1]);
     t.settle(2);
-    // Signing in is a step of its own, with an ordinary way past it.
-    try std.testing.expect(t.hasText("Sign in to Unbrowse"));
+    // Required email sign-in is a step of its own, with no Skip button.
+    try std.testing.expect(t.hasText("Sign in with your email"));
+    try std.testing.expect(t.hasText("Sign up with email"));
+    try std.testing.expect(t.hasText("Log in"));
+    try std.testing.expect(!t.hasText("Skip for now"));
     snap(&t, "test-onboard-sign-in");
-    try t.clickText("Skip for now");
+    a.store.put(.link_status, "{\"owner\":\"0xfeedfacefeedfacefeedfacefeedfacefeedface\",\"waiting\":false,\"error\":null}");
     t.settle(2);
     try std.testing.expect(!a.signInDue());
 }
@@ -3315,20 +3507,23 @@ test "simple mode screens render cleanly without protocol jargon" {
 
     a.go(.settings);
     t.settle(1);
-    try std.testing.expect(t.hasText("Make money sharing your APIs"));
-    try std.testing.expect(t.hasText("Advanced mode"));
+    try std.testing.expect(t.hasText("Pause AI connections"));
+    try std.testing.expect(t.hasText("Advanced  ›"));
+    try std.testing.expect(!t.hasText("Advanced mode"));
+    try std.testing.expect(!t.hasText("Make money sharing your APIs"));
     try std.testing.expect(!t.hasText("Join the peer network"));
     snap(&t, "simple-settings");
 
-    a.go(.wallet);
+    a.go(.activity);
     t.settle(1);
-    try std.testing.expect(t.hasText("Balance"));
-    try std.testing.expect(!t.hasText("Already have USDC?"));
-    snap(&t, "simple-money");
+    try std.testing.expect(t.hasText("Recent activity from your connected AI apps."));
+    try std.testing.expect(!t.hasText("Export CSV"));
+    try std.testing.expect(!t.hasText("Amount"));
+    snap(&t, "simple-activity");
 
     a.go(.vault);
     t.settle(1);
-    try std.testing.expect(t.hasText("Logins & Cards"));
+    try std.testing.expect(t.hasText("Passwords"));
     try std.testing.expect(t.hasText("Signed-in sites"));
     try std.testing.expect(!t.hasText("Cookies"));
     snap(&t, "simple-vault");

@@ -1,0 +1,22 @@
+{
+  "claim": "unbrowse-rpc serves deterministic public reads from a two-tier isolate + Cloudflare Edge cache with in-flight coalescing, batch deduplication, post-write mutable-read bypass, stale-on-429 fallback, and unfunded gas-drip holds without caching writes, nonces, pending tags, null receipts, or JSON-RPC errors",
+  "test": [
+    "node",
+    "--test",
+    "unbrowse-rpc/test/cache.test.mjs"
+  ],
+  "inputs": [
+    "unbrowse-rpc/src/cache.js",
+    "unbrowse-rpc/src/drip.js",
+    "unbrowse-rpc/src/worker.js"
+  ],
+  "verifier_inputs": [
+    "unbrowse-rpc/test/cache.test.mjs"
+  ],
+  "qualified": {
+    "at": "2026-12-17T20:32:00Z",
+    "by": "pre-work",
+    "original_by": "red-before-fix",
+    "exit": 1
+  }
+}

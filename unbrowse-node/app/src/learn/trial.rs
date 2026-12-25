@@ -923,7 +923,7 @@ mod tests {
     }
 
     fn walk_of(trace: &Trace, url: &str) -> Walk {
-        Walk { url: url.into(), trace: trace.clone().into(), probes: Vec::new(), recording: None, at: std::time::Instant::now(), addresses: None }
+        Walk { url: url.into(), trace: trace.clone().into(), probes: Vec::new(), recording: None, at: std::time::Instant::now(), addresses: None, press: None }
     }
 
     /// The page `url` walked, and the call it made: a list of records that say the word.

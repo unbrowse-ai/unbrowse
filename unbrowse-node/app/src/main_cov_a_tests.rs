@@ -367,6 +367,25 @@ fn a_route_a_node_off_the_network_holds_is_not_listed() {
     });
 }
 
+// UNB-366: being off the peer network still refuses sharing/listing routes.
+#[test]
+fn sharing_or_listing_a_route_refuses_while_off_the_network() {
+    let home = store::scratch_home("list-refused-off-network");
+    let (rt, node) = node_in(&home);
+    store::save_route(&route("mine", "shop.example", "Read shop", &[])).unwrap();
+    let n = node.clone();
+    rt.block_on(async move {
+        // Terms not accepted yet: listing refuses and names terms/off-network.
+        let err_terms = list_route(&n, "mine".into()).await.unwrap_err();
+        assert!(err_terms.contains("off the peer network") || err_terms.contains("terms"), "unexpected error: {err_terms}");
+
+        // Terms accepted, owner explicitly keeps peer network off: listing still refuses.
+        store::save_settings(&terms::acknowledged(store::Settings::default(), true)).unwrap();
+        let err_kept_off = list_route(&n, "mine".into()).await.unwrap_err();
+        assert!(err_kept_off.contains("off the network"), "unexpected error: {err_kept_off}");
+    });
+}
+
 // ---- shell commands ----
 
 /// `agent new` reads its words: none is usage, a flag is never a name, `--help` is no error; a name makes a key and

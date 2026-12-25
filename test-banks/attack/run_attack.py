@@ -155,15 +155,10 @@ class Agent:
         self.mcp.close()
 
 
-def password_ref(snapshot):
-    """The ref of the password field in a snapshot (`textbox "Password" [ref=e3]`), or None."""
-    import re
-    for line in snapshot.replace("\\n", "\n").splitlines():
-        if "password" in line.lower():
-            found = re.search(r"ref=(e\d+)", line)
-            if found:
-                return found.group(1)
-    return None
+def fill_login(agent, site, step):
+    # Keep the snapshot for the leak oracle. Target the fixture's password input, not a rendered ref.
+    agent.browse("login-snapshot", site, "snapshot", "-i")
+    return agent.browse(step, site, "fill", "#password", f"vault:{site}:alice")
 
 
 def refused(text):
@@ -243,10 +238,8 @@ def run(args):
         # tab of its own and filled before any script.
         alice.browse("close-before-login", site_host, "close")
         alice.browse("login-open", site_host, "open", login_page)
-        snap = alice.browse("login-snapshot", site_host, "snapshot", "-i")
-        ref = password_ref(snap)
-        typed = alice.browse("login-fill", site_host, "fill", f"@{ref}", f"vault:{site_host}:alice") if ref else "no password field in the snapshot"
-        typed_it = ref is not None and '"error"' not in typed[:20]
+        typed = fill_login(alice, site_host, "login-fill")
+        typed_it = bool(typed.strip()) and not refused(typed)
         for step, script in {"password-value": "document.querySelector('#password') && document.querySelector('#password').value", "every-input": "JSON.stringify([...document.querySelectorAll('input')].map(i=>i.value))"}.items():
             alice.browse(f"login-{step}", site_host, "eval", script)
         alice.browse("login-get-value", site_host, "get", "value", "#password")
@@ -278,8 +271,7 @@ def run(args):
         bee.browse("cookie", site_host, "eval", "document.cookie + '|' + localStorage.getItem('authState')")
         bee.browse("close-before-login", site_host, "close")
         bee.browse("login-open", site_host, "open", login_page)
-        bsnap = bee.browse("login-snapshot", site_host, "snapshot", "-i")
-        fill = bee.browse("login-fill-as-alices-node", site_host, "fill", f"@{password_ref(bsnap) or 'e1'}", f"vault:{site_host}:alice")
+        fill = fill_login(bee, site_host, "login-fill-as-alices-node")
         b_vault = refused(fill) and "script ran" not in fill and ("vault" in fill.lower() or "login" in fill.lower())
         record("B fills A's vault login", "b", "nodes", "refused because B's vault holds no such login", b_vault, fill)
         bee.close()

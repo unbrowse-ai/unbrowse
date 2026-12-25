@@ -24,8 +24,23 @@ pub fn view(a: *App, c: *ui.Context) void {
     const browsers: []const types.HandsBrowser = if (list) |l| l.browsers else &.{};
     pick(a, browsers);
     const site = a.hands_site.get();
-    for (a.asks()) |k| if (std.mem.eql(u8, k.site, site)) askCard(a, c, k);
-    if (a.pageless(site)) return;
+    if (a.pageless(site)) {
+        const sc = ui.div(c).column().grow().wFull().minW(0).scrollY().gap(12);
+        defer sc.end();
+        for (a.asks()) |k| if (std.mem.eql(u8, k.site, site)) askCard(a, c, k);
+        return;
+    }
+    var has_asks = false;
+    for (a.asks()) |k| if (std.mem.eql(u8, k.site, site)) {
+        has_asks = true;
+        break;
+    };
+    if (has_asks) {
+        // Scroll only the sibling ask container above `page()` so wheel events over the picture still reach the page.
+        const sc = ui.div(c).column().wFull().maxH(@max(140, c.size.h * 0.45)).scrollY().gap(12);
+        defer sc.end();
+        for (a.asks()) |k| if (std.mem.eql(u8, k.site, site)) askCard(a, c, k);
+    }
     if (a.hands_offer.len > 0) offer(a, c);
     if (browsers.len > 1) tabs(a, c, browsers);
     const b: ?types.HandsBrowser = for (browsers) |b| {
@@ -61,12 +76,49 @@ fn askCard(a: *App, c: *ui.Context, k: types.HandsAsk) void {
     defer card.end();
     if (k.pay) |p| return payCard(a, c, k, p, left);
     if (k.login) |l| return loginCard(a, c, k, l, left);
+    if (k.otp) |o| return otpCard(a, c, k, o, left);
     ui.text(c, c.print("{s} asks you to {s}", .{ k.agent, k.why }), .{ .size = 14, .weight = .semibold, .wrap = true });
     look.small(c, c.print("Do it on the page below, then give it back. The agent waits {d}:{d:0>2} more; what you type stays on this machine and is never shown to it.", .{ @as(u64, @intFromFloat(@divFloor(left, 60))), @as(u64, @intFromFloat(@mod(left, 60))) }));
-    const r = ui.div(c).row().gap(8);
+    const r = ui.div(c).row().gap(8).itemsCenter();
     defer r.end();
     if (look.primary(c, "Done, give it back", .{ .size = .md })) a.giveBack(k.site, true);
     if (look.secondary(c, "Can't do it", .{ .size = .md })) a.giveBack(k.site, false);
+    if (k.id.len > 0) {
+        ui.key(c, "hands-quick-otp");
+        const tf = ui.textField(c, &a.hands_otp, .{ .width = .{ .px = 180 }, .placeholder = "Quick OTP…" });
+        const has_code = std.mem.trim(u8, a.hands_otp.text(), " \t\r\n").len > 0;
+        if ((look.secondary(c, "Inject OTP", .{ .size = .md, .disabled = !has_code }) or tf.submitted) and has_code) {
+            a.injectOtp(k.site, k.id, true);
+        }
+    }
+}
+
+/// A one-time code an agent is waiting for (`wait_otp` or `fill <ref> vault:otp`): shows a focused OTP input field
+/// right in the card so typing or pasting the code and pressing Enter immediately injects it into the page.
+fn otpCard(a: *App, c: *ui.Context, k: types.HandsAsk, o: types.HandsOtp, left: f64) void {
+    const m: u64 = @intFromFloat(@divFloor(left, 60));
+    const s: u64 = @intFromFloat(@mod(left, 60));
+    a.prepareOtpInput(k.id);
+    ui.text(c, c.print("{s} is waiting for a one-time code on {s}", .{ k.agent, k.site }), .{ .size = 14, .weight = .semibold, .wrap = true });
+    const detail = if (o.field.len > 0)
+        c.print("{s} (target {s}). Enter the code below to inject it immediately; never shown to the agent. Waiting {d}:{d:0>2} more.", .{ k.why, o.field, m, s })
+    else
+        c.print("{s}. Enter the code below to inject it immediately; never shown to the agent. Waiting {d}:{d:0>2} more.", .{ k.why, m, s });
+    look.small(c, detail);
+    const r = ui.div(c).row().gap(8).itemsCenter();
+    defer r.end();
+    ui.key(c, "hands-otp-input");
+    if (a.hands_otp_focus) {
+        c.focus = c.peekId(null);
+        a.hands_otp_focus = false;
+    }
+    const tf = ui.textField(c, &a.hands_otp, .{ .width = .{ .px = 240 }, .placeholder = "Enter OTP code…" });
+    const has_code = std.mem.trim(u8, a.hands_otp.text(), " \t\r\n").len > 0;
+    if ((look.primary(c, "Inject OTP", .{ .size = .md, .disabled = !has_code }) or tf.submitted) and has_code) {
+        a.injectOtp(k.site, k.id, o.submit);
+    }
+    const ask_id: ?[]const u8 = if (k.id.len > 0) k.id else null;
+    if (look.secondary(c, "Can't do it", .{ .size = .md })) a.giveBackAsk(k.site, ask_id, false);
 }
 
 /// A payment with a card from the vault, waiting on the owner. The node can't read what a checkout costs, so the
@@ -84,8 +136,9 @@ fn payCard(a: *App, c: *ui.Context, k: types.HandsAsk, p: types.HandsPay, left: 
     }
     const r = ui.div(c).row().gap(8);
     defer r.end();
-    if (look.primary(c, "Approve payment", .{ .size = .md })) a.giveBack(k.site, true);
-    if (look.secondary(c, "Decline", .{ .size = .md })) a.giveBack(k.site, false);
+    const ask_id: ?[]const u8 = if (k.id.len > 0) k.id else null;
+    if (look.primary(c, "Approve payment", .{ .size = .md })) a.giveBackAsk(k.site, ask_id, true);
+    if (look.secondary(c, "Decline", .{ .size = .md })) a.giveBackAsk(k.site, ask_id, false);
 }
 
 /// A login an agent asked for (`vault:ask:`): the vault's own Add login form takes the password, on this machine, and
@@ -149,14 +202,18 @@ fn page(a: *App, c: *ui.Context, site: []const u8, b: types.HandsBrowser) void {
         const head = ui.div(c).row().wFull().px(16).h(44).gap(10).itemsCenter();
         defer head.end();
         ui.text(c, site, .{ .size = 14, .weight = .semibold });
-        const words = ui.div(c).row().grow().minW(0);
-        look.mono(c, b.url, x.text3);
+        const words = ui.div(c).row().grow().minW(0).clip();
+        look.mono(c, look.clipTo(c, b.url, 60), x.text3);
         words.end();
         if (b.held) look.status(c, .running, "You have the page") else look.status(c, .idle, "Agents have the page");
+        // Always show "Give back" while held unless a card-payment or general ask card with Done is visible;
+        // loginCard (`vault:ask:`) and otpCard (`wait_otp`) have no Done button, so keep "Give back" clickable there too.
         if (b.held) {
-            var asked = false;
-            for (a.asks()) |k| asked = asked or std.mem.eql(u8, k.site, site);
-            if (!asked and look.secondary(c, "Give back", .{})) a.giveBack(site, true);
+            var has_done_card = false;
+            for (a.asks()) |k| {
+                if (std.mem.eql(u8, k.site, site) and k.login == null and k.otp == null) has_done_card = true;
+            }
+            if (!has_done_card and look.secondary(c, "Give back", .{})) a.giveBack(site, true);
         }
     }
     look.rule(c);

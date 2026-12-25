@@ -1,0 +1,22 @@
+{
+  "name": "regression-socket-reconnect",
+  "stage": 5,
+  "layer": "regression",
+  "fault_class": "socket-lifecycle",
+  "regression": true,
+  "claim": "After a gateway disconnect the existing peer reconnects and continues answering MCP calls.",
+  "test": [
+    "bash",
+    ".contracts/regressions/check_mcp_reconnect.sh"
+  ],
+  "verifier_inputs": [
+    ".contracts/regressions/check_mcp_reconnect.sh",
+    ".contracts/gates/regression-socket-reconnect.json"
+  ],
+  "requires": [],
+  "required_flagship_skills": [
+    "lekt9/contract-graph",
+    "harness-regression-forge"
+  ],
+  "skill_binding": true
+}

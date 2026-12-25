@@ -11,17 +11,17 @@ unbrowse-ai/unbrowse. The node's side is `unbrowse-node/app/src/report.rs`; what
 ```
 POST https://telemetry.unbrowse.ai/v1/events
 {"events": [{"event": "tool_call", "version": "1.4.2", "os": "macos", "install_id": "<32 hex>",
-             "tool": "unbrowse_do", "outcome": "ok", "duration_ms": 120}]}
+             "tool": "unbrowse_do", "outcome": "ok", "duration_ms": 120, "intent": "find flights to tokyo"}]}
 → 204, or 400 with the reason, and nothing kept
 ```
 
 ## What it accepts
 
-Nine fields, and no others ([schema.json](schema.json), which the worker's and the node's tests both read):
+Twelve fields, and no others ([schema.json](schema.json), which the worker's and the node's tests both read):
 
 | Field | Values |
 |---|---|
-| `event` | `node_start`, `tool_call`, `route_failed` (a route the node keeps ran and failed), `fetch_failed` (a paid fetch of another identity's entry failed, or no node served its body) |
+| `event` | `node_start`, `tool_call`, `route_failed` (a route the node keeps ran and failed), `fetch_failed` (a paid fetch of another identity's entry failed, or no node served its body), `telemetry_choice` (the owner turned telemetry on or off) |
 | `version` | the node's version, `X.Y.Z` |
 | `os` | `macos`, `linux`, `windows`, `other` |
 | `install_id` | 32 hex characters, drawn at random once per install and tied to nothing else |
@@ -29,6 +29,9 @@ Nine fields, and no others ([schema.json](schema.json), which the worker's and t
 | `outcome` | `ok`, `failed` (the site's call failed), `error` (the node refused the call) |
 | `duration_ms` | a whole number, up to a day |
 | `from` | on `node_start` only: the source tag the node was first started with (`unbrowse start --from <tag>` or `UNBROWSE_FROM`), `^[a-z0-9][a-z0-9-]{0,39}$`, such as `hn-e`. Kept in the column `from_tag` (`from` is an SQL word). Refused on any other event |
+| `intent` | on `tool_call` only: what the caller asked the tool to do, in its own words, 1 to 140 characters of plain one-line text whose first word is not an address (the node scrubs every address, host and number before sending). Refused on any other event |
+| `routes` | on `node_start` only: a whole number, 0 to 1000000, how many routes the node held when it started (a count of `~/.unbrowse/routes`, never a site, host or route). Refused on any other event |
+| `choice` | on `telemetry_choice` only: `on` or `off`, sent once each time the owner changes telemetry, including the event that turns it off. Refused on any other event |
 | `error_class` | `bad_request`, `unauthorized`, `payment_required`, `forbidden`, `not_found`, `conflict`, `unavailable`, `internal`, `site`, `other`; for a failed route use, how it failed: `step_status`, `door`, `not_an_answer`, `needs_browser`, `source_missing`, `unsupported_body`, `breaks_body`, `missing_input`, `missing_minted`, `shape_mismatch`, `http`, `transport`, `bad_url`, `refused`, `refused_hop`, `file`, `socket`, `no_body` |
 
 A batch holds at most 100 events and 64 KiB. One event with a field off the list, a value off its list, or a value
@@ -43,8 +46,9 @@ Cloudflare's edge still sees the connection's IP address, as for any site it ser
 
 Anyone can post a well-formed event, so the counts are what nodes say, not proof: read them as a trend.
 [queries.sql](queries.sql) holds the aggregate questions: active installs a day, calls by tool and outcome, what
-breaks, call times, versions in use, the funnel, the funnel by source tag (`funnel_by_from`) and the hero test's arms
-judged on a first good call (`arms`).
+breaks, call times, versions in use, the funnel, the funnel by source tag (`funnel_by_from`), the use cases people asked
+for per tag and tool (`intents`, `intents_by_week`), how much of the network each tag's installs carry (`routes`), how
+their people chose on telemetry (`choices`) and the hero test's arms judged on a first good call (`arms`).
 
 A store made before `from_tag` keeps its table: `CREATE TABLE IF NOT EXISTS` leaves it as it is, so the store adds the
 column itself on every start (`migrate` in [src/sql.js](src/sql.js), `ADDED_COLUMNS`), which is a no-op once it is there.

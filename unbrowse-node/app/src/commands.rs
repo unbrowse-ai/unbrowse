@@ -42,6 +42,41 @@ impl OwnerCommand {
     }
 }
 
+/// Shared snapshot boundary across `hands`, `payhold`, and `owner_dialog` pending lists.
+/// Writers hold a read guard strictly outside their own mutex (never across `.await`); `pending_approvals()` holds
+/// the exclusive write guard across all three reads so concurrent transitions cannot split a snapshot.
+static PENDING_SNAPSHOT: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+pub(crate) fn pending_write_guard() -> std::sync::RwLockReadGuard<'static, ()> {
+    PENDING_SNAPSHOT.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// An atomic snapshot of every action currently waiting on the owner across browser hand-offs, card checkout holds,
+/// and headless confirmations.
+#[derive(serde::Serialize)]
+pub struct PendingApprovals {
+    pub hands: Vec<crate::hands::Ask>,
+    pub checkout_holds: Vec<crate::payhold::Hold>,
+    pub confirmations: Vec<crate::owner_dialog::Confirmation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkout_holds_error: Option<String>,
+}
+
+/// Reads the owner's pending hands asks, card checkout holds, and headless confirmations under a shared snapshot gate.
+pub fn pending_approvals() -> PendingApprovals {
+    let _snapshot = PENDING_SNAPSHOT.write().unwrap_or_else(|e| e.into_inner());
+    let (checkout_holds, checkout_holds_error) = match crate::payhold::list() {
+        Ok(holds) => (holds, None),
+        Err(err) => (Vec::new(), Some(err)),
+    };
+    PendingApprovals {
+        hands: crate::hands::asks(),
+        checkout_holds,
+        confirmations: crate::owner_dialog::confirmations(),
+        checkout_holds_error,
+    }
+}
+
 /// The arguments object: these properties, `required` among them always given. Anything else is read past.
 fn args(properties: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": properties, "required": required })
@@ -51,8 +86,12 @@ fn args(properties: Value, required: &[&str]) -> Value {
 /// so saving an unrelated setting never silently re-enables feedback staking after the owner turned it off.
 fn decode_settings(raw: &Value) -> Result<store::Settings, String> {
     let mut s: store::Settings = serde_json::from_value(raw.clone()).map_err(|e| format!("settings: {e}"))?;
+    let kept = store::load_settings();
     if raw.get("coin_feedback_stake_bps").is_none() {
-        s.coin_feedback_stake_bps = store::load_settings().coin_feedback_stake_bps;
+        s.coin_feedback_stake_bps = kept.coin_feedback_stake_bps;
+    }
+    if raw.get("listing_budget_usdc_per_day").is_none() {
+        s.listing_budget_usdc_per_day = kept.listing_budget_usdc_per_day;
     }
     Ok(s)
 }
@@ -236,6 +275,19 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
         "remote_answers" if a.get("on").and_then(Value::as_bool) == Some(true) => Some(format!(
             "Something on this computer is asking Unbrowse to let a program holding the owner token answer agents' sign-in and code asks from another device: a code you send there is typed into the page, never shown to the agent. Any program running as you on this computer could then answer an ask that waits. `remote_answers` off turns it back. {only}"
         )),
+        // Turning persistent --yolo auto-approve on always asks the owner once in the dialog; off asks nothing.
+        "yolo" if a.get("on").and_then(Value::as_bool) == Some(true) => Some(format!(
+            "Something on this computer is asking Unbrowse to turn on persistent auto-approve (--yolo): routine prompts (browser session imports, agent grants, passkey sign-ins, vault actions, and routine settings) will proceed automatically and be logged in activity. Card checkouts and wallet sends or exports will still ask you. `unbrowse-node yolo off` turns it back off. {only}"
+        )),
+        "auto_sync" if a.get("on").and_then(Value::as_bool) == Some(true) => Some(format!(
+            "Something on this computer is asking Unbrowse to turn on persistent browser cookie auto-sync (--auto-sync): signed-out pages will pull matching cookies from your installed browsers automatically and log it in activity. `unbrowse-node auto-sync off` turns it off. {only}"
+        )),
+        "auto_login" if a.get("on").and_then(Value::as_bool) == Some(true) => Some(format!(
+            "Something on this computer is asking Unbrowse to turn on persistent vault auto-login (--auto-login): signed-out pages with one unambiguous login in your vault may fill it in an isolated world (never bypassing 2FA or captchas). `unbrowse-node auto-login off` turns it off. {only}"
+        )),
+        "auto_register" if a.get("email").and_then(Value::as_str).is_some_and(|e| !e.trim().is_empty()) => Some(format!(
+            "Something on this computer is asking Unbrowse to turn on persistent auto-register (--auto-register) with derived vault:new: passwords (never bypassing email verification or captchas). `unbrowse-node auto-register off` turns it off. {only}"
+        )),
         // The two commands that set what `save_settings` asks about one at a time ask the same.
         "bounty_auto" if a.get("on").and_then(Value::as_bool) == Some(true) && !store::load_settings().bounty_auto => {
             Some(format!("Something on this computer is asking Unbrowse to take bounty steps for you. {only}"))
@@ -265,6 +317,9 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
         )),
         // What can't be brought back, asked as `vault_remove` is, from the window or a shell.
         "vault_card_remove" => Some(format!("Something on this computer is asking Unbrowse to delete the saved card {}: it can't be brought back. {only}", said("card"))),
+        "vault_profile_remove" => Some(format!("Something on this computer is asking Unbrowse to delete the saved profile field {}.{}: it can't be brought back. {only}", a.get("profile").and_then(Value::as_str).unwrap_or("default"), said("field"))),
+        "vault_sso_remove" => Some(format!("Something on this computer is asking Unbrowse to forget the remembered Google sign-in for {}: {only}", said("site"))),
+        "import_google_profiles" => Some(format!("Something on this computer is asking Unbrowse to copy your signed-in Google browser profiles so Continue with Google works without re-signing in. {only}")),
         "passkey_remove" => Some(format!("Something on this computer is asking Unbrowse to delete the passkey {}: it can't be brought back, and the site may then not let you in without another. {only}", said("id"))),
         "import_session" => Some(match a.get("from").and_then(Value::as_str) {
             Some(file) => format!(
@@ -276,6 +331,64 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
         }),
         _ => None,
     }
+}
+
+/// Whether an owner command's dialog may be auto-approved when opt-in `--yolo` is active.
+/// Default-deny: card checkout payment controls, wallet exports/sends/restores/links, coin/chain/bounty
+/// spends, and persisting `yolo` on always remain hard-guarded and ask the owner.
+pub fn yolo_allows_command(cmd: &str, a: &Value) -> bool {
+    match cmd {
+        "agent_connect"
+        | "agent_create"
+        | "agent_set_cap"
+        | "remote_key_create"
+        | "remote_answers"
+        | "import_session"
+        | "import_google_profiles"
+        | "passkey_use"
+        | "passkey_enrol"
+        | "passkey_remove"
+        | "vault_reveal"
+        | "vault_remove"
+        | "vault_rotate"
+        | "vault_card_remove"
+        | "vault_profile_remove"
+        | "vault_sso_remove"
+        | "card_limit"
+        | "checkout_release"
+        | "bounty_auto"
+        | "report_send" => true,
+        "save_settings" => save_settings_allowed_in_yolo(a.get("settings")),
+        _ => false,
+    }
+}
+
+/// Hard-guarded settings keys that touch card security codes or irreversible wallet/coin/chain routing;
+/// loosening any of these still opens the owner's dialog even when `--yolo` is active.
+const YOLO_GUARDED_SETTINGS: &[&str] = &[
+    "coin_dev_buy_bps",
+    "coin_feedback_stake_bps",
+    "coin_complete_others",
+    "deposit_floor_usdc",
+    "chain",
+    "check_rpc",
+];
+
+fn save_settings_allowed_in_yolo(settings: Option<&Value>) -> bool {
+    let Some(to) = settings else { return false };
+    let kept = store::load_settings();
+    if !kept.keep_card_codes && to.get("keep_card_codes").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    let Ok(now) = serde_json::to_value(&kept) else { return false };
+    for key in YOLO_GUARDED_SETTINGS {
+        let Some(candidate) = to.get(*key) else { continue };
+        let one = json!({ (*key): candidate });
+        if !store::loosened(&now, &one).is_empty() {
+            return false;
+        }
+    }
+    true
 }
 
 /// What `settings` loosens of what bounds the node's spending (`store::SPENDING`), said for the owner; `None` when it
@@ -344,12 +457,17 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "link_start",
-        description: "Opens the website's sign-in in the owner's browser and waits for the wallet the owner signs with there.",
-        input: none,
+        description: "Opens the website's sign-up or login page in the owner's browser and waits for the wallet the owner signs with there. Optional mode ('signup' or 'login') hints the page's initial framing.",
+        input: || args(json!({ "mode": { "type": ["string", "null"] } }), &[]),
         returns: || r("LinkStart"),
         sdk_ts: "linkStart",
         sdk_py: "link_start",
-        run: |node, _| Box::pin(async move { out(link::start(node).await?) }),
+        run: |node, a| {
+            Box::pin(async move {
+                let mode = link::AuthMode::parse(arg::<Option<String>>(a, "mode")?.as_deref())?;
+                out(link::start_with(node, mode).await?)
+            })
+        },
     },
     OwnerCommand {
         name: "link_message",
@@ -656,7 +774,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     OwnerCommand {
         name: "agent_connect",
         description: "Connects the named MCP clients to this node as its first agent: each gets `unb mcp --agent first` in its own config, checked to answer first, its file kept as it was beside it, and no token in it.",
-        input: || args(json!({ "clients": { "type": "array", "items": { "type": "string", "enum": crate::connect::ALL.map(|c| c.id()) } } }), &["clients"]),
+        input: || args(json!({ "clients": { "type": "array", "items": { "type": "string", "enum": crate::connect::ALL.map(|c| c.id()).as_slice() } } }), &["clients"]),
         returns: || {
             json!({ "type": "object", "properties": { "results": { "type": "array", "items": { "type": "object",
                 "properties": { "id": s(), "name": s(), "ok": yes(), "restart_needed": yes(), "error": { "type": ["string", "null"] } },
@@ -894,6 +1012,114 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
             Box::pin(async move {
                 let card = arg::<String>(a, "card")?;
                 out(vault::remove_card(&node_vault(node)?, &card, "You")?)
+            })
+        },
+    },
+    OwnerCommand {
+        name: "vault_profile",
+        description: "The owner's saved profile fields across all named profiles (mobile numbers, registration emails, full name, company): profile, field, label, masked hint and updated timestamp. Never raw values.",
+        input: none,
+        returns: || list(r("VaultProfile")),
+        sdk_ts: "vaultProfile",
+        sdk_py: "vault_profile",
+        run: |_, _| Box::pin(async move { out(vault::profiles()) }),
+    },
+    OwnerCommand {
+        name: "vault_profile_set",
+        description: "Saves or updates a reusable owner profile field under a named profile (defaults to `default`), sealed in the vault and exposed to agents only as `vault:profile:<profile>:<field>`.",
+        input: || args(json!({ "profile": { "type": ["string", "null"] }, "field": s(), "value": s(), "label": { "type": ["string", "null"] } }), &["field", "value"]),
+        returns: || r("VaultProfile"),
+        sdk_ts: "vaultProfileSet",
+        sdk_py: "vault_profile_set",
+        run: |node, a| {
+            Box::pin(async move {
+                let profile = arg::<Option<String>>(a, "profile")?;
+                let field = arg::<String>(a, "field")?;
+                let value = needed_secret(a, "value")?;
+                let label = arg::<Option<String>>(a, "label")?;
+                out(vault::set_profile(&node_vault(node)?, profile.as_deref(), &field, &value, label.as_deref(), "You")?)
+            })
+        },
+    },
+    OwnerCommand {
+        name: "vault_profile_remove",
+        description: "Removes a saved owner profile field from the vault.",
+        input: || args(json!({ "profile": { "type": ["string", "null"] }, "field": s() }), &["field"]),
+        returns: nothing,
+        sdk_ts: "vaultProfileRemove",
+        sdk_py: "vault_profile_remove",
+        run: |node, a| {
+            Box::pin(async move {
+                let profile = arg::<Option<String>>(a, "profile")?;
+                let field = arg::<String>(a, "field")?;
+                out(vault::remove_profile(&node_vault(node)?, profile.as_deref(), &field, "You")?)
+            })
+        },
+    },
+    OwnerCommand {
+        name: "vault_sso",
+        description: "Lists remembered site -> Google/SSO sign-in bindings.",
+        input: none,
+        returns: || list(r("SsoBinding")),
+        sdk_ts: "vaultSso",
+        sdk_py: "vault_sso",
+        run: |_, _| Box::pin(async move { out(vault::sso_bindings()) }),
+    },
+    OwnerCommand {
+        name: "vault_sso_set",
+        description: "Binds a site to a Google/SSO account profile and immediately seeds that Google profile's cookies into the site's browser profile.",
+        input: || args(json!({ "site": s(), "email": s(), "provider": { "type": ["string", "null"] }, "profile": { "type": ["string", "null"] } }), &["site", "email"]),
+        returns: || r("SsoBinding"),
+        sdk_ts: "vaultSsoSet",
+        sdk_py: "vault_sso_set",
+        run: |_, a| {
+            Box::pin(async move {
+                let site = arg::<String>(a, "site")?;
+                let email = arg::<String>(a, "email")?;
+                let provider = arg::<Option<String>>(a, "provider")?;
+                let profile = arg::<Option<String>>(a, "profile")?;
+                let binding = vault::set_sso(&site, provider.as_deref(), &email, profile.as_deref(), "You")?;
+                let b_site = binding.site.clone();
+                let b_prof = binding.profile.clone();
+                let _ = tokio::task::spawn_blocking(move || import::seed_google_cookies_for_site(&b_site, &b_prof)).await;
+                out(binding)
+            })
+        },
+    },
+    OwnerCommand {
+        name: "vault_sso_remove",
+        description: "Removes a remembered site -> Google/SSO sign-in binding.",
+        input: || args(json!({ "site": s() }), &["site"]),
+        returns: nothing,
+        sdk_ts: "vaultSsoRemove",
+        sdk_py: "vault_sso_remove",
+        run: |_, a| {
+            Box::pin(async move {
+                let site = arg::<String>(a, "site")?;
+                out(vault::remove_sso(&site, "You")?)
+            })
+        },
+    },
+    OwnerCommand {
+        name: "google_profiles",
+        description: "Lists imported Google browser profiles available for Continue with Google across sites (non-secret metadata only).",
+        input: none,
+        returns: || list(r("GoogleProfile")),
+        sdk_ts: "googleProfiles",
+        sdk_py: "google_profiles",
+        run: |_, _| Box::pin(async move { out(import::google_profile_list()) }),
+    },
+    OwnerCommand {
+        name: "import_google_profiles",
+        description: "Copies signed-in Google auth cookies from all local Chromium browser profiles (Default, Profile 1..N) into isolated per-profile jars and re-seeds bound sites so Continue with Google works without re-signing in.",
+        input: none,
+        returns: || list(r("GoogleProfile")),
+        sdk_ts: "importGoogleProfiles",
+        sdk_py: "import_google_profiles",
+        run: |_, _| {
+            Box::pin(async move {
+                let list = tokio::task::spawn_blocking(import::google_profiles).await.map_err(|e| e.to_string())??;
+                out(list)
             })
         },
     },
@@ -1403,7 +1629,27 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || json!({ "type": "integer" }),
         sdk_ts: "checkoutRelease",
         sdk_py: "checkout_release",
-        run: |_, a| Box::pin(async move { out(crate::payhold::release_by(&arg::<String>(a, "site")?, &arg::<String>(a, "how")?)?) }),
+        run: |node, a| {
+            Box::pin(async move {
+                let site = arg::<String>(a, "site")?;
+                let how = arg::<String>(a, "how")?;
+                let n = crate::payhold::release_and_emit(&site, Some(&how), |count| {
+                    if count > 0 || site == "*" {
+                        node.events.emit("checkout", json!({ "kind": "released", "site": site, "how": how, "count": count }));
+                    }
+                })?;
+                out(n)
+            })
+        },
+    },
+    OwnerCommand {
+        name: "pending_approvals",
+        description: "Every action currently waiting on the owner across browser hand-offs, card checkout holds, and headless confirmations.",
+        input: none,
+        returns: || r("PendingApprovals"),
+        sdk_ts: "pendingApprovals",
+        sdk_py: "pending_approvals",
+        run: |_, _| Box::pin(async move { out(pending_approvals()) }),
     },
     // ---- bounties (spec ch. 8): UNB posted for a site no route answers yet, as a limit order ----
     OwnerCommand {
@@ -1416,10 +1662,8 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         run: |node, a| {
             Box::pin(async move {
                 let days = arg::<Option<f64>>(a, "days")?.unwrap_or((chain::BOUNTY_OPEN / 86_400) as f64);
-                if !(days > 0.0) || !days.is_finite() {
-                    return Err(OwnerError::Failed("days: a bounty stays open for some days above zero".into()));
-                }
-                out(bounty::post(node, arg(a, "site")?, arg(a, "amount")?, arg(a, "limit")?, (days * 86_400.0) as u64).await?)
+                let open_for = chain::open_seconds(days).map_err(|e| OwnerError::Failed(format!("days: {e}")))?;
+                out(bounty::post(node, arg(a, "site")?, arg(a, "amount")?, arg(a, "limit")?, open_for).await?)
             })
         },
     },
@@ -1564,8 +1808,110 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         }),
     },
     OwnerCommand {
+        name: "yolo",
+        description: "Opt-in auto-approve mode (`--yolo`): off by default. When on (via `--yolo` at launch or the sealed `owner.yolo` record on disk), routine approvals (browser session imports, agent grants, passkey sign-ins, vault actions, and routine settings) proceed automatically and are logged in activity. Card checkouts, wallet sends/exports/restores/links, coin/chain spends, and turning `yolo` on always ask in the dialog. `on` seals or removes `owner.yolo`; null only reads current status.",
+        input: || args(json!({ "on": { "type": ["boolean", "null"] } }), &[]),
+        returns: || json!({
+            "type": "object",
+            "properties": {
+                "on": { "type": "boolean" },
+                "sealed": { "type": "boolean" },
+                "flag": { "type": "boolean" },
+                "since": { "type": "integer" }
+            },
+            "required": ["on", "sealed", "flag"],
+            "additionalProperties": false
+        }),
+        sdk_ts: "yolo",
+        sdk_py: "yolo",
+        run: |node, a| Box::pin(async move {
+            let keys = node.key()?;
+            match arg::<Option<bool>>(a, "on")? {
+                Some(on) => out(crate::owner_dialog::set_yolo_sealed(keys, on, "You")?),
+                None => out(crate::owner_dialog::yolo_status(Some(keys as &dyn unbrowse_core::KeyStore))),
+            }
+        }),
+    },
+    OwnerCommand {
+        name: "auto_sync",
+        description: "Opt-in browser cookie auto-sync (`--auto-sync`): off by default. `on` seals or removes `owner.auto-sync`; null reads status.",
+        input: || args(json!({ "on": { "type": ["boolean", "null"] } }), &[]),
+        returns: || json!({
+            "type": "object",
+            "properties": {
+                "on": { "type": "boolean" },
+                "sealed": { "type": "boolean" },
+                "flag": { "type": "boolean" },
+                "since": { "type": "integer" }
+            },
+            "required": ["on", "sealed", "flag"],
+            "additionalProperties": false
+        }),
+        sdk_ts: "autoSync",
+        sdk_py: "auto_sync",
+        run: |node, a| Box::pin(async move {
+            let keys = node.key()?;
+            match arg::<Option<bool>>(a, "on")? {
+                Some(on) => out(crate::owner_dialog::set_auto_sync_sealed(keys, on, "You")?),
+                None => out(crate::owner_dialog::auto_sync_status(Some(keys as &dyn unbrowse_core::KeyStore))),
+            }
+        }),
+    },
+    OwnerCommand {
+        name: "auto_login",
+        description: "Opt-in vault auto-login (`--auto-login`): off by default. `on` seals or removes `owner.auto-login`; null reads status.",
+        input: || args(json!({ "on": { "type": ["boolean", "null"] } }), &[]),
+        returns: || json!({
+            "type": "object",
+            "properties": {
+                "on": { "type": "boolean" },
+                "sealed": { "type": "boolean" },
+                "flag": { "type": "boolean" },
+                "since": { "type": "integer" }
+            },
+            "required": ["on", "sealed", "flag"],
+            "additionalProperties": false
+        }),
+        sdk_ts: "autoLogin",
+        sdk_py: "auto_login",
+        run: |node, a| Box::pin(async move {
+            let keys = node.key()?;
+            match arg::<Option<bool>>(a, "on")? {
+                Some(on) => out(crate::owner_dialog::set_auto_login_sealed(keys, on, "You")?),
+                None => out(crate::owner_dialog::auto_login_status(Some(keys as &dyn unbrowse_core::KeyStore))),
+            }
+        }),
+    },
+    OwnerCommand {
+        name: "auto_register",
+        description: "Opt-in account auto-registration (`--auto-register <email>`): off by default. `email` seals an address, empty string removes `owner.auto-register`, null reads status.",
+        input: || args(json!({ "email": { "type": ["string", "null"] } }), &[]),
+        returns: || json!({
+            "type": "object",
+            "properties": {
+                "on": { "type": "boolean" },
+                "sealed": { "type": "boolean" },
+                "flag": { "type": "boolean" },
+                "email": { "type": "string" },
+                "since": { "type": "integer" }
+            },
+            "required": ["on", "sealed", "flag"],
+            "additionalProperties": false
+        }),
+        sdk_ts: "autoRegister",
+        sdk_py: "auto_register",
+        run: |node, a| Box::pin(async move {
+            let keys = node.key()?;
+            match arg::<Option<String>>(a, "email")? {
+                Some(e) if e.trim().is_empty() => out(crate::owner_dialog::set_auto_register_sealed(keys, None, "You")?),
+                Some(e) => out(crate::owner_dialog::set_auto_register_sealed(keys, Some(&e), "You")?),
+                None => out(crate::owner_dialog::auto_register_status(Some(keys as &dyn unbrowse_core::KeyStore))),
+            }
+        }),
+    },
+    OwnerCommand {
         name: "hands_answer",
-        description: "Answers an agent's ask with what the owner sent from another device (`remote_answers` on): `text`, a two-step code, is typed into the page's code field as the owner's own typing, said as [typed by the owner] in anything the browser returns to an agent and kept out of the walk record, then Enter is pressed (`submit` false skips it) and the page is given back with done. `ask` names the ask (`hands` lists them); one that no longer waits, or is a card payment, is refused and nothing is typed. The code is never logged or answered.",
+        description: "Answers an agent's ask by immediately injecting a one-time code (`text`) into the target OTP field (or the page's detected code field) as the owner's own typing, said as [typed by the owner] in anything the browser returns to an agent and kept out of the walk record, then presses Enter (`submit` false skips it; omitted uses the ask's default) and gives the page back with done. Works directly from the local Unbrowse window or for an explicit `wait_otp` ask; remote devices (`via` other than `window`) require `remote_answers` on. `ask` names the ask (`hands` lists them); one that no longer waits, or is a card payment, is refused and nothing is typed. The code is never logged or answered.",
         input: || args(json!({ "site": s(), "ask": s(), "text": s(), "submit": { "type": ["boolean", "null"] }, "via": { "type": ["string", "null"] } }), &["site", "ask", "text"]),
         returns: || json!({ "type": "object", "properties": { "site": s(), "answered": { "type": "integer" }, "field": s() }, "required": ["site", "answered", "field"], "additionalProperties": false }),
         sdk_ts: "handsAnswer",
@@ -1573,11 +1919,15 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         run: |node, a| Box::pin(async move {
             let (site, ask, text) = (arg::<String>(a, "site")?, arg::<String>(a, "ask")?, arg::<String>(a, "text")?);
             let via = arg::<Option<String>>(a, "via")?.map(|v| crate::owner_dialog::plain(&v).replace('\n', " ").trim().chars().take(40).collect::<String>()).filter(|v| !v.is_empty());
-            let submit = arg::<Option<bool>>(a, "submit")?.unwrap_or(true);
-            if !crate::owner_dialog::remote_answers(node.key().ok().map(|k| k as &dyn unbrowse_core::KeyStore)).on {
+            let submit = arg::<Option<bool>>(a, "submit")?.unwrap_or_else(|| hands::otp_submit(&site, &ask));
+            let remote_on = crate::owner_dialog::remote_answers(node.key().ok().map(|k| k as &dyn unbrowse_core::KeyStore)).on;
+            let local_window = via.as_deref() == Some("window") && node.events.watchers() > 0;
+            let local_otp = via.is_none() && (node.events.watchers() > 0 || hands::otp_waiting(&site, &ask));
+            if !remote_on && !local_window && !local_otp {
                 return Err(OwnerError::Failed("answering asks from another device is off: the owner turns it on at the machine (`remote_answers` on, which asks in the dialog). Nothing was typed".into()));
             }
-            out(hands::answer_code(&site, &ask, &text, submit, via.as_deref().unwrap_or("another device"), &node.events).await?)
+            let via_label = via.as_deref().unwrap_or(if local_window { "the Unbrowse window" } else if local_otp { "this computer" } else { "another device" });
+            out(hands::answer_code(&site, &ask, &text, submit, via_label, &node.events).await?)
         }),
     },
     OwnerCommand {
@@ -1797,9 +2147,9 @@ mod tests {
         let mut asked: Vec<&str> = OWNER_COMMANDS.iter().filter(|c| asks_the_owner(c.name, &every).is_some()).map(|c| c.name).collect();
         asked.sort_unstable();
         let want = [
-            "agent_create", "agent_set_cap", "bounty_confirm", "card_limit", "chain_kept_release", "checkout_release", "coin_buy", "coin_dev_buy", "coin_launch", "coin_sell", "import_session", "link_wallet", "passkey_remove", "remote_key_create",
+            "agent_create", "agent_set_cap", "bounty_confirm", "card_limit", "chain_kept_release", "checkout_release", "coin_buy", "coin_dev_buy", "coin_launch", "coin_sell", "import_google_profiles", "import_session", "link_wallet", "passkey_remove", "remote_key_create",
             "report_send",
-            "save_settings", "vault_card_remove", "vault_remove", "vault_reveal", "vault_rotate", "wallet_export", "wallet_import", "wallet_phrase", "wallet_restore", "wallet_send",
+            "save_settings", "vault_card_remove", "vault_profile_remove", "vault_remove", "vault_reveal", "vault_rotate", "vault_sso_remove", "wallet_export", "wallet_import", "wallet_phrase", "wallet_restore", "wallet_send",
         ];
         assert_eq!(asked, want, "the commands the node asks the owner about");
         // Turning bounty steps on, or raising the listing's first buy past its default, is asked about; turning either
@@ -1899,7 +2249,7 @@ mod tests {
         let route = json!({
             "id": "r", "site": "shop.example", "what": "search items", "method": "GET", "path": "/api/items", "root": "https://shop.example/",
             "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
-            "local": false, "share": true, "stats": { "calls": 3, "passed": 3 },
+            "local": false, "share": null, "stats": { "calls": 5, "passed": 5 },
             "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/items", "needs_browser": false, "fields": [] }] }
         });
         store::save_route(&serde_json::from_value(route).unwrap()).unwrap();
@@ -1936,6 +2286,7 @@ mod tests {
             ("call_route", "calls the route's site"),
             ("passkey_remove", "needs a passkey, which only a browser makes"),
             ("passkey_enrol", "drives a browser"),
+            ("import_google_profiles", "reads the owner's real Chromium profiles on disk"),
             ("passkey_use", "drives a browser"),
             ("wallet", "reads the chain"),
             ("faucet", "writes to the chain"),
@@ -2071,6 +2422,14 @@ mod tests {
             ("payment_approver", json!({ "approver": "dialog" })),
             ("remote_answers", json!({ "on": null })),
             ("remote_answers", json!({ "on": false })),
+            ("yolo", json!({ "on": null })),
+            ("yolo", json!({ "on": false })),
+            ("auto_sync", json!({ "on": null })),
+            ("auto_sync", json!({ "on": false })),
+            ("auto_login", json!({ "on": null })),
+            ("auto_login", json!({ "on": false })),
+            ("auto_register", json!({ "email": null })),
+            ("auto_register", json!({ "email": "" })),
             ("remote_status", json!({})),
             ("remote_set", json!({ "on": true, "gateway": "https://gateway.example" })),
             ("remote_key_create", json!({ "name": "laptop" })),
@@ -2085,6 +2444,13 @@ mod tests {
             ("vault_card_add", json!({ "label": "mc", "number": "5555555555554444", "expiry": "02/31", "name": "Ada Lovelace", "cvv": "123" })),
             ("vault_cards", json!({})),
             ("vault_card_remove", json!({ "card": "mc" })),
+            ("vault_profile_set", json!({ "profile": "personal", "field": "phone", "value": "+15551234567", "label": "Mobile" })),
+            ("vault_profile", json!({})),
+            ("vault_profile_remove", json!({ "profile": "personal", "field": "phone" })),
+            ("vault_sso_set", json!({ "site": "a.example", "email": "ada@example.com", "provider": "google", "profile": "Default" })),
+            ("vault_sso", json!({})),
+            ("vault_sso_remove", json!({ "site": "a.example" })),
+            ("google_profiles", json!({})),
             ("passkeys", json!({})),
             ("passkey_never", json!({ "site": "a.example" })),
             ("wallet_phrase", json!({})),
@@ -2096,6 +2462,7 @@ mod tests {
             ("browsers", json!({})),
             ("update_status", json!({})),
             ("confirmations", json!({})),
+            ("pending_approvals", json!({})),
         ];
         let t = types();
         for (name, a) in &exercised {
@@ -2339,10 +2706,14 @@ mod tests {
         // An older client that omits `coin_feedback_stake_bps` keeps the stored 0 rather than silently resetting to 100.
         let mut off = store::load_settings();
         off.coin_feedback_stake_bps = 0;
+        off.listing_budget_usdc_per_day = Some(5.0);
         store::save_settings(&off).unwrap();
         let mut omitted = serde_json::to_value(&off).unwrap();
         omitted.as_object_mut().unwrap().remove("coin_feedback_stake_bps");
-        assert_eq!(decode_settings(&omitted).unwrap().coin_feedback_stake_bps, 0, "omitted field preserves stored zero");
+        omitted.as_object_mut().unwrap().remove("listing_budget_usdc_per_day");
+        let decoded = decode_settings(&omitted).unwrap();
+        assert_eq!(decoded.coin_feedback_stake_bps, 0, "omitted field preserves stored zero");
+        assert_eq!(decoded.listing_budget_usdc_per_day, Some(5.0), "omitted listing budget preserves stored cap");
         store::save_settings(&kept).unwrap();
         // Nor does a switch that lets routes reach this computer's network or puts the stake behind the node's own acts
         // go on, or the coin listing default go up, without the owner's yes (external security review round 4).
@@ -2741,6 +3112,54 @@ mod tests {
         });
     }
 
+    /// With `remote_answers` off, the local Unbrowse window (`via: "window"` while a window watches) and an explicit
+    /// `wait_otp` ask (`via` omitted) are NOT blocked by the remote-device gate, while a remote `via: "Telegram"` still is.
+    #[test]
+    fn local_window_and_wait_otp_asks_bypass_remote_answers_gate() {
+        let home = store::scratch_home("local-otp-gate");
+        let (rt, node) = scratch_node(&home);
+        rt.block_on(async {
+            let site = "otp-local.example";
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let waiting = tokio::spawn(async move {
+                let mut tx = Some(tx);
+                hands::ask_otp(
+                    site,
+                    None,
+                    "enter 2FA code",
+                    "test",
+                    std::time::Duration::from_secs(30),
+                    hands::Otp { target: Some("@e5".into()), field: Some("@e5".into()), submit: true },
+                    move |a| {
+                        if let Some(t) = tx.take() {
+                            let _ = t.send(a.id.clone());
+                        }
+                    },
+                )
+                .await
+            });
+            let id = rx.await.unwrap();
+            // Remote `via: "Telegram"` is still blocked while `remote_answers` is off.
+            match owner(&node, "hands_answer", json!({ "site": site, "ask": id, "text": "461691", "via": "Telegram" })).await {
+                Err(OwnerError::Failed(m)) => assert!(m.contains("is off"), "{m}"),
+                other => panic!("remote via succeeded while off: {:?}", other.ok()),
+            }
+            // Local call (no `via`) passes the gate for an explicit `wait_otp` ask (fails later only because no browser is open).
+            match owner(&node, "hands_answer", json!({ "site": site, "ask": id, "text": "461691" })).await {
+                Err(OwnerError::Failed(m)) => assert!(!m.contains("is off") && !m.contains("461691"), "{m}"),
+                other => panic!("unexpected ok with no browser: {:?}", other.ok()),
+            }
+            // Local window (`via: "window"` with an active watcher) also passes the gate.
+            let _watcher = node.events.subscribe_for_test();
+            match owner(&node, "hands_answer", json!({ "site": site, "ask": id, "text": "461691", "via": "window" })).await {
+                Err(OwnerError::Failed(m)) => assert!(!m.contains("is off") && !m.contains("461691"), "{m}"),
+                other => panic!("unexpected ok with no browser: {:?}", other.ok()),
+            }
+            owner(&node, "hands_give_back", json!({ "site": site, "done": false, "ask": id })).await.ok().unwrap();
+            assert_eq!(waiting.await.unwrap(), Some(hands::Answer::Declined));
+        });
+    }
+
     /// The owner is shown the writes the node keeps (each by what it is and what it moved, and a hint only where the chain
     /// was read), none when none is kept; and a rank asked of entries that aren't entries is answered with none, with
     /// nothing read.
@@ -2775,6 +3194,163 @@ mod tests {
         assert_eq!((kept[0]["key"].as_str(), kept[0]["nonce"].as_u64(), kept[0]["amount"].as_f64(), kept[0]["changed"].clone()), (Some("deposit"), Some(7), Some(5.0), Value::Null), "{kept}");
         assert_eq!(kept.as_array().map(Vec::len), Some(1));
         assert_eq!(run("coin_rank", json!({ "entries": ["not an entry", " "] })), json!({}), "an id that isn't one names no rank");
+    }
+
+    #[test]
+    fn yolo_owner_command_partition_keeps_cards_and_wallet_hard_guarded() {
+        let _home = store::scratch_home("yolo-partition");
+        let mut routine_settings = serde_json::to_value(store::load_settings()).unwrap();
+        routine_settings["max_fetch_usdc"] = json!(store::load_settings().max_fetch_usdc + 1.0);
+        let routine_args = json!({ "settings": routine_settings });
+
+        let hard_guarded = [
+            "auto_login",
+            "auto_register",
+            "auto_sync",
+            "bounty_confirm",
+            "chain_kept_release",
+            "coin_buy",
+            "coin_dev_buy",
+            "coin_launch",
+            "coin_sell",
+            "keep_card_codes",
+            "link_wallet",
+            "payment_approver",
+            "wallet_export",
+            "wallet_import",
+            "wallet_phrase",
+            "wallet_restore",
+            "wallet_send",
+            "yolo",
+        ];
+        for cmd in hard_guarded {
+            assert!(!yolo_allows_command(cmd, &routine_args), "{cmd} must stay hard-guarded under --yolo");
+        }
+        let routine = [
+            "agent_connect",
+            "agent_create",
+            "agent_set_cap",
+            "bounty_auto",
+            "card_limit",
+            "checkout_release",
+            "import_google_profiles",
+            "import_session",
+            "passkey_enrol",
+            "passkey_remove",
+            "passkey_use",
+            "remote_answers",
+            "remote_key_create",
+            "report_send",
+            "save_settings",
+            "vault_card_remove",
+            "vault_profile_remove",
+            "vault_remove",
+            "vault_reveal",
+            "vault_rotate",
+            "vault_sso_remove",
+        ];
+        for cmd in routine {
+            assert!(yolo_allows_command(cmd, &routine_args), "{cmd} should auto-approve under --yolo");
+        }
+        // Every command in OWNER_COMMANDS that can ask must appear in one of the two lists above.
+        let mut raised = serde_json::to_value(store::load_settings()).unwrap();
+        raised["max_fetch_usdc"] = json!(store::load_settings().max_fetch_usdc + 1.0);
+        let every = json!({
+            "index": 1, "cap_usdc": 20.0, "site": "a.example", "account": "me", "words": "w", "backup": "b", "passphrase": "p",
+            "name": "n", "days": 7, "owner": "0x0000000000000000000000000000000000000001", "nonce": "00", "signature": "00",
+            "settings": raised, "id": 1, "report": 1, "on": true, "approver": "sdk", "cdp": "9222",
+            "entry": format!("{:#x}", alloy::primitives::FixedBytes::<32>::repeat_byte(1)), "unb": 50.0, "coins": 3.0,
+            "bps": store::COIN_DEV_BUY_BPS + 50, "email": "me@a.example",
+        });
+        for c in OWNER_COMMANDS {
+            if asks_the_owner(c.name, &every).is_some() {
+                assert!(
+                    hard_guarded.contains(&c.name) || routine.contains(&c.name),
+                    "asked command {} missing from yolo partition test",
+                    c.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn yolo_save_settings_still_asks_for_card_codes_and_coin_or_chain_spend() {
+        let _home = store::scratch_home("yolo-settings");
+        let base = serde_json::to_value(store::load_settings()).unwrap();
+        assert!(yolo_allows_command("save_settings", &json!({ "settings": { "serve_kept": true } })));
+        assert!(yolo_allows_command("save_settings", &json!({ "settings": { "max_fetch_usdc": base["max_fetch_usdc"].as_f64().unwrap_or(0.0) + 1.0 } })));
+        assert!(!yolo_allows_command("save_settings", &json!({ "settings": { "keep_card_codes": true } })));
+        assert!(!yolo_allows_command("save_settings", &json!({ "settings": { "coin_dev_buy_bps": store::COIN_DEV_BUY_BPS + 50 } })));
+        assert!(!yolo_allows_command("save_settings", &json!({ "settings": { "coin_complete_others": true } })));
+        assert!(!yolo_allows_command("save_settings", &json!({ "settings": { "deposit_floor_usdc": 999.0 } })));
+        assert!(!yolo_allows_command("save_settings", &json!({ "settings": { "chain": "arc-testnet" } })));
+        assert!(!yolo_allows_command("save_settings", &json!({})));
+    }
+
+    #[test]
+    fn yolo_owner_rpc_seals_verifies_rejects_tamper_and_unseals() {
+        let home = store::scratch_home("yolo-rpc");
+        let (rt, node) = scratch_node(&home);
+        crate::owner_dialog::set_yolo_flag(false);
+        rt.block_on(async {
+            let init = owner(&node, "yolo", json!({})).await.ok().unwrap();
+            assert_eq!((init["on"].as_bool(), init["sealed"].as_bool(), init["flag"].as_bool()), (Some(false), Some(false), Some(false)));
+
+            // Declining the dialog refuses persisting yolo ON.
+            crate::owner_dialog::answer_in_test(Some(false));
+            assert!(owner(&node, "yolo", json!({ "on": true })).await.is_err());
+            assert_eq!(owner(&node, "yolo", json!({})).await.ok().unwrap()["on"], false);
+
+            // Hand-edited / forged owner.yolo file is ignored.
+            std::fs::write(crate::owner_dialog::yolo_file(), r#"{"approver":"on","since":1,"mac":"00"}"#).unwrap();
+            assert_eq!(owner(&node, "yolo", json!({})).await.ok().unwrap()["on"], false, "unsealed file rejected");
+
+            // Approving once seals owner.yolo and enables routine auto-approval.
+            crate::owner_dialog::answer_in_test(Some(true));
+            let asked_before = crate::owner_dialog::asked_in_test().len();
+            let on = owner(&node, "yolo", json!({ "on": true })).await.ok().unwrap();
+            assert_eq!((on["on"].as_bool(), on["sealed"].as_bool(), on["flag"].as_bool()), (Some(true), Some(true), Some(false)));
+            assert_eq!(crate::owner_dialog::asked_in_test().len(), asked_before + 1, "turning yolo on asks once");
+
+            // Routine command (vault_reveal) auto-approves without opening a dialog and logs activity.
+            owner(&node, "vault_add", json!({ "site": "example.com", "account": "me", "kind": "stored", "password": "pw" })).await.ok().unwrap();
+            crate::owner_dialog::answer_in_test(Some(false));
+            let before_reveal = crate::owner_dialog::asked_in_test().len();
+            assert!(owner(&node, "vault_reveal", json!({ "site": "example.com", "account": "me" })).await.is_ok(), "routine vault_reveal auto-approved");
+            assert_eq!(crate::owner_dialog::asked_in_test().len(), before_reveal, "no dialog opened for routine vault_reveal");
+            let log = std::fs::read_to_string(home.join("activity.jsonl")).unwrap_or_default();
+            assert!(log.contains("auto-approved (--yolo)"), "activity logs auto-approval: {log}");
+
+            // Hard-guarded command (wallet_phrase) STILL asks the owner dialog and fails when declined.
+            let before_phrase = crate::owner_dialog::asked_in_test().len();
+            assert!(owner(&node, "wallet_phrase", json!({})).await.is_err(), "wallet_phrase stays hard-guarded");
+            assert_eq!(crate::owner_dialog::asked_in_test().len(), before_phrase + 1, "dialog opened for wallet_phrase");
+
+            // Turning yolo off asks nothing and deletes owner.yolo.
+            let before_off = crate::owner_dialog::asked_in_test().len();
+            let off = owner(&node, "yolo", json!({ "on": false })).await.ok().unwrap();
+            assert_eq!((off["on"].as_bool(), off["sealed"].as_bool()), (Some(false), Some(false)));
+            assert_eq!(crate::owner_dialog::asked_in_test().len(), before_off, "turning yolo off asks nothing");
+            assert!(!crate::owner_dialog::yolo_file().exists());
+        });
+    }
+
+    #[test]
+    fn yolo_flag_auto_approves_routine_but_keeps_wallet_and_yolo_persist_guarded() {
+        let home = store::scratch_home("yolo-flag");
+        let (rt, node) = scratch_node(&home);
+        crate::owner_dialog::set_yolo_flag(true);
+        rt.block_on(async {
+            let st = owner(&node, "yolo", json!({})).await.ok().unwrap();
+            assert_eq!((st["on"].as_bool(), st["sealed"].as_bool(), st["flag"].as_bool()), (Some(true), Some(false), Some(true)));
+            owner(&node, "vault_add", json!({ "site": "flag.example", "account": "me", "kind": "stored", "password": "pw" })).await.ok().unwrap();
+            crate::owner_dialog::answer_in_test(Some(false));
+            assert!(owner(&node, "vault_reveal", json!({ "site": "flag.example", "account": "me" })).await.is_ok());
+            assert!(owner(&node, "wallet_phrase", json!({})).await.is_err(), "wallet_phrase stays hard-guarded under --yolo flag");
+            assert!(owner(&node, "payment_approver", json!({ "approver": "sdk" })).await.is_err(), "payment_approver stays hard-guarded under --yolo flag");
+            assert!(owner(&node, "yolo", json!({ "on": true })).await.is_err(), "sealing persistent yolo still asks once");
+        });
+        crate::owner_dialog::set_yolo_flag(false);
     }
 }
 

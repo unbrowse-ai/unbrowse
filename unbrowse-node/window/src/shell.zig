@@ -73,7 +73,9 @@ pub fn view(a: *App, c: *ui.Context) void {
         topbar(a, c);
         const sheet = ui.div(c).column().grow().wFull().minW(0).bg(c.theme.surface).border(x.frame).rounded(10).clip();
         defer sheet.end();
-        // Activity scrolls its own list, and Browser's wheel goes to the page it shows; the rest scroll the page.
+        // Activity scrolls its own list, and Browser's wheel goes to the page it shows (nanoui's `applyScroll`
+        // consumes wheel events for any `.scrollY()` ancestor before `wants_wheel`, so `screens/hands.zig` scrolls
+        // only its sibling ask cards above the picture).
         if (a.screen == .activity or a.screen == .hands) {
             const page = ui.div(c).column().sizeFull().px(28).pt(24).gap(18);
             defer page.end();
@@ -157,11 +159,12 @@ fn sidebar(a: *App, c: *ui.Context) void {
         art.mark(c, 24);
         ui.text(c, "Unbrowse", .{ .size = 17, .weight = .semibold });
     }
-    for (app_mod.screen_labels, 0..) |label, i| {
+    for (app_mod.screen_labels, 0..) |raw_label, i| {
         const s: app_mod.Screen = @enumFromInt(i);
         if (!a.listed(s)) continue;
+        const label = a.screenLabel(s);
         const on = a.screen == s;
-        ui.key(c, label);
+        ui.key(c, raw_label);
         var item = ui.div(c).row().wFull().h(32).px(8).gap(8).itemsCenter().rounded(7).control();
         item = if (on) item.bg(x.selected) else item.hover(c.theme.surface_hover);
         defer item.end();
@@ -176,11 +179,6 @@ fn sidebar(a: *App, c: *ui.Context) void {
             const dot = ui.div(c).w(7).h(7).roundedFull().bg(x.run);
             dot.end();
         }
-    }
-    // The basic screens: the rest one click away, and Settings turns them off again.
-    if (!a.advanced()) {
-        ui.key(c, "more-screens");
-        if (look.ghost(c, "More screens", .{ .size = .sm })) a.saveSetting("advanced", .{ .bool = true });
     }
     ui.spacer(c);
     // The node's card: Uni showing what the node is doing, then the state in a word, its name, its version.
@@ -214,20 +212,35 @@ fn topbar(a: *App, c: *ui.Context) void {
     const x = look.x(c);
     const bar = ui.div(c).row().wFull().h(48).pt(4).pr(12).gap(8).itemsCenter();
     defer bar.end();
-    ui.text(c, a.nodeName(), .{ .size = 13, .color = x.text3 });
-    ui.text(c, "/", .{ .size = 13, .color = x.text3 });
-    ui.text(c, app_mod.screen_labels[@intFromEnum(a.screen)], .{ .size = 13, .weight = .medium });
-    ui.spacer(c);
-    // What the node can spend, on every screen, and the way to raise it: one control, as Money's Add funds.
-    if (a.store.get(.money)) |m| {
-        if (look.creditBadge(c, c.print("${s}", .{m.balance}), m.add_funds_url != null)) a.store.act(.generic, "add", "add_funds", "{}");
+    // Shrinkable breadcrumb so a long node hostname never pushes the right-side ask button off the window edge.
+    {
+        const crumb = ui.div(c).row().grow().minW(0).gap(8).itemsCenter().clip();
+        defer crumb.end();
+        if (a.advanced()) {
+            ui.text(c, a.nodeName(), .{ .size = 13, .color = x.text3 });
+            ui.text(c, "/", .{ .size = 13, .color = x.text3 });
+        }
+        ui.text(c, a.screenLabel(a.screen), .{ .size = 13, .weight = .medium });
     }
-    if (a.paymentsWord()) |word| look.chip(c, word, a.chainError() != null);
+    // What the node can spend, on every screen in Advanced mode, and the way to raise it: one control, as Money's Add funds.
+    if (a.advanced()) {
+        if (a.store.get(.money)) |m| {
+            if (look.creditBadge(c, c.print("${s}", .{m.balance}), m.add_funds_url != null)) a.store.act(.generic, "add", "add_funds", "{}");
+        }
+        if (a.paymentsWord()) |word| look.chip(c, word, a.chainError() != null);
+    }
     // An agent waits on the owner for a page, or the owner holds one: one click to it from anywhere.
     if (a.screen != .hands) {
         const asks = a.asks();
         if (asks.len > 0) {
-            if (look.primary(c, c.print("{s} needs you on {s}", .{ asks[0].agent, asks[0].site }), .{})) a.show(asks[0].site);
+            const label = if (asks[0].otp != null)
+                c.print("{s} needs OTP on {s}", .{ asks[0].agent, asks[0].site })
+            else
+                c.print("{s} needs you on {s}", .{ asks[0].agent, asks[0].site });
+            if (look.primary(c, label, .{})) {
+                if (asks[0].otp != null) a.prepareOtpInput(asks[0].id);
+                a.show(asks[0].site);
+            }
         } else if (a.holding()) |site| {
             if (look.secondary(c, c.print("You have {s}'s page", .{site}), .{})) a.show(site);
         }
