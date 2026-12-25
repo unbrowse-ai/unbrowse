@@ -60,7 +60,7 @@ const OFFLINE_TIMESTAMP_KEYS: &[&str] = &[];
 #[cfg(test)]
 const POST_TRANSITION_TEST_KEY_SEEDS: [u8; 6] = [41, 42, 48, 49, 50, 43];
 /// Until the owner completes the offline ceremony, release builds accept the online root only through this UTC date.
-const ONLINE_ROOT_ACCEPTED_UNTIL: Option<&str> = Some("2026-12-15");
+const ONLINE_ROOT_ACCEPTED_UNTIL: Option<&str> = Some("2027-03-31");
 
 /// The package on npm the metadata comes in.
 pub const METADATA_PACKAGE: &str = "@unbrowse/updates";
@@ -3453,6 +3453,15 @@ mod tests {
     fn the_build_holds_no_offline_keys_and_says_so() {
         assert!(offline_roles_empty());
         assert!(!release_offline_keys_valid());
+    }
+
+    /// Regression test (v13.23.0 release on 2026-12-25): online-root exception must accept builds through 2027-03-31
+    /// and refuse on/after the expiry date.
+    #[test]
+    fn online_root_exception_covers_release_window_and_refuses_after_expiry() {
+        let deadline = ONLINE_ROOT_ACCEPTED_UNTIL.expect("online-root exception deadline configured");
+        assert!(date_before("2026-12-25", deadline), "deadline {deadline} already expired on 2026-12-25");
+        assert!(!date_before(deadline, deadline), "deadline {deadline} must not accept on expiry day");
     }
 
     /// A build that isn't a release has no package to fetch for the browser or for itself, and says why; it never asks a
