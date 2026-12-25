@@ -40,6 +40,15 @@ impl Tabs {
         if method == "Target.targetDestroyed" || method == "Target.detachedFromTarget" {
             if let Some(target) = params["targetId"].as_str() {
                 self.frame_in.remove(target);
+                if method == "Target.targetDestroyed" {
+                    if let Some(parent) = self.opened_from.remove(target) {
+                        for opener in self.opened_from.values_mut() {
+                            if opener == target {
+                                *opener = parent.clone();
+                            }
+                        }
+                    }
+                }
             }
             return;
         }
@@ -180,11 +189,39 @@ pub fn after(state: &mut DaemonState, action: &str, result: &Result<Value, Strin
     }
 }
 
-/// The tab a session labelled `label` acts in: the newest still-open page its own tab opened, or one of
-/// those opened, else its tab. None when it has no tab yet.
+/// Whether `url` is an unnavigated blank or new-tab placeholder rather than a real page.
+fn is_blank_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "about:blank"
+        || lower.starts_with("about:blank#")
+        || lower.starts_with("about:blank?")
+        || matches!(
+            lower.as_str(),
+            "about:newtab"
+                | "chrome://newtab"
+                | "chrome://newtab/"
+                | "chrome://new-tab-page"
+                | "chrome://new-tab-page/"
+        )
+}
+
+/// The tab a session labelled `label` acts in: the newest still-open page with a non-blank URL its
+/// own tab opened, or one of those opened, else its tab. None when it has no tab yet.
 fn session_page(pages: &[PageInfo], opened_from: &HashMap<String, String>, label: &str) -> Option<u32> {
     let own = pages.iter().find(|p| p.label.as_deref() == Some(label))?;
-    let opened = pages.iter().filter(|p| p.label.is_none() && opened_by(opened_from, &p.target_id, &own.target_id)).map(|p| p.tab_id).max();
+    let opened = pages
+        .iter()
+        .filter(|p| {
+            p.label.is_none()
+                && !is_blank_url(&p.url)
+                && opened_by(opened_from, &p.target_id, &own.target_id)
+        })
+        .map(|p| p.tab_id)
+        .max();
     Some(opened.unwrap_or(own.tab_id))
 }
 
@@ -219,12 +256,16 @@ mod tests {
     use super::*;
 
     fn page(tab_id: u32, label: Option<&str>, target: &str) -> PageInfo {
+        page_at(tab_id, label, target, "https://shop.example/")
+    }
+
+    fn page_at(tab_id: u32, label: Option<&str>, target: &str, url: &str) -> PageInfo {
         PageInfo {
             tab_id,
             label: label.map(String::from),
             target_id: target.to_string(),
             session_id: format!("s-{target}"),
-            url: "https://shop.example/".into(),
+            url: url.into(),
             title: String::new(),
             target_type: "page".into(),
         }
@@ -276,5 +317,99 @@ mod tests {
         assert_eq!(named(&cmd, "capture_forget", false), None);
         assert_eq!(named(&cmd, "close", true), None, "a command that launches nothing");
         assert_eq!(named(&json!({}), "click", false), None);
+    }
+
+    /// A newly opened blank child target (`""`, `"about:blank"`, or a new-tab placeholder) must not
+    /// hijack `session_page()` away from the opener; the child is promoted only once it navigates to
+    /// a real non-blank URL, and closing it returns cleanly to the opener (while pruning stale entries).
+    #[test]
+    fn a_blank_child_popup_does_not_hijack_the_session_until_it_navigates() {
+        let mut tabs = Tabs::default();
+        tabs.on_event(
+            "Target.targetCreated",
+            &json!({ "targetInfo": { "targetId": "popup", "type": "page", "url": "", "openerId": "ta" } }),
+        );
+
+        // 1a. Child target with empty URL stays on opener.
+        let mut pages = vec![
+            page_at(1, Some("a"), "ta", "https://campus.example/login"),
+            page_at(2, None, "popup", ""),
+        ];
+        assert_eq!(session_page(&pages, &tabs.opened_from, "a"), Some(1), "empty child URL keeps opener active");
+
+        // 1b. Child target at about:blank (or new-tab placeholder) still stays on opener.
+        for blank in [
+            "   ",
+            "about:blank",
+            "ABOUT:BLANK",
+            "about:blank#oauth",
+            "about:blank?pending=1",
+            "about:newtab",
+            "chrome://newtab",
+            "chrome://newtab/",
+            "chrome://new-tab-page",
+            "chrome://new-tab-page/",
+        ] {
+            pages[1].url = blank.into();
+            assert_eq!(
+                session_page(&pages, &tabs.opened_from, "a"),
+                Some(1),
+                "blank child URL {blank:?} must not hijack opener"
+            );
+        }
+
+        // 2. Once the child target navigates to a real URL (http or https), session_page promotes it.
+        pages[1].url = "http://127.0.0.1:8080/oauth/start".into();
+        assert_eq!(session_page(&pages, &tabs.opened_from, "a"), Some(2), "http child target is promoted");
+        pages[1].url = "https://accounts.google.com/o/oauth2/v2/auth?client_id=example".into();
+        assert_eq!(session_page(&pages, &tabs.opened_from, "a"), Some(2), "https child target is promoted");
+
+        // A second blank child opened from the first navigated popup does not steal focus from it.
+        tabs.on_event(
+            "Target.targetCreated",
+            &json!({ "targetInfo": { "targetId": "popup2", "type": "page", "url": "about:blank", "openerId": "popup" } }),
+        );
+        pages.push(page_at(3, None, "popup2", "about:blank"));
+        assert_eq!(
+            session_page(&pages, &tabs.opened_from, "a"),
+            Some(2),
+            "second blank popup does not steal focus from already-navigated popup"
+        );
+
+        // Closing the stale blank second popup prunes it from opened_from immediately.
+        tabs.on_event("Target.targetDestroyed", &json!({ "targetId": "popup2" }));
+        pages.retain(|p| p.target_id != "popup2");
+        assert!(!tabs.opened_from.contains_key("popup2"), "destroyed blank child is pruned from opened_from");
+        assert_eq!(session_page(&pages, &tabs.opened_from, "a"), Some(2));
+
+        // 3. Closing the navigated child target cleanly returns to the opener page and prunes opened_from.
+        tabs.on_event("Target.targetDestroyed", &json!({ "targetId": "popup" }));
+        pages.retain(|p| p.target_id != "popup");
+        assert!(!tabs.opened_from.contains_key("popup"), "destroyed child is pruned from opened_from");
+        assert_eq!(session_page(&pages, &tabs.opened_from, "a"), Some(1), "closing child returns to opener");
+    }
+
+    /// Closing an intermediate popup that already opened a live grandchild reparents the grandchild
+    /// to the session's opener so the session keeps following it.
+    #[test]
+    fn closing_an_intermediate_popup_keeps_its_navigated_child_attached() {
+        let mut tabs = Tabs::default();
+        tabs.on_event(
+            "Target.targetCreated",
+            &json!({ "targetInfo": { "targetId": "popup1", "type": "page", "openerId": "ta" } }),
+        );
+        tabs.on_event(
+            "Target.targetCreated",
+            &json!({ "targetInfo": { "targetId": "popup2", "type": "page", "openerId": "popup1" } }),
+        );
+        tabs.on_event("Target.targetDestroyed", &json!({ "targetId": "popup1" }));
+
+        let pages = vec![
+            page_at(1, Some("a"), "ta", "https://campus.example/login"),
+            page_at(3, None, "popup2", "https://accounts.google.com/o/oauth2/v2/auth"),
+        ];
+        assert!(!tabs.opened_from.contains_key("popup1"));
+        assert_eq!(session_page(&pages, &tabs.opened_from, "a"), Some(3));
+        assert_eq!(session_of_page(&pages, &tabs.opened_from, "popup2").as_deref(), Some("a"));
     }
 }
