@@ -31,9 +31,11 @@ if curl -sf -m 3 -o /dev/null "$UNBROWSE_NODE/v1/health"; then
 fi
 
 # A setting written at its current value makes the node write its whole settings file, at the format's own version;
-# then only the port changes. `agent bearer off` is already the default and asks no one.
+# check 26 also needs Advanced mode to expose all ten screens on its scratch node.
 "$node" agent bearer off > /dev/null
-jq --argjson port "$port" '.api_port = $port' "$home/settings.json" > "$home/settings.json.new"
+jq --argjson port "$port" --arg layout "${4:-default}" \
+  '.api_port = $port | if $layout == "advanced" then .advanced = true else . end' \
+  "$home/settings.json" > "$home/settings.json.new"
 mv "$home/settings.json.new" "$home/settings.json"
 [ "$(jq -r .api_port "$home/settings.json")" = "$port" ] || { echo "::error::the node's settings don't hold port $port"; exit 1; }
 
