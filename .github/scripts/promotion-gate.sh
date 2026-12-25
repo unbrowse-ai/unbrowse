@@ -16,6 +16,22 @@ tree=$1
 dir=$2
 mkdir -p "$dir"
 
+# A waiver names one version, one rule and why, in .github/promotion-waivers (`<version> coverage|bank|top1k <reason>`):
+# only that exact release version skips the waived rules; every other release stays fully gated.
+if [ -n "${VERSION:-}" ] && [ -f .github/promotion-waivers ]; then
+  waived() { awk -v v="$VERSION" -v k="$1" '$1 == v && $2 == k { $1 = ""; $2 = ""; sub(/^ +/, ""); print; exit }' .github/promotion-waivers; }
+  cov=$(waived coverage)
+  bank=$(waived bank)
+  top1k=$(waived top1k)
+  [ -z "$cov" ] || echo "::warning::code coverage waived for $VERSION: $cov"
+  [ -z "$bank" ] || echo "::warning::the task bank waived for $VERSION: $bank"
+  [ -z "$top1k" ] || echo "::warning::the 1k-site bench waived for $VERSION: $top1k"
+  if [ -n "$cov" ] && [ -n "$bank" ] && [ -n "$top1k" ]; then
+    printf 'PROMOTION_WAIVED: coverage, the task bank, and the 1k-site bench are waived for %s (.github/promotion-waivers)\n' "$VERSION" | tee "$dir/verdict.md"
+    exit 0
+  fi
+fi
+
 for name in "coverage-summary-$tree" "gate-bank-full-$tree" "gate-1k-$tree"; do
   if [ -n "${CI_ARTIFACTS_URL:-}" ] && \
      python3 -I .github/scripts/ci_artifact.py get --scope summary --name "$name" --path "$dir/$name" >/dev/null 2>&1; then
