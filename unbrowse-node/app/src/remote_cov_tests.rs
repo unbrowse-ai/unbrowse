@@ -322,6 +322,7 @@ async fn a_message_over_the_peer_network_arrives_as_the_peer_network_and_a_publi
 /// from `join_error`.
 #[test]
 fn remote_role_exposes_peer_readiness_and_scrubs_join_error() {
+    let _one = crate::testchain::one_at_a_time_blocking();
     let _home = store::scratch_home("remote-role-readiness");
     crate::testchain::keep_local();
     turn_on("https://gateway.example").unwrap();

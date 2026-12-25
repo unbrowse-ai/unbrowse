@@ -263,6 +263,7 @@ class _BrowseReplyRequired(TypedDict):
 
 
 class BrowseReply(_BrowseReplyRequired, total=False):
+    vault_logins: List[str]
     learned: List[LearnedRoute]
     route_for_goal: LearnedRoute
     note: str
@@ -559,6 +560,7 @@ class _DoResultBrowseRequired(TypedDict):
 
 
 class DoResultBrowse(_DoResultBrowseRequired, total=False):
+    vault_logins: List[str]
     note: str
     outcome: Outcome
     outcome_from: str

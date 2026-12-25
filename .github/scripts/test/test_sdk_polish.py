@@ -31,7 +31,7 @@ class SdkPolish(unittest.TestCase):
         model_jobs = []
         for name, job in jobs.items():
             text = yaml.safe_dump(job)
-            has_model = "anthropics/claude-code-action@" in text or re.search(r"secrets\.\w*(?:CLAUDE|ANTHROPIC|OPENCODE_CHATGPT)", text, re.I)
+            has_model = "anthropics/claude-code-action@" in text or re.search(r"secrets\.\w*(?:CLAUDE|ANTHROPIC|OPENCODE_CHATGPT|SURPLUS_API_KEY)", text, re.I)
             if has_model:
                 model_jobs.append(name)
                 self.assertFalse(writes(job), f"{name}: the model's job can write")
