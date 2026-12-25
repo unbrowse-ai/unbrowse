@@ -30,7 +30,7 @@
 //!   unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,path>] [--writes|--reads] [--bounty <id> --entry <entry>]
 //!                                           say what a route's answer was: wrong for a page (the next `unb do` for it
 //!                                           learns it afresh), what it really is, or which fields are the answer
-//!   unb connect [agent index] [--dry-run] [--yes] [--client <client>[,<client>…]|all]
+//!   unb connect [agent index] [--dry-run] [--yes] [--from <tag>] [--client <client>[,<client>…]|all]
 //!                                           register this node with Claude Code as agent `index` (default: the key the
 //!                                           node made itself), starting the node first if it isn't running. An older
 //!                                           Unbrowse's entries are shown first, backed up, and replaced once the new
@@ -920,7 +920,14 @@ fn parts(args: &[String]) -> (Vec<String>, Option<String>, serde_json::Map<Strin
 /// new entry answers (`migrate`).
 fn connect(base: &str, args: &[String]) -> ExitCode {
     use std::io::IsTerminal;
-    let (args, clients) = match client_args(args) {
+    let (args, from) = match from_args(args) {
+        Ok(v) => v,
+        Err(usage) => {
+            eprintln!("{usage}");
+            return ExitCode::from(2);
+        }
+    };
+    let (args, clients) = match client_args(&args) {
         Ok(v) => v,
         Err(usage) => {
             eprintln!("{usage}");
@@ -1022,7 +1029,7 @@ fn connect(base: &str, args: &[String]) -> ExitCode {
     let started = !answers(&probe, base);
     if started {
         eprintln!("starting the Unbrowse node ({})...", program.display());
-        if let Err(e) = start_node(&program, base) {
+        if let Err(e) = start_node_with_from(&program, base, from.as_deref()) {
             eprintln!("couldn't start the node: {e}");
             return ExitCode::FAILURE;
         }
@@ -1105,6 +1112,30 @@ fn connect(base: &str, args: &[String]) -> ExitCode {
         }
     }
     if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+}
+
+/// `--from <tag>` or `--from=<tag>` taken out of connect's arguments so `unbrowse connect --from <tag>` passes
+/// source attribution to the node it starts (matching `unbrowse start --from <tag>`).
+fn from_args(args: &[String]) -> Result<(Vec<String>, Option<String>), String> {
+    let usage = || format!("--from takes a source tag (e.g. --from x-u)\n{}", migrate::USAGE);
+    let mut rest = Vec::new();
+    let mut from: Option<String> = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if let Some(v) = a.strip_prefix("--from=") {
+            let v = v.trim();
+            if v.is_empty() {
+                return Err(usage());
+            }
+            from = Some(v.to_string());
+        } else if a == "--from" {
+            let v = it.next().map(|s| s.trim()).filter(|s| !s.is_empty() && !s.starts_with('-')).ok_or_else(usage)?;
+            from = Some(v.to_string());
+        } else {
+            rest.push(a.clone());
+        }
+    }
+    Ok((rest, from))
 }
 
 /// `--client <id>[,<id>…]` (again for more, `all` for every client found here) taken out of connect's arguments.
@@ -1579,6 +1610,10 @@ fn answers(http: &reqwest::blocking::Client, base: &str) -> bool {
 /// Starts the node with no window, the way the window starts it: detached, so it outlives this command and the
 /// terminal it ran in, its output appended to `node.log`. A `UNBROWSE_NODE` naming another port is the port it takes.
 fn start_node(program: &std::path::Path, base: &str) -> Result<(), String> {
+    start_node_with_from(program, base, None)
+}
+
+fn start_node_with_from(program: &std::path::Path, base: &str, from: Option<&str>) -> Result<(), String> {
     let home = unbrowse_files::private::home();
     std::fs::create_dir_all(&home).map_err(|e| format!("{}: {e}", home.display()))?;
     let log = node_log();
@@ -1597,6 +1632,9 @@ fn start_node(program: &std::path::Path, base: &str) -> Result<(), String> {
         cmd.stdout(f.try_clone().map_err(|e| e.to_string())?).stderr(f).creation_flags(0x0800_0000);
     }
     cmd.stdin(std::process::Stdio::null());
+    if let Some(tag) = from.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.env("UNBROWSE_FROM", tag);
+    }
     if std::env::var_os("UNBROWSE_PORT").is_none() {
         if let Some(port) = url::Url::parse(base).ok().and_then(|u| u.port_or_known_default()) {
             cmd.env("UNBROWSE_PORT", port.to_string());
@@ -2378,6 +2416,25 @@ mod tests {
         bsrv3.join().unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn connect_from_args_extracts_tag_and_preserves_client_and_migrate_flags() {
+        let w = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (rest, from) = from_args(&w(&["--from", "x-u", "--client", "cursor", "--yes"])).unwrap();
+        assert_eq!(from.as_deref(), Some("x-u"));
+        assert_eq!(rest, w(&["--client", "cursor", "--yes"]));
+        let (rest2, clients) = client_args(&rest).unwrap();
+        assert_eq!(clients, vec![connect::Client::Cursor]);
+        assert!(migrate::parse(&rest2).unwrap().yes);
+
+        let (rest_eq, from_eq) = from_args(&w(&["--client=codex", "--from=github-2026-12-launch-v"])).unwrap();
+        assert_eq!(from_eq.as_deref(), Some("github-2026-12-launch-v"));
+        assert_eq!(rest_eq, w(&["--client=codex"]));
+
+        assert!(from_args(&w(&["--from"])).is_err(), "missing --from value must error");
+        assert!(from_args(&w(&["--from="])).is_err(), "empty --from= value must error");
+        assert!(from_args(&w(&["--from", "--yes"])).is_err(), "flag after --from must not be swallowed as tag");
     }
 }
 

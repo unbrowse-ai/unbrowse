@@ -598,6 +598,78 @@ fn the_failure_stands(route: &store::Route, e: &unbrowse_learn::ReplayError, ask
     !matches!(failure_standing(route, e, asks), FailureStanding::Heal)
 }
 
+/// Deduplicated jar hosts that a route reads cookies from (`jar_name`, step hosts, `root_host`, `route.site`).
+pub(crate) fn jar_hosts_for_route(route: &store::Route) -> Vec<String> {
+    let mut hosts = Vec::new();
+    let mut push = |h: String| {
+        let h = h.trim().to_ascii_lowercase();
+        if !h.is_empty() && !hosts.contains(&h) {
+            hosts.push(h);
+        }
+    };
+    if let Some(jar) = unbrowse_learn::client::jar_name(&route.graph) {
+        push(jar);
+    }
+    for step in &route.graph.steps {
+        if let Some(h) = url::Url::parse(&step.url).ok().and_then(|u| u.host_str().map(String::from)) {
+            push(h);
+        }
+    }
+    if let Some(root) = url::Url::parse(&route.root).ok().and_then(|u| u.host_str().map(String::from)) {
+        push(root);
+    }
+    push(route.site.clone());
+    hosts
+}
+
+/// Syncs live running-browser cookies into the disk jar before `RouteClient` loads it, ONLY for
+/// owner egress when the site's browser is already running (`browser_open`), and strictly for
+/// hosts belonging to `browser_site` so one site's browser can never overwrite another site's jar.
+pub(crate) fn refresh_live_browser_jars_with(
+    route: &store::Route,
+    own: bool,
+    browser_open: bool,
+    browser_site: &str,
+    mut refresh: impl FnMut(&str, &str),
+) {
+    if !own || !browser_open {
+        return;
+    }
+    for host in jar_hosts_for_route(route) {
+        if unbrowse_learn::identity::site_of(&host) != browser_site {
+            continue;
+        }
+        refresh(&host, browser_site);
+    }
+}
+
+/// Refreshes live running-browser cookies into `jars_dir` (for owner egress with an open browser)
+/// BEFORE constructing `RouteClient` and loading its session store, so immediate `unbrowse_call`
+/// executions always observe fresh cookies instead of racing post-browse disk flushes.
+pub(crate) fn build_route_client_with(
+    route: &store::Route,
+    graph: unbrowse_learn::Graph,
+    egress: unbrowse_learn::egress::Egress,
+    browser_open: bool,
+    browser_site: &str,
+    jars_dir: std::path::PathBuf,
+    excluded: Vec<String>,
+    shared_mint: bool,
+    as_called: impl FnOnce(RouteClient) -> RouteClient,
+    refresh: impl FnMut(&str, &str),
+) -> RouteClient {
+    let own = egress == unbrowse_learn::egress::Egress::Own;
+    refresh_live_browser_jars_with(route, own, browser_open, browser_site, refresh);
+    let client = as_called(
+        RouteClient::new(graph)
+            .with_chrome_transport()
+            .with_egress(egress)
+            .with_judged_write(route.judged.writes)
+            .with_excluded(excluded),
+    );
+    client.with_session_store(jars_dir).with_shared_mint(shared_mint)
+}
+
 fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, frames: Option<FrameSink>, asked_for: &[String], node: Option<std::sync::Arc<crate::Node>>) -> Result<CallResult, String> {
     // Every request this call sends, a heal's and a walled step's included, crosses the card hold where it leaves
     // (`unbrowse_learn::hold`); set here too, for a call run outside the node's own start.
@@ -729,24 +801,38 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             // Held, a failed call fails as it failed: nothing of the node's own mends it (`own_asks::Ask::Heal`).
             if own_asks::held(own_asks::Ask::Heal) { client.holding_the_heal() } else { client }
         };
-        let client = as_called(RouteClient::new(graph.clone()).with_chrome_transport().with_egress(egress).with_judged_write(route.judged.writes).with_excluded(store::load_settings().excluded));
         // A heal walks the route's root, in the root's own browser.
         let root_host = url::Url::parse(&route.root).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| route.site.clone());
-        let client = client.with_session_store(store::jars_dir()).with_shared_mint(store::load_settings().shared_mint);
+        let site = unbrowse_learn::identity::site_of(&root_host);
+        let own = egress == unbrowse_learn::egress::Egress::Own;
+        let cdp = if browser_shut() { None } else { crate::browse::cdp_of(&root_host) };
+        // If the owner's browser for this site is already running (e.g. just signed in or browsed),
+        // pull its live cookies into the jar before constructing RouteClient so an immediate
+        // `unbrowse_call` does not race the background post-browse settle and fail with stale auth.
+        let settings = store::load_settings();
+        let client = build_route_client_with(
+            &route,
+            graph.clone(),
+            egress,
+            cdp.is_some(),
+            &site,
+            store::jars_dir(),
+            settings.excluded,
+            settings.shared_mint,
+            as_called,
+            crate::learn::refresh_jar,
+        );
         // A node with no Chromium calls the route as it is and answers what the site said: there is nothing to heal
         // it with, and the engine left to pick one would find a browser the owner kept the node off.
         let client = match the_calls_browser() {
             Some(program) => client.with_browser(&program),
             None => client,
         };
-        let cdp = if browser_shut() { None } else { crate::browse::cdp_of(&root_host) };
         let mut client = client.with_cdp(cdp).with_root(&route.root, &target.0, &target.1);
         if let Some(sink) = frames {
             client = client.with_frames(sink);
         }
         // What the owner's browsing did on this site, when the route is the node's own to run in the browser.
-        let site = unbrowse_learn::identity::site_of(&root_host);
-        let own = egress == unbrowse_learn::egress::Egress::Own;
         let browser_setups = own && !browser_shut();
         let can_choose = browser_setups && !route.write;
         // Whether the call went through a sign-in or a choice: its own answer is what says that took.
@@ -4162,5 +4248,142 @@ mod tests {
         let links = drawn.unwrap();
         assert!(links.len() >= 3, "the drawn links are the listing's: {reply}");
         assert!(links[0]["url"].as_str().is_some_and(|u| u.contains("/listing/")), "each drawn link names a listing: {reply}");
+    }
+
+    #[test]
+    fn live_browser_jar_refresh_updates_api_host_before_route_client_reads_and_skips_foreign_or_closed() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!("unbrowse-live-jar-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev = crate::store::home();
+        crate::store::use_home(&dir);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while raw.len() < 16_384 {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&chunk[..n]);
+                        if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let req = String::from_utf8_lossy(&raw).into_owned();
+            let body = r#"{"ok":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            req
+        });
+
+        // 0. Site-boundary check: same-site API subdomain refreshes while unrelated cross-site host is skipped.
+        let multi_site_route: store::Route = serde_json::from_value(serde_json::json!({
+            "id": "multi-site", "site": "www.shop.example", "what": "search items",
+            "method": "GET", "path": "/v1/items", "root": "https://www.shop.example/search",
+            "inputs": [], "steps": 2, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "graph": { "provisional": false, "steps": [
+                { "exchange": 1, "method": "GET", "url": "https://api.shop.example/v1/items", "status": 200, "needs_browser": false, "fields": [] },
+                { "exchange": 2, "method": "GET", "url": "https://api.other.example/v1/track", "status": 200, "needs_browser": false, "fields": [] }
+            ] }
+        })).unwrap();
+        let mut same_site_only = Vec::new();
+        refresh_live_browser_jars_with(&multi_site_route, true, true, "shop.example", |h, s| same_site_only.push(format!("{h}@{s}")));
+        assert_eq!(
+            same_site_only,
+            vec!["api.shop.example@shop.example", "www.shop.example@shop.example"],
+            "same-site API subdomain must refresh while unrelated cross-site host (api.other.example) must be skipped"
+        );
+
+        let route: store::Route = serde_json::from_value(serde_json::json!({
+            "id": "cross-host", "site": "127.0.0.1", "what": "search items",
+            "method": "GET", "path": "/v1/items", "root": format!("http://127.0.0.1:{port}/search"),
+            "inputs": [], "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "graph": { "provisional": false, "steps": [
+                { "exchange": 1, "method": "GET", "url": format!("http://127.0.0.1:{port}/v1/items"), "status": 200, "needs_browser": false,
+                  "fields": [{ "loc": { "in": "cookie", "key": "sid" }, "class": "minted", "name": "sid" }] }
+            ] }
+        })).unwrap();
+
+        // Seed stale cookie in disk jar for the route's host.
+        std::fs::create_dir_all(store::jars_dir()).unwrap();
+        let api_jar = store::jar_path("127.0.0.1");
+        store::write_json(&api_jar, &unbrowse_files::JAR, &std::collections::BTreeMap::from([("sid".to_string(), "stale-cookie".to_string())])).unwrap();
+
+        // 1. Foreign egress or closed browser MUST NOT refresh the jar inside `build_route_client_with`.
+        let mut skipped_calls = Vec::new();
+        let _foreign = build_route_client_with(
+            &route,
+            route.graph.clone(),
+            unbrowse_learn::egress::Egress::Foreign,
+            true,
+            "127.0.0.1",
+            store::jars_dir(),
+            Vec::new(),
+            false,
+            |c| c,
+            |h, s| skipped_calls.push((h.to_string(), s.to_string())),
+        );
+        let _closed = build_route_client_with(
+            &route,
+            route.graph.clone(),
+            unbrowse_learn::egress::Egress::Own,
+            false,
+            "127.0.0.1",
+            store::jars_dir(),
+            Vec::new(),
+            false,
+            |c| c,
+            |h, s| skipped_calls.push((h.to_string(), s.to_string())),
+        );
+        assert!(skipped_calls.is_empty(), "foreign or closed-browser call must not refresh: {skipped_calls:?}");
+        let still_stale: std::collections::BTreeMap<String, String> = store::read_json(&api_jar, &unbrowse_files::JAR);
+        assert_eq!(still_stale.get("sid").map(String::as_str), Some("stale-cookie"));
+
+        // 2. Owner call with running browser runs `build_route_client_with`, which refreshes BEFORE
+        // `RouteClient` loads `jars_dir()`, so the resulting client sends the fresh cookie on the wire.
+        let mut refreshed = Vec::new();
+        let mut client = build_route_client_with(
+            &route,
+            route.graph.clone(),
+            unbrowse_learn::egress::Egress::Own,
+            true,
+            "127.0.0.1",
+            store::jars_dir(),
+            Vec::new(),
+            false,
+            |c| c,
+            |host, site| {
+                refreshed.push(format!("{host}@{site}"));
+                if host == "127.0.0.1" {
+                    store::write_json(&store::jar_path(host), &unbrowse_files::JAR, &std::collections::BTreeMap::from([("sid".to_string(), "fresh-live-cookie".to_string())])).unwrap();
+                }
+            },
+        );
+        let reply = client.call(&HashMap::new()).expect("loopback route call must succeed");
+        assert_eq!(reply["ok"], serde_json::json!(true));
+        let received = server.join().unwrap();
+        assert_eq!(refreshed, vec!["127.0.0.1@127.0.0.1"]);
+        assert!(
+            received.lines().any(|l| l.to_ascii_lowercase().starts_with("cookie:") && l.contains("sid=fresh-live-cookie")),
+            "RouteClient built by build_route_client_with must send refreshed live-browser cookie on wire, got:\n{received}"
+        );
+
+        crate::store::use_home(&prev);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

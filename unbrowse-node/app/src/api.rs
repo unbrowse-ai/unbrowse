@@ -503,18 +503,15 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         cli: "browse",
         run: |node, a, args| {
             Box::pin(async move {
-                let steps: Vec<String> = args
-                    .get("do")
-                    .and_then(|d| d.as_array())
-                    .map(|d| d.iter().map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).collect())
-                    .unwrap_or_default();
-                let asks_the_owner = steps.first().is_some_and(|s| matches!(s.as_str(), "ask_owner" | "wait_otp"))
+                let steps = steps_arg(&args);
+                let first_word = steps.first().and_then(|s| s.split_whitespace().next());
+                let asks_the_owner = matches!(first_word, Some("ask_owner" | "wait_otp"))
                     || browse::otp_fill(&steps).is_some();
                 // An ask of the owner waits minutes for a person, past the minute an MCP client waits: answered within
                 // the caller's wait (`asks::answer_within`), still working with its ask, which unbrowse_do collects.
                 if asks_the_owner {
                     let (n, a2, site, goal, session) = (node.clone(), a.clone(), text_arg(&args, "site"), text_arg(&args, "goal"), text_arg(&args, "session"));
-                    let verb = if steps.first().map(String::as_str) == Some("ask_owner") { "ask_owner" } else { "wait_otp" };
+                    let verb = if first_word == Some("ask_owner") { "ask_owner" } else { "wait_otp" };
                     let key = format!("{verb}|{site}|{session}");
                     return asks::answer_within(&a.name, key, asks::wait_of(&args), move || async move {
                         do_browse(&n, &a2, steps, site, goal, &session).await.map_err(|f| owner_unreached(true, f))
@@ -812,6 +809,22 @@ fn decoded(v: Option<&Value>) -> Option<Value> {
     }
 }
 
+/// A browse command's `do` argument: accepts a JSON array, a JSON-encoded array string
+/// (`"[\"open\", \"https://...\"]"`), or a single command string (`"open https://..."`).
+fn steps_arg(args: &Value) -> Vec<String> {
+    match decoded(args.get("do")) {
+        Some(Value::Array(d)) => d
+            .into_iter()
+            .map(|v| match v {
+                Value::String(s) => s,
+                other => other.to_string(),
+            })
+            .collect(),
+        Some(Value::String(s)) if !s.trim().is_empty() => vec![s.trim().to_string()],
+        _ => Vec::new(),
+    }
+}
+
 /// A list of strings an agent passed (`fields`); a lone string is a list of one.
 fn list_arg(args: &Value, k: &str) -> Vec<String> {
     match decoded(args.get(k)).as_ref() {
@@ -950,27 +963,19 @@ fn session_browser_scope(tool: &str, args: &Value, reply: &Result<Value, Fail>) 
         return Some(Vec::new());
     }
     if tool == "unbrowse_browse" {
-        let is_close = args
-            .get("do")
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-            .and_then(Value::as_str)
-            .and_then(|s| s.split_whitespace().next())
-            == Some("close");
-        if is_close {
+        let steps = steps_arg(args);
+        let first = steps.first().map(|s| s.trim()).unwrap_or_default();
+        if first.split_whitespace().next() == Some("close") {
             return Some(Vec::new());
         }
-        if let Some(arr) = args.get("do").and_then(Value::as_array) {
-            let first = arr.first().and_then(Value::as_str).unwrap_or_default().trim();
-            if matches!(first, "open" | "goto" | "navigate") {
-                if let Some(u) = arr.get(1).and_then(Value::as_str) {
+        if matches!(first, "open" | "goto" | "navigate" | "open_window") {
+            if let Some(u) = steps.get(1) {
+                push_site(u);
+            }
+        } else if let Some((verb, rest)) = first.split_once(char::is_whitespace) {
+            if matches!(verb, "open" | "goto" | "navigate" | "open_window") {
+                if let Some(u) = rest.split_whitespace().next() {
                     push_site(u);
-                }
-            } else if let Some((verb, rest)) = first.split_once(char::is_whitespace) {
-                if matches!(verb, "open" | "goto" | "navigate") {
-                    if let Some(u) = rest.split_whitespace().next() {
-                        push_site(u);
-                    }
                 }
             }
         }

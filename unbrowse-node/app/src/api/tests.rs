@@ -8933,3 +8933,52 @@ fn whoami_search_and_close_succeed_while_another_site_browser_is_hung() {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn unbrowse_browse_steps_arg_accepts_string_and_json_encoded_array() {
+    assert_eq!(
+        steps_arg(&json!({ "do": "open https://example.com" })),
+        vec!["open https://example.com".to_string()]
+    );
+    assert_eq!(
+        steps_arg(&json!({ "do": "[\"open\", \"https://example.com\"]" })),
+        vec!["open".to_string(), "https://example.com".to_string()]
+    );
+    assert_eq!(
+        steps_arg(&json!({ "do": ["snapshot", "-i"] })),
+        vec!["snapshot".to_string(), "-i".to_string()]
+    );
+    assert_eq!(
+        session_browser_scope("unbrowse_browse", &json!({ "do": "open shop.example/login" }), &Ok(json!({}))),
+        Some(vec!["shop.example".to_string()])
+    );
+    assert_eq!(
+        session_browser_scope("unbrowse_browse", &json!({ "do": "close" }), &Ok(json!({}))),
+        Some(Vec::new())
+    );
+}
+
+#[test]
+fn post_browse_jar_hosts_selects_site_and_separate_api_hosts_only() {
+    let cross_host: store::Route = serde_json::from_value(json!({
+        "id": "cross-host", "site": "www.shop.example", "what": "search items",
+        "method": "GET", "path": "/v1/items", "root": "https://www.shop.example/search",
+        "inputs": [], "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+        "graph": { "provisional": false, "steps": [
+            { "exchange": 1, "method": "GET", "url": "https://api.shop.example/v1/items", "status": 200, "needs_browser": false, "fields": [] }
+        ] }
+    })).unwrap();
+    let other_site: store::Route = serde_json::from_value(json!({
+        "id": "other-site", "site": "other.example", "what": "read other",
+        "method": "GET", "path": "/v1/other", "root": "https://other.example/",
+        "inputs": [], "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+        "graph": { "provisional": false, "steps": [
+            { "exchange": 1, "method": "GET", "url": "https://api.other.example/v1/other", "status": 200, "needs_browser": false, "fields": [] }
+        ] }
+    })).unwrap();
+    let hosts = super::browse::post_browse_jar_hosts(&[cross_host, other_site], "shop.example");
+    assert_eq!(
+        hosts,
+        std::collections::BTreeSet::from(["api.shop.example".to_string(), "www.shop.example".to_string()])
+    );
+}

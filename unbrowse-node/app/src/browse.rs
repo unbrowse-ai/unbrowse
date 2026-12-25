@@ -1828,33 +1828,120 @@ fn flag_refused(verb: &str, flag: &str, flags: &[&str]) -> String {
     format!("{flag} isn't for agents here: the node picks the browser, its profile and its session (the owner picks the browser program with UNBROWSE_BROWSER); {takes}")
 }
 
+/// Unambiguous helper verbs handled in `api/browse.rs` before `browse::act`.
+const EXTRA_VERBS: &[&str] = &["ask_owner", "wait_otp", "open_window", "show_window"];
+
+/// Vault-login helper verbs (`api/browse.rs#do_password_login`): these take an optional vault ref or
+/// account identifier (never a plaintext password), and are recognized only as the first command so
+/// literal text payloads starting with `"login"` (e.g. `["fill @e1", "login details"]`) are not
+/// misclassified as a second command.
+const LOGIN_VERBS: &[&str] = &["login", "password_login"];
+
+fn is_run_together_verb(word: &str) -> bool {
+    COMMANDS.contains(&word) || EXTRA_VERBS.contains(&word)
+}
+
+fn is_first_run_together_verb(word: &str) -> bool {
+    is_run_together_verb(word) || LOGIN_VERBS.contains(&word)
+}
+
+/// Normalizes a schemeless domain URL (`"example.com/path"` -> `"https://example.com/path"`) for
+/// `open`/`goto`/`navigate`/`open_window`. Explicit schemes (`file:`, `javascript:`, `data:`, `http://`,
+/// `https://`, etc.) are never rewritten so scheme validation and `this_machine` guards still apply verbatim,
+/// while absolute URLs inside query parameters (e.g. `example.com/login?next=https://example.com/account`)
+/// still normalize cleanly.
+pub(crate) fn normalize_browse_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let authority_end = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
+    let authority = &trimmed[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    // Reject explicit schemes at the start (e.g. `https://...`, `file:///...`, `javascript:...`, `data:...`):
+    // a colon in the authority prefix is allowed only when followed strictly by an ASCII port number.
+    let host = match authority.split_once(':') {
+        Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
+        Some(_) => return None,
+        None => authority,
+    };
+    if !host.contains('.')
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        return None;
+    }
+    Some(format!("https://{trimmed}"))
+}
+
 /// A command sent as one item with its words run together (`"open https://…"`, as the tool's text writes it): the node
 /// takes each word as its own item. What to send instead, when the first word is a command it takes; nothing for a
 /// command already in words. A `do` is one command: when the items after it are commands too (`"press Enter"`,
 /// `"snapshot -i"`), they are calls of their own, said one by one, never folded into the first command's words, which
 /// would type them into the page (the gate's `u6:customs-broker-1`, 24 Nov 2026: the search box read "lithium-ion
 /// battery press Enter snapshot").
-/// Normalize a single run-together browse command (`["open https://a.example"]` -> `["open", "https://a.example"]`)
-/// instead of rejecting it with 400 `bad_request`. Multiple distinct commands jammed into one call are still refused
-/// with a clear message telling the caller to send them one per call.
+/// Normalize a single run-together browse command (`["open https://a.example"]` -> `["open", "https://a.example"]`),
+/// `wait --ms <n>` -> `["wait", "<n>"]`, and schemeless domains (`["open", "example.com"]` ->
+/// `["open", "https://example.com"]`) instead of rejecting them with 400/422 `bad_request`. Multiple distinct commands
+/// jammed into one call are still refused with a clear message telling the caller to send them one per call.
 pub fn normalize_run_together(args: &[String]) -> Result<Vec<String>, String> {
-    let [one, rest @ ..] = args else { return Ok(args.to_vec()) };
-    let Some((verb, _)) = one.trim().split_once(char::is_whitespace) else {
-        return Ok(args.to_vec());
+    let mut out = match args {
+        [one, rest @ ..] => match one.trim().split_once(char::is_whitespace) {
+            Some((verb, _)) if is_first_run_together_verb(verb) => {
+                let words = as_words(one);
+                // Core `COMMANDS` are always rejected in trailing items (preserving the existing
+                // one-command guard, e.g. `["fill @e1", "type @e2 secret"]`). Helper `EXTRA_VERBS`
+                // are rejected only outside a required literal payload slot so mixed-form text
+                // payloads (e.g. `["fill @e1", "ask_owner ..."]`, `["wait --text", "show_window"]`)
+                // continue to normalize without regressing.
+                let literal_skip = match words.as_slice() {
+                    [v, _] if matches!(v.as_str(), "fill" | "type") => 1,
+                    [v, f] if v == "wait" && matches!(f.as_str(), "--text" | "--fn") => 1,
+                    [v, f, _] if v == "eval" && f == "--timeout" => 1,
+                    [v, f] if v == "eval" && f == "--timeout" => 2,
+                    _ => 0,
+                };
+                let is_command = |(idx, item): (usize, &String)| {
+                    item.split_whitespace().next().is_some_and(|w| {
+                        COMMANDS.contains(&w) || (idx >= literal_skip && (EXTRA_VERBS.contains(&w) || LOGIN_VERBS.contains(&w)))
+                    })
+                };
+                if rest.iter().enumerate().any(is_command) {
+                    // Never interpolate user-provided arguments into validation errors (they may hold
+                    // credentials, vault refs, or sensitive `fill`/`type` text).
+                    return Err(
+                        "one command a call: do is the words of one command, so send each command in its own unbrowse_browse call, in order"
+                            .to_string(),
+                    );
+                }
+                words.into_iter().chain(rest.iter().cloned()).collect()
+            }
+            _ => args.to_vec(),
+        },
+        _ => args.to_vec(),
     };
-    if !COMMANDS.contains(&verb) {
-        return Ok(args.to_vec());
+    // `unbrowse_challenge` uses `wait --ms <n>`; accept the same form here as `["wait", "<n>"]`.
+    if out.len() == 3
+        && out[0] == "wait"
+        && out[1] == "--ms"
+        && !out[2].is_empty()
+        && out[2].chars().all(|c| c.is_ascii_digit())
+    {
+        out.remove(1);
     }
-    let is_command = |item: &String| item.split_whitespace().next().is_some_and(|w| COMMANDS.contains(&w));
-    if rest.iter().any(is_command) {
-        let calls: Vec<String> = args.iter().map(|c| serde_json::to_string(&as_words(c)).unwrap_or_default()).collect();
-        return Err(format!(
-            "one command a call: do is the words of one command, so send {} as {} calls of unbrowse_browse, in that order",
-            calls.join(", then "),
-            calls.len()
-        ));
+    // Prepend `https://` to a schemeless domain passed to `open`/`goto`/`navigate`/`open_window`.
+    if matches!(out.first().map(String::as_str), Some("open" | "goto" | "navigate" | "open_window")) {
+        if let Some(target) = out[1..].iter_mut().find(|a| !a.starts_with('-')) {
+            if let Some(normalized) = normalize_browse_url(target) {
+                *target = normalized;
+            }
+        }
     }
-    Ok(as_words(one).into_iter().chain(rest.iter().cloned()).collect())
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1881,15 +1968,60 @@ pub fn words_run_together(args: &[String]) -> Option<String> {
     ))
 }
 
-/// One command written as a line, as the items of its `do`: the text a fill or a type puts in is one item, spaces and
-/// all, after the ref it goes into.
-fn as_words(command: &str) -> Vec<String> {
-    let mut words: Vec<String> = command.split_whitespace().map(String::from).collect();
-    if matches!(words.first().map(String::as_str), Some("fill" | "type")) && words.len() > 3 {
-        let text = words.split_off(2).join(" ");
-        words.push(text);
+/// Splits the first whitespace-delimited token from `s`, returning `(token, rest_after_leading_whitespace)`
+/// without disturbing whitespace, newlines, or formatting inside `rest`.
+fn split_head_token(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    if s.is_empty() {
+        return None;
     }
-    words
+    match s.find(char::is_whitespace) {
+        Some(i) => Some((&s[..i], s[i..].trim_start())),
+        None => Some((s, "")),
+    }
+}
+
+/// One command written as a line, as the items of its `do`: the text a fill or a type puts in is preserved as an
+/// intact substring after the ref it goes into; `eval` preserves its JS expression (including repeated spaces,
+/// newlines, and `//` comments) intact after optional `--timeout <ms>`; and `wait --text`/`--fn` preserves its
+/// trailing payload verbatim.
+fn as_words(command: &str) -> Vec<String> {
+    let trimmed = command.trim();
+    let Some((verb, rest)) = split_head_token(trimmed) else {
+        return Vec::new();
+    };
+    match verb {
+        "fill" | "type" => {
+            if let Some((target, text)) = split_head_token(rest) {
+                if !text.is_empty() {
+                    return vec![verb.to_string(), target.to_string(), text.to_string()];
+                }
+            }
+        }
+        "eval" => {
+            if !rest.is_empty() {
+                if let Some(("--timeout", after_flag)) = split_head_token(rest) {
+                    if let Some((ms, code)) = split_head_token(after_flag) {
+                        if !code.is_empty() {
+                            return vec![verb.to_string(), "--timeout".to_string(), ms.to_string(), code.to_string()];
+                        }
+                        return vec![verb.to_string(), "--timeout".to_string(), ms.to_string()];
+                    }
+                    return vec![verb.to_string(), "--timeout".to_string()];
+                }
+                return vec![verb.to_string(), rest.to_string()];
+            }
+        }
+        "wait" => {
+            if let Some((flag @ ("--text" | "--fn"), payload)) = split_head_token(rest) {
+                if !payload.is_empty() {
+                    return vec![verb.to_string(), flag.to_string(), payload.to_string()];
+                }
+            }
+        }
+        _ => {}
+    }
+    trimmed.split_whitespace().map(String::from).collect()
 }
 
 /// Checks the command is one an agent may give, and says which site it acts on: the opened page's, else the one
@@ -7120,6 +7252,151 @@ mod order_tests {
         assert!(!needs_host_seed(site, "mail.running-seed.example", Some(t1)), "already seeded at t1");
         assert!(needs_host_seed(site, "mail.running-seed.example", Some(t2)), "fresher jar after auto-sync/import needs re-seed");
         assert!(needs_host_seed(site, "drive.running-seed.example", Some(t1)), "sibling subdomain on same site browser needs seed");
+    }
+
+    #[test]
+    fn normalize_run_together_handles_eval_extra_verbs_wait_ms_and_schemeless_urls() {
+        assert_eq!(
+            normalize_run_together(&args(&["eval () => document.title"])).unwrap(),
+            args(&["eval", "() => document.title"])
+        );
+        // Preserve repeated spaces and newlines/line-comments inside JS and wait payloads byte-for-byte.
+        assert_eq!(
+            normalize_run_together(&args(&["eval () => 'a  b'"])).unwrap(),
+            args(&["eval", "() => 'a  b'"])
+        );
+        assert_eq!(
+            normalize_run_together(&args(&["eval // keep comment\nreturn 'a   b'"])).unwrap(),
+            args(&["eval", "// keep comment\nreturn 'a   b'"])
+        );
+        assert_eq!(
+            normalize_run_together(&args(&["eval --timeout 5000 () => 'a  b'"])).unwrap(),
+            args(&["eval", "--timeout", "5000", "() => 'a  b'"])
+        );
+        // Mixed argument forms: timeout flag split across items must stay separate tokens.
+        assert_eq!(
+            normalize_run_together(&args(&["eval --timeout 5000", "document.title"])).unwrap(),
+            args(&["eval", "--timeout", "5000", "document.title"])
+        );
+        assert_eq!(
+            normalize_run_together(&args(&["eval --timeout", "5000", "document.title"])).unwrap(),
+            args(&["eval", "--timeout", "5000", "document.title"])
+        );
+        assert_eq!(
+            normalize_run_together(&args(&["wait --text Sign   in"])).unwrap(),
+            args(&["wait", "--text", "Sign   in"])
+        );
+        assert_eq!(
+            normalize_run_together(&args(&["wait --fn () => document.title === 'a  b'"])).unwrap(),
+            args(&["wait", "--fn", "() => document.title === 'a  b'"])
+        );
+        assert_eq!(
+            normalize_run_together(&args(&["fill @e1 hello   world"])).unwrap(),
+            args(&["fill", "@e1", "hello   world"])
+        );
+        assert_eq!(
+            normalize_run_together(&args(&["wait", "--ms", "2000"])).unwrap(),
+            args(&["wait", "2000"])
+        );
+        assert_eq!(
+            normalize_run_together(&args(&["wait --ms 1500"])).unwrap(),
+            args(&["wait", "1500"])
+        );
+        assert_eq!(
+            normalize_run_together(&args(&["ask_owner please sign in"])).unwrap(),
+            args(&["ask_owner", "please", "sign", "in"])
+        );
+        assert_eq!(
+            normalize_run_together(&args(&["ask_owner", "login to continue"])).unwrap(),
+            args(&["ask_owner", "login to continue"])
+        );
+        assert!(normalize_run_together(&args(&["ask_owner please sign in", "snapshot -i"])).is_err());
+        assert_eq!(
+            normalize_run_together(&args(&["open_window example.com/account"])).unwrap(),
+            args(&["open_window", "https://example.com/account"])
+        );
+        assert_eq!(
+            normalize_run_together(&args(&["open", "hh.ru/search?text=python"])).unwrap(),
+            args(&["open", "https://hh.ru/search?text=python"])
+        );
+        // Schemeless domain carrying an absolute redirect URL in its query string still normalizes.
+        assert_eq!(
+            normalize_run_together(&args(&["open", "example.com/login?next=https://example.com/account"])).unwrap(),
+            args(&["open", "https://example.com/login?next=https://example.com/account"])
+        );
+        // Security: explicit non-http schemes and localhost must never be rewritten into https:// or bypassed.
+        assert_eq!(
+            normalize_run_together(&args(&["open", "file:///etc/passwd"])).unwrap(),
+            args(&["open", "file:///etc/passwd"])
+        );
+        assert!(site_for(&args(&["open", "file:///etc/passwd"]), None, "").is_err());
+        assert!(site_for(&args(&["open", "javascript:alert(1)"]), None, "").is_err());
+        let local_ip = normalize_run_together(&args(&["open", "127.0.0.1:8080/admin"])).unwrap();
+        assert!(site_for(&local_ip, None, "").is_err(), "loopback IP must remain blocked even after URL normalization");
+        // Run-together vault-login verbs (`login`, `password_login`) normalize as first commands,
+        // while batched commands after them are rejected without echoing their arguments.
+        assert_eq!(
+            normalize_run_together(&args(&["login example.com"])).unwrap(),
+            args(&["login", "example.com"])
+        );
+        assert_eq!(
+            normalize_run_together(&args(&["password_login vault:ask:example.com:alice"])).unwrap(),
+            args(&["password_login", "vault:ask:example.com:alice"])
+        );
+        // Mixed-form literal payloads beginning with `"login"` or helper `EXTRA_VERBS` stay accepted
+        // in required payload slots, while core `COMMANDS` and any helper verbs after the payload are rejected.
+        assert_eq!(
+            normalize_run_together(&args(&["fill @e1", "login details"])).unwrap(),
+            args(&["fill", "@e1", "login details"])
+        );
+        assert_eq!(
+            normalize_run_together(&args(&["type @e1", "login myuser"])).unwrap(),
+            args(&["type", "@e1", "login myuser"])
+        );
+        assert_eq!(
+            normalize_run_together(&args(&["wait --text", "login required"])).unwrap(),
+            args(&["wait", "--text", "login required"])
+        );
+        assert_eq!(
+            normalize_run_together(&args(&["fill @e1", "ask_owner please sign in"])).unwrap(),
+            args(&["fill", "@e1", "ask_owner please sign in"])
+        );
+        assert_eq!(
+            normalize_run_together(&args(&["type @e1", "wait_otp @e2"])).unwrap(),
+            args(&["type", "@e1", "wait_otp @e2"])
+        );
+        assert_eq!(
+            normalize_run_together(&args(&["wait --text", "show_window"])).unwrap(),
+            args(&["wait", "--text", "show_window"])
+        );
+        // Explicit tokenized form still allows literal text that happens to look like another command.
+        assert_eq!(
+            normalize_run_together(&args(&["fill", "@e1", "type @e2 secret"])).unwrap(),
+            args(&["fill", "@e1", "type @e2 secret"])
+        );
+        // Multi-command batches (core COMMANDS anywhere in trailing items, or EXTRA_VERBS outside a
+        // required payload slot) are rejected with a static message that never echoes user arguments.
+        assert!(normalize_run_together(&args(&["open example.com", "snapshot -i"])).is_err());
+        assert!(normalize_run_together(&args(&["fill @e1 lithium-ion battery", "press Enter", "snapshot -i"])).is_err());
+        for (batch, secret) in [
+            (args(&["fill @e1", "type @e2 SENTINEL_SECRET_999"]), "SENTINEL_SECRET_999"),
+            (args(&["fill @e1", "fill @e2 secret-password"]), "secret-password"),
+            (args(&["fill @e1", "secret-password", "snapshot -i"]), "secret-password"),
+            (args(&["type @e1", "secret-otp", "snapshot -i"]), "secret-otp"),
+            (args(&["password_login vault:ask:example.com:SENTINEL", "snapshot -i"]), "SENTINEL"),
+            (args(&["login vault:ask:example.com:SENTINEL", "snapshot -i"]), "SENTINEL"),
+            (args(&["fill @e1 hello", "ask_owner please sign in"]), "sign"),
+            (args(&["open example.com", "wait_otp @e2"]), "@e2"),
+            (args(&["open example.com", "open_window example.com"]), "example.com"),
+            (args(&["open example.com", "show_window"]), "show_window"),
+            (args(&["fill @e1", "secret-password", "ask_owner please sign in"]), "secret-password"),
+            (args(&["open example.com", "password_login vault:ask:example.com:SENTINEL"]), "SENTINEL"),
+            (args(&["fill @e1 hello", "login alice-sentinel"]), "alice-sentinel"),
+        ] {
+            let err = normalize_run_together(&batch).unwrap_err();
+            assert!(err.starts_with("one command a call:"), "{err}");
+            assert!(!err.contains(secret), "error must not echo user args: {err}");
+        }
     }
 }
 

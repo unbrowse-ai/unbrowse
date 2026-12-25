@@ -943,8 +943,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
                 // country) is what the site's routes run with from now on. A route that still read a members' page
                 // after its browser had signed out was running on a copy the browser no longer held.
                 let site = unbrowse_learn::identity::site_of(&on);
-                let hosts: std::collections::BTreeSet<String> = store::load_routes().into_iter().map(|r| r.site).filter(|h| unbrowse_learn::identity::site_of(h) == site).collect();
-                for host in hosts {
+                for host in post_browse_jar_hosts(&store::load_routes(), &site) {
                     learn::refresh_jar(&host, &on);
                 }
                 // And what the node itself said of the site's routes before the step is said of a site that has
@@ -1076,6 +1075,23 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         crate::browse::forget_learned(&on, &session);
     }
     Ok(reply)
+}
+
+/// Selects all route jar hosts belonging to `site` (both `route.site` and any separate API host in
+/// `jar_name(&route.graph)`) so post-browse cookie refreshes reach cross-subdomain API routes.
+pub(super) fn post_browse_jar_hosts(routes: &[store::Route], site: &str) -> std::collections::BTreeSet<String> {
+    let mut hosts = std::collections::BTreeSet::new();
+    for r in routes {
+        if unbrowse_learn::identity::site_of(&r.site) == site {
+            hosts.insert(r.site.clone());
+        }
+        if let Some(jar_host) = unbrowse_learn::client::jar_name(&r.graph) {
+            if unbrowse_learn::identity::site_of(&jar_host) == site {
+                hosts.insert(jar_host);
+            }
+        }
+    }
+    hosts
 }
 
 /// What an open of a page that carries a check for a person among its own content says: it is the page, and the check
