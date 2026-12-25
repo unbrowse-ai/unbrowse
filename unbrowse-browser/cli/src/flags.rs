@@ -174,6 +174,7 @@ pub struct Config {
     pub confirm_actions: Option<String>,
     pub confirm_interactive: Option<bool>,
     pub engine: Option<String>,
+    pub electron: Option<String>,
     pub screenshot_dir: Option<String>,
     pub screenshot_quality: Option<u32>,
     pub screenshot_format: Option<String>,
@@ -260,6 +261,7 @@ impl Config {
             confirm_actions: other.confirm_actions.or(self.confirm_actions),
             confirm_interactive: other.confirm_interactive.or(self.confirm_interactive),
             engine: other.engine.or(self.engine),
+            electron: other.electron.or(self.electron),
             screenshot_dir: other.screenshot_dir.or(self.screenshot_dir),
             screenshot_quality: other.screenshot_quality.or(self.screenshot_quality),
             screenshot_format: other.screenshot_format.or(self.screenshot_format),
@@ -425,6 +427,7 @@ pub(crate) fn extract_config_path(args: &[String]) -> Option<Option<String>> {
         "--action-policy",
         "--confirm-actions",
         "--engine",
+        "--electron",
         "--input-mode",
         "--screenshot-dir",
         "--screenshot-quality",
@@ -539,6 +542,7 @@ pub struct Flags {
     pub confirm_actions: Option<String>,
     pub confirm_interactive: bool,
     pub engine: Option<String>,
+    pub electron: Option<String>,
     pub screenshot_dir: Option<String>,
     pub screenshot_quality: Option<u32>,
     pub screenshot_format: Option<String>,
@@ -796,6 +800,10 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         confirm_interactive: env_var_is_truthy("AGENT_BROWSER_CONFIRM_INTERACTIVE")
             || config.confirm_interactive.unwrap_or(false),
         engine: env::var("AGENT_BROWSER_ENGINE").ok().or(config.engine),
+        electron: env::var("AGENT_BROWSER_ELECTRON")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or(config.electron),
         screenshot_dir: env::var("AGENT_BROWSER_SCREENSHOT_DIR")
             .ok()
             .or(config.screenshot_dir),
@@ -1260,6 +1268,12 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
                     i += 1;
                 }
             }
+            "--electron" => {
+                if let Some(s) = args.get(i + 1) {
+                    flags.electron = Some(s.clone());
+                    i += 1;
+                }
+            }
             "--input-mode" => {
                 if let Some(s) = args.get(i + 1) {
                     if matches!(s.as_str(), "instant" | "smooth" | "human") {
@@ -1345,6 +1359,34 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         }
         i += 1;
     }
+    // When targeting an Electron app (--electron <app-or-path> or AGENT_BROWSER_ELECTRON),
+    // automatically switch to the electron engine, give the app its own isolated session
+    // and persistent profile directory, and enable session-name state persistence.
+    if let Some(ref electron_app) = flags.electron {
+        if flags.engine.is_none() {
+            flags.engine = Some("electron".to_string());
+        }
+        flags.headed = true;
+        let slug = crate::native::cdp::electron::resolve_electron_app(electron_app)
+            .map(|a| a.slug)
+            .unwrap_or_else(|_| crate::native::cdp::electron::slugify_app_name(electron_app));
+        let default_sess = crate::native::cdp::electron::default_electron_session_name(&slug);
+        if flags.session_source == "default" {
+            flags.session = default_sess.clone();
+            flags.session_source = "--electron";
+        }
+        if flags.profile.is_none() {
+            flags.profile = Some(
+                crate::native::cdp::electron::electron_profile_dir(&slug)
+                    .display()
+                    .to_string(),
+            );
+        }
+        if flags.session_name.is_none() {
+            flags.session_name = Some(default_sess);
+        }
+    }
+
     // The policy is stored with the session and read again by later daemons,
     // which start in whatever directory their command ran from.
     if let (Some(path), Ok(cwd)) = (flags.action_policy.as_mut(), env::current_dir()) {
@@ -1449,6 +1491,7 @@ pub fn clean_args(args: &[String]) -> Vec<String> {
         "--confirm-actions",
         "--config",
         "--engine",
+        "--electron",
         "--input-mode",
         "--screenshot-dir",
         "--screenshot-quality",
@@ -2964,5 +3007,32 @@ mod tests {
         let flags = parse_flags(&args("click @e1"));
         assert_eq!(flags.input_mode, "instant");
         assert!(!flags.cli_input_mode);
+    }
+
+    #[test]
+    fn test_parse_electron_flag_sets_engine_session_profile_and_state() {
+        let input = args("--electron SampleApp snapshot -i");
+        let flags = parse_flags(&input);
+        assert_eq!(flags.electron.as_deref(), Some("SampleApp"));
+        assert_eq!(flags.engine.as_deref(), Some("electron"));
+        assert!(flags.headed);
+        assert_eq!(flags.session, "electron-sampleapp");
+        assert_eq!(flags.session_name.as_deref(), Some("electron-sampleapp"));
+        assert!(flags
+            .profile
+            .as_deref()
+            .unwrap_or("")
+            .ends_with("electron/sampleapp/profile"));
+        assert_eq!(clean_args(&input), args("snapshot -i"));
+    }
+
+    #[test]
+    fn test_parse_electron_respects_explicit_session_and_profile() {
+        let input = args("--electron SampleApp --session custom-sess --profile /tmp/my-prof title");
+        let flags = parse_flags(&input);
+        assert_eq!(flags.session, "custom-sess");
+        assert_eq!(flags.profile.as_deref(), Some("/tmp/my-prof"));
+        assert_eq!(flags.engine.as_deref(), Some("electron"));
+        assert_eq!(clean_args(&input), args("title"));
     }
 }

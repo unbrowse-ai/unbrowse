@@ -1,0 +1,27 @@
+{
+  "claim": "A walk with a price call and a review call comes out of build() with the review kept as a step, and replay joins rating 4.6 onto sku-88421.",
+  "test": [
+    "sh",
+    ".contracts/regressions/price_review_join.sh"
+  ],
+  "requires": [
+    "page-address-caller-hole"
+  ],
+  "inputs": [
+    "unbrowse-node/crates/learn/src/graph.rs",
+    "unbrowse-node/crates/learn/src/answer.rs",
+    "unbrowse-node/crates/learn/src/replay.rs"
+  ],
+  "role": "behavioral",
+  "against": "1912cf4e",
+  "verifier_inputs": [
+    ".contracts/regressions/learn_test.sh",
+    ".contracts/regressions/price_review_join.sh"
+  ],
+  "repair": "review",
+  "qualified": {
+    "at": "2026-12-05T14:50:17.019053+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

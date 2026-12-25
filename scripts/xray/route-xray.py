@@ -95,6 +95,8 @@ CATALOGUE = {
                            "Read them before saying the site has no answer: a door read wrong takes the answer with it."),
     'door-took-calls': ('note', "The walk's door took calls before any was a candidate", "Each with why: a refusal, another site's page, or a page of script the walk went past (`Trace::door_why`)."),
     'picked-below-top': ('risk', 'The call picked was not the one scored highest', "A candidate scored higher and was held back. The reason is beside it in the list of candidates."),
+    'narrow-list': ('note', 'A smaller list was set aside', 'Another candidate held the same requested fields in a much larger list of matching records.'),
+    'unchanged-answer': ('note', 'A candidate repeated its answer for a different input', 'The walk or a plain read trial gave the same answer when the search value changed.'),
     'connection-as-refusal': ('risk', "A request that never connected was read as the site's answer", "The trial's request failed to connect, and the verdict says the site did not answer."),
     'opaque-leaf': ('break', 'A value nothing on the route makes again', "The route sends a value that no node of it sources from inputs: only the page's own code makes it, or it is made anew per call and only ever recalled. A call can only replay it or open a browser for it (route.value-dag)."),
     'kept-per-call': ('break', 'A value the page makes per call is kept as one value', "The walk shows the page writing this header anew on every call, and the route keeps one value of it as the session's or a constant: nothing recomputes it, and a refusal of it never reaches the browser."),

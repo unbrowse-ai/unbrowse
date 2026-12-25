@@ -1,0 +1,20 @@
+{
+  "claim": "Exhausting both Windows debugger modes is terminal for launch and daemon fallback",
+  "test": [
+    "cargo",
+    "test",
+    "--manifest-path",
+    "unbrowse-node/crates/browser/Cargo.toml",
+    "--lib",
+    "debugger_exhaustion"
+  ],
+  "inputs": [
+    "unbrowse-node/crates/browser/src/cdp/chrome.rs",
+    "unbrowse-node/crates/learn/src/mint.rs"
+  ],
+  "qualified": {
+    "at": "2026-12-12T07:52:04.121854+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}

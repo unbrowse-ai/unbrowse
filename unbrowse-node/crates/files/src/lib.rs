@@ -402,10 +402,15 @@ pub const WATCHING: Format = items("watching", "<chain>/watching.json");
 pub const SENDING: Format = items("sending", "<chain>/sending.json");
 /// What the node's own key spent on network fees today, against the owner's daily budget (`app/src/rpc.rs`).
 pub const GAS_SPENT: Format = fields("gas-spent", "<chain>/gas-spent.json");
+/// Total USDC spent on route listings today (coin dev-buy + listing gas), against the owner's optional daily
+/// listing budget (`app/src/listing_budget.rs`, `decide.listing-budget-opt-in`).
+pub const LISTING_SPEND: Format = fields("listing-spend", "<chain>/listing-spend.json");
 /// Allowances the node set and couldn't confirm taken back, retried before any other approval (`app/src/chain/wallet.rs`).
 /// What the watchtower spent of its own gas claiming each payer's lines this epoch (`app/src/watchtower.rs`).
 /// The finalized heads the node has linked itself, header by header (`app/src/anchor.rs`).
 pub const HEADER_CHAIN: Format = fields("header-chain", "<chain>/headers.json");
+/// Full windows of final blocks' logs as an RPC answered them, one a line, appended to (`app/src/chain/gas.rs`).
+pub const LOG_WINDOWS: Format = fields("log-windows", "<chain>/log-windows.jsonl (each line)");
 pub const TOWER_GAS: Format = fields("tower-gas", "<chain>/tower-gas.json");
 /// Lines this node served whose window only its one RPC says closed (or that only it reads as paid), set aside from
 /// `owed.json` and claimed or let go once a second RPC can read them (`app/src/chain/served.rs`, R5-CHAIN-1).
@@ -500,12 +505,14 @@ pub const ALL: &[&Format] = &[
     &WATCHING,
     &SENDING,
     &GAS_SPENT,
+    &LISTING_SPEND,
     &ALLOWANCE_RESETS,
     &COIN_FIRST_BUYS,
     &COIN_FEEDBACK_BUYS,
     &LISTING_SHOWS,
     &TOWER_GAS,
     &HEADER_CHAIN,
+    &LOG_WINDOWS,
     &UNWITNESSED,
     &EPOCH_FLOOR,
     &BOUNTY_AUTO,

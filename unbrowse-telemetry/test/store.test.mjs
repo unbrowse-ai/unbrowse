@@ -69,7 +69,7 @@ test("a batch the store can't take is refused whole, and nothing is half kept", 
 
 test("queries.sql names its questions, and every one runs on the schema", async () => {
   const q = namedQueries(QUERIES);
-  assert.deepEqual(Object.keys(q), ["installs", "calls", "breaks", "times", "versions", "gate", "funnel", "funnel_by_from", "arms", "ours",
+  assert.deepEqual(Object.keys(q), ["installs", "calls", "breaks", "times", "versions", "gate", "funnel", "activation", "funnel_by_from", "intents", "intents_by_week", "routes", "choices", "arms", "ours",
     "days", "weeks", "cohorts", "releases", "release_errors", "tool_weeks", "error_weeks", "arm_weeks", "period", "install"]);
   const { env } = store();
   await handle(post([event(), event({ outcome: "failed", error_class: "site" })]), env);
@@ -109,6 +109,32 @@ clocked("the funnel counts each install once, at its furthest step, and leaves t
   assert.match(week, /^\d{4}-\d{2}-\d{2}$/);
   assert.equal(new Date(week + "T00:00:00Z").getUTCDay(), 1, "weeks start on Monday");
   assert.deepEqual(counts, { installs: 3, called: 2, good_call: 1, good_call_7d: 1, back_after_7d: 0 });
+});
+
+test("activation separates silence, unsuccessful calls, other successes and first answers", async () => {
+  const { env } = store();
+  const start = (id) => event({ install_id: id.repeat(32), event: "node_start", tool: undefined, duration_ms: undefined });
+  const call = (id, tool, outcome) => event({ install_id: id.repeat(32), tool, outcome });
+  const batch = [start("a"), start("a"), start("b"), start("c"), start("d"), start("f"),
+    call("b", "unbrowse_call", "failed"), call("c", "unbrowse_search", "ok"),
+    call("d", "unbrowse_do", "failed"), call("d", "unbrowse_do", "ok")];
+  assert.equal((await handle(post(batch), env, NOW_MS - 86400000 * 10)).status, 204);
+  assert.equal((await handle(post([start("e")]), env)).status, 204);
+  const response = await handle(get("activation"), env);
+  assert.equal(response.status, 200, "activation report missing");
+  const { rows } = await response.json();
+  assert.equal(rows.length, 2);
+  const [fresh, older] = rows;
+  assert.equal(fresh.no_call, 1);
+  assert.equal(fresh.settled_no_call, 0);
+  assert.equal(older.no_call, 1);
+  assert.equal(older.settled_no_call, 1);
+  assert.equal(older.failed_only, 1);
+  assert.equal(older.other_success, 1);
+  assert.equal(older.first_answer, 1);
+  assert.equal(older.installs, 4);
+  assert.equal(older.restarted_no_call, 1);
+  assert.ok(!JSON.stringify(rows).includes("a".repeat(32)));
 });
 
 test("the stats door is 404 with no token set, a wrong one or none, and never runs a caller's SQL", async () => {
@@ -198,6 +224,77 @@ clocked("funnel_by_from splits the funnel by each install's first tag, and an in
   assert.deepEqual(by.direct, { installs: 1, called: 1, good_call: 1, good_call_7d: 1, back_after_7d: 0 });
   assert.deepEqual(by.reddit, { installs: 1, called: 0, good_call: 0, good_call_7d: 0, back_after_7d: 0 });
   assert.equal(new Set(rows.map((r) => r.week)).size, 1);
+});
+
+clocked("intents reads the use cases people asked for, per source tag and tool, and intents_by_week counts them", async () => {
+  const { env } = store();
+  const t0 = Math.floor(NOW_MS / 1000 / D) * D - 2 * D;
+  const [a, b, c] = ["a", "b", "c"].map((x) => x.repeat(32));
+  await postAt(env, [
+    ...at(a, t0, [
+      [0, { ...START, from: "hn-e" }],
+      [1, { tool: "unbrowse_do", intent: "find flights to tokyo" }],
+      [2, { tool: "unbrowse_do", intent: "find flights to tokyo" }],
+      [3, { tool: "unbrowse_do", intent: "book a hotel", outcome: "failed", error_class: "site" }],
+    ]),
+    ...at(b, t0, [[0, { ...START, from: "hn-e" }], [1, { tool: "unbrowse_call", intent: "find flights to tokyo" }]]),
+    ...at(c, t0, [[0, START], [1, { tool: "unbrowse_do" }]]),
+    ...at(GATE, t0, [[0, { ...START, from: "internal" }], [1, { tool: "unbrowse_do", intent: "our own ask" }]]),
+  ]);
+  // Each row is one use case: its calls, the ones that answered ok, and the installs that asked it.
+  const rows = (await (await handle(get("intents"), env)).json()).rows;
+  assert.deepEqual(
+    rows.map((r) => `${r.from_tag} ${r.tool} ${r.intent} ${r.calls} ${r.ok_calls} ${r.installs}`).sort(),
+    [
+      "hn-e unbrowse_call find flights to tokyo 1 1 1",
+      "hn-e unbrowse_do book a hotel 1 0 1",
+      "hn-e unbrowse_do find flights to tokyo 2 2 1",
+    ],
+    "the gate's use case is left out; calls that asked none are not a row",
+  );
+  // The week's shape: calls, the ones carrying a use case, how many distinct, who asked, and how many answered ok.
+  const weeks = (await (await handle(get("intents_by_week"), env)).json()).rows;
+  assert.equal(weeks.length, 2, "a direct install that asked no use case still counts its calls");
+  const by = Object.fromEntries(weeks.map((r) => [r.from_tag, r]));
+  assert.deepEqual(
+    [by["hn-e"].calls, by["hn-e"].intent_calls, by["hn-e"].intents, by["hn-e"].asking_installs, by["hn-e"].ok_intent_calls],
+    [4, 4, 2, 2, 3],
+  );
+  assert.deepEqual(
+    [by.direct.calls, by.direct.intent_calls, by.direct.intents, by.direct.asking_installs, by.direct.ok_intent_calls],
+    [1, 0, 0, 0, 0],
+  );
+  assert.match(weeks[0].week, /^\d{4}-\d{2}-\d{2}$/);
+});
+
+clocked("routes says how much of the network each source tag's installs carry, and choices how they chose", async () => {
+  const { env } = store();
+  const t0 = Math.floor(NOW_MS / 1000 / D) * D - 2 * D;
+  const [a, b, c, d] = ["a", "b", "c", "d"].map((x) => x.repeat(32));
+  const choice = (choice) => ({ event: "telemetry_choice", tool: undefined, duration_ms: undefined, choice });
+  await postAt(env, [
+    // hn-e: a node that grew from 3 routes to 12 (its latest count is the one read), and one holding 7 that chose on.
+    ...at(a, t0, [[0, { ...START, from: "hn-e", routes: 3 }], [1, { tool: "unbrowse_do" }], [2, { ...START, from: "hn-e", routes: 12 }], [3, choice("off")]]),
+    ...at(b, t0, [[0, { ...START, from: "hn-e", routes: 7 }], [1, choice("on")]]),
+    // A direct install that chose on and then off: its latest choice is the one that stands.
+    ...at(c, t0, [[0, { ...START, routes: 5 }], [1, choice("on")], [2, choice("off")]]),
+    ...at(d, t0, [[0, { ...START, from: "reddit", routes: 0 }], [1, choice("off")]]),
+    // The gate's install is ours, so its count and choice are left out of both questions.
+    ...at(GATE, t0, [[0, { ...START, from: "internal", routes: 100 }], [1, choice("off")]]),
+  ]);
+  const routes = (await (await handle(get("routes"), env)).json()).rows;
+  assert.deepEqual(
+    routes.map((r) => `${r.from_tag} ${r.installs} ${r.routes} ${r.most} ${r.average} ${r.reported_7d}`),
+    ["hn-e 2 19 12 9 2", "direct 1 5 5 5 1", "reddit 1 0 0 0 1"],
+    "each install's latest count, summed per tag; a node that reported none is not a row",
+  );
+  const choices = (await (await handle(get("choices"), env)).json()).rows;
+  assert.deepEqual(
+    choices.map((r) => `${r.from_tag} ${r.choice} ${r.installs}`),
+    ["direct off 1", "hn-e off 1", "hn-e on 1", "reddit off 1"],
+    "each install's latest choice; the gate's is left out",
+  );
+  assert.equal(choices.find((r) => r.from_tag === "direct").last_hour, t0 + 2 * H, "when it last chose");
 });
 
 clocked("arms counts a first good call within 7 days per one-letter arm, and settles only installs 7 days old", async () => {

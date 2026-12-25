@@ -109,6 +109,19 @@ class BrowserState(unittest.TestCase):
             out["route_for_goal"] = ROUTE
         return 200, out
 
+    def test_a_next_that_is_not_a_command_is_no_command_not_its_letters(self):
+        for nxt in ("ask_owner", {"tool": "unbrowse_browse", "args": "ask_owner"}, {"tool": "unbrowse_browse", "args": {"do": "ask_owner"}}):
+            with self.subTest(next=nxt):
+                self.stub.reply = lambda m, p, q, h, body, nxt=nxt: (200, {"site": "chat.example.com", "output": "held", "needs_owner": True, "next": nxt})
+                self.assertIsNone(self.browser.click("@e1").next)
+        self.stub.reply = lambda m, p, q, h, body: (200, {"site": "chat.example.com", "output": "held", "needs_owner": True,
+                                                           "next": {"tool": "unbrowse_browse", "args": {"do": ["ask_owner", "a code"]}}})
+        self.assertEqual(self.browser.click("@e1").next, ["ask_owner", "a code"])
+
+    def test_next_still_accepts_a_bare_command_from_an_older_node(self):
+        self.stub.reply = lambda *args: (200, {"site": "chat.example.com", "output": "held", "next": ["click", "@e1"]})
+        self.assertEqual(self.browser.click("@e1").next, ["click", "@e1"])
+
     def test_what_a_step_learns_is_kept_once_and_the_site_it_names_is_remembered(self):
         self.assertEqual(self.browser.site, "")
         self.browser.click("@e1")
@@ -139,11 +152,29 @@ class BrowserState(unittest.TestCase):
             b.click("@e1")
         self.assertEqual(self.stub.last()["body"]["do"], ["close"])
 
+    def test_a_wait_is_waited_on_longer_than_the_wait_asked_for(self):
+        # The request carrying a wait must outlast the wait itself (as ask_owner's does), or a wait longer than the
+        # client's own timeout is cut off before the page can answer it.
+        node = UnbrowseNode(token=TOKEN, base_url=self.stub.base, session="s1")
+        waits = []
+        real = node.browse
+        node.browse = lambda *a, **k: (waits.append(k.get("timeout")), real(*a, **k))[1]
+        b = node.browser(site="shop.example")
+        b.wait(text="Export ready", timeout_ms=600_000)
+        b.wait(600_000)
+        self.assertEqual(waits, [630.0, 630.0])
+
     def test_ask_owner_sends_what_it_needs_and_the_timeout_only_when_one_is_given(self):
         self.browser.ask_owner("a code", timeout_s=120)
         self.assertEqual(self.stub.last()["body"]["do"], ["ask_owner", "a code", "--timeout", "120"])
         self.browser.ask_owner("a code")
         self.assertEqual(self.stub.last()["body"]["do"], ["ask_owner", "a code"])
+
+    def test_wait_otp_sends_target_reason_timeout_and_submit_flags(self):
+        self.browser.wait_otp("Stripe 2FA", target="@e5", timeout_s=180, submit=False)
+        self.assertEqual(self.stub.last()["body"]["do"], ["wait_otp", "@e5", "Stripe 2FA", "--timeout", "180", "--no-submit"])
+        self.browser.wait_otp()
+        self.assertEqual(self.stub.last()["body"]["do"], ["wait_otp"])
 
 
 if __name__ == "__main__":

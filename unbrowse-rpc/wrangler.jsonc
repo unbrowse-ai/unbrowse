@@ -1,6 +1,8 @@
 // The RPC gateway in production: rpc.unbrowse.ai. Deployed by the release train (.deploy/manifest.json), never by hand.
-// Secrets, never here: ALCHEMY_KEY (the "Unbrowse" team's app on Alchemy, Arc mainnet and testnet enabled), GAS_KEY,
-// SOLVER_KEY (the captcha solver account, src/captcha.js).
+// Secrets, never here: RPC_URL_ARC_MAINNET / RPC_URL_ARC_TESTNET (full upstream URLs, e.g. QuickNode; preferred when set),
+// ALCHEMY_KEY (fallback Arc RPC provider key), GAS_KEY, SOLVER_KEY (the captcha solver account, src/captcha.js),
+// CAPSOLVER_API_KEY (the walls 2captcha does not take), UNBROWSE_PROXY (the residential exit a member node is handed
+// when it has none of its own, src/exit.js).
 {
   "$schema": "https://unpkg.com/wrangler/config-schema.json",
   "name": "unbrowse-rpc",
@@ -21,6 +23,7 @@
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Members"] }],
   // Each member node's calls, per minute: well above a node's steady pace, low enough that one key can't run up the bill.
   "ratelimits": [{ "name": "PER_NODE", "namespace_id": "5042", "simple": { "limit": 600, "period": 60 } }],
-  // Invocation logs would record each request's URL, a node's pass among it: kept off, and the worker logs nothing.
+  // Invocation logs would record each request's URL, a node's pass among it: kept off. The worker's one line of its own
+  // (src/worker.js `spendLine`) names methods and counts, and only a live tail sees it.
   "observability": { "enabled": false }
 }

@@ -170,20 +170,24 @@ fn settling_waits_for_the_site_to_go_quiet_and_stops_when_the_typing_went_out() 
     // wait ends a whole quiet after the last of them, not before.
     let writer = {
         let log = log.clone();
+        // Returns when the last request was written: the sleep after it can run long on a busy machine, and "the end
+        // less 100 ms" then fell after the last request (364 ms read as under a 400 ms quiet, Gitea run 40798).
         std::thread::spawn(move || {
             use std::io::Write;
+            let mut last = std::time::Instant::now();
             for _ in 0..10 {
                 let own = format!("{}\n", serde_json::json!({ "type": "exchange", "entry": { "request": { "method": "GET", "url": "https://www.settle.example/poll" } } }));
                 std::fs::OpenOptions::new().append(true).create(true).open(&log).unwrap().write_all(own.as_bytes()).unwrap();
+                last = std::time::Instant::now();
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            std::time::Instant::now()
+            last
         })
     };
     let start = std::time::Instant::now();
     settle(site, std::time::Duration::from_millis(400), std::time::Duration::from_secs(20));
     let returned = std::time::Instant::now();
-    let last_request = writer.join().unwrap() - std::time::Duration::from_millis(100);
+    let last_request = writer.join().unwrap();
     assert!(start.elapsed() >= std::time::Duration::from_millis(1000), "the site's traffic held the quiet off: {:?}", start.elapsed());
     assert!(returned.duration_since(last_request) >= std::time::Duration::from_millis(400), "a whole quiet after the last request: {:?}", returned.duration_since(last_request));
     // A bound that comes first ends it, whatever the site goes on doing.
@@ -637,7 +641,7 @@ mod more {
             _ => ok(serde_json::json!({})),
         });
         assert_eq!(cookies_answer(site), "{\"cookies\":[]}");
-        assert_eq!(calls(&dir), vec!["|--json cookies get".to_string()]);
+        assert_eq!(calls(&dir), vec!["|--json cookies get --all".to_string()], "every cookie the browser holds, a path below the page's included");
         assert_eq!(cdp_of(&format!("www.{site}")).as_deref(), Some("ws://127.0.0.1:9/devtools/browser/x"), "by the site, whatever host names it");
         assert_eq!(profile_in_use(site), None, "no profile noted yet");
         runs_in(&sockets(), site, Path::new("/p/doorasks"));
@@ -1616,6 +1620,28 @@ mod refusals {
         assert!(!said.contains("\"press Enter\"]") && !said.contains("battery\",\"press"), "no command is folded into another: {said}");
         let one = words_run_together(&args(&["press Enter", "snapshot"])).unwrap();
         assert!(one.contains("[\"press\",\"Enter\"]") && one.contains("[\"snapshot\"]"), "{one}");
+    }
+
+    #[test]
+    fn normalize_single_run_together_command() {
+        assert_eq!(
+            normalize_run_together(&args(&["open https://a.example/x"])).unwrap(),
+            args(&["open", "https://a.example/x"])
+        );
+        assert_eq!(
+            normalize_run_together(&args(&["fill e24 lithium-ion battery"])).unwrap(),
+            args(&["fill", "e24", "lithium-ion battery"])
+        );
+        assert_eq!(
+            normalize_run_together(&args(&["snapshot -i"])).unwrap(),
+            args(&["snapshot", "-i"])
+        );
+        assert_eq!(
+            normalize_run_together(&args(&["open", "https://a.example/"])).unwrap(),
+            args(&["open", "https://a.example/"])
+        );
+        let err = normalize_run_together(&args(&["open https://a.example/", "click e1"])).unwrap_err();
+        assert!(err.starts_with("one command a call:"), "{err}");
     }
 
     /// What a script sent is looked for in the browsing log for the browser program's own time, and no longer once

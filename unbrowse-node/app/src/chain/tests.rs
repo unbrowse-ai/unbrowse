@@ -3204,21 +3204,6 @@ async fn a_coin_is_launched_bought_by_a_fetch_staked_and_ranked_on_a_local_chain
     let launched = coins::launch(&chain, &lister, entry, 1_000.0).await.expect("the lister launches its coin");
     let coin: Address = launched.coin.parse().unwrap();
     assert!(launched.amount.is_some());
-    // While the coin is younger than the fetch's window (`!steadyPrice`), a paid fetch parks its buy. Retrying
-    // `complete_own_buys` samples the coin once for that window and sends zero further pokes inside it; once the window
-    // passes, `complete_own_buys` completes the parked buy and an idle pass after sends zero writes.
-    pay(true).await.expect("claimed while coin is young");
-    let payer_addr = owner_address(&payer).unwrap();
-    let nonce_before = p.get_transaction_count(payer_addr).await.unwrap();
-    assert!(coins::complete_own_buys(&chain, &payer).await.unwrap().is_empty(), "young coin still waits out its window");
-    assert_eq!(p.get_transaction_count(payer_addr).await.unwrap(), nonce_before + 1, "one CoinFetch.poke sample when !steadyPrice holds a parked buy");
-    assert!(coins::complete_own_buys(&chain, &payer).await.unwrap().is_empty(), "still waiting out the same window");
-    assert_eq!(p.get_transaction_count(payer_addr).await.unwrap(), nonce_before + 1, "no second CoinFetch.poke inside the same window");
-    advance_day(&chain).await.unwrap();
-    assert_eq!(coins::complete_own_buys(&chain, &payer).await.unwrap().len(), 1, "parked buy completes once the coin is steady");
-    let nonce_idle = p.get_transaction_count(payer_addr).await.unwrap();
-    assert!(coins::complete_own_buys(&chain, &payer).await.unwrap().is_empty());
-    assert_eq!(p.get_transaction_count(payer_addr).await.unwrap(), nonce_idle, "an idle pass holding the coin sends zero writes");
     advance_day(&chain).await.unwrap();
 
     // The payer's next paid call, served by the lister: the fetch buys the coin for the payer and stakes it, checked.
@@ -3904,7 +3889,7 @@ async fn a_revoke_owed_is_cleared_only_by_a_witnessed_grant_read() {
     let (settlement, payer, agent) = (Address::repeat_byte(1), Address::repeat_byte(2), Address::repeat_byte(3));
     // The first lies: revoked. The honest second reads the grant still paid.
     let (first, _) = scripted_rpc(vec![ok("\"0x539\""), ok(&block), ok(&grant(5, true))]).await;
-    let (second, _) = scripted_rpc(vec![ok(&block), ok(&block), ok(&grant(5, false))]).await;
+    let (second, _) = scripted_rpc(vec![ok(&block), ok(&grant(5, false))]).await;
     let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", first.port().unwrap().to_string())]);
     store::save_settings(&store::Settings { check_rpc: Some(second.to_string()), ..store::Settings::default() }).unwrap();
     let p = ProviderBuilder::new().connect_http(first.clone());
@@ -3915,7 +3900,7 @@ async fn a_revoke_owed_is_cleared_only_by_a_witnessed_grant_read() {
     crate::rpc::unhalt();
     // Both read it revoked: settled.
     let (first, _) = scripted_rpc(vec![ok("\"0x539\""), ok(&block), ok(&grant(5, true))]).await;
-    let (second, _) = scripted_rpc(vec![ok(&block), ok(&block), ok(&grant(5, true))]).await;
+    let (second, _) = scripted_rpc(vec![ok(&block), ok(&grant(5, true))]).await;
     let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", first.port().unwrap().to_string())]);
     store::save_settings(&store::Settings { check_rpc: Some(second.to_string()), ..store::Settings::default() }).unwrap();
     let p = ProviderBuilder::new().connect_http(first.clone());

@@ -76,7 +76,7 @@ pub fn view(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
     const x = look.x(c);
     {
-        const h = look.header(c, "Logins & Cards", if (a.advanced()) "Agents get a reference to a login, never its value. Sessions stay on this node; passwords stay in your Keychain or are derived and never stored." else "Your passwords and cards stay on your computer. AI apps can sign in for you without ever seeing them.");
+        const h = look.header(c, if (a.advanced()) "Logins & Cards" else "Passwords", if (a.advanced()) "Agents get a reference to a login, never its value. Sessions stay on this node; passwords stay in your Keychain or are derived and never stored." else "Your passwords stay on this computer. AI apps can sign in for you without ever seeing them.");
         defer h.end();
         if (look.secondary(c, "Import passwords", .{ .size = .md })) a.open(.import_logins);
         if (look.primary(c, "Add login", .{ .size = .md })) {

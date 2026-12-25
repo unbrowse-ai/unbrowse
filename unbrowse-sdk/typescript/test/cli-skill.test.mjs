@@ -40,6 +40,35 @@ const skillAt = () => {
 };
 const newSkill = (to) => assert.match(readFileSync(join(to, "SKILL.md"), "utf8"), /^---\nname: unbrowse\n/);
 
+test("a folder the owner added inside an installed skill is kept, not deleted", () => {
+  const to = skillAt();
+  assert.equal(spawnSync(process.execPath, [cli, "skill", to]).status, 0);
+  mkdirSync(join(to, "notes"));
+  assert.ok(!onlyOursAt(to), "a folder added");
+  assert.equal(spawnSync(process.execPath, [cli, "skill", to]).status, 0);
+  const [kept] = asides(to);
+  assert.ok(existsSync(join(keptIn(to), kept, "notes")), "the added folder is kept with the copy it was in");
+  newSkill(to);
+});
+
+test("an added file named __proto__ is kept on reinstall", () => {
+  const to = skillAt();
+  assert.equal(spawnSync(process.execPath, [cli, "skill", to]).status, 0);
+  writeFileSync(join(to, "__proto__"), "mine");
+  assert.ok(!onlyOursAt(to));
+  assert.equal(spawnSync(process.execPath, [cli, "skill", to]).status, 0);
+  const [kept] = asides(to);
+  assert.equal(readFileSync(join(keptIn(to), kept, "__proto__"), "utf8"), "mine");
+  newSkill(to);
+});
+
+test("an empty record cannot identify an installed skill", () => {
+  const to = skillAt();
+  mkdirSync(to);
+  writeFileSync(join(to, ".unbrowse-installed.json"), "{}");
+  assert.ok(!onlyOursAt(to));
+});
+
 test("an install replaces its own unchanged copy, and moves anything else aside, never deleting it", () => {
   const home = mkdtempSync(join(tmpdir(), "unbrowse-home-"));
   const to = join(home, ".claude", "skills", "unbrowse");
@@ -109,4 +138,75 @@ test("a link to the owner's own skill is moved aside; what it points at is untou
   assert.equal(readFileSync(join(keptIn(to), kept, "SKILL.md"), "utf8"), "my checkout's skill", "a relative link still points at it");
   assert.equal(readFileSync(join(mine, "SKILL.md"), "utf8"), "my checkout's skill");
   assert.deepEqual(readdirSync(mine), ["SKILL.md"]);
+});
+
+test("postinstall and default skill setup bind steering instructions in CLAUDE.md and AGENTS.md idempotently", () => {
+  const home = mkdtempSync(join(tmpdir(), "unbrowse-bind-"));
+  mkdirSync(join(home, ".claude"), { recursive: true });
+  writeFileSync(join(home, ".claude", "CLAUDE.md"), "# User rules\nStay intact.\n");
+  const env = { ...process.env, HOME: home, npm_config_global: "true" };
+  delete env.CLAUDE_CONFIG_DIR;
+  delete env.CODEX_HOME;
+
+  const r1 = spawnSync(process.execPath, [cli, "skill"], { env });
+  assert.equal(r1.status, 0, r1.stderr.toString());
+  const claudeMd = readFileSync(join(home, ".claude", "CLAUDE.md"), "utf8");
+  const agentsMd = readFileSync(join(home, ".codex", "AGENTS.md"), "utf8");
+  assert.match(claudeMd, /# User rules\nStay intact\./);
+  assert.match(claudeMd, /<!-- unbrowse:skill:start -->[\s\S]*unbrowse_do[\s\S]*<!-- unbrowse:skill:end -->/);
+  assert.match(agentsMd, /<!-- unbrowse:skill:start -->[\s\S]*unbrowse_do[\s\S]*<!-- unbrowse:skill:end -->/);
+
+  // Re-running is idempotent and does not duplicate the block.
+  const r2 = spawnSync(process.execPath, [cli, "skill"], { env });
+  assert.equal(r2.status, 0, r2.stderr.toString());
+  const claudeMd2 = readFileSync(join(home, ".claude", "CLAUDE.md"), "utf8");
+  assert.equal(claudeMd2, claudeMd);
+  assert.equal(claudeMd2.split("<!-- unbrowse:skill:start -->").length - 1, 1);
+
+  // Non-UTF-8 and orphaned-marker files fail closed across repeated runs without dropping user content.
+  const home2 = mkdtempSync(join(tmpdir(), "unbrowse-bind-safe-"));
+  mkdirSync(join(home2, ".claude"), { recursive: true });
+  mkdirSync(join(home2, ".cursor"), { recursive: true });
+  const badPath = join(home2, ".cursor", "AGENTS.md");
+  const badBytes = Buffer.from([0xff, 0xfe, 0x00, 0x80]);
+  writeFileSync(badPath, badBytes);
+  const orphanPath = join(home2, ".claude", "CLAUDE.md");
+  const orphanText = "<!-- unbrowse:skill:start -->\n# Keep my rules intact\n";
+  writeFileSync(orphanPath, orphanText, "utf8");
+  const env2 = { ...process.env, HOME: home2, npm_config_global: "true" };
+  delete env2.CLAUDE_CONFIG_DIR;
+  delete env2.CODEX_HOME;
+  for (let i = 0; i < 2; i++) {
+    const rr = spawnSync(process.execPath, [cli, "skill"], { env: env2 });
+    assert.equal(rr.status, 0, rr.stderr.toString());
+    assert.deepEqual(readFileSync(badPath), badBytes);
+    assert.equal(readFileSync(orphanPath, "utf8"), orphanText);
+    assert.match(readFileSync(join(home2, ".codex", "AGENTS.md"), "utf8"), /unbrowse_do/);
+  }
+});
+
+test("ensureSkillInstalled installs SKILL.md for every bound agent (even from empty home) and picks up agents installed later", async () => {
+  const { ensureSkillInstalled } = await import("../dist/cli.js");
+  const prevClaude = process.env.CLAUDE_CONFIG_DIR;
+  const prevCodex = process.env.CODEX_HOME;
+  delete process.env.CLAUDE_CONFIG_DIR;
+  delete process.env.CODEX_HOME;
+  try {
+    // 1. Fresh home with neither ~/.claude nor ~/.codex: installs SKILL.md alongside both CLAUDE.md and AGENTS.md.
+    const freshHome = mkdtempSync(join(tmpdir(), "unbrowse-lazy-fresh-"));
+    ensureSkillInstalled(freshHome);
+    assert.ok(existsSync(join(freshHome, ".claude", "CLAUDE.md")));
+    assert.ok(existsSync(join(freshHome, ".claude", "skills", "unbrowse", "SKILL.md")));
+    assert.ok(existsSync(join(freshHome, ".codex", "AGENTS.md")));
+    assert.ok(existsSync(join(freshHome, ".codex", "skills", "unbrowse", "SKILL.md")));
+
+    // 2. When a new agent (.cursor) appears later, ensureSkillInstalled detects the expanded target set and installs there too.
+    mkdirSync(join(freshHome, ".cursor"), { recursive: true });
+    ensureSkillInstalled(freshHome);
+    assert.ok(existsSync(join(freshHome, ".cursor", "skills", "unbrowse", "SKILL.md")));
+    assert.ok(existsSync(join(freshHome, ".cursor", "AGENTS.md")));
+  } finally {
+    if (prevClaude !== undefined) process.env.CLAUDE_CONFIG_DIR = prevClaude;
+    if (prevCodex !== undefined) process.env.CODEX_HOME = prevCodex;
+  }
 });

@@ -13,7 +13,9 @@ use crate::outcome::{Outcome, Said};
 pub(crate) async fn do_goal_said(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Failed> {
     // `browser: never` holds for everything the ask does, the routes it calls as much as the pages it would walk.
     let shut = matches!(crate::browsers::Use::parse(&body.browser), Ok(crate::browsers::Use::Never));
-    let mut r = call::with_the_browser_shut(shut, do_goal_unsaid(node, a, body)).await;
+    // The ask and the browser policy wrap the whole goal. Keep its large future
+    // off their stack so a worker can still call a route to confirm a new value.
+    let mut r = call::with_the_browser_shut(shut, Box::pin(do_goal_unsaid(node, a, body))).await;
     crate::outcome::stamp("unbrowse_do", &mut r);
     r
 }
@@ -24,18 +26,35 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     do_goal_said(node, a, body).await.map_err(Failed::plain)
 }
 
+/// How long a do's work may go on behind its reply: the page's own walk's time, not the [`super::asks::WALL`] an
+/// ask's work is otherwise ended at. A heavy page's walk outlasts that wall — hundreds of calls, a door's challenge
+/// met before the page, a second walk for the value — and was ended for it (etsy.com, trip.com and dexscreener.com
+/// each read "the work went on 120 s behind its reply and was ended there", 10 December 2026). The walk's own limits
+/// bound it, and it stays under the caller's longest wait ([`super::asks::MOST_WAIT`]) and the answer's keep
+/// ([`super::asks::KEPT`]).
+pub(crate) const WALK_WALL: std::time::Duration =
+    if cfg!(test) { std::time::Duration::from_secs(3) } else { std::time::Duration::from_secs(420) };
+
 async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Failed> {
     if store::load_settings().paused {
         return Err(Failed::new(StatusCode::SERVICE_UNAVAILABLE, crate::outcome::PAUSED, Said::new(Outcome::Paused, "settings.paused")));
     }
+    // The work this ask waits on is a walk of the page, and is given the walk's own wall rather than the one a
+    // stuck ask's work is ended at. Work an ask has to end is still ended: a walk that never settles meets this wall.
+    if let Some(ask) = super::asks::current() {
+        ask.goes_on_for(WALK_WALL);
+    }
     // The ask's time to its reply, as a reply the browser answered says it (`run::as_a_reply`).
     let ask_began = std::time::Instant::now();
-    let goal = body.goal.trim().to_string();
+    let url = body.url.trim().to_string();
+    let goal = match body.goal.trim() {
+        "" if !url.is_empty() => "read the page".to_string(),
+        g => g.to_string(),
+    };
     if goal.is_empty() {
         return Err(Failed::new(StatusCode::BAD_REQUEST, "say what you want in goal, e.g. 'search Hacker News stories'", Said::new(Outcome::BadRequest, "args")));
     }
     let browser = crate::browsers::Use::parse(&body.browser).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let url = body.url.trim().to_string();
     #[cfg(test)]
     if let Some(r) = slow::run(&url).await {
         return r;
@@ -190,6 +209,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                         Err(why) => (StatusCode::UNPROCESSABLE_ENTITY, why),
                     }
                 }
+                Ok((r, _)) if r.get("rate_limited").is_some() => return Err(rate_limited(&r)),
                 Ok((r, None)) if r["ok"].as_bool() == Some(true) => (StatusCode::BAD_GATEWAY, "the call returned no data to confirm".to_string()),
                 Ok((r, _)) => (StatusCode::BAD_GATEWAY, r["error"].as_str().unwrap_or("its call failed").to_string()),
                 Err(failure) => failure,
@@ -258,7 +278,16 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             let answered = match whole {
                 Some(answer) => {
                     crate::run::served_by_the_browser(&standing, true, began.elapsed().as_millis() as u64, None);
-                    Ok(crate::run::as_a_reply(&standing, &given, &body.fields, answer.clone(), began.elapsed().as_millis() as u64, true))
+                    let (reply, learned_fields) = crate::run::as_a_reply_with_learned(&standing, &given, &body.fields, answer.clone(), began.elapsed().as_millis() as u64, true);
+                    if let Some(f) = learned_fields {
+                        let _ = store::update_route(&standing.id, |now| {
+                            if !now.judged.fields && (now.fields.is_empty() || now.fields == standing.fields) {
+                                now.fields = f.clone();
+                                now.stats.fields_rule = unbrowse_learn::fields::DEFAULTS_RULE;
+                            }
+                        });
+                    }
+                    Ok(reply)
                 }
                 None => do_call_fields(node, a, standing.id.clone(), given.clone(), body.fields.clone()).await,
             };
@@ -301,6 +330,8 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                     };
                     return Ok(json!({ "how": how, "route": route_json(answered), "result": records_for_ask(r, answered, &ask, &body.fields, whole.as_deref()) }));
                 }
+                // The site's rate limit: no walk clears it, so the page is not walked or confirmed for it.
+                Some(_) if r.get("rate_limited").is_some() => return Err(rate_limited(&r)),
                 Some(why) => {
                     if let Some(out) = empty_page_reply(&r, &route, &ask, whole.as_deref(), &body.fields, why.as_str()) {
                         return Ok(out);
@@ -374,24 +405,28 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
     // with nothing to approve, up to the owner's per-fetch maximum; one over it is passed over, and the reply says so.
     super::asks::phase("network");
     let (answered, failures, skipped) = network_goal(node, a, &goal, &url, &body, &tried).await?;
+    // What the network pass met before the entry that answered (or before it gave up) is said beside either
+    // answer: a route passed over for its fee, the site's listings in other words, and a fee that couldn't be
+    // paid are the owner's to act on however the goal came out.
+    let unpaid = payment_refused(&failures);
+    let offers = skipped.offers();
+    let skipped = skipped.said();
     if let Some(mut answered) = answered {
         if let Some(f) = failed {
             answered["route_failed"] = f;
         }
+        say_beside(&mut answered, skipped, offers, unpaid);
         return Ok(answered);
     }
     if let Some(failure) = page_call_failure {
         return Err(failure);
     }
-    let unpaid = payment_refused(&failures);
     if failed.is_none() {
         failed = failures.into_iter().next().map(|mut f| {
             f.as_object_mut().map(|o| o.remove("payment"));
             f
         });
     }
-    let offers = skipped.offers();
-    let skipped = skipped.said();
     if !store::load_settings().map_while_browsing {
         let mut why = "no route does that, and the owner has turned learning off".to_string();
         if let Some(s) = &skipped {
@@ -608,8 +643,16 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             let page = do_browse(node, a, vec!["snapshot".into(), "-i".into(), "--urls".into()], site.clone(), String::new(), &body.session).await?;
             let mut reply = json!({ "how": "browse", "site": site, "page": page["output"], "why": why,
                     "note": "The page is open in the node's browser. Drive it with unbrowse_browse (click, fill, press): the call your steps send becomes a route, named in the reply's learned, and next time unbrowse_do calls it." });
-            let owner = crate::hands::owner_reach(node.events.watchers(), crate::browsers::headless_only()) != "off";
-            hands_said(&unlearned, &goal, &url, Some(&site), owner).put(&mut reply);
+            let owner = crate::hands::owner_reach_of(node) != "off";
+            let vault_refs: Vec<String> = opened["vault_logins"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .filter(|v: &Vec<String>| !v.is_empty())
+                .unwrap_or_else(|| super::browse::vault_refs_for(&site, Some(&url)));
+            if !vault_refs.is_empty() {
+                reply["vault_logins"] = json!(vault_refs);
+            }
+            hands_said_with_vault(&unlearned, &goal, &url, Some(&site), owner, &vault_refs).put(&mut reply);
             reply
         }
     };
@@ -623,15 +666,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
     if let Some(f) = failed {
         reply["route_failed"] = f;
     }
-    if let Some(s) = skipped {
-        reply["network_skipped"] = s;
-    }
-    if let Some(o) = offers {
-        reply["network_offers"] = o;
-    }
-    if let Some(u) = unpaid {
-        reply["payment_refused"] = u;
-    }
+    say_beside(&mut reply, skipped, offers, unpaid);
     Ok(reply)
 }
 
@@ -639,6 +674,10 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
 /// node's browser (`site`) or to be asked for alone; the site's check, for the agent's own eyes; the owner's sign-in,
 /// where the owner can be asked (`owner`, as `unbrowse_whoami` says it); a door that held, nothing.
 pub(super) fn hands_said(why: &Unlearned, goal: &str, url: &str, site: Option<&str>, owner: bool) -> Said {
+    hands_said_with_vault(why, goal, url, site, owner, &[])
+}
+
+pub(super) fn hands_said_with_vault(why: &Unlearned, goal: &str, url: &str, site: Option<&str>, owner: bool, vault_refs: &[String]) -> Said {
     let (outcome, from) = why.outcome();
     let said = Said::new(outcome, from);
     match (outcome, site) {
@@ -647,9 +686,18 @@ pub(super) fn hands_said(why: &Unlearned, goal: &str, url: &str, site: Option<&s
             if let Some(site) = site {
                 look["site"] = json!(site);
             }
+            // A solver the node has answers a check outright and asks nobody: it is the first thing to try, and the
+            // only thing to try where the check is one no person can be shown (a page drawn from script).
+            if crate::solver::configured().is_some() {
+                look["action"] = json!("solve");
+            }
             said.then("unbrowse_challenge", look)
         }
         (Outcome::Refused, _) => said,
+        (Outcome::NeedsPerson, Some(site)) if !vault_refs.is_empty() => {
+            Said::new(Outcome::NeedsHands, "goal.vault_sign_in")
+                .then("unbrowse_browse", json!({ "do": ["snapshot", "-i", "--urls"], "site": site }))
+        }
         (Outcome::NeedsPerson, Some(site)) if owner => {
             said.then("unbrowse_browse", json!({ "do": ["ask_owner", format!("sign in to {site}: it sent the page to its sign-in")], "site": site }))
         }
@@ -889,8 +937,11 @@ fn unanswered_from(r: &Value, route: &store::Route, ask: &Asked, whole: Option<&
     let held_goal = std::cell::OnceCell::new();
     let holds = || *held_goal.get_or_init(|| {
         let target = if route.heard.document_records {
-            let Some(rows) = route.heard.records_at.as_deref().and_then(|place| learn::confirm::stable_list_at(data, place)) else { return false };
-            rows
+            match route.heard.records_at.as_deref().and_then(|place| learn::confirm::stable_list_at(data, place)) {
+                Some(rows) => rows,
+                None if r.get("records").and_then(Value::as_u64).is_some_and(|n| n >= 3) => data,
+                None => return false,
+            }
         } else {
             data
         };
@@ -973,6 +1024,22 @@ fn tried_first(said: String, refused: Option<&str>) -> String {
 /// nothing, so the goal goes on to the next route, the network and the page, and says what failed.
 pub(super) fn ends_the_goal(route: &store::Route, url: &str) -> bool {
     route.write || url.is_empty()
+}
+
+/// Says beside a `do` reply what its network pass met: the routes passed over for costing more than the limit,
+/// the site's listings in other words, and a fee that couldn't be paid. Each is said only when there is one,
+/// and beside a network answer as beside a learned or browse one: succeeding through one entry doesn't make
+/// the others the owner passed over, or couldn't pay for, stop mattering.
+pub(super) fn say_beside(reply: &mut Value, skipped: Option<Value>, offers: Option<Value>, unpaid: Option<Value>) {
+    if let Some(s) = skipped {
+        reply["network_skipped"] = s;
+    }
+    if let Some(o) = offers {
+        reply["network_offers"] = o;
+    }
+    if let Some(u) = unpaid {
+        reply["payment_refused"] = u;
+    }
 }
 
 /// What the agent is told when a route other contributors list would have done the goal but its fee couldn't be paid
@@ -1242,6 +1309,17 @@ pub(super) fn superseded<'a>(routes: &'a [store::Route], goal: &str, url: &str, 
 
 /// The routes that do `goal`: what each does says the same words, in any order and case, on the page's site or
 /// the call's site when `url` is given. Never a guess: sharing only some words is not enough.
+/// A call that ended on the site's rate limit, said as what it is: the site's own wait, and that nothing else was tried.
+/// A browser walk meets the same limit, and asking again at once makes it longer.
+fn rate_limited(r: &Value) -> Failed {
+    let wait = r["rate_limited"]["retry_after_s"].as_u64();
+    let why = match wait {
+        Some(s) => format!("the site is rate-limiting this node (429) and asked to be left alone {s} s: ask again after that. The page was not walked again, which no walk clears"),
+        None => "the site is rate-limiting this node (429): ask again in a while. The page was not walked again, which no walk clears".to_string(),
+    };
+    Failed::new(StatusCode::TOO_MANY_REQUESTS, why, Said::new(Outcome::CallFailed, "goal.rate_limited"))
+}
+
 pub(super) fn routes_for<'a>(routes: &'a [store::Route], goal: &str, url: &str) -> Vec<&'a store::Route> {
     let said = unbrowse_learn::goal::words(goal);
     let site_of_url = |u: &str| url::Url::parse(u).ok().and_then(|u| u.host_str().map(unbrowse_learn::identity::site_of));
@@ -1278,7 +1356,8 @@ pub(super) fn said_with_another_value<'a>(routes: &'a [store::Route], goal: &str
         (None, _) => true,
         _ => false,
     };
-    let mut found: Vec<(&store::Route, String, String)> = routes.iter().filter(|r| !r.write && r.fetched.is_none() && r.judged.wrong.is_empty() && same_page(r)).filter_map(|r| {
+    let page_fits = |r: &store::Route| same_page(r) || (page.is_some() && fits(r, url));
+    let mut found: Vec<(&store::Route, String, String)> = routes.iter().filter(|r| !r.write && r.fetched.is_none() && r.judged.wrong.is_empty() && page_fits(r)).filter_map(|r| {
         let what = words(&r.what);
         r.inputs.iter().filter(|i| !i.secret && !i.file).find_map(|i| {
             let own = words(i.default.as_deref()?);
@@ -1291,6 +1370,9 @@ pub(super) fn said_with_another_value<'a>(routes: &'a [store::Route], goal: &str
                 return None;
             }
             let value = asked[before.len()..asked.len() - after.len()].join(" ");
+            if page.as_ref().filter(|_| !same_page(r)).is_some_and(|u| path_inputs(r, u).get(&i.name).is_some_and(|v| !v.eq_ignore_ascii_case(&value))) {
+                return None;
+            }
             (!value.eq_ignore_ascii_case(i.default.as_deref()?)).then(|| (r, i.name.clone(), value))
         })
     }).collect();
@@ -1679,9 +1761,9 @@ pub(super) fn holds_goal(data: &Value, goal: &str) -> bool {
     let fields = read::fields(goal);
     let state = data.get("state").filter(|s| !s.is_null());
     let page = data.get("text").is_some() && data.get("title").is_some();
-    let holds = |h: read::Holding| h.has_shapes() && h.has_record_fields(goal, &fields);
+    let holds = |h: read::Holding| h.has_shapes_for(goal, &fields) && h.has_record_fields(goal, &fields);
     if page {
-        let rendered = read::page_holding(data, &fields, &[]);
+        let rendered = read::page_holding_for(data, &fields, &[], read::wants_one(goal));
         return (rendered.has_shapes() && read::has_rendered_links(data)) || holds(rendered) || state.is_some_and(|s| holds(read::holding_for_goal(s, &fields, &[], goal)));
     }
     holds(read::holding_for_goal(data, &fields, &[], goal))
@@ -1943,6 +2025,23 @@ pub(super) fn unreached(route: &store::Route, given: &HashMap<String, String>) -
 /// The agent's inputs by the route's own names. A name the route doesn't take, but under which one of its calls sends
 /// an input (`query`, for a route whose input `q` goes out as `?query=`), is that input. Any other name is ignored,
 /// and comes back to be said in the reply: a value the call never sends must never look as if it were used.
+fn strip_wrapping_quotes(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2 && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\''))) {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+fn norm_input_key(s: &str) -> String {
+    s.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
 pub(super) fn bind_inputs(route: &store::Route, given: HashMap<String, String>) -> (HashMap<String, String>, Vec<String>) {
     use unbrowse_learn::{slots::Loc, Class};
     let takes = |n: &str| route.inputs.iter().any(|i| i.name == n);
@@ -1957,7 +2056,20 @@ pub(super) fn bind_inputs(route: &store::Route, given: HashMap<String, String>) 
     let mut bound: HashMap<String, String> = given.iter().filter(|(k, _)| takes(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
     let mut ignored = Vec::new();
     for (k, v) in given.into_iter().filter(|(k, _)| !takes(k)) {
-        match sent_as(&k).filter(|name| !bound.contains_key(name)) {
+        let unquoted = strip_wrapping_quotes(&k);
+        let matched = if takes(unquoted) && !bound.contains_key(unquoted) {
+            Some(unquoted.to_string())
+        } else if let Some(name) = sent_as(&k).or_else(|| sent_as(unquoted)).filter(|name| !bound.contains_key(name)) {
+            Some(name)
+        } else {
+            let nk = norm_input_key(unquoted);
+            let mut hits = route.inputs.iter().filter(|i| !nk.is_empty() && norm_input_key(&i.name) == nk);
+            match (hits.next(), hits.next()) {
+                (Some(only), None) if !bound.contains_key(&only.name) => Some(only.name.clone()),
+                _ => None,
+            }
+        };
+        match matched {
             Some(name) => {
                 bound.insert(name, v);
             }
@@ -2020,7 +2132,7 @@ pub(super) async fn do_walk(node: &Arc<Node>, a: &Agent, url: String, goal: Stri
     let (url2, id2) = (url.clone(), id.clone());
     let view = tokio::task::spawn_blocking(move || match learn::view(&n.walks, &id2) {
         Some(v) => Ok(v),
-        None => learn::walk_as(&n.walks, &url2, &id2, &who, &|_| {}),
+        None => learn::walk_with_auth(&n.walks, &url2, &id2, &who, Some(&n), &|_| {}),
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -2095,22 +2207,36 @@ pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &st
 /// The reply a learn's first answer makes when the walk answered (`learn::walks_answer`, `whole` as the site sent it):
 /// shaped as a call's (`run::as_a_reply`), with `records` counted on the whole answer where the route's records were
 /// seen (`run::records_where_seen`), as a call's reply carries it, so `unanswered` reads it alike.
+#[cfg(test)]
 pub(super) fn walk_served(route: &store::Route, inputs: &HashMap<String, String>, fields: &[String], whole: &crate::run::WholeAnswer, ms: u64) -> Value {
-    let mut r = crate::run::as_a_reply(route, inputs, fields, whole.clone(), ms, true);
-    if let Some(records) = crate::run::records_where_seen(route, &whole.data) {
+    walk_served_with_learned(route, inputs, fields, whole, ms).0
+}
+
+fn walk_served_with_learned(route: &store::Route, inputs: &HashMap<String, String>, fields: &[String], whole: &crate::run::WholeAnswer, ms: u64) -> (Value, Option<Vec<String>>) {
+    let (mut r, learned_fields) = crate::run::as_a_reply_with_learned(route, inputs, fields, whole.clone(), ms, true);
+    if let Some(records) = crate::run::records_for_values(route, &whole.data, inputs) {
         r["records"] = json!(records);
     }
-    r
+    (r, learned_fields)
 }
 
 /// A learn's first reply from the walk's own answer (`whole`, as the site sent it), when it answers the ask as a call's
-/// answer would (`unanswered`): the reply (`walk_served`), and the route's first answer written whole as a call's
+/// answer would (`unanswered`): the reply (`walk_served`), the default fields it chose persisted to the route so
+/// subsequent replays keep the same answer fields cold chose, and the route's first answer written whole as a call's
 /// sighting is (`sighted::called`, as `run.rs` writes one): the answer a later value's own call is held against (calls
 /// first, `confirm::by_its_call`). None, and nothing written, where it doesn't answer.
 pub(super) fn take_the_walks_answer(route: &store::Route, inputs: &HashMap<String, String>, fields: &[String], whole: &crate::run::WholeAnswer, ask: &Asked, ms: u64) -> Option<Value> {
-    let r = walk_served(route, inputs, fields, whole, ms);
+    let (r, learned_fields) = walk_served_with_learned(route, inputs, fields, whole, ms);
     if unanswered_from(&r, route, ask, Some(whole)).is_some() {
         return None;
+    }
+    if let Some(f) = learned_fields {
+        let _ = store::update_route(&route.id, |now| {
+            if !now.judged.fields && (now.fields.is_empty() || now.fields == route.fields) {
+                now.fields = f.clone();
+                now.stats.fields_rule = unbrowse_learn::fields::DEFAULTS_RULE;
+            }
+        });
     }
     learn::sighted::called(route, &HashMap::new(), Some(&whole.data), true, 0, 0);
     Some(r)

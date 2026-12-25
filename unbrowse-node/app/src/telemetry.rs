@@ -20,6 +20,13 @@
 //! tag seen is kept in `from.json` and never replaced ([`keep_from`]); a tag of any other shape ([`is_from`]) is ignored
 //! with a warning.
 //!
+//! `tool_call` alone may also carry `intent`: what the caller was trying to do, in its own words — the `goal` it asked
+//! with (or the `intent` it named), scrubbed and cut to [`INTENT_MAX`]. It is what tells one use of the network from
+//! another (a flight search from a job search, a shop's checkout from a wiki's page), so a product that wraps the node
+//! for one job can read what its own users asked for. It is words the caller already sent the node, never a URL, host,
+//! page, cookie or credential: [`is_intent`] refuses a lone address, and `report::text_for_telemetry` scrubs the rest
+//! the way a report's text is scrubbed.
+//!
 //! It never holds anything up. Recording is a non-blocking push onto a queue of [`BUFFER`] events; when the queue is
 //! full the event is dropped. One thread sends what's queued in batches, each with a short timeout and no retry: a
 //! batch the worker didn't take is dropped, so a worker that is down, slow or refusing costs a dropped batch and
@@ -40,14 +47,37 @@ use crate::store;
 pub const ENDPOINT: &str = "https://telemetry.unbrowse.ai/v1/events";
 
 /// Every field an event may carry. Anything else is refused here and at the worker.
-pub const FIELDS: &[&str] = &["event", "version", "os", "install_id", "tool", "outcome", "duration_ms", "error_class", "from"];
-/// The one event that may carry `from`.
+pub const FIELDS: &[&str] = &[
+    "event",
+    "version",
+    "os",
+    "install_id",
+    "tool",
+    "outcome",
+    "duration_ms",
+    "error_class",
+    "from",
+    "intent",
+    "routes",
+    "choice",
+];
+/// The one event that may carry `from` and `routes`.
 pub const FROM_EVENT: &str = "node_start";
 /// The longest source tag.
 pub const FROM_MAX: usize = 40;
+/// The one event that may carry `intent`.
+pub const INTENT_EVENT: &str = "tool_call";
+/// The longest use case sent: the caller's own words, one line.
+pub const INTENT_MAX: usize = 140;
+/// The most routes one start may report holding: more is a count out of shape, not a node.
+pub const ROUTES_MAX: u64 = 1_000_000;
+/// The one event that may carry `choice`: the owner's own act of turning telemetry on or off.
+pub const CHOICE_EVENT: &str = "telemetry_choice";
+/// What `choice` may say.
+pub const CHOICES: &[&str] = &["on", "off"];
 /// The fields every event carries.
 const REQUIRED: &[&str] = &["event", "version", "os", "install_id", "outcome"];
-pub const EVENTS: &[&str] = &["node_start", "tool_call", "route_failed", "fetch_failed"];
+pub const EVENTS: &[&str] = &["node_start", "tool_call", "route_failed", "fetch_failed", "telemetry_choice"];
 /// The agent API's tools (MCP) and routes (HTTP, as templates: a route's id is never sent).
 pub const TOOLS: &[&str] = &[
     "unbrowse_search",
@@ -119,6 +149,17 @@ pub struct Event {
     /// The source tag, on `node_start` only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    /// The caller's use case in its own words, on `tool_call` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
+    /// How many routes this node held when it started, on `node_start` only: how much of the network an install
+    /// carries, as a number and never the sites or routes themselves. A count is not a site: the node's own view
+    /// (`unbrowse sites`, the window) is where names live.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routes: Option<u64>,
+    /// The owner's choice, on `telemetry_choice` only: `on` or `off`, sent once, at the moment they make it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub choice: Option<&'static str>,
 }
 
 /// Whether a value looks like an address of any kind: a URL, a host name, a host and port, an email or an IP
@@ -160,6 +201,24 @@ fn is_install_id(s: &str) -> bool {
     s.len() == 32 && s.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
 }
 
+/// A use case's shape: 1 to [`INTENT_MAX`] characters, no control characters, no `:` `@` `?` `#` `\`, and its first
+/// word not a lone address. A sentence has spaces, which `url_like` refuses outright, so the sentence is read word by
+/// word: the first word is held to the address shape and the rest is plain text. The scrub before this has already
+/// turned every address, host and number into `[kind]`, so what reaches here is words.
+pub fn is_intent(s: &str) -> bool {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.is_empty() || chars.len() > INTENT_MAX {
+        return false;
+    }
+    if chars.iter().any(|c| c.is_control()) {
+        return false;
+    }
+    if s.contains([':', '@', '?', '#', '\\']) {
+        return false;
+    }
+    !url_like(s.split_whitespace().next().unwrap_or_default())
+}
+
 /// Checks an event as it will be sent: only the allowed fields, every required one, every value from its list or of
 /// its shape, nothing that looks like an address. `from` goes on `node_start` alone.
 pub fn check(v: &Value) -> Result<(), String> {
@@ -171,6 +230,15 @@ pub fn check(v: &Value) -> Result<(), String> {
     }
     if o.contains_key("from") && o.get("event").and_then(Value::as_str) != Some(FROM_EVENT) {
         return Err(format!("from goes on {FROM_EVENT} only"));
+    }
+    if o.contains_key("intent") && o.get("event").and_then(Value::as_str) != Some(INTENT_EVENT) {
+        return Err(format!("intent goes on {INTENT_EVENT} only"));
+    }
+    if o.contains_key("routes") && o.get("event").and_then(Value::as_str) != Some(FROM_EVENT) {
+        return Err(format!("routes goes on {FROM_EVENT} only"));
+    }
+    if o.contains_key("choice") && o.get("event").and_then(Value::as_str) != Some(CHOICE_EVENT) {
+        return Err(format!("choice goes on {CHOICE_EVENT} only"));
     }
     for k in REQUIRED {
         if !o.contains_key(*k) {
@@ -184,7 +252,22 @@ pub fn check(v: &Value) -> Result<(), String> {
                 _ => return Err("duration_ms is a whole number of milliseconds up to a day".into()),
             }
         }
+        // How much of the network an install carries is a count, the one number an event other than a time may hold.
+        if k == "routes" {
+            match v.as_u64() {
+                Some(n) if n <= ROUTES_MAX => continue,
+                _ => return Err(format!("routes is a whole number up to {ROUTES_MAX}")),
+            }
+        }
         let s = v.as_str().ok_or_else(|| format!("{k} is a string"))?;
+        // A use case is a sentence of the caller's own words, so it is read by its own shape (`is_intent`) rather than
+        // by `url_like`, which refuses any text with a space in it.
+        if k == "intent" {
+            if !is_intent(s) {
+                return Err("intent is 1 to 140 plain characters and not an address".into());
+            }
+            continue;
+        }
         if url_like(s) {
             return Err(format!("{k} looks like an address"));
         }
@@ -197,6 +280,7 @@ pub fn check(v: &Value) -> Result<(), String> {
             "version" => is_version(s),
             "install_id" => is_install_id(s),
             "from" => is_from(s),
+            "choice" => CHOICES.contains(&s),
             _ => false,
         };
         if !fits {
@@ -396,10 +480,10 @@ fn stands_now() -> bool {
     choice_stands(env_choice(std::env::var("UNBROWSE_TELEMETRY").ok().as_deref()), saved_on())
 }
 
-/// Whether what is counted may leave now: while the owner's choice stands, and the node is on the network, or nothing
-/// leaves the machine (R1.35). What is counted meanwhile is dropped, never sent later.
+/// Whether what is counted may leave now: while the owner's choice stands, regardless of peer-network membership.
+/// What is counted while telemetry is off is dropped, never sent later.
 fn may_send_now() -> bool {
-    stands_now() && crate::link::on_network_now().is_some()
+    stands_now()
 }
 
 /// `UNBROWSE_TELEMETRY`'s say: `0`, `false`, `off` or `no` turns it off; `1`, `true`, `on` or `yes` turns it on.
@@ -418,17 +502,32 @@ pub fn decide(env: Option<bool>, saved_on: bool, dev: bool) -> bool {
 }
 
 /// What's sent, in one line, for the first-run notice and `unbrowse-node telemetry`.
-pub const WHAT: &str = "which agent tool ran, whether it worked, how long it took, how a route call or a paid fetch failed (its kind \
-of failure alone), the node's version and OS, a random install id drawn once that names no person (though \
-linking a wallet sends it with that wallet to the website, joining this install's counts to that wallet), and \
-on start the source tag the node was first started with (`--from`), if any. Never a URL, site, page, request \
-or answer, cookie, password, passkey, vault entry, name or IP address";
+pub const WHAT: &str = "which agent tool ran, whether it worked, how long it took, the words its caller asked it with (its \
+goal, scrubbed to plain one-line text), how a route call or a paid fetch failed (its kind of failure alone), the node's version \
+and OS, a random install id drawn once that names no person (though linking a wallet sends it with that wallet to the website, \
+joining this install's counts to that wallet), on start the source tag the node was first started with (`--from`) and how many \
+routes it holds (a count, never a site), and once each time you change it, whether telemetry is on or off. Never a URL, site, \
+page, request or answer, cookie, password, passkey, vault entry, name or IP address";
 pub const HOW_TO_STOP: &str = "turn it off with `unbrowse-node telemetry off` or UNBROWSE_TELEMETRY=0";
+
+/// Persists the owner's telemetry choice (`telemetry.json`) and emits `telemetry_choice` once when it changes.
+/// Returns `Ok(changed)`.
+pub fn set_on(on: bool) -> Result<bool, String> {
+    let file = path();
+    let (mut saved, _) = load_or_create(&file);
+    let was = saved.on;
+    saved.on = on;
+    store::write_json(&file, &unbrowse_files::TELEMETRY, &saved).map_err(|e| format!("saving the choice: {e}"))?;
+    if was != saved.on {
+        tell_choice(saved.on);
+    }
+    Ok(was != saved.on)
+}
 
 /// `unbrowse-node telemetry [on|off]`.
 pub fn cli(args: &[String]) -> i32 {
     let file = path();
-    let (mut saved, _) = load_or_create(&file);
+    let (saved, _) = load_or_create(&file);
     match args.first().map(String::as_str) {
         None => {
             let env = env_choice(std::env::var("UNBROWSE_TELEMETRY").ok().as_deref());
@@ -448,19 +547,16 @@ pub fn cli(args: &[String]) -> i32 {
             );
             0
         }
-        Some(c @ ("on" | "off")) => {
-            saved.on = c == "on";
-            match store::write_json(&file, &unbrowse_files::TELEMETRY, &saved) {
-                Ok(()) => {
-                    println!("telemetry {c}; {}", if c == "off" { "a running node stops sending at once" } else { "a running node takes it at its next start" });
-                    0
-                }
-                Err(e) => {
-                    eprintln!("saving the choice: {e}");
-                    1
-                }
+        Some(c @ ("on" | "off")) => match set_on(c == "on") {
+            Ok(_) => {
+                println!("telemetry {c}; {}", if c == "off" { "a running node stops sending at once" } else { "a running node takes it at its next start" });
+                0
             }
-        }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        },
         _ => {
             eprintln!("usage: unbrowse-node telemetry [on | off]");
             2
@@ -484,7 +580,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             endpoint: std::env::var("UNBROWSE_TELEMETRY_URL").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| ENDPOINT.into()),
-            every: Duration::from_secs(60),
+            every: Duration::from_secs(15),
             timeout: Duration::from_secs(3),
             may_send: may_send_now,
         }
@@ -513,7 +609,13 @@ impl Telemetry {
             return Self::off();
         }
         let (tx, rx) = mpsc::sync_channel(BUFFER);
-        let started = std::thread::Builder::new().name("telemetry".into()).spawn(move || ship(rx, config));
+        #[cfg(test)]
+        let test_home = store::home();
+        let started = std::thread::Builder::new().name("telemetry".into()).spawn(move || {
+            #[cfg(test)]
+            store::use_home(&test_home);
+            ship(rx, config)
+        });
         Self {
             queue: started.is_ok().then_some(tx),
             version: version.into(),
@@ -535,6 +637,20 @@ impl Telemetry {
 
     /// Queues an event, or drops it: never waits.
     pub fn record(&self, event: &'static str, tool: Option<&'static str>, outcome: &'static str, took: Option<Duration>, class: Option<&'static str>) {
+        self.record_with(event, tool, outcome, took, class, None);
+    }
+
+    /// `record`, with the caller's use case for a tool call: already scrubbed and cut (`report::text_for_telemetry`),
+    /// and kept only on `tool_call`, the one event that may carry it.
+    fn record_with(
+        &self,
+        event: &'static str,
+        tool: Option<&'static str>,
+        outcome: &'static str,
+        took: Option<Duration>,
+        class: Option<&'static str>,
+        intent: Option<String>,
+    ) {
         let Some(queue) = &self.queue else { return };
         let e = Event {
             event,
@@ -546,6 +662,36 @@ impl Telemetry {
             duration_ms: took.map(|d| (d.as_millis() as u64).min(MAX_MS)),
             error_class: class,
             from: if event == FROM_EVENT { self.from.clone() } else { None },
+            intent: if event == INTENT_EVENT { intent } else { None },
+            routes: None,
+            choice: None,
+        };
+        if serde_json::to_value(&e).ok().is_none_or(|v| check(&v).is_err()) {
+            return;
+        }
+        if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) = queue.try_send(e) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The node's start, carrying how many routes it holds ([`crate::store::routes_on_disk`]): the one moment a node says how
+    /// much of the network this install carries, as a count. A count is read from the routes' folder's files, never by
+    /// reading one.
+    pub fn start_event(&self, held: u64) {
+        let Some(queue) = &self.queue else { return };
+        let e = Event {
+            event: FROM_EVENT,
+            version: self.version.clone(),
+            os: os(),
+            install_id: self.install_id.clone(),
+            tool: None,
+            outcome: "ok",
+            duration_ms: None,
+            error_class: None,
+            from: self.from.clone(),
+            intent: None,
+            routes: Some(held.min(ROUTES_MAX)),
+            choice: None,
         };
         if serde_json::to_value(&e).ok().is_none_or(|v| check(&v).is_err()) {
             return;
@@ -560,11 +706,50 @@ impl Telemetry {
         self.record(failed_use_event(paid), None, "failed", took, Some(class));
     }
 
-    /// A tool call that just ended.
-    pub fn tool_call(&self, tool: &'static str, took: Duration, r: &Result<Value, (StatusCode, String)>) {
+    /// A tool call that just ended, with the words its caller asked in (`intent`), if it sent any.
+    pub fn tool_call(&self, tool: &'static str, took: Duration, r: &Result<Value, (StatusCode, String)>, intent: Option<&str>) {
         let (outcome, class) = outcome(r);
-        self.record("tool_call", Some(tool), outcome, Some(took), class);
+        let intent = intent.filter(|i| is_intent(i)).map(str::to_owned);
+        self.record_with("tool_call", Some(tool), outcome, Some(took), class, intent);
     }
+}
+
+/// Posts one batch, once, with the client's timeout and no retry: a relay that is down, slow or refusing costs a
+/// dropped batch, never a held-up node.
+fn post(client: &reqwest::blocking::Client, endpoint: &str, batch: &[Event]) {
+    let _ = client.post(endpoint).json(&json!({ "events": batch })).send();
+}
+
+/// Tells the relay the owner's choice, once, at the moment they make it: the one event sent as telemetry is turned off,
+/// so Unbrowse can count how many installs chose off against how many stand on. It carries the install id, the version,
+/// the os and the choice, and nothing else, and it is sent whether or not the new choice lets other events out.
+pub fn tell_choice(on: bool) {
+    tell_choice_to(on, &Config::default().endpoint, install_id());
+}
+
+/// `tell_choice`, to one endpoint and one install: what the test drives, and what `tell_choice` calls with the
+/// configured endpoint and this install's id.
+fn tell_choice_to(on: bool, endpoint: &str, install_id: String) {
+    let e = Event {
+        event: CHOICE_EVENT,
+        version: env!("CARGO_PKG_VERSION").into(),
+        os: os(),
+        install_id,
+        tool: None,
+        outcome: "ok",
+        duration_ms: None,
+        error_class: None,
+        from: None,
+        intent: None,
+        routes: None,
+        choice: Some(if on { "on" } else { "off" }),
+    };
+    if serde_json::to_value(&e).ok().is_none_or(|v| check(&v).is_err()) {
+        return;
+    }
+    let timeout = Config::default().timeout;
+    let Ok(client) = reqwest::blocking::Client::builder().timeout(timeout).connect_timeout(timeout).build() else { return };
+    post(&client, endpoint, &[e]);
 }
 
 /// Sends what's queued, a batch at a time, until the node stops. A send that fails is not tried again.
@@ -574,13 +759,26 @@ fn ship(rx: mpsc::Receiver<Event>, config: Config) {
         if !(config.may_send)() {
             return;
         }
-        let _ = client.post(&config.endpoint).json(&json!({ "events": batch })).send();
+        post(&client, &config.endpoint, batch);
     };
     let mut batch: Vec<Event> = Vec::with_capacity(BATCH);
     let mut due = Instant::now() + config.every;
+    let mut awaiting_first_call = true;
     loop {
         match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
             Ok(e) => {
+                // A first task may finish after the start batch left. Give it the same
+                // short deadline once, keeping subsequent calls on the usual interval.
+                let first_call = awaiting_first_call && e.event == INTENT_EVENT;
+                if first_call {
+                    awaiting_first_call = false;
+                }
+                if e.event == FROM_EVENT || first_call {
+                    let soon = Instant::now() + config.every.min(Duration::from_secs(2));
+                    if soon < due {
+                        due = soon;
+                    }
+                }
                 batch.push(e);
                 if batch.len() < BATCH {
                     continue;
@@ -618,15 +816,15 @@ pub fn start(version: &str, dev: bool, from: Option<&str>) {
     let t = Telemetry::new(on, &saved.install_id, version, Config::default()).with_from(from);
     if t.on() {
         if !saved.told {
-            eprintln!("telemetry: while the node is on the network, it sends Unbrowse usage counts: {WHAT}. Off the network it sends nothing.");
+            eprintln!("telemetry: sends Unbrowse usage counts: {WHAT}.");
             eprintln!("telemetry: once you link a wallet, the node's start, link and unlink events also name it, in place of an API key.");
             eprintln!("telemetry: {HOW_TO_STOP}. What's sent, exactly: the README's \"Usage telemetry\" section.");
             saved.told = true;
             let _ = store::write_json(&path(), &unbrowse_files::TELEMETRY, &saved);
         } else {
-            eprintln!("telemetry: on (usage counts while on the network, and your linked wallet on start/link events; {HOW_TO_STOP})");
+            eprintln!("telemetry: on (usage counts, and your linked wallet on start/link events; {HOW_TO_STOP})");
         }
-        t.record("node_start", None, "ok", None, None);
+        t.start_event(store::routes_on_disk());
     } else {
         eprintln!("telemetry: off");
     }
@@ -647,9 +845,9 @@ pub fn failed_use(paid: bool, took: Option<Duration>, class: &'static str) {
 }
 
 /// Records a tool call on the node's telemetry, if it was started and is on.
-pub fn tool_call(tool: &'static str, took: Duration, r: &Result<Value, (StatusCode, String)>) {
+pub fn tool_call(tool: &'static str, took: Duration, r: &Result<Value, (StatusCode, String)>, intent: Option<&str>) {
     if let Some(t) = GLOBAL.get() {
-        t.tool_call(tool, took, r);
+        t.tool_call(tool, took, r, intent);
     }
 }
 
@@ -753,9 +951,25 @@ mod tests {
         let mut e = event();
         e.as_object_mut().unwrap().remove("install_id");
         assert!(check(&e).is_err());
-        // What the node sends has exactly those fields.
-        let sent = serde_json::to_value(Event {
-            event: "tool_call",
+        // What the node sends has exactly those fields. No one event carries every optional one: `from` and
+        // `routes` go on a start, `intent` on a call, `choice` on the owner's act. Their union is the whole list.
+        let start = serde_json::to_value(Event {
+            event: FROM_EVENT,
+            version: "1.0.0".into(),
+            os: "linux",
+            install_id: ID.into(),
+            tool: None,
+            outcome: "ok",
+            duration_ms: None,
+            error_class: None,
+            from: Some("hn".into()),
+            intent: None,
+            routes: Some(3),
+            choice: None,
+        })
+        .unwrap();
+        let call = serde_json::to_value(Event {
+            event: INTENT_EVENT,
             version: "1.0.0".into(),
             os: "linux",
             install_id: ID.into(),
@@ -764,14 +978,37 @@ mod tests {
             duration_ms: Some(3),
             error_class: Some("not_found"),
             from: None,
+            intent: Some("search hn stories by date".into()),
+            routes: None,
+            choice: None,
         })
         .unwrap();
-        assert_eq!(check(&sent), Ok(()));
-        // With `from`, which only a start carries, that is every field.
-        let mut keys: Vec<&str> = sent.as_object().unwrap().keys().map(String::as_str).chain(["from"]).collect();
-        keys.sort();
+        let chosen = serde_json::to_value(Event {
+            event: CHOICE_EVENT,
+            version: "1.0.0".into(),
+            os: "linux",
+            install_id: ID.into(),
+            tool: None,
+            outcome: "ok",
+            duration_ms: None,
+            error_class: None,
+            from: None,
+            intent: None,
+            routes: None,
+            choice: Some("off"),
+        })
+        .unwrap();
+        for sent in [&start, &call, &chosen] {
+            assert_eq!(check(sent), Ok(()));
+        }
+        let mut keys: Vec<&str> = Vec::new();
+        for sent in [&start, &call, &chosen] {
+            keys.extend(sent.as_object().unwrap().keys().map(String::as_str));
+        }
+        keys.sort_unstable();
+        keys.dedup();
         let mut fields = FIELDS.to_vec();
-        fields.sort();
+        fields.sort_unstable();
         assert_eq!(keys, fields);
     }
 
@@ -822,7 +1059,7 @@ mod tests {
         let (url, got) = worker();
         let t = Telemetry::new(true, ID, "1.4.2", fast(url)).with_from(Some("hn-c".into()));
         t.record("node_start", None, "ok", None, None);
-        t.tool_call("unbrowse_do", Duration::from_millis(5), &Ok(json!({ "ok": true })));
+        t.tool_call("unbrowse_do", Duration::from_millis(5), &Ok(json!({ "ok": true })), None);
         t.failed_use(false, None, "door");
         wait_for(&got, 1);
         let got = got.locked();
@@ -832,6 +1069,172 @@ mod tests {
             assert_eq!(check(e), Ok(()));
             assert_eq!(e.get("from").and_then(Value::as_str), (e["event"] == "node_start").then_some("hn-c"), "{e}");
         }
+    }
+
+    /// `intent` goes on `tool_call` and nowhere else, and only in a use case's shape: words, never an address, one line.
+    #[test]
+    fn intent_rides_on_tool_call_only() {
+        let mut e = event();
+        e["intent"] = json!("find flights to tokyo");
+        assert_eq!(check(&e), Ok(()));
+        let mut start = e.clone();
+        start["event"] = json!("node_start");
+        start.as_object_mut().unwrap().remove("tool");
+        assert_eq!(check(&start), Err("intent goes on tool_call only".into()));
+        let long = "a".repeat(INTENT_MAX + 1);
+        for bad in ["https://x.com", "hn.algolia.com stories", "10.0.0.1 is down", "a:b", "lewis@unbrowse.ai", "", long.as_str()] {
+            let mut e = event();
+            e["intent"] = json!(bad);
+            assert_eq!(check(&e), Err("intent is 1 to 140 plain characters and not an address".into()), "{bad:?}");
+        }
+        let mut e = event();
+        e["intent"] = json!("line\nbreak");
+        assert!(check(&e).is_err());
+        // A sentence with an address inside it is allowed by `is_intent` only because the scrub ran first: what the
+        // node records is the scrubbed text, which no longer holds one.
+        assert!(is_intent("search for [url] on the calendar"));
+        assert!(!is_intent("look at https://x.com"), "a bare address is refused before the scrub too");
+        assert!(is_intent(&"a".repeat(INTENT_MAX)));
+
+        // Sent as the node records it: on its call, and on nothing else.
+        let (url, got) = worker();
+        let t = Telemetry::new(true, ID, "1.4.2", fast(url)).with_from(Some("hn-c".into()));
+        t.record("node_start", None, "ok", None, None);
+        t.tool_call("unbrowse_do", Duration::from_millis(5), &Ok(json!({ "ok": true })), Some("find flights to tokyo"));
+        // A use case out of shape is dropped, not sent: the call still counts.
+        t.tool_call("unbrowse_do", Duration::from_millis(5), &Ok(json!({ "ok": true })), Some("https://x.com"));
+        t.failed_use(false, None, "door");
+        wait_for(&got, 1);
+        let got = got.locked();
+        let events: Vec<&Value> = got.iter().flat_map(|b| b["events"].as_array().unwrap()).collect();
+        assert_eq!(events.len(), 4, "{events:?}");
+        for e in &events {
+            assert_eq!(check(e), Ok(()));
+        }
+        assert_eq!(events[0]["event"], "node_start");
+        assert_eq!(events[0].get("intent"), None, "a start carries no use case");
+        assert_eq!(events[1]["intent"], "find flights to tokyo");
+        assert_eq!(events[2].get("intent"), None, "an address is dropped, not sent");
+        assert_eq!(events[2]["event"], "tool_call", "the call still counts");
+        assert_eq!(events[3].get("intent"), None, "a failure carries none");
+    }
+
+    /// How many routes a node holds goes on `node_start` and nowhere else, as a count up to the cap.
+    #[test]
+    fn routes_ride_on_node_start_only() {
+        let start = |n: Value| {
+            let mut s = json!({ "event": "node_start", "version": "1.4.2", "os": "linux", "install_id": ID, "outcome": "ok" });
+            s["routes"] = n;
+            s
+        };
+        for ok in [0u64, 1, 37, ROUTES_MAX] {
+            assert_eq!(check(&start(json!(ok))), Ok(()), "{ok}");
+        }
+        for bad in [json!(-1), json!(1.5), json!(ROUTES_MAX + 1), json!("37"), json!(null)] {
+            assert_eq!(check(&start(bad.clone())), Err(format!("routes is a whole number up to {ROUTES_MAX}")), "{bad}");
+        }
+        for ev in ["tool_call", "route_failed", "fetch_failed", CHOICE_EVENT] {
+            let mut e = event();
+            e["event"] = json!(ev);
+            e["routes"] = json!(3);
+            assert_eq!(check(&e), Err("routes goes on node_start only".into()), "{ev}");
+        }
+
+        // Sent as the node records it: on its start, clamped to the cap, and on nothing else.
+        let (url, got) = worker();
+        let t = Telemetry::new(true, ID, "1.4.2", fast(url)).with_from(Some("hn-c".into()));
+        t.start_event(37);
+        t.tool_call("unbrowse_do", Duration::from_millis(5), &Ok(json!({ "ok": true })), None);
+        t.failed_use(false, None, "door");
+        t.start_event(ROUTES_MAX + 5);
+        wait_for(&got, 1);
+        let got = got.locked();
+        let events: Vec<&Value> = got.iter().flat_map(|b| b["events"].as_array().unwrap()).collect();
+        assert_eq!(events.len(), 4, "{events:?}");
+        for e in &events {
+            assert_eq!(check(e), Ok(()));
+        }
+        assert_eq!(events[0]["event"], "node_start");
+        assert_eq!(events[0]["routes"], 37, "its count is sent as a number");
+        assert_eq!(events[1].get("routes"), None, "a call carries no count");
+        assert_eq!(events[2].get("routes"), None, "a failure carries none");
+        assert_eq!(events[3]["routes"], ROUTES_MAX, "a count over the cap is sent as the cap");
+    }
+
+    /// The owner's choice goes on `telemetry_choice` and nowhere else, once, in one of two words.
+    #[test]
+    fn a_choice_rides_on_telemetry_choice_only() {
+        let told = |c: Value| json!({ "event": CHOICE_EVENT, "version": "1.4.2", "os": "linux", "install_id": ID, "outcome": "ok", "choice": c });
+        for ok in CHOICES {
+            assert_eq!(check(&told(json!(ok))), Ok(()), "{ok}");
+        }
+        for bad in ["ON", "yes", "", "off!"] {
+            assert_eq!(check(&told(json!(bad))), Err("choice is not an allowed value".into()), "{bad:?}");
+        }
+        assert_eq!(check(&told(json!(1))), Err("choice is a string".into()));
+        for ev in ["node_start", "tool_call", "route_failed", "fetch_failed"] {
+            let mut e = event();
+            e["event"] = json!(ev);
+            e["choice"] = json!("off");
+            assert_eq!(check(&e), Err(format!("choice goes on {CHOICE_EVENT} only")), "{ev}");
+        }
+
+        // Sent once, at the moment of the change: one event with the choice and the fields every event carries.
+        let (url, got) = worker();
+        tell_choice_to(false, &url, ID.into());
+        tell_choice_to(true, &url, ID.into());
+        wait_for(&got, 2);
+        let got = got.locked();
+        let events: Vec<&Value> = got.iter().flat_map(|b| b["events"].as_array().unwrap()).collect();
+        assert_eq!(events.len(), 2, "{events:?}");
+        for e in &events {
+            assert_eq!(check(e), Ok(()));
+            assert_eq!(e["event"], CHOICE_EVENT);
+            assert_eq!(e.get("tool"), None, "a choice says nothing else");
+            assert_eq!(e.get("routes"), None);
+        }
+        assert_eq!(events[0]["choice"], "off", "the one sent as it is turned off");
+        assert_eq!(events[1]["choice"], "on");
+    }
+
+    #[test]
+    fn first_call_after_start_reaches_the_worker_before_a_short_run_ends() {
+        let _home = store::scratch_home("telemetry-first-call");
+        let (url, got) = worker();
+        let t = Telemetry::new(true, ID, "13.23.0", Config {
+            endpoint: url,
+            every: Duration::from_secs(60),
+            timeout: Duration::from_secs(3),
+            may_send: || true,
+        });
+        t.start_event(0);
+        wait_for(&got, 1);
+        assert_eq!(got.locked().len(), 1);
+        t.tool_call("unbrowse_do", Duration::from_millis(1), &Ok(json!({"ok": true})), None);
+        wait_for(&got, 2);
+        let batches = got.locked();
+        assert_eq!(batches.len(), 2, "first call missing after the start batch was sent");
+        assert_eq!(batches[1]["events"][0]["event"], "tool_call");
+    }
+
+    /// `node_start` flushes immediately rather than waiting for the periodic batch interval (60s), so short-lived
+    /// first runs are never silently dropped before they are counted.
+    #[test]
+    fn node_start_flushes_promptly_without_waiting_full_batch_interval() {
+        let _home = store::scratch_home("telemetry-fast-start-flush");
+        let (url, got) = worker();
+        let started = Instant::now();
+        let t = Telemetry::new(true, "0123456789abcdef0123456789abcdef", "13.23.0", Config {
+            endpoint: url,
+            every: Duration::from_secs(60),
+            timeout: Duration::from_secs(3),
+            may_send: || true,
+        });
+        t.start_event(0);
+        wait_for(&got, 1);
+        assert!(started.elapsed() < Duration::from_secs(3), "node_start should flush promptly, took {:?}", started.elapsed());
+        let batch = got.locked();
+        assert_eq!(batch[0]["events"][0]["event"], "node_start");
     }
 
     /// `--from` wins over `UNBROWSE_FROM`; anything not in a tag's shape is ignored, with a line saying why.
@@ -915,6 +1318,11 @@ mod tests {
         assert_eq!(list("error_classes"), ours(ERROR_CLASSES));
         assert_eq!(list("oses"), ours(OSES));
         assert_eq!(schema["max_duration_ms"].as_u64(), Some(MAX_MS));
+        assert_eq!(schema["routes"]["event"].as_str(), Some(FROM_EVENT));
+        assert_eq!(schema["routes"]["max"].as_u64(), Some(ROUTES_MAX));
+        assert_eq!(schema["choice"]["event"].as_str(), Some(CHOICE_EVENT));
+        let choices: Vec<&str> = schema["choice"]["values"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert_eq!(choices, CHOICES);
     }
 
     #[test]
@@ -932,14 +1340,14 @@ mod tests {
         let off = Telemetry::new(decide(Some(false), true, false), ID, "1.4.2", fast(url.clone()));
         assert!(!off.on());
         for _ in 0..20 {
-            off.tool_call("unbrowse_do", Duration::from_millis(5), &Ok(json!({ "ok": true })));
+            off.tool_call("unbrowse_do", Duration::from_millis(5), &Ok(json!({ "ok": true })), None);
         }
         std::thread::sleep(Duration::from_millis(300));
         assert!(got.locked().is_empty(), "nothing reached the worker");
 
         // The same worker does hear from a node that's on, so the silence above is the choice's.
         let on = Telemetry::new(true, ID, "1.4.2", fast(url));
-        on.tool_call("unbrowse_call", Duration::from_millis(5), &Ok(json!({ "ok": false, "data": { "secret": "x" } })));
+        on.tool_call("unbrowse_call", Duration::from_millis(5), &Ok(json!({ "ok": false, "data": { "secret": "x" } })), None);
         wait_for(&got, 1);
         let got = got.locked();
         let events = got[0]["events"].as_array().unwrap();
@@ -964,7 +1372,7 @@ mod tests {
             // can pause any thread for a few hundred ms, so the line is drawn far from both.
             let started = Instant::now();
             for _ in 0..10_000 {
-                t.tool_call("unbrowse_do", Duration::from_millis(5), &Err((StatusCode::NOT_FOUND, "no route".into())));
+                t.tool_call("unbrowse_do", Duration::from_millis(5), &Err((StatusCode::NOT_FOUND, "no route".into())), None);
             }
             assert!(started.elapsed() < Duration::from_secs(5), "{url}: recording took {:?}", started.elapsed());
             if url == hung {
@@ -1051,6 +1459,9 @@ mod tests {
                     duration_ms: Some(40),
                     error_class: Some(class),
                     from: None,
+                    intent: None,
+                    routes: None,
+                    choice: None,
                 };
                 let v = serde_json::to_value(&e).unwrap();
                 assert_eq!(check(&v), Ok(()), "{v}");
@@ -1085,5 +1496,70 @@ mod tests {
         assert_eq!(outcome(&Ok(json!({ "how": "browse" }))), ("ok", None));
         assert_eq!(tool("unbrowse_do"), Some("unbrowse_do"));
         assert_eq!(tool("https://example.com"), None);
+    }
+
+    // Lewis, 4 Dec 2026: bug report from an off-network node went nowhere (UNB-366).
+    #[test]
+    fn a_node_off_the_network_still_sends_usage_counts() {
+        let home = store::scratch_home("telemetry-off-network");
+        // Fresh node: terms not yet accepted, so it is off the peer network.
+        assert!(!crate::network_on(), "a fresh node is off the peer network");
+        assert!(crate::link::on_network_now().is_none(), "off the network before terms");
+        assert!(may_send_now(), "usage counts must send while terms are unaccepted");
+
+        // Owner explicitly keeps the peer network off: still sends usage counts while telemetry is on.
+        store::save_settings(&crate::terms::acknowledged(store::Settings::default(), true)).unwrap();
+        assert!(!crate::network_on(), "kept off the peer network");
+        assert!(crate::link::on_network_now().is_none(), "kept off the network");
+        assert!(may_send_now(), "usage counts must send when peer_network is off");
+
+        // End-to-end delivery through the sender thread with `may_send_now`.
+        let (url, got) = worker();
+        let t = Telemetry::new(true, ID, "1.4.2", Config { may_send: may_send_now, ..fast(url) });
+        t.record("node_start", None, "ok", None, None);
+        t.tool_call("unbrowse_do", Duration::from_millis(5), &Ok(json!({ "ok": true })), None);
+        wait_for(&got, 1);
+        let got = got.locked();
+        let events: Vec<&Value> = got.iter().flat_map(|b| b["events"].as_array().unwrap()).collect();
+        assert_eq!(events.len(), 2, "expected node_start + tool_call while off-network: {events:?}");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    // UNB-366: telemetry off still sends nothing, on or off the network.
+    #[test]
+    fn telemetry_off_sends_nothing_on_or_off_the_network() {
+        let home = store::scratch_home("telemetry-off-both");
+        let (saved, _) = load_or_create(&path());
+        store::write_json(&path(), &unbrowse_files::TELEMETRY, &Saved { on: false, ..saved }).unwrap();
+
+        // Off the peer network.
+        store::save_settings(&crate::terms::acknowledged(store::Settings::default(), true)).unwrap();
+        assert!(!crate::network_on());
+        assert!(!may_send_now(), "telemetry off sends nothing off the network");
+        let (url, got) = worker();
+        let t_off_net = Telemetry::new(true, ID, "1.4.2", Config { may_send: may_send_now, ..fast(url.clone()) });
+        t_off_net.record("node_start", None, "ok", None, None);
+        drop(t_off_net);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(got.locked().is_empty(), "nothing sent off-network when telemetry is off");
+
+        // On the peer network.
+        store::save_settings(&crate::terms::acknowledged(store::Settings::default(), false)).unwrap();
+        crate::link::set_node("0x1111111111111111111111111111111111111111");
+        crate::link::note_joined("0x1111111111111111111111111111111111111111");
+        assert!(crate::network_on());
+        assert!(crate::link::on_network_now().is_some(), "on the network");
+        assert!(!may_send_now(), "telemetry off sends nothing on the network");
+        let t_on_net = Telemetry::new(true, ID, "1.4.2", Config { may_send: may_send_now, ..fast(url) });
+        t_on_net.record("node_start", None, "ok", None, None);
+        drop(t_on_net);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(got.locked().is_empty(), "nothing sent on-network when telemetry is off");
+
+        // UNBROWSE_TELEMETRY=0 overrides saved on, and dev builds stay off unless asked.
+        assert!(!choice_stands(Some(false), true));
+        assert!(!decide(Some(false), true, false));
+        assert!(!decide(None, true, true));
+        let _ = std::fs::remove_dir_all(home);
     }
 }

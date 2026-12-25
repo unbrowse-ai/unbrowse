@@ -1,0 +1,26 @@
+{
+  "claim": "An already-running site browser seeds kept jar cookies when opening a new subdomain or after a fresher jar lands on disk",
+  "test": [
+    ".contracts/regressions/node_test.sh",
+    "browse::order_tests::running_browser_needs_seed_for_new_subdomain_or_fresher_jar"
+  ],
+  "requires": [
+    "seed-host-cookie-origin-url"
+  ],
+  "uses_evidence_from": [
+    "seed-host-cookie-origin-url"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/browse.rs"
+  ],
+  "role": "behavioral",
+  "against": "dbe130bd",
+  "verifier_inputs": [
+    ".contracts/regressions/node_test.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-10T08:57:05.262743+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

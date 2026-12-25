@@ -13,6 +13,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -37,6 +38,17 @@ def run(env: dict, argv: list, cwd: pathlib.Path | None = None) -> subprocess.Co
     full.pop("CLAUDE_BIN", None) if "CLAUDE_BIN" not in env else None
     return subprocess.run([sys.executable, str(SCRIPT), *argv], env=full, capture_output=True, text=True,
                           cwd=str(cwd) if cwd else None)
+
+
+def opencode_v2(binary: str | None) -> str | None:
+    """Return binary only when it is OpenCode 2.x (accepts --standalone), not an unpinned 1.x CLI on runner PATH."""
+    if not binary:
+        return None
+    try:
+        probe = subprocess.run([binary, "--help"], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return binary if probe.returncode == 0 and "--standalone" in (probe.stdout + probe.stderr) else None
 
 
 class ClaudeIsTheDefault(unittest.TestCase):
@@ -520,6 +532,159 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertIn("orca/orcacyber-zero-1.5", routed["models"])
             self.assertNotIn("sk-orca-test", (d / "config.json").read_text(), "the config holds the key itself")
 
+    def test_surplus_requires_its_own_key_and_isolates_mcp(self):
+        import http.server
+        import threading
+
+        seen = []
+        mode = {"reply": "ok"}
+
+        class MockSurplus(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                auth = self.headers.get("Authorization")
+                seen.append({"path": self.path, "auth": auth, "model": body.get("model"), "stream": body.get("stream")})
+                if auth != "Bearer fixture":
+                    raw = json.dumps({"error": {"message": "invalid api key"}}).encode("utf-8")
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                if body.get("stream"):
+                    chunks = [
+                        {"id": "c1", "object": "chat.completion.chunk", "created": 1700000000,
+                         "model": body.get("model"), "choices": [{"index": 0, "delta": {"role": "assistant", "content": "pong"}, "finish_reason": None}]},
+                        {"id": "c1", "object": "chat.completion.chunk", "created": 1700000000,
+                         "model": body.get("model"), "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                         "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}},
+                    ]
+                    raw = ("".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n").encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                payloads = {
+                    "ok": {
+                        "id": "chatcmpl-preflight",
+                        "object": "chat.completion",
+                        "model": body.get("model"),
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                    },
+                    "error_200": {"id": "req-1", "error": {"message": "model unavailable"}},
+                    "id_only": {"id": "req-2"},
+                    "empty_choices": {"id": "req-3", "choices": []},
+                }
+                raw = json.dumps(payloads[mode["reply"]]).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), MockSurplus)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base_url = f"http://127.0.0.1:{port}/v1"
+            fixture_key = "fixture"
+            rejected_key = "wrong-placeholder"
+            with tempfile.TemporaryDirectory() as directory:
+                d = pathlib.Path(directory)
+                fake(d, "opencode", f'cp "$OPENCODE_CONFIG" "{d / "config.json"}"\n'
+                     'test "$SURPLUS_API_KEY" = fixture && test -z "$OPENAI_API_KEY" || exit 1\n'
+                     "printf '%s\\n' '{\"type\":\"text\",\"part\":{\"text\":\"ok\"}}'\n")
+                # Untrusted or unisolated endpoint overrides must be rejected before any request is sent.
+                for bad_url, test_flag in (
+                    ("http://evil.example/v1", "1"),
+                    ("https://evil.example/v1", "1"),
+                    (base_url, ""),
+                ):
+                    before = len(seen)
+                    probe_env = self.env(d, AGENT_AUTH="surplus", AGENT_CLI="claude", SURPLUS_BASE_URL=bad_url)
+                    probe_env["SURPLUS_API_KEY"] = fixture_key
+                    if test_flag:
+                        probe_env["AGENT_CLI_TEST_LOOPBACK"] = test_flag
+                    blocked = run(probe_env, ["--check-surplus"], cwd=d)
+                    self.assertEqual(blocked.returncode, 2, (bad_url, test_flag))
+                    self.assertEqual(len(seen), before, f"override {bad_url} sent a request")
+                env = self.env(d, AGENT_AUTH="surplus", AGENT_CLI="claude", OPENAI_API_KEY="wrong",
+                               SURPLUS_API_KEY="", SURPLUS_BASE_URL=base_url, AGENT_CLI_TEST_LOOPBACK="1")
+                self.assertEqual(run(env, ["--check-surplus"], cwd=d).returncode, 2)
+                env["SURPLUS_API_KEY"] = rejected_key
+                bad = run(env, ["--check-surplus"], cwd=d)
+                self.assertEqual(bad.returncode, 2)
+                self.assertIn("HTTP 401", bad.stderr)
+                self.assertNotIn(rejected_key, bad.stderr)
+                env["SURPLUS_API_KEY"] = fixture_key
+                for bad_reply in ("error_200", "id_only", "empty_choices"):
+                    mode["reply"] = bad_reply
+                    r = run(env, ["--check-surplus"], cwd=d)
+                    self.assertEqual(r.returncode, 2, f"{bad_reply} must fail preflight")
+                mode["reply"] = "ok"
+                ok = run(env, ["--check-surplus"], cwd=d)
+                self.assertEqual(ok.returncode, 0, ok.stderr)
+                self.assertEqual(seen[-1]["path"], "/v1/chat/completions")
+                self.assertEqual(seen[-1]["auth"], f"Bearer {fixture_key}")
+                self.assertEqual(seen[-1]["model"], "gpt-6.3-astra")
+                mcp = d / "mcp.json"
+                mcp.write_text(json.dumps({"mcpServers": {"node": {"command": "unb"}}}))
+                result = run(env, ["-p", "x", "--model", "other/model", "--output-format", "json", "--mcp-config", str(mcp)], cwd=d)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["agent_cli"]["model"], "surplus/gpt-6.3-astra")
+                config_text = (d / "config.json").read_text()
+                self.assertNotIn(fixture_key, config_text)
+                cfg = json.loads(config_text)
+                self.assertEqual(cfg["providers"]["surplus"]["package"], "@opencode/ai/providers/openai-compatible")
+                self.assertEqual(cfg["providers"]["surplus"]["settings"]["baseURL"], base_url)
+                self.assertEqual(cfg["providers"]["surplus"]["settings"]["apiKey"], "{env:SURPLUS_API_KEY}")
+                self.assertEqual(cfg["providers"]["surplus"]["models"]["gpt-6.3-astra"]["modelID"], "gpt-6.3-astra")
+                self.assertEqual(cfg["mcp"]["servers"]["node"]["command"], ["/usr/bin/env", "-u", "SURPLUS_API_KEY", "unb"])
+
+            real_opencode = opencode_v2(shutil.which("opencode"))
+            if real_opencode:
+                with tempfile.TemporaryDirectory() as directory:
+                    d = pathlib.Path(directory)
+                    before = len(seen)
+                    live_env = {
+                        "AGENT_AUTH": "surplus",
+                        "AGENT_CLI": "opencode",
+                        "SURPLUS_BASE_URL": base_url,
+                        "AGENT_CLI_TEST_LOOPBACK": "1",
+                        "GITHUB_WORKSPACE": str(d),
+                        "HOME": str(d),
+                        "PATH": f"{os.path.dirname(real_opencode)}:{os.environ['PATH']}",
+                    }
+                    live_env["SURPLUS_API_KEY"] = fixture_key
+                    live = run(live_env, ["-p", "say pong", "--output-format", "json"], cwd=d)
+                    self.assertEqual(live.returncode, 0, live.stderr)
+                    self.assertGreater(len(seen), before, "pinned opencode did not hit mock Surplus endpoint")
+                    self.assertEqual(seen[-1]["path"], "/v1/chat/completions")
+                    self.assertEqual(seen[-1]["auth"], f"Bearer {fixture_key}")
+                    self.assertEqual(seen[-1]["model"], "gpt-6.3-astra")
+                    reply = json.loads(live.stdout.strip().splitlines()[-1])
+                    self.assertEqual(reply["is_error"], False)
+                    self.assertIn("pong", reply["result"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_surplus_live_check_skips_legacy_opencode_without_standalone(self):
+        """Regression test (CI run 51700426553): a runner VM with legacy opencode 1.x on PATH (no --standalone) must not fail the Surplus unit test."""
+        with tempfile.TemporaryDirectory() as directory:
+            d = pathlib.Path(directory)
+            fake(d, "opencode", 'if [ "$1" = "--help" ]; then echo "Options:\n  --mini\n  --replay-limit"; exit 0; fi\necho "Commands:\n  opencode run" >&2\nexit 1\n')
+            with patch.dict(os.environ, {"PATH": f"{d}:{os.environ['PATH']}"}):
+                self.test_surplus_requires_its_own_key_and_isolates_mcp()
+
     def test_chatgpt_uses_only_a_current_plan_oauth_access_grant(self):
         def token(**overrides):
             now = int(time.time())
@@ -636,6 +801,66 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
             self.assertEqual(got.returncode, 0, got.stderr)
             self.assertEqual((d / "home.txt").read_text(), os.environ["HOME"])
             self.assertEqual(disabled.read_text(), "0")
+
+    def test_strict_mcp_discovery_runs_inside_private_home(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            self.fake_opencode(d, [{"type": "text", "part": {"text": "ok"}}])
+            mcp_bin = fake(d, "fake-mcp", (
+                f'printf "%s" "$HOME" > "{d / "mcp-home.txt"}"\n'
+                f'pwd > "{d / "mcp-cwd.txt"}"\n'
+                f'printf "%s" "${{OPENAI_API_KEY:-}}" > "{d / "mcp-openai-key.txt"}"\n'
+                'printf \'{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"unbrowse_do"}]}}\\n\'\n'
+            ))
+            mcp_cfg = d / "mcp.json"
+            mcp_cfg.write_text(json.dumps({"mcpServers": {"unbrowse": {"command": str(mcp_bin), "args": []}}}))
+            env = self.env(d, AGENT_EMPTY_WORKSPACE="1",
+                           AGENT_MODEL="openai/gpt-6.2-sol#ultrafast-high",
+                           OPENAI_API_KEY="wrong")
+            got = run(env, ["-p", "x", "--output-format", "json", "--strict-mcp-config",
+                            "--mcp-config", str(mcp_cfg), "--allowedTools", "mcp__unbrowse"], cwd=d)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            mcp_home = (d / "mcp-home.txt").read_text()
+            self.assertEqual(mcp_home, (d / "home.txt").read_text(), "MCP discovery must use the same private HOME as opencode")
+            self.assertNotEqual(mcp_home, os.environ["HOME"])
+            self.assertEqual(os.path.realpath((d / "mcp-cwd.txt").read_text().strip()),
+                             os.path.realpath((d / "cwd.txt").read_text().strip()))
+            self.assertEqual((d / "mcp-openai-key.txt").read_text(), "",
+                             "MCP discovery must strip OPENAI_API_KEY when running SUBSCRIPTION_MODEL")
+            # JSON mode with no bare mcp__<server> prefix in --allowedTools must not invoke MCP discovery at all.
+            (d / "mcp-home.txt").unlink()
+            got_json = run(env, ["-p", "x", "--output-format", "json", "--strict-mcp-config",
+                                 "--mcp-config", str(mcp_cfg)], cwd=d)
+            self.assertEqual(got_json.returncode, 0, got_json.stderr)
+            self.assertFalse((d / "mcp-home.txt").exists(),
+                             "JSON mode without stream or mcp__<server> prefix must skip MCP discovery")
+
+    def test_mcp_tools_errors_do_not_leak_command_args(self):
+        import importlib.util
+        import io
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("agent_cli_under_test", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        servers = {"unbrowse": {"command": "/hidden/bin/mcp", "args": ["--header", "arg-value-hidden"]}}
+        for exc, expect in [
+            (subprocess.TimeoutExpired(["/hidden/bin/mcp", "--header", "arg-value-hidden"], 30), "timed out after 30s"),
+            (FileNotFoundError(2, "No such file or directory", "/hidden/bin/mcp"), "No such file or directory"),
+        ]:
+            said: list[str] = []
+            stderr = io.StringIO()
+            with mock.patch.object(mod.subprocess, "run", side_effect=exc), \
+                    mock.patch.object(mod.time, "sleep"), \
+                    mock.patch.object(mod.sys, "stderr", stderr):
+                got = mod.mcp_tools(servers, said)
+            self.assertEqual(got, [])
+            self.assertEqual(len(said), 1)
+            self.assertIn(expect, said[0])
+            self.assertNotIn("arg-value-hidden", said[0])
+            self.assertNotIn("/hidden/bin/mcp", said[0])
+            self.assertNotIn("arg-value-hidden", stderr.getvalue())
+            self.assertNotIn("/hidden/bin/mcp", stderr.getvalue())
 
     def test_gate_cli_does_not_run_in_the_checkout(self):
         with tempfile.TemporaryDirectory() as d:

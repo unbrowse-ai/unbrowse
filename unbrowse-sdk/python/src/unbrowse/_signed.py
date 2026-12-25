@@ -72,4 +72,6 @@ def answer_is_the_nodes(token: str, status: int, headers: Mapping[str, str], has
     """Whether an answer is the node's to the request that carried ``nonce``: ``hashed`` is ``body_hash`` of its body,
     or ``STREAM``."""
     theirs = headers.get("x-unbrowse-reply") or ""
-    return bool(theirs) and hmac.compare_digest(reply_mac(token, status, hashed, nonce), theirs.strip().lower())
+    # Compared as bytes: a header value is read as latin-1 text, and compare_digest refuses non-ASCII
+    # strings outright -- a listener answering with one is simply not the node, not a crash.
+    return bool(theirs) and hmac.compare_digest(reply_mac(token, status, hashed, nonce).encode(), theirs.strip().lower().encode())

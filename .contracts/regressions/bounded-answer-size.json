@@ -1,0 +1,21 @@
+{
+  "claim": "Answer sizing stops serialization at the exact encoded byte cutoff",
+  "test": [
+    "cargo",
+    "test",
+    "--manifest-path",
+    "unbrowse-node/Cargo.toml",
+    "-p",
+    "unbrowse-learn",
+    "--lib",
+    "bounded_answer_size"
+  ],
+  "inputs": [
+    "unbrowse-node/crates/learn/src/fields.rs"
+  ],
+  "qualified": {
+    "at": "2026-12-12T08:09:56.662845+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}

@@ -11,7 +11,7 @@
 //! test of replay is a test of the filler; in a running node it is a line in the log, and only when
 //! `UNBROWSE_FILL_SHADOW` is set.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use unbrowse_route as route;
 use unbrowse_route::{Expr, Place, Way};
@@ -52,6 +52,10 @@ pub(crate) fn at_of(at: &At) -> route::At {
         At::HeaderQuery { name, key } => route::At::HeaderQuery { name: name.clone(), key: key.clone() },
         At::SetCookie { name } => route::At::SetCookie { name: name.clone() },
         At::Text { before, after, nth } => route::At::Text { before: before.clone(), after: after.clone(), nth: *nth },
+        At::RequestHeader { name } => route::At::RequestHeader { name: name.clone() },
+        At::RequestJson { pointer } => route::At::RequestJson { pointer: pointer.clone() },
+        At::RequestForm { name } => route::At::RequestForm { name: name.clone() },
+        At::RequestPart { name, pointer } => route::At::RequestPart { name: name.clone(), pointer: pointer.clone() },
     }
 }
 
@@ -62,6 +66,10 @@ pub(crate) fn at_back(at: &route::At) -> At {
         route::At::HeaderQuery { name, key } => At::HeaderQuery { name: name.clone(), key: key.clone() },
         route::At::SetCookie { name } => At::SetCookie { name: name.clone() },
         route::At::Text { before, after, nth } => At::Text { before: before.clone(), after: after.clone(), nth: *nth },
+        route::At::RequestHeader { name } => At::RequestHeader { name: name.clone() },
+        route::At::RequestJson { pointer } => At::RequestJson { pointer: pointer.clone() },
+        route::At::RequestForm { name } => At::RequestForm { name: name.clone() },
+        route::At::RequestPart { name, pointer } => At::RequestPart { name: name.clone(), pointer: pointer.clone() },
     }
 }
 
@@ -129,6 +137,14 @@ fn ways_of(graph: &Graph, step: &Step, loc: &Loc, class: &Class, open: &mut bool
             vec![way(0, Expr::text(value.as_str()))]
         }
         Class::Derived { origin } => {
+            // A text span of a page the caller addresses is a sighting. The value is the page's own function; when
+            // that function cannot make a value for this request, fail closed to the browser instead of recalling the
+            // first learn's value for a changed caller input, and the span is not a way (`route.value-dag`).
+            if let Some(producer) = sighting_producer(graph, step, loc, class) {
+                if let Some(made) = producer.function.as_ref().and_then(function_way) {
+                    return vec![way(2, made)];
+                }
+            }
             let read = Expr::Read { step: step_id(origin.exchange), at: at_of(&origin.at) };
             let read = match &origin.wrap {
                 Some((before, after)) => Expr::Join { parts: vec![Expr::text(before.as_str()), read, Expr::text(after.as_str())], with: String::new() },
@@ -235,26 +251,206 @@ fn form_of(step: &Step, body: &Body) -> route::Form {
 /// handed it, each a part of the request as it is sent or a literal. None for a function handed something no part of
 /// a request says as a text (the headers as an object): the page makes that value.
 fn function_way(f: &crate::graph::PageFunction) -> Option<Expr> {
-    use crate::graph::{Arg, CallField};
-    let sent = |part: route::Sent| Some(Expr::Sent { part });
+    use crate::graph::Arg;
     let args = f
         .args
         .iter()
         .map(|a| match a {
             Arg::Literal { value } => Some(Expr::text(value.as_str())),
-            Arg::Call { field } => match field {
-                CallField::Origin => sent(route::Sent::Origin),
-                CallField::Host => sent(route::Sent::Host),
-                CallField::Path => sent(route::Sent::Pathname),
-                CallField::Method => sent(route::Sent::Method),
-                CallField::Url => sent(route::Sent::Address),
-                CallField::Search => sent(route::Sent::Search),
-                CallField::Body => sent(route::Sent::Body),
-                CallField::Headers => None,
-            },
+            Arg::Call { field } => sent_of(*field).map(|part| Expr::Sent { part }),
         })
         .collect::<Option<Vec<Expr>>>()?;
     Some(Expr::Function { module: f.module.clone(), export: f.export.clone(), args })
+}
+
+/// One field of the call, as a part of the request the body's filler reads (`Built::part`). None for the headers as
+/// an object: no part of a request says them as a text.
+fn sent_of(field: crate::graph::CallField) -> Option<route::Sent> {
+    use crate::graph::CallField::*;
+    Some(match field {
+        Origin => route::Sent::Origin,
+        Host => route::Sent::Host,
+        Path => route::Sent::Pathname,
+        Method => route::Sent::Method,
+        Url => route::Sent::Address,
+        Search => route::Sent::Search,
+        Body => route::Sent::Body,
+        Headers => return None,
+    })
+}
+
+/// A text span of a page whose address the caller fills, where this step names a function of the page for the same
+/// place. The span is a sighting; the function is the producer (`route.value-dag`). None when the function's
+/// arguments are not parts of the request, so the span stays the way.
+pub(crate) fn sighting_producer<'a>(graph: &'a Graph, step: &'a Step, loc: &Loc, class: &Class) -> Option<&'a crate::graph::PageProducer> {
+    let Class::Derived { origin } = class else { return None };
+    if !matches!(origin.at, At::Text { .. }) {
+        return None;
+    }
+    let earlier = graph.steps.iter().find(|s| s.exchange == origin.exchange)?;
+    if !crate::replay::caller_fills_the_address(earlier) {
+        return None;
+    }
+    let producer = step.page_producers.iter().find(|p| &p.loc == loc)?;
+    function_way(producer.function.as_ref()?)?;
+    Some(producer)
+}
+
+/// Whether every caller input in `graph` (`Class::Input`, `Class::Piece`, and embedded `Held`) matches the value
+/// recorded during the walk (or is omitted when optional with no default). File/upload routes and required inputs
+/// lacking a recorded default return `false` (fail closed), matching `docs/design/complete-call.md` §1 ("Recall the
+/// first learn's value only while the inputs match. Then the browser.").
+pub(crate) fn inputs_match_walk(graph: &Graph, inputs: &HashMap<String, String>) -> bool {
+    let mut defaults: HashMap<&str, Option<&str>> = HashMap::new();
+    let mut required: HashSet<&str> = HashSet::new();
+    for s in &graph.steps {
+        if matches!(s.body, Some(Body::Upload { .. })) {
+            return false;
+        }
+        for f in &s.fields {
+            match &f.class {
+                Class::File { .. } => return false,
+                Class::Input { name, default, optional, .. } => {
+                    if !*optional {
+                        required.insert(name.as_str());
+                    }
+                    match (defaults.get(name.as_str()).copied().flatten(), default.as_deref()) {
+                        (Some(prev), Some(curr)) if prev != curr => return false,
+                        (None, Some(curr)) => {
+                            defaults.insert(name.as_str(), Some(curr));
+                        }
+                        (None, None) => {
+                            defaults.entry(name.as_str()).or_insert(None);
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let held_names: HashSet<&str> = graph.steps.iter().flat_map(|s| &s.held).map(|h| h.input.as_str()).collect();
+    if required.iter().any(|name| {
+        defaults.get(name).copied().flatten().is_none()
+            && !(held_names.contains(name) && !inputs.contains_key(*name))
+    }) {
+        return false;
+    }
+    for (&name, &walked) in &defaults {
+        match (inputs.get(name), walked) {
+            (None, _) => {}
+            (Some(given), Some(expected)) if given == expected => {}
+            _ => return false,
+        }
+    }
+    for s in &graph.steps {
+        for f in &s.fields {
+            if let Class::Piece { input, .. } = &f.class {
+                if let Some(given) = inputs.get(input.as_str()) {
+                    if !matches!(defaults.get(input.as_str()), Some(Some(expected)) if given == *expected) {
+                        return false;
+                    }
+                }
+            }
+        }
+        for h in &s.held {
+            if let Some(given) = inputs.get(h.input.as_str()) {
+                if given != &h.sits && h.written.write(given) != h.sits {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn is_body_sighting_hole(body: &route::Step, loc: &Loc) -> bool {
+    let place = place_of(loc);
+    body.holes.iter().any(|h| {
+        h.at == place
+            && h.recalled_at().is_none()
+            && h.ways.iter().any(|w| matches!(w.expr, Expr::Function { .. }))
+    })
+}
+
+/// Whether `loc` on `step` is a sighting producer hole (in either full-graph or stored-body replay) whose walked
+/// value may be recalled only when [`inputs_match_walk`] holds.
+pub(crate) fn is_sighting_hole(
+    body_step: Option<&route::Step>,
+    graph: &Graph,
+    step: &Step,
+    loc: &Loc,
+) -> bool {
+    step.fields
+        .iter()
+        .any(|f| &f.loc == loc && sighting_producer(graph, step, &f.loc, &f.class).is_some())
+        || body_step.is_some_and(|b| is_body_sighting_hole(b, loc))
+}
+
+/// Attaches the first learn's recalled fallback (`Expr::Recalled` at rung 0) to any `sighting_producer` hole of
+/// `body` **only** when `inputs_match_walk(graph, inputs)` holds. Keeps the serialized `route::Route` AST free of
+/// unconditional sighting recall so standalone evaluation or changed caller inputs fail closed to `NeedsBrowser`.
+pub(crate) fn step_with_sighting_recall<'a>(
+    body: &'a route::Step,
+    graph: &Graph,
+    inputs: &HashMap<String, String>,
+) -> std::borrow::Cow<'a, route::Step> {
+    if !inputs_match_walk(graph, inputs) {
+        return std::borrow::Cow::Borrowed(body);
+    }
+    let Some(step) = graph.steps.iter().find(|s| step_id(s.exchange) == body.id) else {
+        return std::borrow::Cow::Borrowed(body);
+    };
+    let extras: Vec<(Place, String)> = step
+        .page_producers
+        .iter()
+        .filter_map(|p| {
+            let was = p.recalled.as_ref()?;
+            is_body_sighting_hole(body, &p.loc).then_some((place_of(&p.loc), was.clone()))
+        })
+        .collect();
+    if extras.is_empty() {
+        return std::borrow::Cow::Borrowed(body);
+    }
+    let mut cloned = body.clone();
+    let mut changed = false;
+    for (place, was) in extras {
+        if let Some(hole) = cloned.holes.iter_mut().find(|h| h.at == place && h.recalled_at().is_none()) {
+            hole.ways.push(Way { rung: 0, expr: Expr::Recalled { was } });
+            changed = true;
+        }
+    }
+    if changed {
+        std::borrow::Cow::Owned(cloned)
+    } else {
+        std::borrow::Cow::Borrowed(body)
+    }
+}
+
+/// What the sighting's function makes from this request, at rung 2, or — only when `recall_ok` (all caller inputs
+/// match the walk, per `docs/design/complete-call.md` §1) — the first learn's recalled value at rung 0. Returns
+/// `None` otherwise so changed inputs fail closed to the browser. The one runner is `slice::call_given`.
+pub(crate) fn sighting_value(
+    producer: &crate::graph::PageProducer,
+    req: &Request,
+    env: &crate::generated::Environment,
+    recall_ok: bool,
+) -> Option<(String, u8)> {
+    use crate::graph::Arg;
+    let function = producer.function.as_ref()?;
+    let built = route::Built { method: req.method.clone(), url: req.url.clone(), headers: req.headers.clone(), body: req.text().map(str::to_string), made: Vec::new(), ways: Vec::new() };
+    let args = function
+        .args
+        .iter()
+        .map(|a| match a {
+            Arg::Literal { value } => Some(value.clone()),
+            Arg::Call { field } => sent_of(*field).map(|part| built.part(&part).unwrap_or_default()),
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if let Some(value) = crate::slice::call_given(&function.module, &function.export, &args, env) {
+        return Some((value, 2));
+    }
+    if recall_ok { producer.recalled.clone().map(|was| (was, 0)) } else { None }
 }
 
 /// The holes of the values a step's page makes anew on every call that a function of its own script makes: that
@@ -853,7 +1049,7 @@ fn graph_step(body: &route::Route, step: &route::Step) -> Result<(Step, Vec<bool
             }
         }
         by_its_ways.push(h.is_empty() && !matches!(class, Class::Fresh { .. }));
-        fields.push(Field { loc: loc_of(&hole.at), class });
+        fields.push(Field { description: None, loc: loc_of(&hole.at), class });
         held.extend(h);
     }
     let constant = |loc: &Loc| fields.iter().find_map(|f| match &f.class {
@@ -1204,7 +1400,7 @@ pub fn skeleton(body: &route::Route) -> Graph {
         for hole in &step.holes {
             let loc = loc_of(&hole.at);
             let mut field = |class: Class| {
-                let f = Field { loc: loc.clone(), class };
+                let f = Field { description: None, loc: loc.clone(), class };
                 if !fields.iter().any(|g| g.loc == f.loc && serde_json::to_value(&g.class).ok() == serde_json::to_value(&f.class).ok()) {
                     fields.push(f);
                 }
@@ -1233,6 +1429,37 @@ pub fn skeleton(body: &route::Route) -> Graph {
                             route::Clock::Millis => crate::fresh::Clock::Millis,
                             route::Clock::Seconds => crate::fresh::Clock::Seconds,
                             route::Clock::Random => crate::fresh::Clock::Random,
+                        },
+                    }),
+                    // Request-computed expressions (`Program`, `ProgramReading`, `Sent`, `Function`) are preserved as
+                    // `Class::Generated` on the skeleton so `graph::steps_carrying_input` keeps redirect scope guards
+                    // intact for forwarded generated/signed credentials during stored-body replay without flipping
+                    // `Step::is_page_signed()`.
+                    Expr::Program { source, evidence } | Expr::ProgramReading { source, evidence, .. } => {
+                        let evidence = evidence
+                            .as_ref()
+                            .and_then(|e| serde_json::from_value::<crate::generated::Evidence>(e.clone()).ok())
+                            .unwrap_or_else(|| crate::generated::Evidence {
+                                header: loc.to_string(),
+                                sightings: 0,
+                                producer: None,
+                                proposed_by: String::new(),
+                                evidence_hash: String::new(),
+                                exact: false,
+                                scripts: Vec::new(),
+                            });
+                        Some(Class::Generated { program: source.clone(), evidence })
+                    }
+                    Expr::Sent { .. } | Expr::Function { .. } => Some(Class::Generated {
+                        program: String::new(),
+                        evidence: crate::generated::Evidence {
+                            header: loc.to_string(),
+                            sightings: 0,
+                            producer: None,
+                            proposed_by: String::new(),
+                            evidence_hash: String::new(),
+                            exact: false,
+                            scripts: Vec::new(),
                         },
                     }),
                     _ => None,
@@ -1338,6 +1565,22 @@ pub fn skeleton_beside(body: &route::Route, graph: &Graph) -> Graph {
     skeleton.scripts = graph.scripts.clone();
     skeleton.api = graph.api.clone();
     skeleton.page_origin = graph.page_origin.clone().or(skeleton.page_origin);
+    skeleton.joined = graph.joined.iter().copied().filter(|j| skeleton.steps.iter().any(|s| s.exchange == *j)).collect();
+    for sk in &mut skeleton.steps {
+        let body_step = body.steps.iter().find(|bs| bs.id == step_id(sk.exchange));
+        if let Some(orig) = graph.steps.iter().find(|s| s.exchange == sk.exchange) {
+            // When a step has a sighting hole, copy the *complete* `page_producers` list so
+            // `client::made_by_its_functions` never sees a partial all-function list and skips full page signing.
+            // `replay.rs:1368` gates recalling any sighting header on `inputs_match_walk`.
+            let has_sighting = body_step.is_some_and(|bs| {
+                orig.page_producers.iter().any(|p| is_body_sighting_hole(bs, &p.loc))
+            });
+            if has_sighting {
+                sk.page_producers = orig.page_producers.clone();
+            }
+            sk.held = orig.held.clone();
+        }
+    }
     // Read without them (a listing's graph), they are taken back from the same route file when the graph runs.
     skeleton.apart = graph.apart.clone();
     skeleton
@@ -1411,6 +1654,21 @@ impl<F: Fetch + ?Sized> route::World for Replaying<'_, F> {
         self.fetch.minted_cookie(name, host)
     }
 
+    fn session_for(&self, name: &str, host: Option<&str>, place: Option<&route::Place>, here: bool) -> Option<String> {
+        match place {
+            Some(route::Place::Cookie(_)) if here => self.fetch.minted_cookie(name, host),
+            Some(route::Place::Cookie(_)) => self.fetch.minted_own_cookie(name, host),
+            Some(route::Place::Header(_)) => self.fetch.minted_for(name, host),
+            Some(_) => self.fetch.minted_for(name, host),
+            None if here => self.fetch.minted_cookie(name, host),
+            None => self.fetch.minted_for(name, host),
+        }
+    }
+
+    fn script_cookie_for(&self, name: &str, host: Option<&str>) -> Option<String> {
+        self.fetch.minted_script_cookie(name, host)
+    }
+
     fn read(&self, step: &str, at: &route::At) -> Option<String> {
         let source = self.responses.get(&exchange_of(step)?)?;
         crate::provenance::extract(source, &crate::replay::rekeyed(&at_back(at), self.graph, self.inputs, source.response_body.as_deref()))
@@ -1473,6 +1731,10 @@ impl<F: Fetch + ?Sized> route::World for Replaying<'_, F> {
     fn stored(&self, area: route::expr::Area, key: &str) -> Option<String> {
         self.fetch.stored(area, key)
     }
+
+    fn stored_for(&self, area: route::expr::Area, key: &str, host: Option<&str>) -> Option<String> {
+        self.fetch.stored_for(area, key, host)
+    }
 }
 
 /// Whether a replay also builds each step's request the other way, and holds the two to each other: in this crate's
@@ -1523,8 +1785,9 @@ pub(crate) fn filled_below<F: Fetch + ?Sized>(
     reading: Reading,
     from: &HashMap<Place, usize>,
 ) -> Result<route::Built, (route::Stuck, Option<route::Built>)> {
+    let effective = step_with_sighting_recall(body, graph, inputs);
     let mut world = Replaying { graph, inputs, fetch, responses, fresh, reading, chance: Box::new(reading.chance()) };
-    let draft = route::start_below(body, &mut world, &|at| from.get(at).copied().unwrap_or(0)).map_err(|stuck| (stuck, None))?;
+    let draft = route::start_below(&effective, &mut world, &|at| from.get(at).copied().unwrap_or(0)).map_err(|stuck| (stuck, None))?;
     draft.finish_keeping(&mut world).map_err(|(stuck, built)| (stuck, Some(built)))
 }
 
@@ -2392,7 +2655,7 @@ pub(crate) mod tests {
         let step = graph.steps.last_mut().unwrap();
         step.url = format!("{}&data={{data}}", step.url);
         let template = format!(r#"{{"anonymous_id":"{}","scene":"home"}}"#, crate::graph::COOKIE_IN);
-        step.fields.push(crate::graph::Field { loc: Loc::Query("data".into()), class: Class::CookieIn { template: template.clone(), name: "cna".into() } });
+        step.fields.push(crate::graph::Field { description: None, loc: Loc::Query("data".into()), class: Class::CookieIn { template: template.clone(), name: "cna".into() } });
         let body = from_graph(&graph, "shop.example");
         let way = &body.steps[0].holes.iter().find(|h| h.at == route::Place::Query("data".into())).unwrap().ways[0].expr;
         let cookie = Expr::Else { of: Box::new(Expr::Cookie { name: "cna".into(), here: false }), or: String::new() };
@@ -2440,7 +2703,7 @@ pub(crate) mod tests {
         let step = graph.steps.last_mut().unwrap();
         let walked = "080dbce1-3f6b-4a45-b181-2c6c26f285ca";
         step.url = format!("{}&sessionId={{query[sessionId]}}", step.url);
-        step.fields.push(crate::graph::Field { loc: Loc::Query("sessionId".into()), class: Class::Fresh { value: walked.into(), id: walked.into(), clock: crate::fresh::Clock::Random } });
+        step.fields.push(crate::graph::Field { description: None, loc: Loc::Query("sessionId".into()), class: Class::Fresh { value: walked.into(), id: walked.into(), clock: crate::fresh::Clock::Random } });
         let body = from_graph(&graph, "shop.example");
         let way = &body.steps[0].holes.iter().find(|h| h.at == route::Place::Query("sessionId".into())).unwrap().ways[0].expr;
         assert_eq!(way, &Expr::Join { parts: vec![Expr::Fresh { id: walked.into(), clock: route::Clock::Random }], with: String::new() });
@@ -2457,7 +2720,7 @@ pub(crate) mod tests {
         // Inside a longer value, as a graph's fresh id is when the page wraps it: said as a join, said back the same.
         let step = graph.steps.last_mut().unwrap();
         step.fields.retain(|f| f.loc != Loc::Query("sessionId".into()));
-        step.fields.push(crate::graph::Field { loc: Loc::Query("sessionId".into()), class: Class::Fresh { value: format!("s:{walked}:web"), id: walked.into(), clock: crate::fresh::Clock::Random } });
+        step.fields.push(crate::graph::Field { description: None, loc: Loc::Query("sessionId".into()), class: Class::Fresh { value: format!("s:{walked}:web"), id: walked.into(), clock: crate::fresh::Clock::Random } });
         let back = to_graph(&from_graph(&graph, "shop.example")).expect("a fresh id in a longer value is said back");
         let field = back.steps[0].fields.iter().find(|f| f.loc == Loc::Query("sessionId".into())).unwrap();
         assert_eq!(field.class, Class::Fresh { value: format!("s:{walked}:web"), id: walked.into(), clock: crate::fresh::Clock::Random });
@@ -2756,7 +3019,7 @@ pub(crate) mod tests {
     /// never kept: the value a secret had is the caller's vault's and is in no body.
     #[test]
     fn a_slots_example_is_the_first_default_and_a_secrets_is_none() {
-        let input = |key: &str, name: &str, secret: bool, default: Option<&str>| Field { loc: Loc::Query(key.into()), class: Class::Input { name: name.into(), secret, default: default.map(String::from), optional: false } };
+        let input = |key: &str, name: &str, secret: bool, default: Option<&str>| Field { description: None, loc: Loc::Query(key.into()), class: Class::Input { name: name.into(), secret, default: default.map(String::from), optional: false } };
         let graph = graph_with(
             vec![input("a", "q", false, None), input("b", "q", false, Some("lamp")), input("c", "q", false, Some("desk")), input("k", "key", false, Some("k-123")), input("k2", "key", true, None)],
             vec![],
@@ -2895,19 +3158,19 @@ pub(crate) mod tests {
         let constant = |value: &str| Class::Constant { value: value.into(), origin: None };
         let packed = Wrap::Base64.close(r#"{"query":"lamp","rows":24}"#);
         let fields = vec![
-            Field { loc: Loc::Query("q".into()), class: Class::Input { name: "q".into(), secret: false, default: Some("lamp".into()), optional: false } },
-            Field { loc: Loc::Header("authorization".into()), class: Class::Derived { origin: origin(Some(("Bearer ".into(), String::new()))) } },
-            Field { loc: Loc::Query("a".into()), class: fresh("1794398399120", "1794398399120", crate::fresh::Clock::Millis) },
-            Field { loc: Loc::Query("b".into()), class: fresh("1794398399", "t=1794398399&", crate::fresh::Clock::Seconds) },
-            Field { loc: Loc::Query("c".into()), class: fresh(uuid, uuid, crate::fresh::Clock::Random) },
-            Field { loc: Loc::Query("d".into()), class: Class::Generated { program: "function sign(ctx) { return 'x'; }".into(), evidence } },
-            Field { loc: Loc::Query("e".into()), class: Class::File { name: "photo".into(), of: crate::upload::FileFact::Size } },
-            Field { loc: Loc::Query("f".into()), class: Class::File { name: "photo".into(), of: crate::upload::FileFact::Name } },
-            Field { loc: Loc::Query("g".into()), class: Class::Piece { input: "q".into(), from: 0, len: 3 } },
-            Field { loc: Loc::Query("h".into()), class: constant("find red lamp, page 1") },
-            Field { loc: Loc::Header("referer".into()), class: constant("https://shop.example/find?q=lamp") },
-            Field { loc: Loc::Query("s".into()), class: constant(&packed) },
-            Field { loc: Loc::Query("u".into()), class: Class::Unconfirmed { value: "once-seen".into() } },
+            Field { description: None, loc: Loc::Query("q".into()), class: Class::Input { name: "q".into(), secret: false, default: Some("lamp".into()), optional: false } },
+            Field { description: None, loc: Loc::Header("authorization".into()), class: Class::Derived { origin: origin(Some(("Bearer ".into(), String::new()))) } },
+            Field { description: None, loc: Loc::Query("a".into()), class: fresh("1794398399120", "1794398399120", crate::fresh::Clock::Millis) },
+            Field { description: None, loc: Loc::Query("b".into()), class: fresh("1794398399", "t=1794398399&", crate::fresh::Clock::Seconds) },
+            Field { description: None, loc: Loc::Query("c".into()), class: fresh(uuid, uuid, crate::fresh::Clock::Random) },
+            Field { description: None, loc: Loc::Query("d".into()), class: Class::Generated { program: "function sign(ctx) { return 'x'; }".into(), evidence } },
+            Field { description: None, loc: Loc::Query("e".into()), class: Class::File { name: "photo".into(), of: crate::upload::FileFact::Size } },
+            Field { description: None, loc: Loc::Query("f".into()), class: Class::File { name: "photo".into(), of: crate::upload::FileFact::Name } },
+            Field { description: None, loc: Loc::Query("g".into()), class: Class::Piece { input: "q".into(), from: 0, len: 3 } },
+            Field { description: None, loc: Loc::Query("h".into()), class: constant("find red lamp, page 1") },
+            Field { description: None, loc: Loc::Header("referer".into()), class: constant("https://shop.example/find?q=lamp") },
+            Field { description: None, loc: Loc::Query("s".into()), class: constant(&packed) },
+            Field { description: None, loc: Loc::Query("u".into()), class: Class::Unconfirmed { value: "once-seen".into() } },
         ];
         let sits = |loc: Loc, input: &str, text: &str, written, inside| Held { loc, input: input.into(), sits: text.into(), written, inside };
         let held = vec![
@@ -2958,7 +3221,7 @@ pub(crate) mod tests {
         for body in bodies {
             let (fields, held) = match &body {
                 Body::Json { .. } => (
-                    vec![Field { loc: Loc::Json("/q".into()), class: Class::Constant { value: "find lamp now".into(), origin: None } }],
+                    vec![Field { description: None, loc: Loc::Json("/q".into()), class: Class::Constant { value: "find lamp now".into(), origin: None } }],
                     vec![Held { loc: Loc::Json("/q".into()), input: "q".into(), sits: "lamp".into(), written: Written::Plain, inside: None }],
                 ),
                 _ => (vec![], vec![]),
@@ -2990,7 +3253,7 @@ pub(crate) mod tests {
         assert!(to_graph(&with_form(upload(serde_json::json!({ "kind": "single" })))).is_ok());
         // A word held in a part of a multipart body.
         let mut graph = graph_with(
-            vec![Field { loc: Loc::Part("note".into(), String::new()), class: Class::Constant { value: "a red lamp".into(), origin: None } }],
+            vec![Field { description: None, loc: Loc::Part("note".into(), String::new()), class: Class::Constant { value: "a red lamp".into(), origin: None } }],
             vec![Held { loc: Loc::Part("note".into(), String::new()), input: "q".into(), sits: "lamp".into(), written: Written::Plain, inside: None }],
         );
         graph.steps[1].body = Some(Body::Multipart { boundary: "----b".into(), parts: vec![crate::graph::PartTemplate { name: "note".into(), filename: None, content_type: None, text: None, json: None, types: Default::default() }] });
@@ -3222,6 +3485,7 @@ pub(crate) mod tests {
             page_origin: Some("https://app.shop.example".into()),
             scripts: vec![crate::signing::Script { url: "https://shop.example/app.js".into(), body: "var a=1".into() }],
             api: vec![crate::signing::Answer { url: "https://shop.example/config.json".into(), status: 200, mime: "application/json".into(), body: "{}".into() }],
+            joined: vec![0, 99],
             ..Graph::default()
         };
         let beside = skeleton_beside(&body, &kept);
@@ -3229,9 +3493,41 @@ pub(crate) mod tests {
         assert_eq!(beside.page.as_deref(), Some("https://shop.example/find"));
         assert_eq!((beside.scripts.len(), beside.api.len()), (1, 1));
         assert_eq!(beside.page_origin.as_deref(), Some("https://app.shop.example"), "the route's own page, not the body's calls'");
+        assert_eq!(beside.joined, vec![0], "joined exchanges present in the body's skeleton are preserved and absent ones dropped");
         assert_eq!(beside.steps.len(), 1);
         let bare = skeleton_beside(&body, &Graph::default());
         assert_eq!((bare.page_html, bare.page, bare.page_origin.as_deref()), (None, None, Some("https://shop.example")));
+        assert!(bare.joined.is_empty());
+
+        // When a page-signed step carries both a sighting `Expr::Function` hole and a separate non-function page
+        // signature producer, `skeleton_beside` must copy the *complete* `page_producers` list so `client.rs`
+        // (`made_by_its_functions`) does not mistake a partial all-function list for full signing coverage.
+        let mut mixed_step = script_step(
+            "x0",
+            "/api/fares",
+            vec![a_hole(
+                Place::Header("x-place".into()),
+                Expr::Function { module: "100".into(), export: "place".into(), args: vec![] },
+            )],
+            &items,
+        );
+        mixed_step.page = true;
+        let mixed_body = body_of(vec![mixed_step]);
+        let mixed_graph: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [{
+                "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/fares",
+                "needs_browser": false, "page_signed": true, "fields": [],
+                "page_producers": [
+                    { "loc": { "in": "header", "key": "x-place" }, "producer": { "script": "https://shop.example/a.js", "at": 0 }, "recalled": "PLACE-AAA", "function": { "module": "100", "export": "place", "args": [] } },
+                    { "loc": { "in": "header", "key": "x-page-only-sig" }, "producer": { "script": "https://shop.example/b.js", "at": 4 }, "recalled": "SIG-1" }
+                ]
+            }]
+        }))
+        .unwrap();
+        let mixed_skel = skeleton_beside(&mixed_body, &mixed_graph);
+        assert_eq!(mixed_skel.steps[0].page_producers.len(), 2, "must not drop sibling non-function page producer");
+        assert!(mixed_skel.steps[0].page_producers.iter().any(|p| p.function.is_none()), "partial all-function list would bypass full page signing");
     }
 
     /// The world of one replay says what it has: a step is answered once its reply is held, a name that is no

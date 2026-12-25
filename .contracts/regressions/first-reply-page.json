@@ -1,0 +1,22 @@
+{
+  "claim": "A page read ahead cannot answer the first page when the original GET failed",
+  "test": [
+    "cargo",
+    "test",
+    "--manifest-path",
+    "unbrowse-node/Cargo.toml",
+    "-p",
+    "unbrowse-node-app",
+    "--bin",
+    "unbrowse-node",
+    "first_reply_rejects_unrequested_pages"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/learn/confirm.rs"
+  ],
+  "qualified": {
+    "at": "2026-12-12T07:46:33.552204+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}

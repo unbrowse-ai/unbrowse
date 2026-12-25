@@ -70,6 +70,10 @@ pub const App = struct {
     hands: hands_mod.Sender,
     /// The owner gave a page back that they signed in on: the screen offers to keep the login in the vault.
     hands_offer: Text = .{},
+    /// Immediate OTP input field for `wait_otp` / 2FA asks on the Browser screen; wiped right after injection.
+    hands_otp: ui.TextBuffer = .{},
+    hands_otp_ask: Text = .{},
+    hands_otp_focus: bool = false,
     toaster: kit.Toaster,
 
     dialog: Dialog = .none,
@@ -133,6 +137,9 @@ pub const App = struct {
     /// The per-fetch maximum as the owner types it, seeded from the node's settings (`seed`).
     max_fetch_field: ui.TextBuffer = .{},
     max_fetch_seen: Text = .{},
+    /// The optional daily route-listing USDC budget as the owner types it, seeded from the node's settings (`seed`).
+    listing_budget_field: ui.TextBuffer = .{},
+    listing_budget_seen: Text = .{},
     /// The first buy the node launches the owner's entries' coins with, as the owner types it, seeded from the node's
     /// settings (`seed`).
     dev_buy_field: ui.TextBuffer = .{},
@@ -165,11 +172,13 @@ pub const App = struct {
     welcomed: bool = false,
     terms_open: bool = false,
     finish_due: bool = false,
-    /// First-run sign-in (screens/sign_in.zig): due once a node that had never answered the terms is opened, until the
-    /// owner signs in or skips it; whether it has read the node's sign-in yet; the sign-in page when the node couldn't
-    /// open the browser itself.
+    /// First-run account step (screens/sign_in.zig): due once a node that had never answered the terms is opened, until
+    /// the owner signs up, logs in, or skips it; whether it has read the node's link status yet; the last auth mode
+    /// started; and the page URL returned by `link_start` (with whether the browser opened it).
     sign_in_due: bool = false,
     sign_in_asked: bool = false,
+    sign_in_mode: SignInMode = .none,
+    sign_in_opened: bool = false,
     sign_in_page: ?[]u8 = null,
 
     /// Connect your agents (screens/connect.zig). The clients the owner has unticked, by their place in the node's list.
@@ -208,7 +217,8 @@ pub const App = struct {
             .picture = .{ .gpa = gpa },
             .hands_pic = .{ .gpa = gpa },
             .hands = undefined,
-            .toaster = .{ .gpa = gpa },
+            // Wide enough that single-line ask titles (`<agent> needs you on <long-hostname>`) never clip on any OS font.
+            .toaster = .{ .gpa = gpa, .width = 460 },
             .exe_dir = if (net) |n| n.exe_dir else "",
         };
         // Nothing the window starts may run from a disk image that is about to be ejected.
@@ -323,12 +333,45 @@ pub const App = struct {
 
     /// Gives `site`'s page back: `done` says the owner did what was asked.
     pub fn giveBack(a: *App, site: []const u8, done_it: bool) void {
+        a.giveBackAsk(site, null, done_it);
+    }
+
+    /// Gives `site`'s page back for an optional `ask` id (needed for `payment_approver = sdk`).
+    pub fn giveBackAsk(a: *App, site: []const u8, ask_id: ?[]const u8, done_it: bool) void {
         const held = if (a.store.get(.hands)) |h| for (h.browsers) |b| {
             if (std.mem.eql(u8, b.site, site)) break b.held;
         } else false else false;
-        a.hands.send("hands_give_back", .{ .site = site, .done = done_it });
+        if (ask_id) |id| {
+            a.hands.sendFront("hands_give_back", .{ .site = site, .done = done_it, .ask = id });
+        } else {
+            a.hands.sendFront("hands_give_back", .{ .site = site, .done = done_it });
+        }
         // A page the owner worked on and finished: keeping its login in the vault lets agents sign in themselves.
         if (done_it and held) a.hands_offer.set(site) else a.hands_offer.len = 0;
+        std.crypto.secureZero(u8, &a.hands_otp.buf);
+        a.hands_otp.clear();
+        a.hands_otp_ask.len = 0;
+        a.hands_otp_focus = false;
+    }
+
+    /// Clears any prior OTP input and arms auto-focus when a new OTP ask arrives.
+    pub fn prepareOtpInput(a: *App, ask_id: []const u8) void {
+        if (ask_id.len == 0 or std.mem.eql(u8, a.hands_otp_ask.get(), ask_id)) return;
+        std.crypto.secureZero(u8, &a.hands_otp.buf);
+        a.hands_otp.clear();
+        a.hands_otp_ask.set(ask_id);
+        a.hands_otp_focus = true;
+    }
+
+    /// Immediately injects the typed OTP code into `site`'s waiting ask and wipes the local input buffer.
+    pub fn injectOtp(a: *App, site: []const u8, ask_id: []const u8, submit: bool) void {
+        const code = std.mem.trim(u8, a.hands_otp.text(), " \t\r\n");
+        if (code.len == 0) return;
+        a.hands.sendFront("hands_answer", .{ .site = site, .ask = ask_id, .text = code, .submit = submit, .via = "window" });
+        std.crypto.secureZero(u8, &a.hands_otp.buf);
+        a.hands_otp.clear();
+        a.hands_otp_ask.len = 0;
+        a.hands_otp_focus = false;
     }
 
     /// The Browser screen's newest picture, fetched while it is open.
@@ -454,6 +497,8 @@ pub const App = struct {
         a.wipeRemoteKey();
         a.hideReveal();
         a.hidePhrase();
+        std.crypto.secureZero(u8, &a.hands_otp.buf);
+        a.hands_otp.clear();
     }
 
     pub fn hidePhrase(a: *App) void {
@@ -537,10 +582,22 @@ pub const App = struct {
             if (is(ev.kind, "ask")) {
                 const why = if (ev.ask) |k| k.why else "";
                 const who = if (ev.ask) |k| k.agent else "An agent";
+                const is_otp = if (ev.ask) |k| k.otp != null else false;
+                if (ev.ask) |k| if (k.otp != null) a.prepareOtpInput(k.id);
                 // The note stays as long as the ask waits (`expires_at`), never under ten seconds: an owner who looks
                 // away for a moment still finds the agent waiting on them, on any screen, the first-run one included.
-                a.toaster.push(.{ .status = .info, .title = std.fmt.allocPrint(scratch, "{s} needs you on {s}", .{ who, ev.site }) catch "An agent needs you", .message = why, .duration = askNoteSeconds(ev.ask, a.now) });
-                if (a.screen == .hands) a.watch(ev.site) else a.choose(ev.site);
+                const title = if (is_otp)
+                    std.fmt.allocPrint(scratch, "{s} needs an OTP on {s}", .{ who, ev.site }) catch "An agent needs an OTP"
+                else
+                    std.fmt.allocPrint(scratch, "{s} needs you on {s}", .{ who, ev.site }) catch "An agent needs you";
+                a.toaster.push(.{ .status = .info, .title = title, .message = why, .duration = askNoteSeconds(ev.ask, a.now) });
+                if (is_otp) {
+                    a.show(ev.site);
+                } else if (a.screen == .hands) {
+                    a.watch(ev.site);
+                } else {
+                    a.choose(ev.site);
+                }
                 a.forward();
             } else if (is(ev.kind, "lapsed") or is(ev.kind, "held")) {
                 // The ask is over (no one answered, or the owner took the page): its note goes.
@@ -659,7 +716,8 @@ pub const App = struct {
             .link_start => {
                 const r = std.json.parseFromSliceLeaky(types.LinkStart, d.arena, d.text, types.parse_options) catch return;
                 a.wipe(&a.sign_in_page);
-                if (!r.opened and r.url.len > 0) a.sign_in_page = a.gpa.dupe(u8, r.url) catch null;
+                a.sign_in_opened = r.opened;
+                if (r.url.len > 0) a.sign_in_page = a.gpa.dupe(u8, r.url) catch null;
             },
             .open_link => {
                 if (!mine) return;
@@ -994,21 +1052,35 @@ pub const App = struct {
         if (a.new_node.? and s.advanced == null) a.saveSetting("advanced", .{ .bool = false });
     }
 
-    /// Whether the window shows its advanced screens: the owner's choice in Settings; never chosen, as on a node from
-    /// before the choice, it does.
+    /// Whether the window shows its advanced screens: off by default (Access-like Simple UI),
+    /// toggled on from the collapsed Advanced disclosure in Settings.
     pub fn advanced(a: *App) bool {
-        const s = a.store.get(.settings) orelse return true;
-        return s.advanced orelse true;
+        const s = a.store.get(.settings) orelse return false;
+        return s.advanced orelse false;
     }
 
-    /// Whether the sidebar lists screen `s`. The basic screens are the ones a newcomer comes back to: Agents (the apps
-    /// and the web address), Money, the Vault (logins and the sites connected) and Settings; the Browser comes and goes
-    /// with what it holds, an agent waiting on the owner or a page the owner has. With the advanced screens on, all of
-    /// them. Every screen still opens by its shortcut.
+    /// Display label for screen `s`: clean everyday labels in Simple mode, full power-user labels in Advanced mode.
+    pub fn screenLabel(a: *App, s: Screen) []const u8 {
+        if (!a.advanced()) {
+            return switch (s) {
+                .access => "AI Apps",
+                .vault => "Passwords",
+                .activity => "Activity",
+                .settings => "Settings",
+                .hands => "Browser",
+                else => screen_labels[@intFromEnum(s)],
+            };
+        }
+        return screen_labels[@intFromEnum(s)];
+    }
+
+    /// Whether the sidebar lists screen `s`. Simple mode mirrors Access's clean 4-tab layout
+    /// (AI Apps, Passwords, Activity, Settings; plus Browser only when waiting/holding).
+    /// With Advanced mode on, all 10 power-user screens are listed.
     pub fn listed(a: *App, s: Screen) bool {
         if (a.advanced()) return true;
         return switch (s) {
-            .access, .wallet, .vault, .settings => true,
+            .access, .vault, .activity, .settings => true,
             .hands => a.asks().len > 0 or a.holding() != null or a.screen == .hands,
             else => a.screen == s,
         };
@@ -1055,33 +1127,32 @@ pub const App = struct {
         a.store.actWith(.settings, "accept_terms", "accept_terms", .{ .keep_off = a.keepOff() });
     }
 
-    /// Whether the first-run sign-in stands in front of the screens: due, the terms answered, and no wallet linked yet.
-    /// A wallet linked, here or by the node's own `sign-in`, ends it and says so.
+    pub const SignInMode = enum { none, signup, login };
+
+    /// Whether the first-run account step stands in front of the screens: due, the terms answered, and no wallet linked
+    /// yet. A wallet linked, here or by the node's own `sign-up` / `login` / `sign-in`, ends it and says so.
     pub fn signInDue(a: *App) bool {
         if (!a.sign_in_due or a.termsDue()) return false;
         const l = a.store.get(.link_status) orelse return true;
         const owner = l.owner orelse return true;
         a.sign_in_due = false;
+        a.sign_in_mode = .none;
+        a.sign_in_opened = false;
         a.wipe(&a.sign_in_page);
         a.toaster.push(.{ .status = .success, .title = "Signed in", .message = owner, .duration = 6 });
         return false;
     }
 
-    /// Opens the sign-in page in the owner's browser; the node waits on it (`link_start`), and opens it anew if asked
-    /// again.
-    pub fn startSignIn(a: *App) void {
+    /// Opens the sign-up or login page in the owner's browser; the node waits on it (`link_start`), and opens it anew
+    /// if asked again.
+    pub fn startSignIn(a: *App, mode: SignInMode) void {
         a.err.len = 0;
-        a.store.act(.link_start, "link_start", "link_start", "{}");
-    }
-
-    /// Past the first-run sign-in with nothing linked: the window as it is for any node with no wallet of the owner's.
-    pub fn skipSignIn(a: *App) void {
-        a.onboard_dir = 1;
-        a.sign_in_due = false;
-        a.wipe(&a.sign_in_page);
-        a.err.len = 0;
-        a.screen = .access;
-        a.refresh();
+        a.sign_in_mode = mode;
+        switch (mode) {
+            .signup => a.store.actWith(.link_start, "link_start", "link_start", .{ .mode = "signup" }),
+            .login => a.store.actWith(.link_start, "link_start", "link_start", .{ .mode = "login" }),
+            .none => a.store.act(.link_start, "link_start", "link_start", "{}"),
+        }
     }
 
     /// Saves one setting (`Store.patchSettings`).

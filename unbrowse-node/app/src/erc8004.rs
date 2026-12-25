@@ -272,7 +272,15 @@ pub struct Erc8004Registry {
     pub from_block: u64,
     /// The identities that have said where a node of theirs is, as far as the registry's logs have been read.
     scanned: tokio::sync::Mutex<Scanned>,
+    /// The identities the seeds read found, as last read, and how long each stands (`SEED_KEPT` on a live network).
+    seeds_read: std::sync::Mutex<std::collections::HashMap<U256, (std::time::Instant, Identity)>>,
+    seed_kept: std::time::Duration,
 }
+
+/// How long the seeds read takes an identity at what it last read of it: a node that has met no one reads the seeds
+/// again every round, and each identity is four requests. Only where to dial comes from it; whether a peer counts is
+/// always read afresh (`Registry::identity`).
+const SEED_KEPT: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// How far the seeds read has got: the next block to read from, and every identity found before it.
 #[derive(Default)]
@@ -281,12 +289,13 @@ struct Scanned {
     ids: std::collections::BTreeSet<U256>,
 }
 
-/// How many blocks the seeds read takes at a time before it marks how far it got (a few of `chain::logs`' windows).
+/// How many blocks the seeds read takes at a time before it marks how far it got (a few of `chain::logs_once`'s windows).
 const SEED_STEP: u64 = 100_000;
 
 impl Erc8004Registry {
     pub fn new(registry: Address, from_block: u64) -> Self {
-        Self { registry, from_block, scanned: Default::default() }
+        let seed_kept = if chain::live().is_some() { SEED_KEPT } else { std::time::Duration::ZERO };
+        Self { registry, from_block, scanned: Default::default(), seeds_read: Default::default(), seed_kept }
     }
 
     /// Every identity whose nodes the registry has named, reading on from where the last read stopped. The first read on
@@ -306,7 +315,7 @@ impl Erc8004Registry {
                 let mut from = s.next.max(self.from_block);
                 while from <= head {
                     let to = from.saturating_add(SEED_STEP - 1).min(head);
-                    match chain::logs(p, filter.clone(), from, Some(to)).await {
+                    match chain::logs_once(&filter, from, to, head).await {
                         Ok(logs) => {
                             s.ids.extend(logs.iter().filter_map(|l| l.topics().get(1).map(|t| U256::from_be_bytes(t.0))));
                             from = to + 1;
@@ -387,10 +396,21 @@ impl Registry for Erc8004Registry {
         let ids = self.seed_ids(&provider()).await;
         let mut out = Vec::new();
         for id in ids {
-            if let Ok(Some(identity)) = self.read(id).await {
-                for (peer, addrs) in identity.nodes {
-                    out.extend(addrs.into_iter().map(|a| (peer, a)));
+            let kept = self.seeds_read.lock().unwrap_or_else(|p| p.into_inner()).get(&id).filter(|(at, _)| at.elapsed() < self.seed_kept).map(|(_, i)| i.clone());
+            let identity = match kept {
+                Some(i) => i,
+                // Only one that says where to dial is kept: an RPC over its rate, or behind, answers an identity that is
+                // there, or its addresses alone, as absent.
+                None => {
+                    let Ok(Some(i)) = self.read(id).await else { continue };
+                    if i.nodes.iter().any(|(_, addrs)| !addrs.is_empty()) {
+                        self.seeds_read.lock().unwrap_or_else(|p| p.into_inner()).insert(id, (std::time::Instant::now(), i.clone()));
+                    }
+                    i
                 }
+            };
+            for (peer, addrs) in identity.nodes {
+                out.extend(addrs.into_iter().map(|a| (peer, a)));
             }
         }
         out
@@ -547,5 +567,78 @@ mod tests {
         assert_eq!(before["supportedTrust"], serde_json::json!(["reputation", "crypto-economic"]));
         let after = decode(registration_file("a node", Some("/ip4/127.0.0.1/tcp/4001/p2p/12D3Koo")));
         assert_eq!(after["services"][0]["endpoint"], "/ip4/127.0.0.1/tcp/4001/p2p/12D3Koo");
+    }
+
+    /// Repeated `seeds()` calls within `SEED_KEPT` must not re-fire `getMetadata` `eth_call`s for every known
+    /// identity on every round.
+    #[tokio::test]
+    async fn seeds_caches_identity_reads_within_ttl() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: alloy::transports::http::reqwest::Url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
+        let eth_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_srv = eth_calls.clone();
+        let there = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let there_srv = there.clone();
+        let peer = "12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN";
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let mut buf = [0u8; 8192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&buf[..n]);
+                let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+                let req: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                let id = req.get("id").cloned().unwrap_or(serde_json::json!(1));
+                let method = req["method"].as_str().unwrap_or("");
+                let result = match method {
+                    "eth_blockNumber" => serde_json::json!("0x64"),
+                    "eth_getLogs" => {
+                        let h = |n: u8| format!("{:#x}", B256::repeat_byte(n));
+                        serde_json::json!([{"address": Address::repeat_byte(0x11), "topics": [], "data": "0x", "blockNumber": "0x5", "blockHash": h(1), "transactionHash": h(2), "transactionIndex": "0x0", "logIndex": "0x0", "removed": false}])
+                    }
+                    "eth_call" => {
+                        calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let data = req["params"][0]["input"].as_str().or(req["params"][0]["data"].as_str()).unwrap().to_string();
+                        let asks = |key: &str| data.contains(&alloy::primitives::hex::encode(key));
+                        // At 0 the RPC is a block behind and answers the identity as absent; at 1, only its addresses.
+                        let said = match there_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                            0 => String::new(),
+                            _ if asks(REGISTERED_AT) => "5".into(),
+                            _ if asks(PEER_ID) => format!("[\"{peer}\"]"),
+                            1 => String::new(),
+                            _ => "[[\"/ip4/127.0.0.1/tcp/4001\"]]".into(),
+                        };
+                        serde_json::json!(alloy::primitives::hex::encode_prefixed(alloy::sol_types::SolValue::abi_encode(&alloy::primitives::Bytes::from(said.into_bytes()))))
+                    }
+                    _ => serde_json::json!(null),
+                };
+                let reply = serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string();
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let _one = testchain::one_at_a_time().await;
+        let _home = store::scratch_home("erc8004-seeds-cache");
+        let _env = testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", url.port().unwrap().to_string())]);
+        let mut reg = Erc8004Registry::new(Address::repeat_byte(0x11), 100);
+        reg.seed_kept = SEED_KEPT;
+        {
+            let mut s = reg.scanned.lock().await;
+            s.next = 101;
+            s.ids.insert(U256::from(42));
+        }
+        assert!(reg.seeds().await.is_empty(), "answered as absent");
+        there.store(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(reg.seeds().await.is_empty(), "its addresses answered as absent");
+        there.store(2, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(reg.seeds().await.len(), 1, "an identity answered as absent is read again at once");
+        let after_first = eth_calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(reg.seeds().await.len(), 1);
+        let after_second = eth_calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(after_second, after_first, "second seeds() within SEED_KEPT must reuse the identity as last read");
+        reg.seed_kept = std::time::Duration::ZERO;
+        let _ = reg.seeds().await;
+        assert!(eth_calls.load(std::sync::atomic::Ordering::SeqCst) > after_second, "past it, the identity is read again");
     }
 }

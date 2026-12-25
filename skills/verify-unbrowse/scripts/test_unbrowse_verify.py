@@ -81,6 +81,7 @@ class Cli(unittest.TestCase):
         self.assertIn("no longer this scratch node", body["error"])
         self.assertIsNone(bystander.poll(), "the bystander was killed")
 
+    @unittest.skipUnless(os.path.isdir("/proc"), "reading another process's environment needs /proc (macOS SIP hides /bin/sleep env)")
     def test_stop_takes_what_the_node_started_and_leaves_what_only_names_its_folder(self):
         self.record(None)
         started = subprocess.Popen(["sleep", "60"], env={"PATH": os.environ["PATH"],

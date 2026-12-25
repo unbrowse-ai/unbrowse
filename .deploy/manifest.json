@@ -120,7 +120,7 @@
         "timeout_s": 180
       },
       {
-        "name": "deployed rpc gateway: answers, refuses a membership without a Privy token, a non-member's pass and a pass for another network",
+        "name": "deployed rpc gateway: answers, refuses a membership without a Privy token, a non-member's pass, a pass for another network, and answers a captcha task in the solver's own shape",
         "cmd": "cd unbrowse-rpc && npm ci && node gate.mjs https://rpc-staging.unbrowse.ai",
         "marker": "RPC_GATE_OK",
         "timeout_s": 180
@@ -140,7 +140,7 @@
         "timeout_s": 300
       },
       {
-        "name": "deployed rpc gateway at rpc.unbrowse.ai: answers, refuses a membership without a Privy token, a non-member's pass and a pass for another network",
+        "name": "deployed rpc gateway at rpc.unbrowse.ai: answers, refuses a membership without a Privy token, a non-member's pass, a pass for another network, and answers a captcha task in the solver's own shape",
         "cmd": "cd unbrowse-rpc && npm ci && node gate.mjs https://rpc.unbrowse.ai",
         "marker": "RPC_GATE_OK",
         "timeout_s": 300
@@ -226,7 +226,7 @@
         "rpc gateway tests: node passes, Privy tokens, the methods and log ranges it relays"
       ],
       "e2e": [
-        "deployed rpc gateway: answers, refuses a membership without a Privy token, a non-member's pass and a pass for another network"
+        "deployed rpc gateway: answers, refuses a membership without a Privy token, a non-member's pass, a pass for another network, and answers a captcha task in the solver's own shape"
       ],
       "waive": {
         "user": "A member's path needs a real Privy sign-in, which a gate can't make. It was run by hand against a deployed copy on 18 November 2026 (PR evidence); the node's own use, once it ships, is the standing check."

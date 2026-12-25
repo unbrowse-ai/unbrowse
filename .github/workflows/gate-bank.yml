@@ -68,10 +68,7 @@ on:
         type: string
         default: ""
     secrets:
-      # Callers pass the broker key and optional short-lived access token explicitly.
-      OPENCODE_CHATGPT_ACCESS_TOKEN:
-        required: false
-      OPENCODE_CHATGPT_CREDENTIAL_KEY:
+      SURPLUS_API_KEY:
         required: false
       DASHBOARD_INGEST_KEY:
         required: false
@@ -113,9 +110,9 @@ concurrency:
 
 permissions: {}
 
-# Model calls use ChatGPT subscription OAuth through agent_cli.py.
+# Model calls use Surplus through agent_cli.py.
 env:
-  AGENT_AUTH: chatgpt
+  AGENT_AUTH: surplus
   AGENT_EMPTY_WORKSPACE: "1"
 
 jobs:
@@ -127,7 +124,7 @@ jobs:
   # top1k are placed as before.
   place:
     name: Where the agent jobs run
-    runs-on: boat-small
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     timeout-minutes: 5
     permissions:
       actions: read
@@ -170,11 +167,13 @@ jobs:
           RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
           MAC_POOL: ${{ vars.MAC_RUNNER }}
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
+          FALLBACK_LINUX: ${{ github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_MEDIUM || '' }}
           PLACED: ${{ inputs.runs_on }}
           # The slice runs on Lewis's Mac and nowhere else, whatever a caller hands it (Lewis, 28 Nov 2026: "run slices
           # only on my Mac"): a hosted Mac's data-centre address is refused by sites the slice asks (run 46116646462).
           SCOPE: ${{ steps.shards.outputs.scope }}
           OWN_MAC: ${{ vars.MAC_RUNNER }}
+          OWN_LINUX: ${{ vars.LINUX_POOL }}
           # top1k: one pinned kind of runner, never placed, so the run is held to a floor taken on the same kind: a
           # data centre's address is walled where a home one is not (bank.yml's 16 of 30 hard sites, on Blacksmith's Macs).
           PINNED: ${{ inputs.scope == 'top1k' && (vars.GATE_1K_RUNNER || 'boat') || '' }}
@@ -182,7 +181,7 @@ jobs:
           if [ -n "$PINNED" ]; then
             python3 -I -c 'import json, sys; print("bank=" + json.dumps(sys.argv[1])); print("runner=" + sys.argv[1])' "$PINNED" | tee -a "$GITHUB_OUTPUT"
           elif [ "$SCOPE" = slice ]; then
-            python3 -I .github/scripts/place_jobs.py bank=linux
+            python3 -I .github/scripts/place_jobs.py bank=linux-only
           elif [ -n "$PLACED" ]; then
             # A runs-on label or label list, nothing else.
             python3 -I -c 'import json, sys; v = json.loads(sys.argv[1]); assert isinstance(v, str) or (isinstance(v, list) and v and all(isinstance(x, str) for x in v))' "$PLACED"
@@ -195,11 +194,14 @@ jobs:
   # tree core already gated), skipped with the place job's notice. In core a slice with no Mac fails placement instead.
   bank:
     needs: place
+    environment: release-benchmarks
     if: (github.event_name != 'schedule' || github.ref == 'refs/heads/staging') && needs.place.outputs.bank != ''
     name: Gate bank (${{ matrix.shard.label }})
     runs-on: ${{ fromJSON(needs.place.outputs.bank) }}
     timeout-minutes: 300
     strategy:
+      # Bound provider reservations across shards as well as within each shard.
+      max-parallel: 3
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(needs.place.outputs.shards) }}
@@ -298,7 +300,7 @@ jobs:
           echo "UNBROWSE_BROWSER=$browser" >> "$GITHUB_ENV"
       # On its own (a release branch, nightly, by hand) or on a different OS than the caller's Linux build (slice on lewis-mbp), build locally.
       - if: ${{ !inputs.build_digest || runner.os != 'Linux' }}
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: 1.99.1
       - if: ${{ !inputs.build_digest || runner.os != 'Linux' }}
@@ -332,6 +334,8 @@ jobs:
           # The historical build takes a bearer MCP adapter. Other tagged nodes use this bench's signed MCP client.
           if [ -n "${NODE_REF:-}" ] && [ "${HISTORICAL_BEARER_MCP:-0}" != 1 ]; then
             git worktree add --detach "$RUNNER_TEMP/bench" HEAD
+            # The current MCP client has its own Cargo path dependencies, separate from the tagged node.
+            (cd "$RUNNER_TEMP/bench/unbrowse-node" && sh scripts/apply-tls-patch.sh)
             cargo build --locked --manifest-path "$RUNNER_TEMP/bench/unbrowse-node/Cargo.toml" --bin unb
             cp "$RUNNER_TEMP/bench/unbrowse-node/target/debug/unb" "$RUNNER_TEMP/unb-bench"
             echo "UNB_MCP=$RUNNER_TEMP/unb-bench" >> "$GITHUB_ENV"
@@ -364,9 +368,7 @@ jobs:
         env:
           RUNS: ${{ env.GATE }}/runs
           NODES: n
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          SURPLUS_API_KEY: ${{ secrets.SURPLUS_API_KEY }}
         run: |
           runs="$RUNS"
           nodes="$NODES"
@@ -393,23 +395,39 @@ jobs:
             echo "$count" > "$2"
           }
 
-          round=0
-          while [ -d "$runs/round-$round" ]; do
-            while [ "$(jobs -rp | wc -l)" -ge 2 ]; do sleep 2; done
-            (
-              [ "$round" -gt 0 ] && sleep $((round * 5))
-              folder="$runs/round-$round"
-              guard="$RUNNER_TEMP/$nodes$round/guard.log"
+          run_phase() {
+            local phase="$1"
+            local round=0
+            while [ -d "$runs/round-$round" ]; do
+              local folder="$runs/round-$round"
+              local any=0
               for f in "$folder"/*.args; do
-                if [ "$scope" = slice ]; then before=$(chrome_count "$guard"); fi
-                one "$f"
-                if [ "$scope" = slice ]; then record_launches "$before" "${f%.args}.chrome-launches.txt"; fi
+                [ -e "$f" ] || continue
+                if [ "$phase" = solo ] && [ ! -e "${f%.args}.has-warm" ]; then any=1; break; fi
+                if [ "$phase" = paired ] && [ -e "${f%.args}.has-warm" ]; then any=1; break; fi
               done
-              echo "round $round cold done"
-            ) &
-            round=$((round + 1))
-          done
-          wait
+              if [ "$any" -eq 1 ]; then
+                while [ "$(jobs -rp | wc -l)" -ge 4 ]; do sleep 2; done
+                (
+                  [ "$round" -gt 0 ] && sleep $((round * 2))
+                  guard="$RUNNER_TEMP/$nodes$round/guard.log"
+                  for f in "$folder"/*.args; do
+                    [ -e "$f" ] || continue
+                    if [ "$phase" = solo ] && [ -e "${f%.args}.has-warm" ]; then continue; fi
+                    if [ "$phase" = paired ] && [ ! -e "${f%.args}.has-warm" ]; then continue; fi
+                    if [ "$scope" = slice ]; then before=$(chrome_count "$guard"); fi
+                    one "$f"
+                    if [ "$scope" = slice ]; then record_launches "$before" "${f%.args}.chrome-launches.txt"; fi
+                  done
+                  echo "round $round cold ($phase) done"
+                ) &
+              fi
+              round=$((round + 1))
+            done
+            wait
+          }
+          run_phase solo
+          run_phase paired
 
       # No credential here: the cold asks have run, and each warm run is written naming the routes its cold
       # ask saved, read from that ask's own replies (run_gate.py warm-args). The nodes stay up for the warm wave.
@@ -422,9 +440,7 @@ jobs:
         env:
           RUNS: ${{ env.GATE }}/runs
           NODES: n
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          SURPLUS_API_KEY: ${{ secrets.SURPLUS_API_KEY }}
         run: |
           runs="$RUNS"
           nodes="$NODES"
@@ -453,14 +469,18 @@ jobs:
 
           round=0
           while [ -d "$runs/round-$round" ]; do
-            while [ "$(jobs -rp | wc -l)" -ge 2 ]; do sleep 2; done
+            while [ "$(jobs -rp | wc -l)" -ge 4 ]; do sleep 2; done
             (
-              [ "$round" -gt 0 ] && sleep $((round * 5))
+              [ "$round" -gt 0 ] && sleep $((round * 2))
               folder="$runs/round-$round"
               guard="$RUNNER_TEMP/$nodes$round/guard.log"
               if [ -d "$folder/warm" ]; then
                 if [ "$scope" = slice ]; then before=$(chrome_count "$guard"); fi
-                for f in "$folder"/warm/*.args; do one "$f" & done
+                for f in "$folder"/warm/*.args; do
+                  [ -f "$f" ] || continue
+                  # One top1k client per round, at most four rounds per shard.
+                  if [ "$scope" = top1k ]; then one "$f"; else one "$f" & fi
+                done
                 wait
                 if [ "$scope" = slice ]; then record_launches "$before" "$folder/warm/chrome-launches.txt"; fi
               fi
@@ -479,9 +499,7 @@ jobs:
       - name: The judges
         env:
           RUNS: ${{ env.GATE }}/runs
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          SURPLUS_API_KEY: ${{ secrets.SURPLUS_API_KEY }}
         run: |
           for f in "$RUNS/judge"/*.args; do
             [ -e "$f" ] || continue
@@ -518,9 +536,7 @@ jobs:
         env:
           RUNS: ${{ env.GATE }}/again
           NODES: a
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          SURPLUS_API_KEY: ${{ secrets.SURPLUS_API_KEY }}
         run: |
           runs="$RUNS"
           nodes="$NODES"
@@ -547,23 +563,39 @@ jobs:
             echo "$count" > "$2"
           }
 
-          round=0
-          while [ -d "$runs/round-$round" ]; do
-            while [ "$(jobs -rp | wc -l)" -ge 2 ]; do sleep 2; done
-            (
-              [ "$round" -gt 0 ] && sleep $((round * 5))
-              folder="$runs/round-$round"
-              guard="$RUNNER_TEMP/$nodes$round/guard.log"
+          run_phase() {
+            local phase="$1"
+            local round=0
+            while [ -d "$runs/round-$round" ]; do
+              local folder="$runs/round-$round"
+              local any=0
               for f in "$folder"/*.args; do
-                if [ "$scope" = slice ]; then before=$(chrome_count "$guard"); fi
-                one "$f"
-                if [ "$scope" = slice ]; then record_launches "$before" "${f%.args}.chrome-launches.txt"; fi
+                [ -e "$f" ] || continue
+                if [ "$phase" = solo ] && [ ! -e "${f%.args}.has-warm" ]; then any=1; break; fi
+                if [ "$phase" = paired ] && [ -e "${f%.args}.has-warm" ]; then any=1; break; fi
               done
-              echo "round $round cold done"
-            ) &
-            round=$((round + 1))
-          done
-          wait
+              if [ "$any" -eq 1 ]; then
+                while [ "$(jobs -rp | wc -l)" -ge 4 ]; do sleep 2; done
+                (
+                  [ "$round" -gt 0 ] && sleep $((round * 2))
+                  guard="$RUNNER_TEMP/$nodes$round/guard.log"
+                  for f in "$folder"/*.args; do
+                    [ -e "$f" ] || continue
+                    if [ "$phase" = solo ] && [ -e "${f%.args}.has-warm" ]; then continue; fi
+                    if [ "$phase" = paired ] && [ ! -e "${f%.args}.has-warm" ]; then continue; fi
+                    if [ "$scope" = slice ]; then before=$(chrome_count "$guard"); fi
+                    one "$f"
+                    if [ "$scope" = slice ]; then record_launches "$before" "${f%.args}.chrome-launches.txt"; fi
+                  done
+                  echo "round $round cold ($phase) done"
+                ) &
+              fi
+              round=$((round + 1))
+            done
+            wait
+          }
+          run_phase solo
+          run_phase paired
 
       # No credential here: the cold asks have run, and each warm run is written naming the routes its cold
       # ask saved, read from that ask's own replies (run_gate.py warm-args). The nodes stay up for the warm wave.
@@ -578,9 +610,7 @@ jobs:
         env:
           RUNS: ${{ env.GATE }}/again
           NODES: a
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          SURPLUS_API_KEY: ${{ secrets.SURPLUS_API_KEY }}
         run: |
           runs="$RUNS"
           nodes="$NODES"
@@ -609,14 +639,18 @@ jobs:
 
           round=0
           while [ -d "$runs/round-$round" ]; do
-            while [ "$(jobs -rp | wc -l)" -ge 2 ]; do sleep 2; done
+            while [ "$(jobs -rp | wc -l)" -ge 4 ]; do sleep 2; done
             (
-              [ "$round" -gt 0 ] && sleep $((round * 5))
+              [ "$round" -gt 0 ] && sleep $((round * 2))
               folder="$runs/round-$round"
               guard="$RUNNER_TEMP/$nodes$round/guard.log"
               if [ -d "$folder/warm" ]; then
                 if [ "$scope" = slice ]; then before=$(chrome_count "$guard"); fi
-                for f in "$folder"/warm/*.args; do one "$f" & done
+                for f in "$folder"/warm/*.args; do
+                  [ -f "$f" ] || continue
+                  # One top1k client per round, at most four rounds per shard.
+                  if [ "$scope" = top1k ]; then one "$f"; else one "$f" & fi
+                done
                 wait
                 if [ "$scope" = slice ]; then record_launches "$before" "$folder/warm/chrome-launches.txt"; fi
               fi
@@ -637,9 +671,7 @@ jobs:
         if: ${{ !cancelled() && steps.again.outputs.n > 0 }}
         env:
           RUNS: ${{ env.GATE }}/again
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          SURPLUS_API_KEY: ${{ secrets.SURPLUS_API_KEY }}
         run: |
           for f in "$RUNS/judge"/*.args; do
             [ -e "$f" ] || continue
@@ -706,7 +738,7 @@ jobs:
     needs: [place, bank]
     if: ${{ !cancelled() && needs.place.outputs.scope == 'top1k' }}
     name: Gate bank (top1k, every shard)
-    runs-on: boat-small
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -763,6 +795,15 @@ jobs:
           [ "$status" = 0 ] && echo "GATE_1K_OK tree=${tree::12}"
           [ "$status" = 0 ] || echo "::error title=Gate 1k refused::$(grep -m1 -o 'PROMOTION_REFUSED.*' "$out/verdict.md" || echo "the gate exited $status")"
           exit "$status"
+      # Export only measured verdicts, never site answers. The candidate still has to pass its own gate.
+      - name: Record a complete production reference for review
+        if: ${{ !cancelled() && env.name != '' && inputs.node_ref == 'v13.22.0' && inputs.sites == '' && inputs.only == '' }}
+        run: |
+          out="$RUNNER_TEMP/top1k"
+          python3 -I .github/scripts/promotion_gate.py record-1k --build "$NODE_REF" \
+            --top1k-results "$out/results.jsonl" --top1k-meta "$out/meta.json" --out "$out/promoted-1k.json"
+          sha256sum "$out/promoted-1k.json"
+          base64 -w 76 "$out/promoted-1k.json" | sed 's/^/FLOOR_1K:/'
       - name: R2 artifact (gate-bank-top1k combined)
         if: ${{ !cancelled() && env.name != '' }}
         working-directory: ${{ github.workspace }}

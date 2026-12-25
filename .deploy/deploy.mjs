@@ -183,6 +183,28 @@ const sh = (bin, args, opts = {}) => {
 export const failTail = (r, n = 2500) => (r.stderr?.trim() && r.stdout?.trim() ? `${r.stdout.slice(-Math.ceil(n * 0.6))}\n--- stderr ---\n${r.stderr.slice(-Math.floor(n * 0.4))}` : r.out.slice(-n));
 const wrangler = (args, opts) => sh("npx", ["--no-install", "wrangler", ...args], opts);
 
+// The account's workers.dev name is not written in the repository (5 Dec 2026, UNB-383: it named the owner's own mail
+// account, one public sync away from everyone). The manifest says `$CF_WORKERS_SUBDOMAIN` wherever it goes, and this
+// fills it from the environment, else from ~/.config/unbrowse/deploy.env (`CF_WORKERS_SUBDOMAIN=<name>`), so every
+// worktree of a machine deploys alike. Left unfilled, it stays as written and main refuses to deploy (fail closed).
+export const LOCAL_VALUES = ["CF_WORKERS_SUBDOMAIN"];
+export function localValue(name, env = process.env, file = join(env.HOME ?? "", ".config/unbrowse/deploy.env")) {
+  if (env[name]) return env[name];
+  try {
+    for (const line of readFileSync(file, "utf8").split("\n")) {
+      const at = line.indexOf("=");
+      if (at > 0 && line.slice(0, at).trim() === name) return line.slice(at + 1).trim().replace(/^["']|["']$/g, "") || undefined;
+    }
+  } catch { /* no file: the value is unset */ }
+  return undefined;
+}
+export function readManifest(path, env = process.env) {
+  let text = readFileSync(path, "utf8");
+  for (const name of LOCAL_VALUES) { const v = localValue(name, env); if (v) text = text.replaceAll(`$${name}`, v); }
+  return JSON.parse(text);
+}
+export const unfilled = (path, env = process.env) => LOCAL_VALUES.filter((n) => readFileSync(path, "utf8").includes(`$${n}`) && !localValue(n, env));
+
 // Run as a command (through a symlinked path too: the skills folder is one), not when imported by a test.
 // The train this run is on, set by main and read by the stamp and ledger helpers below ("" is .deploy/manifest.json).
 let TRAIN = "", ACCOUNT = "", MANIFEST = ".deploy/manifest.json";
@@ -192,19 +214,22 @@ async function main() {
   const root = resolve(arg("root", process.cwd())), manifestPath = resolve(root, arg("manifest", ".deploy/manifest.json"));
   TRAIN = trainOf(manifestPath); MANIFEST = relative(root, manifestPath) || manifestPath;
   if (!["env-for", "checks", "coverage"].includes(cmd) && existsSync(manifestPath)) {
-    try { ACCOUNT = String(JSON.parse(readFileSync(manifestPath, "utf8")).account ?? ""); } catch { /* the command says what is wrong with it */ }
+    try { ACCOUNT = String(readManifest(manifestPath).account ?? ""); } catch { /* the command says what is wrong with it */ }
     // `gated` only reads this checkout's stamps: it is asked by hooks that hold no Cloudflare credentials at all.
     const bad = cmd === "gated" ? "" : accountProblem(ACCOUNT, process.env.CLOUDFLARE_ACCOUNT_ID ?? "");
     if (bad) { console.log(`ACCOUNT_FAIL ${MANIFEST}: ${bad}; nothing was done`); process.exit(2); }
     if (ACCOUNT && cmd !== "gated") process.env.CLOUDFLARE_ACCOUNT_ID = ACCOUNT; // (wrangler and soak.mjs read it)
+    const missing = cmd === "gated" ? [] : unfilled(manifestPath);
+    if (missing.length) { console.log(`ACCOUNT_FAIL ${MANIFEST}: ${missing.join(", ")} is not set (the environment, or ~/.config/unbrowse/deploy.env); nothing was done`); process.exit(2); }
+    for (const name of LOCAL_VALUES) { const v = localValue(name); if (v) process.env[name] = v; } // (gate commands read it too)
   }
-  if (cmd === "env-for") { const m = existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, "utf8")) : {}; console.log(envFor(arg("ref", ""), m.branches)); return; }
+  if (cmd === "env-for") { const m = existsSync(manifestPath) ? readManifest(manifestPath) : {}; console.log(envFor(arg("ref", ""), m.branches)); return; }
   if (cmd === "checks") return checks(root, manifestPath);
   if (cmd === "coverage") { const c = coverageOf(root, manifestPath); for (const l of c.lines) console.log(l); if (!c.ok) { console.log(`COVERAGE_FAIL ${c.bad.length}:\n  ${c.bad.join("\n  ")}`); process.exit(1); } console.log(coverageMarker(c)); return; }
   if (cmd === "gate") return gateOnly(root, manifestPath, argv[1]);
   if (cmd === "watch") return gateOnly(root, manifestPath, argv[1], "watch");
   if (cmd === "after") {
-    const env = argv[1] ?? "production", r = runAfter(root, env, JSON.parse(readFileSync(manifestPath, "utf8")), [], (t) => console.log(t));
+    const env = argv[1] ?? "production", r = runAfter(root, env, readManifest(manifestPath), [], (t) => console.log(t));
     if (!r) { console.log(`AFTER_FAIL env=${env} the manifest has no after commands for ${env}`); process.exit(1); }
     console.log(`${r.failed ? "AFTER_FAIL" : "AFTER_OK"} env=${env} after=${r.passed}/${r.of}`);
     process.exit(r.failed ? 1 : 0);
@@ -219,7 +244,7 @@ async function main() {
   if (!ENVS.includes(cmd)) { console.error(`usage: deploy.mjs <${ENVS.join("|")}|checks|coverage|gate <env>|watch <env> [--rollback]|drill <env>|soak <env>|env-for> [--branch b] [--dry-run] [--delete] [--only worker] [--no-gate]`); process.exit(2); }
   if (flag("no-gate") && ["preprod", "production"].includes(cmd)) { console.error(`--no-gate is refused for ${cmd}: its gates are what stand between the code and customers`); process.exit(2); }
   if (!existsSync(manifestPath)) { console.error(`no ${manifestPath}: copy the skill's assets/manifest.example.json and fill it in`); process.exit(2); }
-  const m = JSON.parse(readFileSync(manifestPath, "utf8")), env = cmd, dry = flag("dry-run");
+  const m = readManifest(manifestPath), env = cmd, dry = flag("dry-run");
   const workers = (m.workers ?? []).filter((w) => !arg("only") || w.name === arg("only"));
   const branch = arg("branch", process.env.GITHUB_HEAD_REF || process.env.GITHUB_REF_NAME || "");
   if (env === "preview" && !branch) { console.error("preview needs --branch"); process.exit(2); }
@@ -415,7 +440,7 @@ function runGates(gates, { root, env, done, log, label = "gate", extra = {} }) {
 /** `deploy.mjs gate <env>`: the gates of an environment on what is deployed there now. Deploys and rolls back nothing. */
 function gateOnly(root, manifestPath, env, kind = "gates") {
   if (!ENVS.includes(env)) { console.error(`usage: deploy.mjs gate <${ENVS.join("|")}> [--branch b]`); process.exit(2); }
-  const m = JSON.parse(readFileSync(manifestPath, "utf8")), branch = arg("branch", ""), workers = m.workers ?? [];
+  const m = readManifest(manifestPath), branch = arg("branch", ""), workers = m.workers ?? [];
   if (env === "preview" && !branch) { console.error("gate preview needs --branch"); process.exit(2); }
   const from = (w) => { const e = w.envs?.[env] ?? (env === "preview" ? { from: "staging" } : null); return e?.from ? w.envs?.[e.from] : e; };
   const bases = workers.map((w) => { try { return parseJsonc(readFileSync(join(root, from(w).config), "utf8")); } catch { return null; } });
@@ -503,7 +528,7 @@ export function stampVerdict(s, tree, nowMs, maxHours = 12) {
 
 /** The coverage rule on this repo: the manifest's surfaces against its checks, gates and scenario files, and what the Workers' own configs show. */
 function coverageOf(root, manifestPath) {
-  const m = JSON.parse(readFileSync(manifestPath, "utf8")), dir = join(root, m.sims?.dir ?? ".deploy/sims");
+  const m = readManifest(manifestPath), dir = join(root, m.sims?.dir ?? ".deploy/sims");
   const sims = existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith(".json")).map((f) => { try { return JSON.parse(readFileSync(join(dir, f), "utf8")); } catch { return { name: f, surface: "(unreadable)" }; } }) : [];
   const detected = (m.workers ?? []).flatMap((w) => { const c = w.envs?.production?.config ?? w.envs?.staging?.config; try { return detectSurfaces(parseJsonc(readFileSync(join(root, c), "utf8"))); } catch { return []; } });
   const c = coverage(m, { sims, detected }), v = vibestackCoverage(root, m, sims);
@@ -569,7 +594,7 @@ function ledger(root, env, outcome, gate, log) {
  */
 function drill(root, manifestPath, env) {
   if (!["staging", "preprod"].includes(env)) { console.error("usage: deploy.mjs drill <staging|preprod>   (a drill is never run on production or a preview)"); process.exit(2); }
-  const m = JSON.parse(readFileSync(manifestPath, "utf8")), log = (s) => console.log(s), prev = Object.fromEntries(previousVersions(root, env, m)), now = new Map(), back = new Map(), done = [];
+  const m = readManifest(manifestPath), log = (s) => console.log(s), prev = Object.fromEntries(previousVersions(root, env, m)), now = new Map(), back = new Map(), done = [];
   for (const w of m.workers ?? []) {
     const config = w.envs?.[env]?.config; if (!config) continue;
     const name = parseJsonc(readFileSync(join(root, config), "utf8")).name, d = wrangler(["deployments", "status", "-c", join(root, config), "--json"], { cwd: root });
@@ -594,7 +619,7 @@ function drill(root, manifestPath, env) {
  * run even when one fails, so one push shows everything wrong with it. CHECKS_OK only when all pass.
  */
 function checks(root, manifestPath) {
-  const m = JSON.parse(readFileSync(manifestPath, "utf8")), list = m.checks ?? [];
+  const m = readManifest(manifestPath), list = m.checks ?? [];
   if (!list.length) { console.error("the manifest lists no checks: add at least typecheck and tests"); process.exit(2); }
   const only = arg("layer"), failed = [], ran = list.filter((c) => !only || c.layer === only);
   let extra = 0;
@@ -621,7 +646,7 @@ function checks(root, manifestPath) {
  * decide, and the marker says so: SOAK_ALL_OK env=… source=sims. With one, both must pass (source=analytics+sims).
  */
 function soak(root, manifestPath, env) {
-  const m = JSON.parse(readFileSync(manifestPath, "utf8")), o = m.soak ?? {}, bad = [], sources = [];
+  const m = readManifest(manifestPath), o = m.soak ?? {}, bad = [], sources = [];
   const here = dirname(realpathSync(new URL(import.meta.url).pathname)), script = join(here, "soak.mjs");
   const token = process.env.CLOUDFLARE_API_TOKEN && (process.env.CLOUDFLARE_ACCOUNT_ID || m.account);
   if (token) {

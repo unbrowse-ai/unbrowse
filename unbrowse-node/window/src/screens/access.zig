@@ -15,7 +15,14 @@ const settings = @import("settings.zig");
 
 pub fn view(a: *App, c: *ui.Context) void {
     {
-        const h = look.header(c, "Agents", "Add Unbrowse to the agents you use: one click for the ones on this Mac, a few steps for ChatGPT and Claude on the web.");
+        const h = look.header(
+            c,
+            if (a.advanced()) "Agents" else "AI Apps",
+            if (a.advanced())
+                "Add Unbrowse to the agents you use: one click for the ones on this Mac, a few steps for ChatGPT, Claude and Gemini on the web."
+            else
+                "Connect your AI apps so they can work on your sites without seeing your passwords.",
+        );
         h.end();
     }
     setup(a, c);
@@ -27,7 +34,13 @@ pub fn view(a: *App, c: *ui.Context) void {
             };
             break :blk n;
         } else 0;
-        const p = look.panel(c, "On this Mac", if (a.clients() == null) "Looking\u{2026}" else if (found == 1) "1 agent found" else c.print("{d} agents found", .{found}));
+        const found_label = if (a.clients() == null)
+            "Looking\u{2026}"
+        else if (a.advanced())
+            (if (found == 1) "1 agent found" else c.print("{d} agents found", .{found}))
+        else
+            (if (found == 1) "1 app found" else c.print("{d} apps found", .{found}));
+        const p = look.panel(c, "On this Mac", found_label);
         defer p.end();
         look.panelBody(c);
         const b = look.pad(c);
@@ -51,13 +64,8 @@ pub fn view(a: *App, c: *ui.Context) void {
         cloud.view(a, c);
     }
     sites(a, c);
-    // The keys, what each spent, and how another program connects are the advanced screens' (`App.advanced`); the basic
-    // screen says what a call can cost in a line.
-    if (!a.advanced()) {
-        const max = if (a.store.get(.settings)) |s| s.max_fetch_usdc else 0.05;
-        look.small(c, if (max > 0) c.print("Some sites charge for an answer. Unbrowse pays it from your balance, at most ${d} an answer, and each app has a daily limit (Money).", .{max}) else "Unbrowse uses only free answers and your own: paying for an answer is off (Settings).");
-        return;
-    }
+    // The keys, what each spent, and how another program connects are the advanced screens' (`App.advanced`).
+    if (!a.advanced()) return;
     // The keys themselves, with what each spent today: add one, or revoke one.
     {
         const max = if (a.store.get(.settings)) |s| s.max_fetch_usdc else 0.05;

@@ -24,7 +24,7 @@ fn name(s: Step) []const u8 {
     return switch (s) {
         .welcome => "Welcome",
         .terms => "Terms",
-        .sign_in => "Sign in",
+        .sign_in => "Account",
         .apps => "Your AI apps",
         .web => "ChatGPT and Claude",
         .done => "Done",

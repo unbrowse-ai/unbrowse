@@ -1,0 +1,16 @@
+{
+  "claim": "Public Clef and Flash answer without payment even with legacy billing enabled and retain validation and rate limits",
+  "test": [
+    "npm",
+    "test"
+  ],
+  "inputs": [
+    "src/*.js",
+    "test/*.mjs"
+  ],
+  "qualified": {
+    "at": "2026-12-12T17:04:43.092013+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

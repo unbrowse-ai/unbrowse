@@ -184,7 +184,19 @@ def proc_env(pid):
         with open(f"/proc/{pid}/environ", "rb") as f:
             return dict(kv.split("=", 1) for kv in f.read().decode(errors="replace").split("\0") if "=" in kv)
     except OSError:
-        return None
+        try:
+            r = subprocess.run(["ps", "eww", "-p", str(pid), "-o", "command="], capture_output=True, text=True)
+            if r.returncode != 0 or not r.stdout.strip():
+                return None
+            out_env = {}
+            for tok in r.stdout.split():
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    if k and (k[0].isalpha() or k[0] == "_") and all(c.isalnum() or c == "_" for c in k):
+                        out_env[k] = v
+            return out_env
+        except Exception:
+            return None
 
 
 def listening_pid(port):
@@ -247,12 +259,36 @@ def procs_under(path, root_pid=None):
                     continue
                 found.append({"pid": p, "cmd": cmd[:160]})
     else:
-        # No /proc (macOS): the browser's profile and the node's home are in their arguments.
-        r = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout
+        # No /proc (macOS): `ps eww` exposes process environments alongside command lines.
+        r = subprocess.run(["ps", "eww", "-axo", "pid=,ppid=,command="], capture_output=True, text=True).stdout
+        rows, parents = [], {}
         for line in r.splitlines():
-            pid, _, cmd = line.strip().partition(" ")
-            if int(pid) not in mine and f"--user-data-dir={path}/" in cmd:
-                found.append({"pid": int(pid), "cmd": cmd[:160]})
+            parts = line.strip().split(None, 2)
+            if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit():
+                continue
+            p, pp, cmd = int(parts[0]), int(parts[1]), parts[2]
+            parents[p] = pp
+            rows.append((p, cmd))
+
+        def descends_mac(p):
+            hops = 0
+            while p > 1 and hops < 64:
+                if p == root_pid:
+                    return True
+                p, hops = parents.get(p, 0), hops + 1
+            return False
+
+        for p, cmd in rows:
+            if p in mine:
+                continue
+            env = {}
+            for tok in cmd.split():
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    if k in ("UNBROWSE_HOME", "TMPDIR"):
+                        env[k] = v
+            if inside(env.get("UNBROWSE_HOME", "")) or inside(env.get("TMPDIR", "")) or f"--user-data-dir={path}/" in cmd or (root_pid and descends_mac(p)):
+                found.append({"pid": p, "cmd": cmd[:160]})
     return found
 
 

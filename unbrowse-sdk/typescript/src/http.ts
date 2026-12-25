@@ -94,7 +94,7 @@ const CLASSES: Record<string, typeof UnbrowseError> = Object.fromEntries(ERRORS.
 
 /** The error for a failure: the class its `code` names, else a plain `UnbrowseError`. */
 export function errorFor(message: string, status: number, code: string, body?: unknown): UnbrowseError {
-  return new (CLASSES[code] ?? UnbrowseError)(message, status, code, body);
+  return new (Object.hasOwn(CLASSES, code) ? CLASSES[code] : UnbrowseError)(message, status, code, body);
 }
 
 /** Each status the node answers with, as its code: the first `ERRORS` names for it (422 is `unprocessable` unless the
@@ -131,20 +131,30 @@ export function trimBase(url: string): string {
  * the token is never sent at all, each request is signed with it (`signed.ts`). The proof keeps what a request says
  * from a listener that took the node's port while it was away and can't reach the node.
  */
-export async function proveNode(line: Line, token: string, timeoutMs: number): Promise<void> {
+export async function proveNode(line: Line, token: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
   const port = portOf(line.baseUrl);
   // From here the token isn't accepted, as a 401 says: the listener isn't the node it is for, or the node no longer
   // holds it (revoked, expired, an owner token from before a restart). Which, a client can't tell, and needn't.
   const refused = (why: string) => errorFor(`${why}; the token wasn't sent`, 401, "unauthorized");
   if (port === undefined) throw refused(`the node's address (${line.baseUrl || "this page's origin"}) names no port to prove`);
   const challenge = globalThis.crypto.getRandomValues(new Uint8Array(32));
-  const timeout = timeoutMs > 0 ? AbortSignal.timeout(Math.min(timeoutMs, 30_000)) : AbortSignal.timeout(30_000);
+  // Use the proof's own capped wait for both its timer and its timeout message.
+  timeoutMs = timeoutMs > 0 ? Math.min(timeoutMs, 30_000) : 30_000;
+  const timeout = AbortSignal.timeout(timeoutMs);
   let answer: unknown;
   try {
-    // A redirect is never followed: whatever answers here proves itself here, or not at all.
-    const res = await line.fetch(`${line.baseUrl}/v1/node/proof?challenge=${hex(challenge)}&key=${tokenKey(token)}`, { signal: timeout, redirect: "manual" });
-    answer = redirected(res) ? undefined : await res.json().catch(() => undefined);
+    // A redirect is never followed: whatever answers here proves itself here, or not at all. The caller's own signal
+    // ends the proof too: a caller who has given up (or an owner stream being closed) isn't held for the proof's
+    // whole wait, and a signal already aborted sends nothing.
+    const res = await line.fetch(`${line.baseUrl}/v1/node/proof?challenge=${hex(challenge)}&key=${tokenKey(token)}`, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout, redirect: "manual" });
+    answer = redirected(res) ? undefined : await res.json().catch((e) => {
+      // A proof cut short by the caller's abort or its own wait is that, not a refusal.
+      if (signal?.aborted || timeout.aborted) throw e;
+      return undefined;
+    });
   } catch (e) {
+    signal?.throwIfAborted();
     if (timeout.aborted) throw errorFor(`the node didn't answer within ${timeoutMs} ms`, 0, "timeout");
     throw errorFor(`couldn't reach the node at ${line.baseUrl}: is the Unbrowse app running? (${(e as Error).message})`, 0, "unreachable");
   }
@@ -171,10 +181,18 @@ export async function send(line: Line, method: "GET" | "POST", path: string, opt
   const token = line.token;
   // What answers there proves first it is the node the token is for, so nothing a request says goes to a listener that
   // can't reach the node.
-  if (token) await proveNode(line, token, limit);
+  if (token) await proveNode(line, token, limit, opts.signal);
   const url = `${line.baseUrl}${path}`;
   const bytes = opts.body === undefined ? new Uint8Array() : new TextEncoder().encode(JSON.stringify(opts.body));
   const signedBy = token ? await signRequest(token, method, url, bytes) : undefined;
+  // How a request that never lands is said, whether it fails before the answer's headers or while its body is
+  // still arriving: the caller's own abort as it is, this client's timeout as a timeout, anything else as
+  // unreachable with why.
+  const failed = (e: unknown): never => {
+    if (opts.signal?.aborted) throw e;
+    if (timeout?.aborted) throw errorFor(`the node didn't answer within ${limit} ms`, 0, "timeout");
+    throw errorFor(`couldn't reach the node at ${line.baseUrl || "this page's origin"}: is the Unbrowse app running? (${(e as Error).message})`, 0, "unreachable");
+  };
   let res: Response;
   try {
     res = await line.fetch(url, {
@@ -191,15 +209,14 @@ export async function send(line: Line, method: "GET" | "POST", path: string, opt
       redirect: "manual",
     });
   } catch (e) {
-    if (opts.signal?.aborted) throw e;
-    if (timeout?.aborted) throw errorFor(`the node didn't answer within ${limit} ms`, 0, "timeout");
-    throw errorFor(`couldn't reach the node at ${line.baseUrl || "this page's origin"}: is the Unbrowse app running? (${(e as Error).message})`, 0, "unreachable");
+    return failed(e);
   }
   if (redirected(res)) {
     await res.body?.cancel().catch(() => undefined);
     throw errorFor(`what answered at ${line.baseUrl || "this page's origin"} pointed elsewhere (status ${res.status}): a request to the node is never sent on`, 0, "unreachable");
   }
-  const streams = (res.headers.get("content-type") ?? "").startsWith("text/event-stream");
+  // A media type is case-insensitive and may carry parameters (RFC 9110): read it as the type it names.
+  const streams = (res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase() === "text/event-stream";
   if (res.ok && opts.raw && streams) {
     if (token && signedBy && !(await answerIsTheNodes(token, res.status, res.headers, STREAM, signedBy.nonce))) {
       await res.body?.cancel().catch(() => undefined);
@@ -208,7 +225,12 @@ export async function send(line: Line, method: "GET" | "POST", path: string, opt
     if (signedBy) signedNonce.set(res, signedBy.nonce);
     return res;
   }
-  const body = new Uint8Array(await res.arrayBuffer());
+  let body: Uint8Array<ArrayBuffer>;
+  try {
+    body = new Uint8Array(await res.arrayBuffer());
+  } catch (e) {
+    return failed(e);
+  }
   const text = new TextDecoder().decode(body);
   const verified = !token || !signedBy || (await answerIsTheNodes(token, res.status, res.headers, await bodyHash(body), signedBy.nonce));
   // A success is used only when it is the node's. A refusal isn't signed when the node couldn't tell whose it was, and
@@ -227,7 +249,7 @@ export async function send(line: Line, method: "GET" | "POST", path: string, opt
   if (!res.ok) {
     const why = typeof parsed?.error === "string" ? parsed.error : text || res.statusText;
     // A code the node names (`browser_missing`) says more than the status; a node from before codes names none.
-    const code = typeof parsed?.code === "string" && parsed.code in CLASSES ? parsed.code : CODES[res.status] ?? `http_${res.status}`;
+    const code = typeof parsed?.code === "string" && Object.hasOwn(CLASSES, parsed.code) ? parsed.code : CODES[res.status] ?? `http_${res.status}`;
     throw errorFor(why, res.status, code, parsed ?? text);
   }
   return parsed;

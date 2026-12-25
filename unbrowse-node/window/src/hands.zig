@@ -45,6 +45,21 @@ pub const Sender = struct {
         s.next();
     }
 
+    /// Sends an urgent command (`hands_give_back`) ahead of queued pointer/scroll events so giving a page back is
+    /// never stuck behind a backlog of clicks or scrolls.
+    pub fn sendFront(s: *Sender, comptime cmd: []const u8, args: anytype) void {
+        const body = std.json.Stringify.valueAlloc(s.gpa, args, .{}) catch return;
+        if (s.store.net == null) {
+            s.store.act(.generic, "", cmd, body);
+            s.wipe(body);
+            return;
+        }
+        s.queue.insert(s.gpa, 0, .{ .cmd = cmd, .body = body }) catch {
+            s.queue.append(s.gpa, .{ .cmd = cmd, .body = body }) catch return s.wipe(body);
+        };
+        s.next();
+    }
+
     /// How many commands wait to go.
     pub fn pending(s: *const Sender) usize {
         return s.queue.items.len + @intFromBool(s.inflight);
@@ -85,10 +100,13 @@ pub const Sender = struct {
         fn done(ctx: ?*anyopaque) callconv(.c) void {
             const job: *Job = @ptrCast(@alignCast(ctx));
             const s = job.sender;
+            const refresh = std.mem.eql(u8, job.item.cmd, "hands_give_back") or std.mem.eql(u8, job.item.cmd, "hands_answer");
             s.inflight = false;
             s.wipe(job.item.body);
             if (job.status == 200) s.err.len = 0 else s.err = job.err;
             s.gpa.destroy(job);
+            // Always refetch `.hands` after a give-back or OTP injection so the ask card clears even if the SSE stream dropped.
+            if (refresh) s.store.fetch(.hands);
             s.next();
             if (s.redraw) |r| r.f(r.ctx);
         }

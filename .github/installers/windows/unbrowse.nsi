@@ -1,7 +1,9 @@
 ; The Windows installer: the four programs from the release's windows-x64 zip (package-programs.sh), installed for the
-; signed-in user alone (no administrator prompt) under %LOCALAPPDATA%\Programs\Unbrowse, with a Start menu entry for the
-; window, an entry in Settings > Apps that uninstalls it, and the window started when the installer finishes. The
-; window starts the node beside itself, so the owner's first screen is the window's own setup, as on a Mac.
+; signed-in user alone (no administrator prompt) under %LOCALAPPDATA%\Programs\Unbrowse, with `unbrowse.exe` placed
+; beside `unb.exe`, $INSTDIR added to the user's PATH (HKCU\Environment\Path, broadcast with WM_SETTINGCHANGE), a Start
+; menu entry for the window, an entry in Settings > Apps that uninstalls it (and removes $INSTDIR from PATH), and the
+; window started when the installer finishes. The window starts the node beside itself, so the owner's first screen is
+; the window's own setup, as on a Mac.
 ;
 ; Built on Linux with makensis (package-windows-installer.sh):
 ;   makensis -DVERSION=<version> -DNUMERIC=<X.Y.Z.0> -DPROGRAMS=<folder> -DOUTFILE=<setup.exe> unbrowse.nsi
@@ -13,6 +15,7 @@ RequestExecutionLevel user
 ManifestDPIAware true
 
 !include "MUI2.nsh"
+!include "LogicLib.nsh"
 
 Name "Unbrowse"
 OutFile "${OUTFILE}"
@@ -43,22 +46,33 @@ VIAddVersionKey "LegalCopyright" "Unbrowse"
 
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Unbrowse"
 
-; A running copy holds its program files open, so an upgrade or an uninstall stops it first. The node keeps everything
-; it needs in %USERPROFILE%\.unbrowse and starts again with the window.
-!macro StopUnbrowse
-  nsExec::Exec 'taskkill /F /T /IM unbrowse-window.exe'
-  Pop $0
-  nsExec::Exec 'taskkill /F /T /IM unbrowse-node.exe'
-  Pop $0
-  nsExec::Exec 'taskkill /F /T /IM agent-browser.exe'
-  Pop $0
-  Sleep 500
+; Check existing files before changing any of them. Never terminate a running program.
+!macro CheckProgram name
+  ${If} ${FileExists} "$INSTDIR\${name}"
+    System::Call 'kernel32::CreateFileW(w "$INSTDIR\${name}", i 0x40000000, i 0, p 0, i 3, i 0, p 0) p.r0'
+    ${If} $0 == -1
+      MessageBox MB_OK|MB_ICONSTOP "Cannot update ${name}. Close Unbrowse and try again." /SD IDOK
+      SetErrorLevel 32
+      Quit
+    ${EndIf}
+    System::Call 'kernel32::CloseHandle(p r0)'
+  ${EndIf}
+!macroend
+
+!macro CheckPrograms
+  !insertmacro CheckProgram "unbrowse-window.exe"
+  !insertmacro CheckProgram "unbrowse-node.exe"
+  !insertmacro CheckProgram "agent-browser.exe"
+  !insertmacro CheckProgram "unb.exe"
+  !insertmacro CheckProgram "unbrowse.exe"
 !macroend
 
 Section "Unbrowse" SecMain
   SectionIn RO
-  !insertmacro StopUnbrowse
+  !insertmacro CheckPrograms
   SetOutPath "$INSTDIR"
+  ; Remove any prior unbrowse.exe alias before refreshing unb.exe so upgrades never leave a stale copy.
+  Delete "$INSTDIR\unbrowse.exe"
   File "${PROGRAMS}\unbrowse-node.exe"
   File "${PROGRAMS}\unb.exe"
   File "${PROGRAMS}\agent-browser.exe"
@@ -66,6 +80,15 @@ Section "Unbrowse" SecMain
   File "${PROGRAMS}\README.md"
   File "unbrowse.ico"
   WriteUninstaller "$INSTDIR\Uninstall Unbrowse.exe"
+
+  ; Place unbrowse.exe beside unb.exe (NTFS hard link, copy fallback) and append $INSTDIR to HKCU\Environment\Path via
+  ; unb.exe (Win32 RegQueryValueExW/RegSetValueExW + WM_SETTINGCHANGE: avoids NSIS's 1024-char string limit and preserves
+  ; REG_EXPAND_SZ and unexpanded %VAR% entries).
+  nsExec::Exec '"$INSTDIR\unb.exe" install --commands'
+  Pop $0
+  ${Unless} ${FileExists} "$INSTDIR\unbrowse.exe"
+    CopyFiles /SILENT "$INSTDIR\unb.exe" "$INSTDIR\unbrowse.exe"
+  ${EndUnless}
 
   CreateShortcut "$SMPROGRAMS\Unbrowse.lnk" "$INSTDIR\unbrowse-window.exe" "" "$INSTDIR\unbrowse.ico"
 
@@ -83,10 +106,16 @@ Section "Unbrowse" SecMain
 SectionEnd
 
 Section "Uninstall"
-  !insertmacro StopUnbrowse
+  !insertmacro CheckPrograms
+  ; Remove $INSTDIR from HKCU\Environment\Path before deleting unb.exe (and broadcast WM_SETTINGCHANGE).
+  ${If} ${FileExists} "$INSTDIR\unb.exe"
+    nsExec::Exec '"$INSTDIR\unb.exe" install --remove-commands'
+    Pop $0
+  ${EndIf}
   Delete "$SMPROGRAMS\Unbrowse.lnk"
   Delete "$INSTDIR\unbrowse-node.exe"
   Delete "$INSTDIR\unb.exe"
+  Delete "$INSTDIR\unbrowse.exe"
   Delete "$INSTDIR\agent-browser.exe"
   Delete "$INSTDIR\unbrowse-window.exe"
   Delete "$INSTDIR\README.md"
@@ -94,5 +123,6 @@ Section "Uninstall"
   Delete "$INSTDIR\Uninstall Unbrowse.exe"
   RMDir "$INSTDIR"
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
-  DeleteRegKey HKCU "Software\Unbrowse"
+  DeleteRegValue HKCU "Software\Unbrowse" "InstallDir"
+  DeleteRegKey /ifempty HKCU "Software\Unbrowse"
 SectionEnd

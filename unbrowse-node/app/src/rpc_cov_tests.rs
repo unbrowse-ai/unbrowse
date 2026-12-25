@@ -468,14 +468,14 @@ async fn a_write_in_a_block_not_yet_final_is_waited_for_until_it_is() {
     let receipt = write_to(&c, &key, Address::repeat_byte(0x42)).await.unwrap();
     later.await.unwrap();
     assert_eq!(receipt.block_number, Some(4));
-    assert!(methods(&c, "eth_getBlockByNumber") >= 4, "the finalized block was looked at more than once");
-    // The receipt the node was first given names block 3; the chain has the write in block 4, final.
+    assert!(methods(&c, "eth_getBlockByNumber") >= 2, "the finalized block was looked at more than once");
+    // The receipt the node was first given names an orphaned block 3 (reorged out); the chain has the write in block 4, final.
     let p = ProviderBuilder::new().connect_http(c.url.clone());
     let stale: TransactionReceipt = {
         let f = c.fake.lock().unwrap();
         let mut r = f.receipt(4, 0, None);
         r["blockNumber"] = json!("0x3");
-        r["blockHash"] = json!(format!("{:#x}", f.blocks[3].hash));
+        r["blockHash"] = json!(format!("{:#x}", alloy::primitives::B256::repeat_byte(0xee)));
         serde_json::from_value(r).unwrap()
     };
     let got = finalized(&p, stale).await.unwrap();

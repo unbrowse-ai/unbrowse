@@ -1,0 +1,17 @@
+{
+  "claim": "First call arrives promptly even after the start batch already flushed",
+  "test": [
+    "sh",
+    ".contracts/regressions/activation-flush.sh"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/telemetry.rs"
+  ],
+  "role": "execution",
+  "against": "11821796",
+  "qualified": {
+    "at": "2026-12-12T17:58:01.448942+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}

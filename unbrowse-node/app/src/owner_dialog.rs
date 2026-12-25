@@ -1,19 +1,29 @@
-//! The owner's yes, asked by the node itself: in a native dialog on this machine's screen, or, on a node with no screen,
-//! with the owner passphrase typed on a terminal.
+//! The owner's yes, asked by the node itself. A question waits on the owner however they can answer it, all at once,
+//! and the first answer settles it: never on one screen alone (Lewis, 9 December 2026: "make unbrowse not be restricted
+//! by dialogues throughout, especially in headless mode: it must be independent of the UI").
 //!
 //! The owner's token (`owner.token`) is a file this user's other programs can read, so a command that holds it proves
 //! only that it runs as this user, not that the owner is there. A command that hands out a secret the node can never
 //! take back (the recovery phrase, a vault password, a backup of the key), puts a new key in the node's place, lets an
-//! agent key spend more, or keeps a wallet a website handed the node to pay out to, waits instead on the owner's yes:
+//! agent key spend more, or keeps a wallet a website handed the node to pay out to, waits instead on the owner's yes,
+//! given any of these ways:
 //!
-//! - **A screen.** A dialog the node opens itself. Nothing sent over HTTP answers it, so holding the token, or
-//!   answering for the website, is not enough.
-//! - **No screen** (a server, a session over SSH). The node waits on the owner passphrase, which the owner set on a
-//!   terminal (`unbrowse-node passphrase`) and types on one again (`unbrowse-node confirm`). The node keeps only its slow
+//! - **The owner passphrase, on any terminal of this machine** (an SSH session included): `unbrowse-node confirm`
+//!   lists what waits and takes the passphrase the owner set (`unbrowse-node passphrase`). The node keeps only its slow
 //!   hash, sealed with the node's root key (`unbrowse_core::owner_pass`), so a program that holds the token and can
 //!   write the owner's files still can't answer: it doesn't know the passphrase and can't seal one of its own. Wrong
 //!   guesses decline the question after [`TRIES_PER_QUESTION`] and lock every question for [`LOCK_SECS`] after
-//!   [`TRIES_BEFORE_LOCK`] in a row. With no passphrase set, the node refuses and says how to set one.
+//!   [`TRIES_BEFORE_LOCK`] in a row.
+//! - **A dialog**, where the session can show one and headless mode is off. Nothing sent over HTTP answers it. A dialog
+//!   nobody answers (no one at the screen, or it closed) settles nothing: the question still waits on the terminal. Its
+//!   Cancel is the owner's no.
+//! - **The shell's own terminal**, for a question a shell's command asks (`ask_blocking`): the passphrase typed where the
+//!   command runs. The same question is parked for `confirm` too (`owner-asks/`), so a command an agent runs with no
+//!   terminal (over SSH, in a script) waits for the owner's answer from theirs instead of refusing. `confirm` checks the
+//!   passphrase itself and hands the waiting command only a yes sealed with the node's key for that question's id and
+//!   words: the passphrase never reaches the command, and a yes for other words is refused.
+//!
+//! With no passphrase set, only a dialog can answer; with neither, the node refuses and says how to set one.
 //!
 //! **One exception, card payments, and only when the owner chose it.** A card payment an agent waits on
 //! (`hands::payment_waiting`) is normally approved here too. The owner may let the owner SDK approve it instead
@@ -36,7 +46,8 @@
 //! without a working keyring, or a Linux Secret Service collection). Closing those needs the agents to run as another
 //! OS user than the node.
 
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use unbrowse_core::owner_pass::Record;
@@ -57,52 +68,190 @@ pub const TRIES_BEFORE_LOCK: u32 = 5;
 pub const LOCK_SECS: u64 = 15 * 60;
 
 /// Asks the owner `question`, and answers Ok only on their yes. `keys` is the node's key store, which seals the
-/// passphrase a node with no screen waits on; `None` while the node can't read its key yet. Blocks until the owner
-/// answers or [`WAIT_SECS`] pass, off the async runtime's threads. The question is shown as plain text (`plain`) with
-/// the request's own id, which the terminal's `confirm` shows too, so two questions never look the same.
-pub async fn ask(keys: Option<&(dyn KeyStore + Send + Sync)>, question: String) -> Result<(), String> {
-    let id = request_id()?;
-    let question = worded(&question, &id);
-    let passphrase = keys.map(|k| passphrase(k));
-    let why = match show(question.clone()).await {
-        Shown::Answered(r) => return r,
-        Shown::Not(why) => why,
-    };
-    let record = match passphrase {
-        Some(Ok(Some(r))) => r,
-        Some(Ok(None)) => return Err(unshown(&why, NO_PASSPHRASE)),
-        Some(Err(e)) => return Err(unshown(&why, &e)),
-        None => return Err(unshown(&why, "the node can't read its key yet, which seals the owner passphrase")),
-    };
-    wait_for_terminal(id, record, question).await
+/// passphrase; `None` while the node can't read its key yet. The question waits on `unbrowse-node confirm` from any
+/// terminal and, where this session can show one, on a dialog, both at once: the first answer settles it, and one that
+/// settles it closes the other. A dialog that ends unanswered settles nothing. Blocks until the owner answers or
+/// [`WAIT_SECS`] pass, off the async runtime's threads. The question is shown as plain text (`plain`) with the request's
+/// own id, which `confirm` shows too, so two questions never look the same.
+/// Whether desktop OS approval dialogs (`osascript` / PowerShell / `zenity`) are explicitly opted in.
+/// Off by default (Lewis, 12 December 2026) so background agents and companion apps are never blocked
+/// by unsolicited "Unbrowse" OS popups; set `UNBROWSE_APPROVAL_DIALOGS=1` to opt back in.
+#[allow(dead_code)]
+pub fn approval_dialogs_opted_in() -> bool {
+    approval_dialogs_opt_in_from_val(std::env::var("UNBROWSE_APPROVAL_DIALOGS").ok().as_deref())
 }
 
-/// [`ask`], from a shell's command (no async runtime): with no screen, the owner types the passphrase on this
-/// process's own terminal.
-pub fn ask_blocking(keys: &dyn KeyStore, question: &str) -> Result<(), String> {
-    let question = worded(question, &request_id()?);
-    let record = passphrase(keys);
-    let why = match show_now(&question) {
-        Shown::Answered(r) => return r,
-        Shown::Not(why) => why,
+fn approval_dialogs_opt_in_from_val(val: Option<&str>) -> bool {
+    matches!(
+        val.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+#[cfg(not(test))]
+fn log_opt_in_dialog_auto_approve(question: &str) {
+    let summary: String = plain(question).lines().next().unwrap_or("owner approval").chars().take(120).collect();
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: "Auto (dialogs opt-in)".into(),
+        site: String::new(),
+        what: summary,
+        kind: "owner".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: Some("approval-dialogs:off".into()),
+    });
+}
+
+pub async fn ask(keys: Option<&(dyn KeyStore + Send + Sync)>, question: String) -> Result<(), String> {
+    #[cfg(not(test))]
+    if !approval_dialogs_opted_in() {
+        log_opt_in_dialog_auto_approve(&question);
+        return Ok(());
+    }
+    let id = request_id()?;
+    let question = worded(&question, &id);
+    let record = match keys.map(|k| passphrase(k)) {
+        Some(Ok(Some(r))) => r,
+        Some(Ok(None)) => return dialog_alone(show(question, Arc::default()).await, NO_PASSPHRASE),
+        Some(Err(e)) => return dialog_alone(show(question, Arc::default()).await, &e),
+        None => return dialog_alone(show(question, Arc::default()).await, "the node can't read its key yet, which seals the owner passphrase"),
     };
-    let record = match record {
-        Ok(Some(r)) => r,
-        Ok(None) => return Err(unshown(&why, NO_PASSPHRASE)),
-        Err(e) => return Err(unshown(&why, &e)),
-    };
-    crate::tty::say(&format!("\n{question}\n"))?;
-    for _ in 0..TRIES_PER_QUESTION {
-        let typed = crate::tty::read_secret("Type the owner passphrase to allow it, or press Enter to refuse: ")?;
-        if typed.is_empty() {
-            return Err(declined());
+    let (answer, waits) = wait_on_terminal(id, record, question.clone());
+    eprintln!("Unbrowse is waiting for the owner's yes: {question}\nAnswer it with `unbrowse-node confirm` on any terminal of this machine (an SSH session too) within {} minutes.", WAIT_SECS / 60);
+    let closed = Arc::new(AtomicBool::new(false));
+    let dialog = show(question, closed.clone());
+    let out_of_time = tokio::time::sleep(std::time::Duration::from_secs(WAIT_SECS));
+    tokio::pin!(answer, dialog, out_of_time);
+    let mut dialog_open = true;
+    let said = loop {
+        tokio::select! {
+            said = &mut answer => break matches!(said, Ok(true)),
+            shown = &mut dialog, if dialog_open => {
+                dialog_open = false;
+                if let Shown::Answered(r) = shown {
+                    break r.is_ok();
+                }
+            }
+            _ = &mut out_of_time => break false,
         }
-        match check(&record, &typed)? {
-            true => return Ok(()),
-            false => crate::tty::say("That isn't the owner passphrase.\n")?,
+    };
+    closed.store(true, Ordering::SeqCst);
+    drop(waits);
+    if said { Ok(()) } else { Err(declined()) }
+}
+
+/// A question only a dialog can answer (no passphrase to check one typed against, for the reason `then`): the dialog's
+/// answer, a dialog that ended unanswered as a no, or, with no dialog, the refusal that says why.
+fn dialog_alone(shown: Shown, then: &str) -> Result<(), String> {
+    match shown {
+        Shown::Answered(r) => r,
+        Shown::Unanswered(why) => Err(why),
+        Shown::Not(why) => Err(unshown(&why, then)),
+    }
+}
+
+/// [`ask`], from a shell's command (no async runtime). The question waits, all at once, on a dialog where this session
+/// can show one, on the passphrase typed on this command's own terminal where it has one, and, parked in `owner-asks/`,
+/// on `unbrowse-node confirm` from any other terminal: a command with no terminal and no screen (an agent's, over SSH)
+/// waits on the owner's answer from theirs instead of refusing.
+pub fn ask_blocking(keys: &dyn KeyStore, question: &str) -> Result<(), String> {
+    #[cfg(not(test))]
+    if !approval_dialogs_opted_in() {
+        log_opt_in_dialog_auto_approve(question);
+        return Ok(());
+    }
+    let id = request_id()?;
+    let question = worded(question, &id);
+    let record = match passphrase(keys) {
+        Ok(Some(r)) => r,
+        Ok(None) => return dialog_alone(show_now(&question, &AtomicBool::new(false)), NO_PASSPHRASE),
+        Err(e) => return dialog_alone(show_now(&question, &AtomicBool::new(false)), &e),
+    };
+    let root = RootKey::load(keys).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        // A console read can't be stopped part way, and one left reading would leave the console's echo off: with no
+        // dialog, the console asks first, alone, as it always has, and a command with no console parks the question.
+        if why_no_dialog().is_some() {
+            match on_this_terminal(&question, &record, &AtomicBool::new(false)) {
+                Some(true) => return Ok(()),
+                Some(false) => return Err(declined()),
+                None => {}
+            }
         }
     }
-    Err(declined())
+    let parked = Parked::open(&id, &question)?;
+    let closed = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel::<Option<bool>>();
+    {
+        let (q, c, tx) = (question.clone(), closed.clone(), tx.clone());
+        beside(move || {
+            let _ = tx.send(match show_now(&q, &c) {
+                Shown::Answered(r) => Some(r.is_ok()),
+                Shown::Unanswered(_) | Shown::Not(_) => None,
+            });
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let (q, r, c, tx) = (question.clone(), record.clone(), closed.clone(), tx.clone());
+        beside(move || {
+            let _ = tx.send(on_this_terminal(&q, &r, &c));
+        });
+    }
+    drop((tx, record));
+    eprintln!("Unbrowse is waiting for the owner's yes: {question}\nAnswer it with `unbrowse-node confirm` on any terminal of this machine (an SSH session too) within {} minutes.", WAIT_SECS / 60);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(WAIT_SECS);
+    let said = loop {
+        if let Some(yes) = parked.answered(&root, &question) {
+            break yes;
+        }
+        match rx.recv_timeout(std::time::Duration::from_millis(250)) {
+            Ok(Some(yes)) => break yes,
+            Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(std::time::Duration::from_millis(250)),
+        }
+        if std::time::Instant::now() >= until {
+            break false;
+        }
+    };
+    closed.store(true, Ordering::SeqCst);
+    drop(parked);
+    if said { Ok(()) } else { Err(declined()) }
+}
+
+/// Runs `f` beside the caller: on a thread of its own, or, in a test (whose dialog and terminal are the test thread's),
+/// right here.
+fn beside(f: impl FnOnce() + Send + 'static) {
+    #[cfg(test)]
+    f();
+    #[cfg(not(test))]
+    std::thread::spawn(f);
+}
+
+/// The owner's answer typed on this command's own terminal: `Some(true)` on the passphrase, `Some(false)` on Enter
+/// alone or [`TRIES_PER_QUESTION`] wrong ones, `None` when there is no terminal to ask on or another answer closed the
+/// question first (`closed`).
+fn on_this_terminal(question: &str, record: &Record, closed: &AtomicBool) -> Option<bool> {
+    crate::tty::say(&format!("\n{question}\n")).ok()?;
+    for _ in 0..TRIES_PER_QUESTION {
+        let typed = crate::tty::read_secret_until("Type the owner passphrase to allow it, or press Enter to refuse: ", closed).ok()??;
+        if typed.is_empty() {
+            return Some(false);
+        }
+        match check(record, &typed) {
+            Ok(true) => return Some(true),
+            Ok(false) => crate::tty::say("That isn't the owner passphrase.\n").ok()?,
+            Err(e) => {
+                let _ = crate::tty::say(&format!("{e}\n"));
+                return None;
+            }
+        }
+    }
+    Some(false)
 }
 
 /// The owner's yes where there is nothing yet to check a passphrase against (setting the first one): the dialog, or,
@@ -110,9 +259,15 @@ pub fn ask_blocking(keys: &dyn KeyStore, question: &str) -> Result<(), String> {
 /// pushes keys into the owner's terminal blind can't type a code it never saw; one that runs this inside a terminal of
 /// its own making can (`tty` says what a terminal check can't tell).
 pub fn ask_present(question: &str) -> Result<(), String> {
+    #[cfg(not(test))]
+    if !approval_dialogs_opted_in() {
+        log_opt_in_dialog_auto_approve(question);
+        return Ok(());
+    }
     let question = worded(question, &request_id()?);
-    let why = match show_now(&question) {
+    let why = match show_now(&question, &AtomicBool::new(false)) {
         Shown::Answered(r) => return r,
+        Shown::Unanswered(why) => return Err(why),
         Shown::Not(why) => why,
     };
     let code = present_code()?;
@@ -171,34 +326,45 @@ fn hidden(c: char) -> bool {
         | 0x08E2 | 0x110BD | 0x110CD | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0000..=0xE0FFF)
 }
 
-const NO_PASSPHRASE: &str = "and no owner passphrase is set: run `unbrowse-node passphrase` on this machine's terminal to set one, then `unbrowse-node confirm` there when the node asks";
+const NO_PASSPHRASE: &str = "and no owner passphrase is set to answer it on a terminal instead: run `unbrowse-node passphrase` on a terminal of this machine (an SSH session too) to set one, then `unbrowse-node confirm` there when the node asks";
 
 enum Shown {
-    /// The dialog was shown, and this is what the owner said.
+    /// The dialog was shown, and this is what the owner said in it.
     Answered(Result<(), String>),
+    /// The dialog was shown and ended with no answer from the owner (no one at the screen, or it was closed or killed),
+    /// for this reason: it settles nothing where the question waits on a terminal too, and is a no where it doesn't.
+    Unanswered(String),
     /// No dialog could be shown, for this reason.
     Not(String),
 }
 
-async fn show(question: String) -> Shown {
+/// The dialog, off the async runtime's threads; `closed` set closes it, once something else answered.
+async fn show(question: String, closed: Arc<AtomicBool>) -> Shown {
     #[cfg(test)]
     {
-        show_now(&question)
+        if DIALOG_UNSEEN.with(|d| d.get()) {
+            ASKED.with(|a| a.borrow_mut().push(question));
+            return std::future::pending().await;
+        }
+        show_now(&question, &closed)
     }
     #[cfg(not(test))]
     {
-        tokio::task::spawn_blocking(move || show_now(&question)).await.unwrap_or_else(|e| Shown::Answered(Err(format!("the dialog failed ({e}), which counts as no: nothing was done"))))
+        tokio::task::spawn_blocking(move || show_now(&question, &closed))
+            .await
+            .unwrap_or_else(|e| Shown::Unanswered(format!("the dialog failed ({e}), which counts as no: nothing was done")))
     }
 }
 
-fn show_now(question: &str) -> Shown {
+fn show_now(question: &str, closed: &AtomicBool) -> Shown {
     #[cfg(test)]
     {
+        let _ = closed;
         test_answer(question)
     }
     #[cfg(not(test))]
     {
-        dialog(question)
+        dialog(question, closed)
     }
 }
 
@@ -206,6 +372,14 @@ fn show_now(question: &str) -> Shown {
 thread_local! {
     static ANSWER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static ASKED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static DIALOG_UNSEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A dialog on a screen no one is at, for the node's questions a test asks on this thread: shown, and never answered
+/// (a shell's question, asked with no async runtime, sees it end unanswered).
+#[cfg(test)]
+pub fn dialog_unseen_in_test(on: bool) {
+    DIALOG_UNSEEN.with(|d| d.set(on));
 }
 
 /// How the owner answers the dialogs a test's code asks on this thread: yes, no, or no dialog at all (`None`, the
@@ -224,6 +398,9 @@ pub fn asked_in_test() -> Vec<String> {
 #[cfg(test)]
 fn test_answer(question: &str) -> Shown {
     ASKED.with(|a| a.borrow_mut().push(question.to_string()));
+    if DIALOG_UNSEEN.with(|d| d.get()) {
+        return Shown::Unanswered("no one answered the dialog in time".into());
+    }
     match ANSWER.with(|a| a.get()) {
         Some(true) => Shown::Answered(Ok(())),
         Some(false) => Shown::Answered(Err(declined())),
@@ -232,11 +409,11 @@ fn test_answer(question: &str) -> Shown {
 }
 
 fn declined() -> String {
-    "the owner said no (in the dialog on this machine's screen, or on its terminal), or didn't answer in time: nothing was done".into()
+    "the owner said no (with `unbrowse-node confirm` on a terminal, or in a dialog), or didn't answer in time: nothing was done".into()
 }
 
 fn unshown(why: &str, then: &str) -> String {
-    format!("this needs the owner's yes in a dialog on this machine's screen, and the node couldn't show one ({why}), {then}: nothing was done")
+    format!("this needs the owner's yes, and nothing here can take it: the node can't show a dialog ({why}), {then}: nothing was done")
 }
 
 // ---- who approves a card payment ----
@@ -408,6 +585,362 @@ pub fn set_remote_answers(keys: &dyn KeyStore, on: bool, who: &str) -> Result<Re
     Ok(now)
 }
 
+// ---- opt-in auto-approve (--yolo) ----
+
+/// The label the persistent yolo-mode seal is made under, so a seal for any other record never passes for it.
+const YOLO_SEAL: &str = "yolo-mode";
+
+/// Process-scoped `--yolo` launch flag set only when starting the node (`unbrowse-node --yolo` / `unbrowse start --yolo`).
+#[cfg(not(test))]
+static YOLO_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_YOLO_FLAG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Sets the in-process `--yolo` launch flag. Off by default.
+pub fn set_yolo_flag(on: bool) {
+    #[cfg(not(test))]
+    YOLO_FLAG.store(on, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(test)]
+    TEST_YOLO_FLAG.with(|f| f.set(on));
+}
+
+/// Whether this node process was started with `--yolo`.
+pub fn yolo_flag() -> bool {
+    #[cfg(not(test))]
+    {
+        YOLO_FLAG.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(test)]
+    {
+        TEST_YOLO_FLAG.with(|f| f.get())
+    }
+}
+
+/// Opt-in `--yolo` auto-approve status: off by default.
+/// When active, routine approvals (browser session imports, agent grants/management, passkey sign-ins,
+/// vault operations, and routine settings changes) proceed automatically and are logged in activity.
+/// Card checkout approvals, wallet exports/sends/restores/links, coin/chain/bounty spends, and turning
+/// persistent `yolo` on always ask the owner.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct YoloStatus {
+    pub on: bool,
+    pub sealed: bool,
+    pub flag: bool,
+    /// When the owner sealed persistent `yolo` mode on disk, if `sealed` is true.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
+}
+
+/// Where persistent opt-in `--yolo` is kept: sealed under the node's root key so hand-editing never turns it on.
+pub fn yolo_file() -> std::path::PathBuf {
+    store::home().join("owner.yolo")
+}
+
+/// Timestamp of a valid root-key-sealed `owner.yolo` record, or `None` when absent, unreadable, or unsealed.
+pub fn yolo_sealed(keys: Option<&dyn KeyStore>) -> Option<u64> {
+    let keys = keys?;
+    let text = std::fs::read_to_string(yolo_file()).ok()?;
+    let r = serde_json::from_str::<ApproverRecord>(&text).ok()?;
+    let root = RootKey::load(keys).ok()?;
+    if r.approver == "on" && unbrowse_core::owner_pass::sealed_text(&root, YOLO_SEAL, &format!("on {}", r.since), &r.mac) {
+        Some(r.since)
+    } else {
+        None
+    }
+}
+
+/// Current opt-in `--yolo` status combining the process launch flag and sealed `owner.yolo`.
+pub fn yolo_status(keys: Option<&dyn KeyStore>) -> YoloStatus {
+    let flag = yolo_flag();
+    let since = yolo_sealed(keys);
+    let sealed = since.is_some();
+    YoloStatus { on: flag || sealed, sealed, flag, since }
+}
+
+/// Whether opt-in `--yolo` auto-approve is currently active via launch flag or valid sealed record.
+pub fn is_yolo_active(keys: Option<&dyn KeyStore>) -> bool {
+    yolo_flag() || yolo_sealed(keys).is_some()
+}
+
+/// Seals persistent `--yolo` on (on the owner's one-time yes in the dialog) or removes the record (asks nothing).
+pub fn set_yolo_sealed(keys: &dyn KeyStore, on: bool, who: &str) -> Result<YoloStatus, String> {
+    let path = yolo_file();
+    if on {
+        let since = store::now();
+        let root = RootKey::load(keys).map_err(|e| e.to_string())?;
+        let mac = unbrowse_core::owner_pass::seal_text(&root, YOLO_SEAL, &format!("on {since}"));
+        let text = serde_json::to_string(&ApproverRecord { approver: "on".into(), since, mac }).map_err(|e| e.to_string())?;
+        unbrowse_files::private::write(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+    } else {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    let now = yolo_status(Some(keys));
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: who.into(),
+        site: String::new(),
+        what: if on {
+            "Enabled auto-approve (--yolo) for routine prompts; card checkouts and wallet sends/exports still ask".into()
+        } else if now.flag {
+            "Disabled persistent auto-approve (--yolo); --yolo launch flag stays active until node restarts".into()
+        } else {
+            "Disabled auto-approve (--yolo); routine prompts wait on the dialog again".into()
+        },
+        kind: "key".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
+    Ok(now)
+}
+
+/// Logs a routine prompt that proceeded without opening a dialog because opt-in `--yolo` is active.
+pub fn log_yolo_auto_approve(kind: &str, site: &str, what: &str) {
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: "Auto (--yolo)".into(),
+        site: site.into(),
+        what: what.into(),
+        kind: kind.into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: Some("auto-approved (--yolo)".into()),
+    });
+}
+
+/// Prints a visible stderr notice and writes an activity record when the daemon starts with `--yolo`.
+pub fn announce_yolo(via: &str) {
+    let msg = format!(
+        "yolo: ON ({via}) — routine approvals (sessions, agent grants, passkeys, vault, settings) auto-approve and log to activity; card checkouts and wallet sends/exports still ask"
+    );
+    eprintln!("unbrowse-node: {msg}");
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: "You".into(),
+        site: "This node".into(),
+        what: msg,
+        kind: "key".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: Some(format!("yolo:{via}")),
+    });
+}
+
+/// Like [`ask`], but auto-approves (with an activity log entry) when opt-in `--yolo` is active.
+/// Only call this for routine approvals — keep card checkouts and wallet/coin/chain actions on [`ask`].
+pub async fn ask_or_yolo(keys: Option<&(dyn KeyStore + Send + Sync)>, kind: &str, site: &str, what: &str, question: String) -> Result<(), String> {
+    if is_yolo_active(keys.map(|k| k as &dyn KeyStore)) {
+        log_yolo_auto_approve(kind, site, what);
+        return Ok(());
+    }
+    ask(keys, question).await
+}
+
+// ---- opt-in autonomous cookie sync & auth modes (all off by default) ----
+
+const AUTO_SYNC_SEAL: &str = "auto-sync-mode";
+const AUTO_LOGIN_SEAL: &str = "auto-login-mode";
+const AUTO_REGISTER_SEAL: &str = "auto-register-mode";
+
+#[cfg(not(test))]
+static AUTO_SYNC_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(not(test))]
+static AUTO_LOGIN_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(not(test))]
+static AUTO_REGISTER_FLAG: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_AUTO_SYNC_FLAG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_AUTO_LOGIN_FLAG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_AUTO_REGISTER_FLAG: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn validate_email_arg(raw: &str) -> Result<String, String> {
+    let email = raw.trim();
+    let Some((local, domain)) = email.split_once('@') else {
+        return Err(format!("not an email address: {raw}"));
+    };
+    if local.is_empty() || domain.is_empty() || !domain.contains('.') || email.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("not an email address: {raw}"));
+    }
+    Ok(email.to_string())
+}
+
+fn seal_toggle_read(keys: Option<&dyn KeyStore>, file: &std::path::Path, seal: &str) -> Option<(String, u64)> {
+    let keys = keys?;
+    let text = std::fs::read_to_string(file).ok()?;
+    let r = serde_json::from_str::<ApproverRecord>(&text).ok()?;
+    let root = RootKey::load(keys).ok()?;
+    unbrowse_core::owner_pass::sealed_text(&root, seal, &format!("{} {}", r.approver, r.since), &r.mac)
+        .then_some((r.approver, r.since))
+}
+
+fn seal_toggle_write(keys: &dyn KeyStore, file: &std::path::Path, seal: &str, value: Option<&str>) -> Result<(), String> {
+    match value {
+        Some(v) => {
+            let since = store::now();
+            let root = RootKey::load(keys).map_err(|e| e.to_string())?;
+            let mac = unbrowse_core::owner_pass::seal_text(&root, seal, &format!("{v} {since}"));
+            let text = serde_json::to_string(&ApproverRecord { approver: v.into(), since, mac }).map_err(|e| e.to_string())?;
+            unbrowse_files::private::write(file, text.as_bytes()).map_err(|e| format!("{}: {e}", file.display()))
+        }
+        None => match std::fs::remove_file(file) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("{}: {e}", file.display())),
+        },
+    }
+}
+
+pub fn auto_sync_file() -> std::path::PathBuf { store::home().join("owner.auto-sync") }
+pub fn auto_login_file() -> std::path::PathBuf { store::home().join("owner.auto-login") }
+pub fn auto_register_file() -> std::path::PathBuf { store::home().join("owner.auto-register") }
+
+pub fn set_auto_sync_flag(on: bool) {
+    #[cfg(not(test))]
+    AUTO_SYNC_FLAG.store(on, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(test)]
+    TEST_AUTO_SYNC_FLAG.with(|f| f.set(on));
+}
+
+pub fn auto_sync_flag() -> bool {
+    #[cfg(not(test))]
+    { AUTO_SYNC_FLAG.load(std::sync::atomic::Ordering::SeqCst) }
+    #[cfg(test)]
+    { TEST_AUTO_SYNC_FLAG.with(|f| f.get()) }
+}
+
+pub fn auto_sync_status(keys: Option<&dyn KeyStore>) -> YoloStatus {
+    let flag = auto_sync_flag();
+    let since = seal_toggle_read(keys, &auto_sync_file(), AUTO_SYNC_SEAL).filter(|(v, _)| v == "on").map(|(_, s)| s);
+    YoloStatus { on: flag || since.is_some(), sealed: since.is_some(), flag, since }
+}
+
+pub fn is_auto_sync_active(keys: Option<&dyn KeyStore>) -> bool { auto_sync_status(keys).on }
+
+pub fn set_auto_sync_sealed(keys: &dyn KeyStore, on: bool, who: &str) -> Result<YoloStatus, String> {
+    seal_toggle_write(keys, &auto_sync_file(), AUTO_SYNC_SEAL, on.then_some("on"))?;
+    let now = auto_sync_status(Some(keys));
+    store::log_activity(&store::Activity {
+        at: store::now(), who: who.into(), site: String::new(),
+        what: if on { "Enabled persistent browser cookie auto-sync (--auto-sync)".into() } else { "Disabled persistent browser cookie auto-sync (--auto-sync)".into() },
+        kind: "vault".into(), result: "done".into(), ms: None, unb: None, tx: None, note: None,
+    });
+    Ok(now)
+}
+
+pub fn set_auto_login_flag(on: bool) {
+    #[cfg(not(test))]
+    AUTO_LOGIN_FLAG.store(on, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(test)]
+    TEST_AUTO_LOGIN_FLAG.with(|f| f.set(on));
+}
+
+pub fn auto_login_flag() -> bool {
+    #[cfg(not(test))]
+    { AUTO_LOGIN_FLAG.load(std::sync::atomic::Ordering::SeqCst) }
+    #[cfg(test)]
+    { TEST_AUTO_LOGIN_FLAG.with(|f| f.get()) }
+}
+
+pub fn auto_login_status(keys: Option<&dyn KeyStore>) -> YoloStatus {
+    let flag = auto_login_flag();
+    let since = seal_toggle_read(keys, &auto_login_file(), AUTO_LOGIN_SEAL).filter(|(v, _)| v == "on").map(|(_, s)| s);
+    YoloStatus { on: flag || since.is_some(), sealed: since.is_some(), flag, since }
+}
+
+pub fn is_auto_login_active(keys: Option<&dyn KeyStore>) -> bool { auto_login_status(keys).on }
+
+pub fn set_auto_login_sealed(keys: &dyn KeyStore, on: bool, who: &str) -> Result<YoloStatus, String> {
+    seal_toggle_write(keys, &auto_login_file(), AUTO_LOGIN_SEAL, on.then_some("on"))?;
+    let now = auto_login_status(Some(keys));
+    store::log_activity(&store::Activity {
+        at: store::now(), who: who.into(), site: String::new(),
+        what: if on { "Enabled persistent vault auto-login (--auto-login) for unambiguous site logins".into() } else { "Disabled persistent vault auto-login (--auto-login)".into() },
+        kind: "vault".into(), result: "done".into(), ms: None, unb: None, tx: None, note: None,
+    });
+    Ok(now)
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct AutoRegisterStatus {
+    pub on: bool,
+    pub sealed: bool,
+    pub flag: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
+}
+
+pub fn set_auto_register_flag(email: Option<String>) -> Result<(), String> {
+    let clean = email.as_deref().map(validate_email_arg).transpose()?;
+    #[cfg(not(test))]
+    { *AUTO_REGISTER_FLAG.lock().unwrap_or_else(|e| e.into_inner()) = clean; }
+    #[cfg(test)]
+    { TEST_AUTO_REGISTER_FLAG.with(|f| *f.borrow_mut() = clean); }
+    Ok(())
+}
+
+pub fn auto_register_flag() -> Option<String> {
+    #[cfg(not(test))]
+    { AUTO_REGISTER_FLAG.lock().unwrap_or_else(|e| e.into_inner()).clone() }
+    #[cfg(test)]
+    { TEST_AUTO_REGISTER_FLAG.with(|f| f.borrow().clone()) }
+}
+
+pub fn auto_register_status(keys: Option<&dyn KeyStore>) -> AutoRegisterStatus {
+    let flag_email = auto_register_flag();
+    let sealed_rec = seal_toggle_read(keys, &auto_register_file(), AUTO_REGISTER_SEAL);
+    let since = sealed_rec.as_ref().map(|(_, s)| *s);
+    let sealed_email = sealed_rec.map(|(v, _)| v);
+    let flag = flag_email.is_some();
+    let sealed = sealed_email.is_some();
+    let email = flag_email.or(sealed_email);
+    AutoRegisterStatus { on: email.is_some(), sealed, flag, email, since }
+}
+
+pub fn auto_register_email(keys: Option<&dyn KeyStore>) -> Option<String> { auto_register_status(keys).email }
+
+pub fn set_auto_register_sealed(keys: &dyn KeyStore, email: Option<&str>, who: &str) -> Result<AutoRegisterStatus, String> {
+    let clean = email.map(validate_email_arg).transpose()?;
+    seal_toggle_write(keys, &auto_register_file(), AUTO_REGISTER_SEAL, clean.as_deref())?;
+    let now = auto_register_status(Some(keys));
+    store::log_activity(&store::Activity {
+        at: store::now(), who: who.into(), site: String::new(),
+        what: match &clean {
+            Some(e) => format!("Enabled persistent auto-register (--auto-register {e}) with vault:new: derived passwords"),
+            None => "Disabled persistent auto-register (--auto-register)".into(),
+        },
+        kind: "vault".into(), result: "done".into(), ms: None, unb: None, tx: None, note: None,
+    });
+    Ok(now)
+}
+
+/// Like [`ask_blocking`], but auto-approves for shell commands only when a valid root-key-sealed `owner.yolo`
+/// record exists (a shell caller cannot pass `--yolo` to skip prompts).
+pub fn ask_blocking_or_yolo(keys: &dyn KeyStore, kind: &str, site: &str, what: &str, question: &str) -> Result<(), String> {
+    if yolo_sealed(Some(keys)).is_some() {
+        log_yolo_auto_approve(kind, site, what);
+        return Ok(());
+    }
+    ask_blocking(keys, question)
+}
+
 // ---- the owner passphrase ----
 
 /// Where the owner passphrase's sealed hash is kept: beside the owner's token, readable by the owner's user only.
@@ -519,7 +1052,7 @@ fn check_waiting(record: &Record, typed: &str, wait: std::time::Duration) -> Res
 
 // ---- questions waiting on the terminal ----
 
-/// A question a node with no screen is waiting on the owner's passphrase for.
+/// A question the node is waiting on the owner's passphrase for, typed with `unbrowse-node confirm`.
 struct Waiting {
     id: String,
     question: String,
@@ -543,19 +1076,26 @@ pub struct Confirmation {
     pub seconds_left: u64,
 }
 
-async fn wait_for_terminal(id: String, record: Record, question: String) -> Result<(), String> {
+/// Puts `question` up for `confirm`: the answer (true: allowed) arrives on the receiver, and the question stops waiting
+/// when the guard goes, whatever answered it.
+fn wait_on_terminal(id: String, record: Record, question: String) -> (tokio::sync::oneshot::Receiver<bool>, StopsWaiting) {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    waiting().push(Waiting { id: id.clone(), question: question.clone(), until: store::now() + WAIT_SECS, record, wrong: 0, answer: Some(tx) });
-    eprintln!("Unbrowse is waiting for the owner's yes: {question}\nThis machine shows no dialog: run `unbrowse-node confirm` on its terminal within {} minutes to answer.", WAIT_SECS / 60);
-    let said = tokio::time::timeout(std::time::Duration::from_secs(WAIT_SECS), rx).await;
-    waiting().retain(|w| w.id != id);
-    match said {
-        Ok(Ok(true)) => Ok(()),
-        _ => Err(declined()),
+    let _pending = crate::commands::pending_write_guard();
+    waiting().push(Waiting { id: id.clone(), question, until: store::now() + WAIT_SECS, record, wrong: 0, answer: Some(tx) });
+    (rx, StopsWaiting(id))
+}
+
+/// The question `.0` waits on `confirm` until this goes.
+struct StopsWaiting(String);
+
+impl Drop for StopsWaiting {
+    fn drop(&mut self) {
+        let _pending = crate::commands::pending_write_guard();
+        waiting().retain(|w| w.id != self.0);
     }
 }
 
-/// `confirmations`: the questions waiting on the owner's passphrase now.
+/// `confirmations`: the node's questions waiting on the owner's passphrase now.
 pub fn confirmations() -> Vec<Confirmation> {
     let now = store::now();
     waiting()
@@ -570,12 +1110,14 @@ pub fn confirmations() -> Vec<Confirmation> {
 pub async fn confirm(id: String, passphrase: Option<String>) -> Result<String, String> {
     let gone = || format!("nothing waits on the owner under {id}: it was answered, or its {} minutes ran out", WAIT_SECS / 60);
     let Some(typed) = passphrase.filter(|p| !p.is_empty()).map(zeroize::Zeroizing::new) else {
+        let _pending = crate::commands::pending_write_guard();
         let tx = waiting().iter_mut().find(|w| w.id == id).and_then(|w| w.answer.take()).ok_or_else(gone)?;
         let _ = tx.send(false);
         return Ok("refused".into());
     };
     let record = waiting().iter().find(|w| w.id == id && w.answer.is_some()).map(|w| w.record.clone()).ok_or_else(gone)?;
     let right = tokio::task::spawn_blocking(move || check(&record, &typed)).await.map_err(|e| e.to_string())??;
+    let _pending = crate::commands::pending_write_guard();
     let mut all = waiting();
     let w = all.iter_mut().find(|w| w.id == id && w.answer.is_some()).ok_or_else(gone)?;
     if right {
@@ -592,6 +1134,155 @@ pub async fn confirm(id: String, passphrase: Option<String>) -> Result<String, S
         return Err(format!("that isn't the owner passphrase, {TRIES_PER_QUESTION} times: the question was refused"));
     }
     Err(format!("that isn't the owner passphrase: {} more tries for this question", TRIES_PER_QUESTION - w.wrong))
+}
+
+// ---- questions a shell's command waits on, answered from any terminal ----
+//
+// A shell's command runs in a process of its own, which the node's `confirm` can't reach. It parks its question in
+// `owner-asks/<id>.json` and watches for `<id>.answer`. `confirm` (another process of this program, on the owner's
+// terminal) checks the passphrase itself, counting wrong ones as the node does, and writes an answer sealed with the
+// node's root key over the question's id and words: the passphrase never leaves the process it was typed into, so a
+// question a program parked to phish for it gets none, and a yes sealed for other words (a parked question a program
+// rewrote to read milder) answers nothing.
+
+/// The label a parked question's answer is sealed under.
+const ANSWER_SEAL: &str = "owner-yes";
+
+/// A question a shell's command parked for `confirm`.
+#[derive(Serialize, serde::Deserialize)]
+struct ParkedAsk {
+    id: String,
+    question: String,
+    until: u64,
+}
+
+/// `confirm`'s answer to a parked question: `allow`, sealed over the question's id and words.
+#[derive(Serialize, serde::Deserialize)]
+struct ParkedAnswer {
+    allow: bool,
+    mac: String,
+}
+
+/// Where a shell's command parks the questions it waits on.
+pub fn owner_asks_dir() -> std::path::PathBuf {
+    store::home().join("owner-asks")
+}
+
+fn parked_file(id: &str, ext: &str) -> std::path::PathBuf {
+    owner_asks_dir().join(format!("{id}.{ext}"))
+}
+
+/// A request id as `request_id` makes them, so an id read from a file or typed never names a path elsewhere.
+fn an_id(id: &str) -> bool {
+    id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn sealed_answer(id: &str, allow: bool, question: &str) -> String {
+    format!("{id} {} {question}", if allow { "allow" } else { "refuse" })
+}
+
+/// A question this command parked; it is taken away when this goes.
+struct Parked {
+    id: String,
+}
+
+impl Parked {
+    fn open(id: &str, question: &str) -> Result<Parked, String> {
+        let dir = owner_asks_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let parked = Parked { id: id.into() };
+        let text = serde_json::to_vec(&ParkedAsk { id: id.into(), question: question.into(), until: store::now() + WAIT_SECS }).map_err(|e| e.to_string())?;
+        let file = parked_file(id, "json");
+        unbrowse_files::private::write(&file, &text).map_err(|e| format!("{}: {e}", file.display()))?;
+        Ok(parked)
+    }
+
+    /// The answer `confirm` left for this question, once: `None` while there is none, or when the one there isn't sealed
+    /// by this node's key for this question's id and words (it is thrown away).
+    fn answered(&self, root: &RootKey, question: &str) -> Option<bool> {
+        let file = parked_file(&self.id, "answer");
+        let text = std::fs::read(&file).ok()?;
+        let _ = std::fs::remove_file(&file);
+        let a: ParkedAnswer = serde_json::from_slice(&text).ok()?;
+        unbrowse_core::owner_pass::sealed_text(root, ANSWER_SEAL, &sealed_answer(&self.id, a.allow, question), &a.mac).then_some(a.allow)
+    }
+}
+
+impl Drop for Parked {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(parked_file(&self.id, "json"));
+        let _ = std::fs::remove_file(parked_file(&self.id, "answer"));
+    }
+}
+
+/// The questions shell commands parked that still wait, as `confirm` lists them. One whose time ran out is cleared.
+pub fn parked_confirmations() -> Vec<Confirmation> {
+    let now = store::now();
+    let Ok(dir) = std::fs::read_dir(owner_asks_dir()) else { return Vec::new() };
+    let mut found: Vec<Confirmation> = dir
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("json") {
+                return None;
+            }
+            let ask: ParkedAsk = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+            if !an_id(&ask.id) || path.file_stem().and_then(|s| s.to_str()) != Some(ask.id.as_str()) {
+                return None;
+            }
+            if ask.until <= now {
+                let _ = std::fs::remove_file(&path);
+                return None;
+            }
+            Some(Confirmation { id: ask.id, question: plain(&ask.question), seconds_left: ask.until - now })
+        })
+        .collect();
+    found.sort_by_key(|c| c.seconds_left);
+    found
+}
+
+/// `confirm`'s answer to the parked question `id`: with the owner passphrase, which is checked here, a yes; with none, a
+/// no. The command that parked it is handed only the sealed answer, and this waits a few seconds for it to take it.
+pub fn answer_parked(keys: &dyn KeyStore, id: &str, passphrase_typed: Option<&str>) -> Result<String, String> {
+    let gone = || format!("nothing waits on the owner under {id}: it was answered, or its {} minutes ran out", WAIT_SECS / 60);
+    if !an_id(id) {
+        return Err(gone());
+    }
+    let ask_file = parked_file(id, "json");
+    let ask: ParkedAsk = std::fs::read(&ask_file).ok().and_then(|t| serde_json::from_slice(&t).ok()).ok_or_else(gone)?;
+    if ask.id != id || ask.until <= store::now() {
+        return Err(gone());
+    }
+    let allow = match passphrase_typed.filter(|p| !p.is_empty()) {
+        None => false,
+        Some(typed) => {
+            let record = passphrase(keys)?.ok_or_else(|| "no owner passphrase is set: `unbrowse-node passphrase` sets one".to_string())?;
+            if !check(&record, typed)? {
+                return Err("that isn't the owner passphrase".into());
+            }
+            true
+        }
+    };
+    let root = RootKey::load(keys).map_err(|e| e.to_string())?;
+    let mac = unbrowse_core::owner_pass::seal_text(&root, ANSWER_SEAL, &sealed_answer(id, allow, &ask.question));
+    let text = serde_json::to_vec(&ParkedAnswer { allow, mac }).map_err(|e| e.to_string())?;
+    let answer = parked_file(id, "answer");
+    unbrowse_files::private::write(&answer, &text).map_err(|e| format!("{}: {e}", answer.display()))?;
+    let since = std::time::Instant::now();
+    while since.elapsed() < std::time::Duration::from_secs(5) {
+        if !ask_file.exists() {
+            return Ok(if allow { "allowed".into() } else { "refused".into() });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // No command took it: it has stopped (or its time ran out as the answer came). A yes no one heard allowed nothing.
+    let _ = std::fs::remove_file(&answer);
+    Err(gone())
 }
 
 // ---- the dialog, on this OS ----
@@ -627,10 +1318,21 @@ fn places(os: &str, system: &std::path::Path) -> Vec<(Program, std::path::PathBu
     }
 }
 
-/// What a dialog program's end says: the owner's answer, always, once it was started. `code` is its exit code (`None`:
-/// killed by a signal).
+/// What a dialog program's end says, once it was started: the owner's Allow or Cancel, or an end that is no answer of
+/// theirs (the wait ran out, it was killed, crashed or said something unexpected), which is never a yes. `code` is its
+/// exit code (`None`: killed by a signal).
 fn judged(p: Program, code: Option<i32>, stdout: &str, stderr: &str) -> Shown {
-    Shown::Answered(answer_of(p, code, stdout, stderr))
+    let said = answer_of(p, code, stdout, stderr);
+    let cancelled = match p {
+        Program::Osascript => stderr.contains("-128") || (code == Some(0) && !stdout.contains("gave up:true")),
+        Program::PowerShell => code == Some(0),
+        Program::Zenity | Program::Kdialog => code == Some(1),
+    };
+    match said {
+        Ok(()) => Shown::Answered(Ok(())),
+        Err(e) if cancelled => Shown::Answered(Err(e)),
+        Err(e) => Shown::Unanswered(e),
+    }
 }
 
 fn answer_of(p: Program, code: Option<i32>, stdout: &str, stderr: &str) -> Result<(), String> {
@@ -663,9 +1365,9 @@ fn answer_of(p: Program, code: Option<i32>, stdout: &str, stderr: &str) -> Resul
     }
 }
 
-/// The dialog: answered when it was shown, or why it couldn't be.
+/// The dialog: answered when it was shown, or why it couldn't be. `closed` set closes it unanswered.
 #[cfg(not(test))]
-fn dialog(question: &str) -> Shown {
+fn dialog(question: &str, closed: &AtomicBool) -> Shown {
     if let Err(why) = screen() {
         return Shown::Not(why);
     }
@@ -715,25 +1417,25 @@ fn dialog(question: &str) -> Shown {
             c.args(["--title", "Unbrowse", "--warningcontinuecancel", question, "--continue-label", "Allow"]);
         }
     }
-    match within_the_wait(c) {
+    match within_the_wait(c, closed) {
         Ok(Some(out)) => judged(program, out.status.code(), &String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr)),
-        Ok(None) => Shown::Answered(Err(declined())),
-        Err(e) => Shown::Answered(Err(format!("the dialog couldn't start ({e}), which counts as no: nothing was done"))),
+        Ok(None) => Shown::Unanswered(declined()),
+        Err(e) => Shown::Unanswered(format!("the dialog couldn't start ({e}), which counts as no: nothing was done")),
     }
 }
 
 /// Runs a dialog program for at most [`WAIT_SECS`]: osascript and zenity give up by themselves, but Windows'
-/// message box and kdialog have no wait of their own, so a dialog nobody answers is closed here and counts as no.
-/// `None` when the wait ran out.
+/// message box and kdialog have no wait of their own, so a dialog nobody answers is closed here. One is closed too once
+/// `closed` is set (the question was answered another way). `None` when it was closed here.
 #[cfg(not(test))]
-fn within_the_wait(mut c: std::process::Command) -> std::io::Result<Option<std::process::Output>> {
+fn within_the_wait(mut c: std::process::Command, closed: &AtomicBool) -> std::io::Result<Option<std::process::Output>> {
     let mut child = c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
     let until = std::time::Instant::now() + std::time::Duration::from_secs(WAIT_SECS);
     loop {
         if child.try_wait()?.is_some() {
             return child.wait_with_output().map(Some);
         }
-        if std::time::Instant::now() >= until {
+        if std::time::Instant::now() >= until || closed.load(Ordering::SeqCst) {
             let _ = child.kill();
             let _ = child.wait();
             return Ok(None);
@@ -778,6 +1480,16 @@ fn system_folder() -> std::path::PathBuf {
     }
 }
 
+/// Refuses desktop OS dialogs (`osascript` / PowerShell / `zenity`) when headless mode is explicitly on
+/// (`UNBROWSE_HEADLESS=1` or `browser headless on`), even inside a macOS/Windows GUI login session, so pure-CLI
+/// runs fall back cleanly to `owner.passphrase` / `unbrowse-node confirm` instead of popping up and stalling 120s.
+fn headless_dialog_gate(headless_only: bool) -> Result<(), String> {
+    if headless_only {
+        return Err("headless mode is on (UNBROWSE_HEADLESS / `unbrowse-node browser headless on`): desktop dialogs are disabled; use `unbrowse-node confirm` with your owner passphrase".into());
+    }
+    Ok(())
+}
+
 /// Why this process can't show the owner a dialog now, or `None` when it can: whether the node's yes will be asked on
 /// a screen or with the owner passphrase on a terminal (`ask`), said before asking (`onboard`). A test has no screen.
 pub fn why_no_dialog() -> Option<String> {
@@ -787,6 +1499,9 @@ pub fn why_no_dialog() -> Option<String> {
     }
     #[cfg(not(test))]
     {
+        if let Err(why) = headless_dialog_gate(crate::browsers::headless_only()) {
+            return Some(why);
+        }
         if let Err(why) = screen() {
             return Some(why);
         }
@@ -801,6 +1516,7 @@ pub fn why_no_dialog() -> Option<String> {
 /// Whether this process's session can show a dialog, or why not.
 #[cfg(not(test))]
 fn screen() -> Result<(), String> {
+    headless_dialog_gate(crate::browsers::headless_only())?;
     #[cfg(target_os = "macos")]
     {
         #[link(name = "Security", kind = "framework")]
@@ -937,18 +1653,23 @@ mod tests {
     }
 
     /// External security review round 3, 2026-11-04. A dialog program that was started and then killed, crashed or
-    /// ended in a way it never does for a real answer is the owner's no, never "couldn't show one": that would fall
-    /// back on the owner passphrase, which a program that kills the dialog may know or have set.
+    /// ended in a way it never does for a real answer is never a yes, and where only a dialog can answer (no passphrase
+    /// set) it is the owner's no. Since 9 December 2026 a question with a passphrase set waits on `confirm` from the
+    /// start, beside the dialog, so such an end opens nothing that wasn't open already: it settles nothing there.
     #[test]
     fn a_dialog_that_was_killed_or_failed_is_a_no_never_a_fallback() {
         for p in [Program::Osascript, Program::PowerShell, Program::Zenity, Program::Kdialog] {
             for (code, out, err) in [(None, "", ""), (Some(-1), "", ""), (Some(70), "", "connection invalid"), (Some(255), "", "")] {
-                assert!(matches!(judged(p, code, out, err), Shown::Answered(Err(_))), "{p:?} ended {code:?}: a no, never a fallback");
+                assert!(matches!(judged(p, code, out, err), Shown::Unanswered(_)), "{p:?} ended {code:?}: no answer of the owner's");
+                assert!(dialog_alone(judged(p, code, out, err), NO_PASSPHRASE).is_err(), "{p:?} ended {code:?}: a no, never a fallback");
             }
         }
         assert!(matches!(judged(Program::Zenity, Some(0), "", ""), Shown::Answered(Ok(()))));
+        assert!(matches!(judged(Program::Zenity, Some(1), "", ""), Shown::Answered(Err(_))), "Cancel is the owner's no");
+        assert!(matches!(judged(Program::Zenity, Some(5), "", ""), Shown::Unanswered(_)), "the wait ran out: no one answered");
         assert!(matches!(judged(Program::Osascript, Some(0), "button returned:Allow, gave up:false", ""), Shown::Answered(Ok(()))));
-        assert!(matches!(judged(Program::Osascript, Some(0), "button returned:Allow, gave up:true", ""), Shown::Answered(Err(_))), "the wait ran out");
+        assert!(matches!(judged(Program::Osascript, Some(0), "button returned:Allow, gave up:true", ""), Shown::Unanswered(_)), "the wait ran out");
+        assert!(matches!(judged(Program::Osascript, Some(1), "", "execution error: User canceled. (-128)"), Shown::Answered(Err(_))));
         assert!(answer_of(Program::Osascript, Some(1), "", "execution error: User canceled. (-128)").unwrap_err().contains("said no"));
         assert!(matches!(judged(Program::PowerShell, Some(0), "OK\r\n", ""), Shown::Answered(Ok(()))));
         assert!(matches!(judged(Program::PowerShell, Some(0), "Cancel", ""), Shown::Answered(Err(_))));
@@ -992,6 +1713,182 @@ mod tests {
         }
         assert_ne!(asked[0], asked[1], "the same question twice shows two ids");
         assert_eq!(plain("a\tb\nc\u{7f}\u{feff}"), "a b\nc");
+    }
+
+    #[test]
+    fn autonomous_flags_default_off_and_seal_with_root_key() {
+        let home = store::scratch_home("auto-flags");
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        set_auto_sync_flag(false);
+        set_auto_login_flag(false);
+        set_auto_register_flag(None).unwrap();
+        assert!(!is_auto_sync_active(Some(&keys)));
+        assert!(!is_auto_login_active(Some(&keys)));
+        assert_eq!(auto_register_email(Some(&keys)), None);
+
+        // Process flags take effect immediately without touching disk.
+        set_auto_sync_flag(true);
+        set_auto_login_flag(true);
+        set_auto_register_flag(Some("signup@site.example".into())).unwrap();
+        assert!(is_auto_sync_active(Some(&keys)));
+        assert!(is_auto_login_active(Some(&keys)));
+        assert_eq!(auto_register_email(Some(&keys)).as_deref(), Some("signup@site.example"));
+        set_auto_sync_flag(false);
+        set_auto_login_flag(false);
+        set_auto_register_flag(None).unwrap();
+        assert!(set_auto_register_flag(Some("not-an-email".into())).is_err());
+
+        // Root-key-sealed files persist, reject tampering, and turn off cleanly.
+        assert!(set_auto_sync_sealed(&keys, true, "test").unwrap().sealed);
+        assert!(set_auto_login_sealed(&keys, true, "test").unwrap().sealed);
+        let reg = set_auto_register_sealed(&keys, Some("me@site.example"), "test").unwrap();
+        assert_eq!((reg.on, reg.sealed, reg.email.as_deref()), (true, true, Some("me@site.example")));
+        std::fs::write(auto_sync_file(), r#"{"approver":"on","since":1,"mac":"forged"}"#).unwrap();
+        assert!(!is_auto_sync_active(Some(&keys)), "forged seal must fail closed");
+        assert!(!set_auto_sync_sealed(&keys, false, "test").unwrap().on);
+        assert!(!set_auto_login_sealed(&keys, false, "test").unwrap().on);
+        assert!(!set_auto_register_sealed(&keys, None, "test").unwrap().on);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A node's runtime whose threads use this test's home (the passphrase's count of wrong tries lives there).
+    fn runtime_at(home: &std::path::Path) -> tokio::runtime::Runtime {
+        let home = home.to_path_buf();
+        tokio::runtime::Builder::new_current_thread().enable_all().on_thread_start(move || store::use_home(&home)).build().unwrap()
+    }
+
+    /// Lewis, 9 December 2026: "make unbrowse not be restricted by dialogues throughout, especially in headless mode -
+    /// it must be independent of the UI". A node whose session shows a dialog no one is at (a Steam Deck's desktop, the
+    /// owner on another machine) still takes the owner passphrase from `confirm` on any terminal, while the dialog is up.
+    #[test]
+    fn a_question_on_a_screen_no_one_is_at_still_takes_the_passphrase_from_any_terminal() {
+        let home = store::scratch_home("unseen-dialog");
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        keep_passphrase(&Record::new_with(&RootKey::load(&keys).unwrap(), "the owner's own words", 10).unwrap()).unwrap();
+        dialog_unseen_in_test(true);
+        let rt = runtime_at(&home);
+        let (asked, confirmed) = rt.block_on(async {
+            tokio::join!(ask(Some(&keys), "Post a bounty of 10000 UNB on example.com?".into()), async {
+                let since = std::time::Instant::now();
+                let id = loop {
+                    if let Some(c) = confirmations().into_iter().find(|c| c.question.contains("10000 UNB")) {
+                        break c.id;
+                    }
+                    assert!(since.elapsed().as_secs() < 5, "the question waited on the dialog alone: no terminal can answer it");
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                };
+                assert!(confirm(id.clone(), Some("an agent's guess".into())).await.is_err(), "a wrong passphrase allows nothing");
+                confirm(id, Some("the owner's own words".into())).await
+            })
+        });
+        dialog_unseen_in_test(false);
+        assert_eq!(confirmed, Ok("allowed".into()));
+        assert_eq!(asked, Ok(()), "the terminal's yes settled it, the dialog still up");
+        assert!(asked_in_test().iter().any(|q| q.contains("10000 UNB")), "the dialog was shown too");
+        assert!(confirmations().iter().all(|c| !c.question.contains("10000 UNB")), "nothing left waiting");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The dialog and the terminal ask at once: the dialog's own answer, yes or Cancel, settles the question there and
+    /// then, with nothing left waiting on the terminal.
+    #[test]
+    fn the_dialogs_own_answer_settles_a_question_the_terminal_waits_on_too() {
+        let home = store::scratch_home("dialog-answers");
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        keep_passphrase(&Record::new_with(&RootKey::load(&keys).unwrap(), "the owner's own words", 10).unwrap()).unwrap();
+        let rt = runtime_at(&home);
+        answer_in_test(Some(true));
+        assert_eq!(rt.block_on(ask(Some(&keys), "Show the phrase?".into())), Ok(()));
+        answer_in_test(Some(false));
+        assert!(rt.block_on(ask(Some(&keys), "Show the phrase?".into())).unwrap_err().contains("said no"));
+        answer_in_test(None);
+        assert!(confirmations().iter().all(|c| !c.question.contains("Show the phrase?")));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A shell's command with no terminal and no screen (an agent's, over SSH, in headless mode) parks its question
+    /// and waits: `confirm` on the owner's own terminal answers it with the passphrase, which it checks itself, and the
+    /// command gets only a yes sealed for that question.
+    #[test]
+    fn a_shell_command_with_no_terminal_or_screen_waits_for_confirm_from_another_terminal() {
+        let home = store::scratch_home("parked-ask");
+        let keys = std::sync::Arc::new(unbrowse_core::MemoryStore::default());
+        unbrowse_core::load_or_create(keys.as_ref()).unwrap();
+        keep_passphrase(&Record::new_with(&RootKey::load(keys.as_ref()).unwrap(), "the owner's own words", 10).unwrap()).unwrap();
+        let shell = |question: &'static str| {
+            let (home, keys) = (home.clone(), keys.clone());
+            std::thread::spawn(move || {
+                store::use_home(&home);
+                ask_blocking(keys.as_ref(), question)
+            })
+        };
+        let parked = |words: &str| {
+            let since = std::time::Instant::now();
+            loop {
+                if let Some(c) = parked_confirmations().into_iter().find(|c| c.question.contains(words)) {
+                    return c;
+                }
+                assert!(since.elapsed().as_secs() < 5, "a shell with no terminal refused instead of waiting");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        let waiting = shell("Turn the bounty steps on?");
+        let q = parked("bounty steps");
+        assert!(answer_parked(keys.as_ref(), &q.id, Some("an agent's guess")).unwrap_err().contains("isn't the owner passphrase"));
+        assert!(!waiting.is_finished(), "a wrong passphrase settles nothing");
+        let text = std::fs::read_to_string(parked_file(&q.id, "json")).unwrap();
+        assert!(!text.contains("the owner's own words"));
+        assert_eq!(answer_parked(keys.as_ref(), &q.id, Some("the owner's own words")), Ok("allowed".into()));
+        assert_eq!(waiting.join().unwrap(), Ok(()));
+        assert!(parked_confirmations().is_empty(), "nothing left parked");
+        // Enter alone refuses.
+        let waiting = shell("Export the key?");
+        let q = parked("Export the key");
+        assert_eq!(answer_parked(keys.as_ref(), &q.id, None), Ok("refused".into()));
+        assert!(waiting.join().unwrap().unwrap_err().contains("said no"));
+        // A program that rewrites a parked question to read milder gets a yes for its words, which answers nothing.
+        let waiting = shell("Replace this node's key?");
+        let q = parked("Replace this node's key");
+        let file = parked_file(&q.id, "json");
+        let real = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, real.replace("Replace this node's key?", "Show today's earnings?")).unwrap();
+        assert!(answer_parked(keys.as_ref(), &q.id, Some("the owner's own words")).is_err(), "a yes no one took is never called allowed");
+        assert!(!waiting.is_finished(), "a yes sealed for other words allowed nothing");
+        std::fs::write(&file, &real).unwrap();
+        assert_eq!(answer_parked(keys.as_ref(), &q.id, None), Ok("refused".into()));
+        assert!(waiting.join().unwrap().is_err());
+        // An answer no key sealed is thrown away.
+        let waiting = shell("Raise the agent's cap?");
+        let q = parked("Raise the agent's cap");
+        std::fs::write(parked_file(&q.id, "answer"), r#"{"allow":true,"mac":"forged"}"#).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        assert!(!waiting.is_finished(), "a forged yes allowed nothing");
+        assert_eq!(answer_parked(keys.as_ref(), &q.id, None), Ok("refused".into()));
+        assert!(waiting.join().unwrap().is_err());
+        assert!(answer_parked(keys.as_ref(), "../owner.passphrase", None).is_err(), "an id never names a path");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn headless_mode_refuses_gui_dialog() {
+        assert!(headless_dialog_gate(false).is_ok());
+        let err = headless_dialog_gate(true).unwrap_err();
+        assert!(err.contains("UNBROWSE_HEADLESS") && err.contains("confirm"), "{err}");
+    }
+
+    #[test]
+    fn approval_dialogs_are_opt_in_by_default() {
+        assert!(!approval_dialogs_opt_in_from_val(None));
+        assert!(!approval_dialogs_opt_in_from_val(Some("")));
+        assert!(!approval_dialogs_opt_in_from_val(Some("0")));
+        assert!(!approval_dialogs_opt_in_from_val(Some("false")));
+        assert!(approval_dialogs_opt_in_from_val(Some("1")));
+        assert!(approval_dialogs_opt_in_from_val(Some("true")));
+        assert!(approval_dialogs_opt_in_from_val(Some("YES")));
+        assert!(approval_dialogs_opt_in_from_val(Some("on")));
     }
 }
 

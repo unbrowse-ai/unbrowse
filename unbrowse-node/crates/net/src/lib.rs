@@ -17,6 +17,8 @@
 //!   the peer can claim what is still unclaimed as the window closes. The lines are opaque bytes here.
 //! - `mcp`: `/unbrowse/mcp/1`, where a client that signs its requests asks its owner's node over the peer network,
 //!   with no gateway between (graph `gateway.direct`), and `McpClient`, a swarm of its own for a client that only asks.
+//! - `owner`: `/unbrowse/owner/1`, where one owner's nodes hand each other the routes they learned, free: the node
+//!   checks the owner's link both ways. The ask and answer are opaque bytes here.
 //! - `node`: the running swarm and the handle the node uses: provide a site, find a site's listings; provide, find
 //!   and fetch a body; leave the network cleanly (`Net::stop`).
 
@@ -30,6 +32,7 @@ pub mod changes;
 pub mod mcp;
 pub mod link;
 pub mod node;
+pub mod owner;
 pub mod position;
 pub mod providers;
 pub mod reach;
@@ -45,6 +48,7 @@ pub use libp2p::identity::Keypair;
 pub use libp2p::multiaddr::Protocol;
 pub use libp2p::{Multiaddr, PeerId};
 pub use mcp::{authority as mcp_authority, Mcp, McpAnswer, McpAsk, McpClient, McpDoor, MAX_MCP_ANSWER_BYTES, MAX_MCP_ASK_BYTES, MCP_PROTOCOL};
+pub use owner::{Owner, OwnerAnswer, OwnerDoor, MAX_OWNER_ANSWER_BYTES, MAX_OWNER_ASK_BYTES, OWNER_PROTOCOL, OWNER_TIMEOUT};
 pub use node::{Config, Found, Listing, Listings, Load, Net, Serve, Standing, KAD_PROTOCOL};
 pub use position::{grind, placed, position, target};
 pub use providers::{exclusion, load_kept, save_kept, Providers, MAX_EXCLUSION, MAX_KEPT, MAX_KEPT_BYTES};

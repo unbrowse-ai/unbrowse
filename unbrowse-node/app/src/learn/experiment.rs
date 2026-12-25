@@ -7,6 +7,30 @@
 
 use super::*;
 
+/// A second call already in the walk is a free trial only if it actually changed
+/// the caller's word at the same place. A refresh or a different cursor proves nothing.
+pub(super) fn unchanged_in_walk(trace: &Trace, i: usize, asked: &[String]) -> bool {
+    use unbrowse_learn::Loc;
+    let e = &trace.exchanges[i];
+    if e.is_main_document() || e.response_body.as_deref().is_none_or(|b| b.trim().is_empty()) {
+        return false;
+    }
+    let words: Vec<&str> = asked.iter().filter(|s| a_word(s) && !address_setting(s)).map(String::as_str).collect();
+    !words.is_empty() && trace.exchanges.iter().any(|other| {
+        if e.method != other.method || e.url.host_str() != other.url.host_str() || e.url.path() != other.url.path()
+            || (e.url == other.url && e.request_body == other.request_body) || !(200..300).contains(&other.status)
+            || e.response_body != other.response_body || !same_operation(e, other, &words)
+        {
+            return false;
+        }
+        let next = unbrowse_learn::slots::slots(other);
+        unbrowse_learn::slots::slots(e).iter().any(|s| {
+            !matches!(s.loc, Loc::Path(_) | Loc::Header(_) | Loc::Cookie(_)) && words.contains(&s.value.as_str())
+                && next.iter().any(|t| t.loc == s.loc && a_word(&t.value) && !t.value.eq_ignore_ascii_case(&s.value))
+        })
+    })
+}
+
 /// What a second walk says of one call of the first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Told {

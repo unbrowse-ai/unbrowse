@@ -90,6 +90,14 @@ pub fn served_by_the_browser(route: &Route, given: &HashMap<String, String>) -> 
     !route.write && route.socket.is_none() && (stands_on_one_sighting(route) || route.heard.records_at.is_none()) && !moved(route, given).is_empty()
 }
 
+/// Hold an unconfirmed read to the caller's own second value, including a direct
+/// call that never enters `by_its_call`. A menu can name both words on every page.
+pub(crate) fn repeats_first_answer(route: &Route, given: &HashMap<String, String>, answer: &serde_json::Value) -> bool {
+    !route.write && route.socket.is_none() && stands_on_one_sighting(route)
+        && moved(route, given).iter().any(|(_, was, now)| !was.trim().eq_ignore_ascii_case(now.trim()))
+        && super::sighted::first_answer(route).is_some_and(|first| first.unchanged(answer))
+}
+
 /// What the walk `trace` that taught `route` answered the ask with: the walk's own call of the route
 /// (`its_call`), read as the route reads its answer (`as_the_route_reads`) for the values asked (`given`). The first
 /// reply of a learn is this answer, the browser's for this value; the route's own first call confirms it behind the
@@ -97,6 +105,12 @@ pub fn served_by_the_browser(route: &Route, given: &HashMap<String, String>) -> 
 pub fn walks_answer(route: &Route, trace: &Trace, given: &HashMap<String, String>) -> Option<crate::run::WholeAnswer> {
     let j = its_call(route, trace)?;
     let exchange = &trace.exchanges[j];
+    // A failed initial navigation may leave only successful read-ahead pages.
+    // Let the normal call apply the caller's inputs instead of serving a guess.
+    let step = route.graph.steps.last()?;
+    if step.reads_page && exchange.url.query_pairs().any(|(key, _)| leaves_out(step, &key)) {
+        return None;
+    }
     let data = as_the_route_reads(route, exchange, &asked_of(route, given))?;
     Some(answer_with_walk_links(route, exchange, data))
 }
@@ -317,6 +331,9 @@ pub fn by_its_call(route: &Route, given: &HashMap<String, String>, answer: &serd
         return Err("its answer lists nothing for the value".into());
     }
     let kept = super::sighted::first_answer(route);
+    if kept.as_ref().is_some_and(|first| first.unchanged(answer)) {
+        return Err("its answer is the first value's records again".into());
+    }
     let changed_query = (moved.len() == 1)
         .then(|| super::sighted::query_records(route, &read, &now))
         .flatten()
@@ -814,7 +831,7 @@ pub fn confirm_by_use(walks: &Walks, url: &str, goal: &str, who: &str, route: &R
     let second = walks.0.locked().get(&walk).map(|w| w.trace.clone()).ok_or(Unlearned::Loading)?;
     let earlier = first_walk(walks, &walk, url, &first);
     // The one call beside the walk: the route as it was first learned, for the new value, answered as it stands.
-    let filled = crate::vault::Filled { values: given.clone(), secrets: Vec::new(), held: Vec::new() };
+    let filled = crate::vault::Filled { values: given.clone(), ..Default::default() };
     let sent_before = unbrowse_learn::http::sent_so_far();
     let called = not_learning_again(|| crate::run::call_watched(first.clone(), &filled, who, None, &["*".to_string()], None));
     let sent_beside = unbrowse_learn::http::sent_so_far().saturating_sub(sent_before);
@@ -1527,6 +1544,24 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn first_reply_rejects_unrequested_pages() {
+        let mut route = page_route();
+        route.graph.steps[0].reads_page = true;
+        let mut trace = page_walk("brass", true);
+        assert!(walks_answer(&route, &trace, &q("brass")).is_some());
+        trace.exchanges[0].status = 403;
+        for number in ["2", "5"] {
+            let mut later = page("brass", true, true);
+            later.url.query_pairs_mut().append_pair("page", number);
+            trace.exchanges.push(later);
+        }
+        assert_eq!(its_call(&route, &trace), Some(2));
+        assert!(walks_answer(&route, &trace, &q("brass")).is_none(), "read-ahead substituted for the requested page");
+        trace.exchanges[0].status = 200;
+        assert!(walks_answer(&route, &trace, &q("brass")).is_some());
+    }
+
     fn page_walk(word: &str, found: bool) -> Trace {
         Trace { exchanges: vec![page(word, found, false)], inputs: Vec::new() }
     }
@@ -2211,7 +2246,7 @@ mod tests {
     /// that made another call is not it, and with none the browse has no first walk to hold the second beside.
     #[test]
     fn the_first_walk_is_the_newest_other_walk_that_made_the_routes_call() {
-        let held = |trace: Trace, url: &str, age: u64| crate::learn::Walk { url: url.into(), trace: trace.into(), probes: Vec::new(), recording: None, at: std::time::Instant::now() - std::time::Duration::from_secs(age), addresses: None };
+        let held = |trace: Trace, url: &str, age: u64| crate::learn::Walk { url: url.into(), trace: trace.into(), probes: Vec::new(), recording: None, at: std::time::Instant::now() - std::time::Duration::from_secs(age), addresses: None, press: None };
         let walks = Walks::default();
         walks.0.locked().insert("second".into(), held(walk("glass", true), "https://shop.example/search?q=glass", 1));
         assert!(first_walk(&walks, "second", "https://shop.example/search?q=glass", &route()).is_none(), "no other walk");

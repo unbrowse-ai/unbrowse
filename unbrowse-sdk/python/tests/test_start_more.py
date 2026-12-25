@@ -27,8 +27,10 @@ from unbrowse.start import Started, bring  # noqa: E402
 # Locked for good: it never gives its token, however long it has been up. The stub's own key appears 0.3 s after it
 # starts, so a node locked only until then gave its token whenever asking took longer than that.
 LOCKED = STUB.replace('if sys.argv[1:3] == ["agent", "token"]:\n', 'if sys.argv[1:3] == ["agent", "token"]:\n    print("keystore locked", file=sys.stderr)\n    sys.exit(2)\n')
+# A node whose `agent token` never answers at all.
+HANGING = STUB.replace('if sys.argv[1:3] == ["agent", "token"]:\n', 'if sys.argv[1:3] == ["agent", "token"]:\n    time.sleep(120)\n    sys.exit(2)\n')
 NOISY = STUB.replace('log("started " + os.environ.get("UNBROWSE_BROWSER", ""))', 'print("node says hello", flush=True)')
-assert LOCKED != STUB and NOISY != STUB
+assert LOCKED != STUB and NOISY != STUB and HANGING != STUB
 
 
 def wait_for(what, ok, seconds=10):
@@ -101,6 +103,23 @@ class StartEdges(unittest.TestCase):
         self.assertEqual((e.exception.code, e.exception.status), ("unauthorized", 401))
         self.assertIn("couldn't get an agent token", e.exception.message)
         self.assertIn("keystore locked", e.exception.message)
+        wait_for("the node it started is stopped", lambda: not answers(port))
+
+    def test_an_exhausted_start_budget_runs_no_token_command(self):
+        with mock.patch.object(subprocess, "run") as run:
+            with self.assertRaisesRegex(UnbrowseError, "before the ready timeout"):
+                start_module._agent_token(self.dir / "unbrowse-node", {}, time.monotonic() - 1)
+            run.assert_not_called()
+
+    def test_a_node_whose_agent_token_never_answers_is_given_up_on_at_the_ready_timeout_and_stopped(self):
+        self.no_token_in_the_environment()
+        port = free_port()
+        began = time.monotonic()
+        with self.assertRaises(UnbrowseError) as e:
+            bring(home=self.dir / "hanging-home", port=port, program=self.program("hanging", HANGING), ready_timeout=3, env={"STUB_TOKEN": TOKEN})
+        self.assertEqual((e.exception.code, e.exception.status), ("unauthorized", 401))
+        self.assertIn("didn't answer before the ready timeout", e.exception.message)
+        self.assertLess(time.monotonic() - began, 15, "start gave up near its ready timeout instead of waiting on the hung command")
         wait_for("the node it started is stopped", lambda: not answers(port))
 
     def test_a_node_that_ignores_being_asked_to_stop_is_killed(self):

@@ -40,7 +40,7 @@ jobs:
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_branch == 'staging' &&
       github.event.workflow_run.head_repository.full_name == github.repository
-    runs-on: boat-small
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     timeout-minutes: 5
     permissions:
       actions: read
@@ -59,6 +59,7 @@ jobs:
           RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
           MAC_POOL: ${{ vars.MAC_RUNNER }}
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
+          FALLBACK_LINUX: ${{ github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_MEDIUM || '' }}
         run: python3 -I .github/scripts/place_jobs.py fix=linux
 
   fix:

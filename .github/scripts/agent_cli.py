@@ -74,6 +74,8 @@ BILLED_TOKENS_DEFAULT = 2_000_000
 # 2026 QA ran on a flash model nobody had chosen for it).
 DEFAULT_MODEL = "opencode-go/deepseek-v4-pro"
 SUBSCRIPTION_MODEL = "openai/gpt-6.2-sol#ultrafast-high"
+SURPLUS_MODEL = "surplus/gpt-6.3-astra"
+SURPLUS_BASE_URL = "https://api.surplusintelligence.ai/v1"
 MODEL_KEYS = ("OPENAI_API_KEY", "OPENCODE_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
 # A gated model is not in the public registry opencode resolves a name against: OrcaRouter gives a key 229 models and the
 # world 213, and its security models (OrcaCyber Zero 1.5) are among the gated ones, so opencode says "Model unavailable"
@@ -249,7 +251,7 @@ def mcp_servers(args: dict) -> dict:
         raise SystemExit(f"agent_cli: --mcp-config {args['mcp']} is not an MCP config ({e})")
 
 
-def name_each_server_tool(args: dict, servers: dict) -> None:
+def name_each_server_tool(args: dict, servers: dict, discovered: list[str] | None = None) -> None:
     """A server prefix in the allow list becomes each tool that server lists.
 
     Claude's `mcp__unbrowse` means that server's tools. opencode 2.4.1 stores the prefix as the action `unbrowse_*`.
@@ -264,7 +266,8 @@ def name_each_server_tool(args: dict, servers: dict) -> None:
         return
     said: list[str] = []
     by_server: dict[str, list[str]] = {}
-    for name in mcp_tools(servers, said):
+    tool_names = discovered if discovered is not None else mcp_tools(servers, said)
+    for name in tool_names:
         parts = name.split("__")
         if len(parts) >= 3:
             by_server.setdefault(parts[1], []).append(name)
@@ -282,13 +285,20 @@ def name_each_server_tool(args: dict, servers: dict) -> None:
     args["allowed"] = out
 
 
-def opencode_config(args: dict, servers: dict, model: str) -> str:
+def opencode_config(args: dict, servers: dict, model: str, discovered: list[str] | None = None) -> str:
     """The config this run needs, in a folder of its own, handed to the child as `OPENCODE_CONFIG`. Runs side by side
     share the checkout they run in, so a config written there is another run's, or gone once the run that wrote it
     ends (the gate's slice runs three clients at once: they came up with no MCP tool at all, PR agent checks
     45328727914)."""
-    name_each_server_tool(args, servers)
+    name_each_server_tool(args, servers, discovered=discovered)
     cfg: dict = {"update": "disable", "snapshots": False, "formatter": False}
+    if model == SURPLUS_MODEL:
+        cfg["providers"] = {"surplus": {
+            "package": "@opencode/ai/providers/openai-compatible",
+            "settings": {"baseURL": surplus_base_url(), "apiKey": "{env:SURPLUS_API_KEY}"},
+            "models": {"gpt-6.3-astra": {"modelID": "gpt-6.3-astra"}},
+        }}
+        cfg["agents"] = {"title": {"disabled": True}, "compaction": {"model": model}}
     if model == SUBSCRIPTION_MODEL:
         cfg["providers"] = {"openai": {"models": {"gpt-6.2-sol": {"variants": [{
             "id": "ultrafast-high",
@@ -310,6 +320,8 @@ def opencode_config(args: dict, servers: dict, model: str) -> str:
     for name, server in servers.items():
         environment = server.get("env", {})
         command = [server["command"], *server.get("args", [])]
+        if model == SURPLUS_MODEL:
+            command = ["/usr/bin/env", "-u", "SURPLUS_API_KEY", *command]
         if model == SUBSCRIPTION_MODEL and "OPENAI_API_KEY" not in environment:
             # OpenCode's local MCP launcher inherits the model process's environment.
             command = ["/usr/bin/env", "-u", "OPENAI_API_KEY", *command]
@@ -328,7 +340,7 @@ def opencode_config(args: dict, servers: dict, model: str) -> str:
     return path
 
 
-def mcp_tools(servers: dict, said: list[str]) -> list[str]:
+def mcp_tools(servers: dict, said: list[str], base_env: dict[str, str] | None = None, cwd: str | None = None) -> list[str]:
     """Each configured server's tools, asked of the server itself (tools/list), as Claude's `mcp__<server>__<tool>`."""
     names: list[str] = []
     ask = "\n".join([
@@ -338,15 +350,16 @@ def mcp_tools(servers: dict, said: list[str]) -> list[str]:
         json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
         json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
     ]) + "\n"
+    parent_env = os.environ if base_env is None else base_env
     for name, d in servers.items():
         found: list[str] = []
         last_err = None
-        for attempt in range(3):
+        for attempt in range(5):
             if attempt:
                 time.sleep(0.5 * attempt)
             try:
                 p = subprocess.run([d["command"], *d.get("args", [])], input=ask, capture_output=True, text=True,
-                                   timeout=30, env=dict(os.environ, **d.get("env", {})))
+                                   timeout=30, cwd=cwd, env=dict(parent_env, **d.get("env", {})))
             except (OSError, subprocess.TimeoutExpired) as e:
                 last_err = e
                 continue
@@ -363,13 +376,17 @@ def mcp_tools(servers: dict, said: list[str]) -> list[str]:
         if found:
             names.extend(found)
         elif last_err is not None:
-            line = f"agent_cli: MCP server {name} did not answer tools/list ({last_err})"
+            if isinstance(last_err, subprocess.TimeoutExpired):
+                reason = f"timed out after {last_err.timeout}s"
+            else:
+                reason = last_err.strerror or type(last_err).__name__
+            line = f"agent_cli: MCP server {name} did not answer tools/list ({reason})"
             said.append(line)
             print(line, file=sys.stderr, flush=True)
     return names
 
 
-def init_tools(args: dict, servers: dict, said: list[str]) -> list[str]:
+def init_tools(args: dict, servers: dict, said: list[str], discovered: list[str] | None = None) -> list[str]:
     """The tools in hand, in Claude's vocabulary, for the `system/init` every stream reader expects."""
     if args["allowed"] is not None:
         base = []
@@ -380,7 +397,8 @@ def init_tools(args: dict, servers: dict, said: list[str]) -> list[str]:
     else:
         base = list(DEFAULT_TOOLS)
     denied = {t.partition("(")[0].strip().lower() for t in args["disallowed"] or []}
-    return [t for t in base if t.lower() not in denied] + mcp_tools(servers, said)
+    extra = discovered if discovered is not None else mcp_tools(servers, said)
+    return [t for t in base if t.lower() not in denied] + extra
 
 
 def claude_name(tool: str, servers: dict) -> str:
@@ -399,6 +417,8 @@ def is_claude(model: str) -> bool:
 
 def pick_model(asked: str | None, env: dict) -> tuple[str, list[str]]:
     """The model opencode runs, and a line for each way it differs from what was asked. Refuses a Claude model."""
+    if (env.get("AGENT_AUTH") or "").casefold() == "surplus":
+        return SURPLUS_MODEL, []
     if (env.get("AGENT_AUTH") or "").casefold() == "chatgpt":
         return SUBSCRIPTION_MODEL, []
     notes: list[str] = []
@@ -426,6 +446,65 @@ def pick_model(asked: str | None, env: dict) -> tuple[str, list[str]]:
 
 class Refused(Exception):
     pass
+
+
+def surplus_base_url() -> str:
+    override = (os.environ.get("SURPLUS_BASE_URL") or "").strip().rstrip("/")
+    if not override or override == SURPLUS_BASE_URL:
+        return SURPLUS_BASE_URL
+    parsed = urlsplit(override)
+    if (
+        os.environ.get("AGENT_CLI_TEST_LOOPBACK") == "1"
+        and parsed.scheme == "http"
+        and parsed.hostname in ("127.0.0.1", "::1")
+        and parsed.username is None
+        and parsed.password is None
+    ):
+        return override
+    raise Refused("SURPLUS_BASE_URL override is restricted to loopback with AGENT_CLI_TEST_LOOPBACK=1")
+
+
+def check_surplus() -> None:
+    """Verify SURPLUS_API_KEY against the configured Surplus endpoint with a minimal authenticated request."""
+    key = (os.environ.get("SURPLUS_API_KEY") or "").strip()
+    if not key:
+        raise Refused("missing SURPLUS_API_KEY")
+    base = surplus_base_url()
+    parsed = urlsplit(base)
+    model_id = SURPLUS_MODEL.split("/", 1)[1]
+    path = f"{parsed.path.rstrip('/')}/chat/completions"
+    payload = json.dumps({
+        "model": model_id,
+        "max_tokens": 1,
+        "messages": [{"role": "user", "content": "ping"}],
+    }).encode("utf-8")
+    conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    conn = conn_cls(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), timeout=15)
+    try:
+        conn.request("POST", path, body=payload, headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        })
+        resp = conn.getresponse()
+        raw = resp.read(8192).decode("utf-8", errors="replace")
+    except OSError as error:
+        msg = str(error).replace(key, "[redacted]")
+        raise Refused(f"Surplus preflight request failed: {msg}") from error
+    finally:
+        conn.close()
+    if resp.status != 200:
+        detail = raw.strip().replace(key, "[redacted]")[:200]
+        raise Refused(f"Surplus preflight failed (HTTP {resp.status}): {detail or 'no body'}")
+    try:
+        body = json.loads(raw)
+    except ValueError as error:
+        raise Refused("Surplus preflight returned non-JSON response") from error
+    if not isinstance(body, dict) or body.get("error"):
+        raise Refused("Surplus preflight returned an error payload")
+    choices = body.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict) or not isinstance(choices[0].get("message"), dict):
+        raise Refused("Surplus preflight returned no valid completion choices")
 
 
 def announce(lines: list[str]) -> None:
@@ -486,19 +565,7 @@ def run_opencode(args: dict, workspace: str, access: str | None = None) -> int:
     announce(notes)
     prompt = args["prompt"] if not args["system"] else f"{args['system']}\n\n{args['prompt']}"
     servers = mcp_servers(args)
-    written = opencode_config(args, servers, model)
-    # A private server (`--standalone`): 2.x otherwise serves every run on the machine from one background service,
-    # and a run gets what that service holds.
-    argv = ["opencode", "--standalone", "run", "--format", "json", "-m", model, "--archived", prompt]
-    permission = rules(args)
-    if not permission:
-        argv.insert(-1, "--auto")
     env = dict(os.environ)
-    env["OPENCODE_CONFIG"] = written
-    if subscription:
-        env["XDG_DATA_HOME"] = subscription.name
-        # OpenCode's Responses transport sends this variable as the bearer. The token carries ChatGPT plan scope.
-        env["OPENAI_API_KEY"] = access
     home = None
     if "--strict-mcp-config" in args["passive"]:
         # The Mac runner still discovered the owner's .opencode as project config with a private HOME. That config
@@ -510,22 +577,58 @@ def run_opencode(args: dict, workspace: str, access: str | None = None) -> int:
             # CI reads the bank's argument files from the checkout. Give its agents
             # the same empty working directory as the local bank runner.
             workspace = tempfile.mkdtemp(prefix="workspace-", dir=home)
+    said: list[str] = []
+    written = None
+    started = time.time()
+    try:
+        needs_prefix_expansion = any(
+            bare.lower().startswith("mcp__") and len(bare.split("__")) == 2
+            for t in (args.get("allowed") or [])
+            for bare in [t.partition("(")[0].strip()]
+        )
+        if servers and (args["stream"] or needs_prefix_expansion):
+            discovery_env = dict(env)
+            discovery_env.pop("SURPLUS_API_KEY", None)
+            if model == SUBSCRIPTION_MODEL:
+                # Match opencode_config's MCP launcher, which unsets OPENAI_API_KEY unless the server sets it explicitly.
+                discovery_env.pop("OPENAI_API_KEY", None)
+            discovered = mcp_tools(servers, said if args["stream"] else [], base_env=discovery_env, cwd=workspace)
+        else:
+            discovered = []
+        written = opencode_config(args, servers, model, discovered=discovered)
+    except BaseException:
+        if written:
+            shutil.rmtree(os.path.dirname(written), ignore_errors=True)
+        if home:
+            shutil.rmtree(home, ignore_errors=True)
+        if subscription:
+            subscription.cleanup()
+        raise
+    # A private server (`--standalone`): 2.x otherwise serves every run on the machine from one background service,
+    # and a run gets what that service holds.
+    argv = ["opencode", "--standalone", "run", "--format", "json", "-m", model, "--archived", prompt]
+    permission = rules(args)
+    if not permission:
+        argv.insert(-1, "--auto")
+    env["OPENCODE_CONFIG"] = written
+    if subscription:
+        env["XDG_DATA_HOME"] = subscription.name
+        # OpenCode's Responses transport sends this variable as the bearer. The token carries ChatGPT plan scope.
+        env["OPENAI_API_KEY"] = access
     tokens_cap = args["tokens"]
     turns_cap = args["max_turns"]
-    started = time.time()
     texts: list[str] = []
     usage = {"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
     turns = 0
     stopped = None
     last_error = None
-    said: list[str] = []
 
     def emit(event: dict) -> None:
         if args["stream"]:
             print(json.dumps(event), flush=True)
 
     if args["stream"]:
-        emit({"type": "system", "subtype": "init", "tools": init_tools(args, servers, said)})
+        emit({"type": "system", "subtype": "init", "tools": init_tools(args, servers, said, discovered=discovered)})
     mcp_missing_re = re.compile(
         r"(?:\"status\"\s*:\s*\"failed\"|no\s+unbrowse|unbrowse.*(?:unavailable|not\s+available)|(?:mcp|brows(?:er|ing))\s+tools?.*(?:unavailable|not\s+available))",
         re.IGNORECASE | re.DOTALL,
@@ -816,10 +919,26 @@ def main(argv: list[str]) -> int:
         announce(notes)
         print(model)
         return 0
-    use_subscription = (os.environ.get("AGENT_AUTH") or "").casefold() == "chatgpt"
-    if use_subscription:
+    auth = (os.environ.get("AGENT_AUTH") or "").casefold()
+    use_subscription = auth == "chatgpt"
+    if auth != "surplus":
+        os.environ.pop("SURPLUS_API_KEY", None)
+    if use_subscription or auth == "surplus":
         for key in MODEL_KEYS:
             os.environ.pop(key, None)
+        if auth == "surplus":
+            for key in ("OPENCODE_CHATGPT_ACCESS_TOKEN", "OPENCODE_CHATGPT_CREDENTIAL_KEY", "ORCAROUTER_API_KEY"):
+                os.environ.pop(key, None)
+            if not os.environ.get("SURPLUS_API_KEY", "").strip():
+                print("::error::agent_cli: missing SURPLUS_API_KEY", file=sys.stderr)
+                return 2
+            if argv == ["--check-surplus"]:
+                try:
+                    check_surplus()
+                except Refused as error:
+                    print(f"::error::agent_cli: {error}", file=sys.stderr)
+                    return 2
+                return 0
     elif (os.environ.get("AGENT_CLI") or "claude") == "claude":
         return run_claude(argv)
     if use_subscription and argv == ["--check-subscription"]:

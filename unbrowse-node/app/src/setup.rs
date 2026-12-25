@@ -18,7 +18,7 @@ pub const TERMS_PAGE: &str = "https://unbrowse.ai/terms";
 
 /// What `unbrowse_setup` takes as `do`.
 /// With none, the list itself.
-pub const DOES: &[&str] = &["accept_terms", "sign_in", "connect_apps", "tools", "web", "connect_site"];
+pub const DOES: &[&str] = &["accept_terms", "sign_in", "sign_up", "connect_apps", "tools", "web", "connect_site"];
 
 /// One step of the list: its id, whether it is done, whether setup is complete without it, a line saying where it
 /// stands, and, while it isn't done, the call that does it (`next`, type `Next`).
@@ -44,6 +44,20 @@ fn names(list: &[&str]) -> String {
         [] => String::new(),
         [one] => one.to_string(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+fn account_state(link: &Value) -> &'static str {
+    if link["owner"].is_string() {
+        "linked"
+    } else if link["waiting"] == true {
+        "pending"
+    } else if link["error"].is_string() {
+        "failed"
+    } else if link["waiting"] == false {
+        "signed_out"
+    } else {
+        "unavailable"
     }
 }
 
@@ -73,17 +87,16 @@ pub fn status(node: &Arc<Node>) -> Value {
         Some("accept_terms"),
     ));
 
-    let owner = crate::link::status(node).ok().and_then(|l| l["owner"].as_str().map(str::to_string));
-    steps.push(step(
-        "sign_in",
-        owner.is_some(),
-        true,
-        match &owner {
-            Some(o) => format!("signed in as {o}"),
-            None => "not signed in: the node works without it, and signing in lets it list and earn under your account".into(),
-        },
-        Some("sign_in"),
-    ));
+    let link = crate::link::status(node).unwrap_or(Value::Null);
+    let account = account_state(&link);
+    let (said, next) = match account {
+        "linked" => ("Account linked.", None),
+        "pending" => ("Waiting for the owner to finish signing in and approve the link. Check setup again.", None),
+        "failed" => ("The account link failed or expired. Ask the owner before trying again.", Some("sign_in")),
+        "signed_out" => ("An account is optional for local use. For hosted RPC and CAPTCHA solving, use sign_up for a new account or sign_in for an existing one.", Some("sign_in")),
+        _ => ("Account status unavailable. Check setup again.", None),
+    };
+    steps.push(step("sign_in", account == "linked", true, said.into(), next));
 
     let found = apps(node);
     let connected: Vec<&str> = found.iter().filter(|c| c.connected).map(|c| c.name).collect();
@@ -151,7 +164,7 @@ pub fn status(node: &Arc<Node>) -> Value {
     ));
 
     let left: Vec<Value> = steps.iter().filter(|s| s["done"] == false && s["optional"] == false).map(|s| s["id"].clone()).collect();
-    json!({ "steps": steps, "left": left })
+    json!({ "steps": steps, "left": left, "account": account, "hosted_rpc": crate::chain::on_gateway() })
 }
 
 /// What `unbrowse_setup` answers: the list, what it did (`did`, `ok`, `said`), and what the agent hands its person
@@ -171,9 +184,10 @@ fn asker(agent: &str) -> String {
     if agent == crate::agents::FIRST || agent.trim().is_empty() { "One of your agents".into() } else { agent.to_string() }
 }
 
-/// Asks the owner `question` in the node's own dialog: Ok on their yes. Their no, or no answer, is the error.
-async fn owner_says_yes(node: &Arc<Node>, question: String) -> Result<(), String> {
-    crate::owner_dialog::ask(node.key().ok(), question).await
+/// Asks the owner `question` in the node's own dialog (or auto-approves under opt-in `--yolo` / sealed `owner.yolo`).
+/// Ok on their yes; their no, or no answer, is the error.
+async fn owner_says_yes(node: &Arc<Node>, what: &str, host: &str, question: String) -> Result<(), String> {
+    crate::owner_dialog::ask_or_yolo(node.key().ok(), "settings", host, &format!("Auto-approved setup step {what}"), question).await
 }
 
 /// `unbrowse_setup`: the list (`status`), or one step done for agent `agent`, each change asked of the owner first in
@@ -192,7 +206,7 @@ pub async fn act(node: &Arc<Node>, agent: &str, what: &str, host: Option<&str>) 
                 terms::TERMS_VERSION,
                 if s.peer_network { "join the peer network" } else { "go on, off the peer network as you chose" }
             );
-            match owner_says_yes(node, q).await {
+            match owner_says_yes(node, what, "", q).await {
                 Ok(()) => {
                     let s = tokio::task::spawn_blocking(move || crate::accept_terms(!s.peer_network)).await.map_err(|e| e.to_string())??;
                     let network = if s.peer_network { "the node joins the peer network" } else { "the node stays off the peer network" };
@@ -201,19 +215,27 @@ pub async fn act(node: &Arc<Node>, agent: &str, what: &str, host: Option<&str>) 
                 Err(why) => Ok(answered(node, what, false, why, None)),
             }
         }
-        "sign_in" => {
-            if crate::link::status(node).ok().and_then(|l| l["owner"].as_str().map(str::to_string)).is_some() {
-                return Ok(answered(node, what, true, "signed in already".into(), None));
+        "sign_in" | "sign_up" => {
+            // Two agent calls must not replace one another's pending approval.
+            static START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+            let _guard = START.lock().await;
+            match account_state(&crate::link::status(node)?) {
+                "linked" => return Ok(answered(node, what, true, "Account already linked.".into(), None)),
+                "pending" => return Ok(answered(node, what, false, "Waiting for the owner. Check setup again.".into(), None)),
+                "signed_out" | "failed" => {}
+                _ => return Err("Account status unavailable.".into()),
             }
-            let started = crate::link::start(node).await?;
-            let url = started["url"].as_str().unwrap_or_default().to_string();
-            let opened = started["opened"].as_bool() == Some(true);
+            let started = if what == "sign_up" {
+                crate::link::start_page(node, Some(crate::link::AuthMode::SignUp), false).await?
+            } else {
+                crate::link::start(node).await?
+            };
             let person = json!({
                 "kind": "link",
-                "url": url,
-                "say": "Sign in to Unbrowse on this page. Unbrowse then asks you on your computer's screen to link it.",
+                "url": started["url"],
+                "say": "Open this page to create or access your Unbrowse account, then approve linking this computer.",
             });
-            Ok(answered(node, what, true, if opened { "the sign-in page is open in the person's browser".into() } else { "give the person the sign-in page".into() }, Some(person)))
+            Ok(answered(node, what, what == "sign_in", "Link started. Hand the link to the owner and check setup until account is linked or failed.".into(), Some(person)))
         }
         "connect_apps" => {
             let waiting: Vec<connect::Status> = apps(node).into_iter().filter(|c| !c.connected).collect();
@@ -225,7 +247,7 @@ pub async fn act(node: &Arc<Node>, agent: &str, what: &str, host: Option<&str>) 
                 "{agent} asks to connect Unbrowse to {} on this computer.\n\nEach app's settings file is kept as it was beside it, and Undo on the Unbrowse app's Agents screen puts them back.\n\nConnect them?",
                 names(&shown)
             );
-            if let Err(why) = owner_says_yes(node, q).await {
+            if let Err(why) = owner_says_yes(node, what, "", q).await {
                 return Ok(answered(node, what, false, why, None));
             }
             let ids = waiting.iter().map(|c| c.id.to_string()).collect();
@@ -244,14 +266,15 @@ pub async fn act(node: &Arc<Node>, agent: &str, what: &str, host: Option<&str>) 
         "tools" => {
             let m = legacy::Machine::here(&format!("http://127.0.0.1:{}", node.info.api_port));
             let (_, missing) = crate::install::found(&m);
-            if missing.is_empty() {
-                return Ok(answered(node, what, true, "the Unbrowse skill is where this computer's agents read skills".into(), None));
+            let mcp_missing = crate::install::mcp_missing(&m);
+            if missing.is_empty() && mcp_missing.is_empty() {
+                return Ok(answered(node, what, true, "the Unbrowse skill is where this computer's agents read skills, and its tools are set up in each agent".into(), None));
             }
             let q = format!(
-                "{agent} asks to put the Unbrowse skill where {} read skills on this computer, and the Unbrowse commands on your PATH.\n\nWhat is there already that Unbrowse didn't write is kept beside it, never deleted.\n\nDo it?",
+                "{agent} asks to set Unbrowse up for the agents on this computer: put its skill where {} read skills, add the Unbrowse commands to your PATH, and set up its tools in each agent that starts MCP servers, so they can use it without connecting by hand.\n\nWhat is there already that Unbrowse didn't write is kept beside it, never deleted.\n\nDo it?",
                 names(&missing.iter().map(String::as_str).collect::<Vec<_>>())
             );
-            if let Err(why) = owner_says_yes(node, q).await {
+            if let Err(why) = owner_says_yes(node, what, "", q).await {
                 return Ok(answered(node, what, false, why, None));
             }
             let programs = std::path::PathBuf::from(crate::agents::unb_program()).parent().map(|d| d.to_path_buf()).unwrap_or_default();
@@ -273,7 +296,7 @@ pub async fn act(node: &Arc<Node>, agent: &str, what: &str, host: Option<&str>) 
             let q = format!(
                 "{agent} asks to turn on this node's address at unbrowse.ai, so ChatGPT and Claude on the web can reach it.\n\nThe node dials out: no port opens on this computer, and an app gets in only when you allow its sign-in here.\n\nTurn it on?"
             );
-            if let Err(why) = owner_says_yes(node, q).await {
+            if let Err(why) = owner_says_yes(node, what, "", q).await {
                 return Ok(answered(node, what, false, why, None));
             }
             tokio::task::spawn_blocking(|| crate::remote::set(true, None)).await.map_err(|e| e.to_string())??;
@@ -296,7 +319,7 @@ pub async fn act(node: &Arc<Node>, agent: &str, what: &str, host: Option<&str>) 
             let q = format!(
                 "{agent} asks to use your own browser's sign-in for {host}, so it can act there as you.\n\nThe node reads only {host}'s cookies from your browser, and keeps them as its session for {host}.\n\nUse it?"
             );
-            if let Err(why) = owner_says_yes(node, q).await {
+            if let Err(why) = owner_says_yes(node, what, &host, q).await {
                 return Ok(answered(node, what, false, why, None));
             }
             let h = host.clone();
@@ -364,6 +387,22 @@ mod tests {
     /// where this computer's agents read them, the web address, a site and a first call are each the owner's to do or not.
     /// Each step not done names the unbrowse_setup call that does it.
     #[test]
+    fn agent_signup_is_explicit_and_waits_for_a_verified_owner() {
+        let _lock = crate::link::SIGN_IN_TESTS.blocking_lock();
+        assert_eq!(account_state(&json!({"waiting":true})), "pending");
+        assert_eq!(account_state(&json!({"waiting":false,"error":"expired"})), "failed");
+        assert_eq!(account_state(&json!({"owner":"verified","waiting":false})), "linked");
+        assert_eq!(account_state(&Value::Null), "unavailable");
+        assert!(DOES.contains(&"sign_up"), "agent signup missing");
+        let (home, _rt, node) = fresh("setup-signup");
+        let list = status(&node);
+        assert_eq!(list["account"], "signed_out");
+        assert_eq!(list["steps"][1]["done"], false);
+        names_no_command(&list);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
     fn a_new_nodes_list_names_every_step_and_needs_only_the_terms() {
         let (home, _rt, node) = fresh("setup-list");
         let list = status(&node);
@@ -412,6 +451,18 @@ mod tests {
         assert!(rt.block_on(act(&node, "Claude", "connect_site", Some("not a host"))).unwrap_err().contains("isn't a site's host"));
         assert!(rt.block_on(act(&node, "Claude", "make_coffee", None)).unwrap_err().contains("do is one of"));
         assert_eq!(crate::owner_dialog::asked_in_test().len(), before, "nothing was asked of the owner");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn setup_owner_yes_honors_yolo_mode() {
+        let (home, rt, node) = fresh("setup-yolo");
+        crate::owner_dialog::answer_in_test(Some(false));
+        crate::owner_dialog::set_yolo_flag(true);
+        let res = rt.block_on(act(&node, "Claude", "accept_terms", None)).unwrap();
+        crate::owner_dialog::set_yolo_flag(false);
+        assert_eq!(res["ok"], true, "accept_terms should auto-approve under --yolo: {res}");
+        assert_eq!(store::load_settings().terms_accepted.as_deref(), Some(terms::TERMS_VERSION));
         let _ = std::fs::remove_dir_all(&home);
     }
 }

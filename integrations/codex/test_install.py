@@ -227,6 +227,37 @@ class Install(unittest.TestCase):
         self.assertNotIn("bearer_token_env_var", config)
         self.assertNotIn("url =", config)
 
+    def test_install_binds_agents_md_and_claude_md_idempotently(self):
+        self.codex.mkdir(parents=True, exist_ok=True)
+        agents_md = self.codex / "AGENTS.md"
+        agents_md.write_text("# Existing Codex Rules\nKeep this.\n")
+        r = self.run_install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        after = agents_md.read_text()
+        self.assertIn("# Existing Codex Rules\nKeep this.", after)
+        self.assertIn("<!-- unbrowse:skill:start -->", after)
+        self.assertIn("<!-- unbrowse:skill:end -->", after)
+        self.assertIn("unbrowse_do", after)
+        claude_md = pathlib.Path(self.home) / ".claude" / "CLAUDE.md"
+        self.assertTrue(claude_md.is_file(), "CLAUDE.md should also be bound on setup")
+        self.assertIn("<!-- unbrowse:skill:start -->", claude_md.read_text())
+        # Second run is idempotent with no duplicate blocks.
+        r2 = self.run_install()
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(agents_md.read_text(), after)
+        self.assertEqual(after.count("<!-- unbrowse:skill:start -->"), 1)
+
+    def test_orphaned_start_marker_leaves_file_unchanged_and_warns(self):
+        self.codex.mkdir(parents=True, exist_ok=True)
+        agents_md = self.codex / "AGENTS.md"
+        original = "<!-- unbrowse:skill:start -->\n# User rules after orphaned marker\nMust survive.\n"
+        agents_md.write_text(original)
+        for _ in range(2):
+            r = self.run_install()
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(agents_md.read_text(), original)
+            self.assertIn("unbalanced", r.stderr)
+
 
 def load_tests(loader, tests, pattern):
     awks = [a for a in os.environ.get("UNBROWSE_TEST_AWKS", "").split(":") if a]

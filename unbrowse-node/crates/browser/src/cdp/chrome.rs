@@ -1033,6 +1033,10 @@ impl ReattachedChrome {
                 }
             }
         }
+        #[cfg(windows)]
+        if self.pid > 0 && crate::process::is_still(self.pid, self.started) {
+            super::launched::kill_group(self.pid);
+        }
     }
 }
 
@@ -1223,8 +1227,7 @@ pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
             }
             Err(e) => {
                 last_err = e;
-                // No display is the machine's answer, and the same at every attempt.
-                if last_err.starts_with(NO_DISPLAY) {
+                if terminal_launch_error(&last_err) {
                     break;
                 }
                 if attempt < max_attempts {
@@ -1305,16 +1308,36 @@ enum Debugger {
 /// Set once a browser on this machine has stayed silent on its pipe: later launches go straight to the port.
 static PIPE_SILENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// What a launch on the pipe that went unanswered falls back to. Windows, 22 Nov 2026 (c772f210): the system Chrome
-/// 157.0.8103.79 never answered the engine's pipe, three launches of 30 s each, while the CLI drove the same Chrome on
-/// a port in about a second. A browser that left early, or whose launch failed for another reason, is not retried:
-/// the port would fail it the same way.
+/// What a launch on the pipe that went unanswered or closed while Chrome stayed alive falls back to. Windows, 22 Nov
+/// 2026 (c772f210): the system Chrome 157.0.8103.79 never answered the engine's pipe, three launches of 30 s each,
+/// while the CLI drove the same Chrome on a port in about a second; installed Chrome 158 on Windows can also close
+/// the pipe without exiting (UNB-379). A browser that exited early, or whose launch failed for another reason, is not
+/// retried: the port would fail it the same way.
 fn fallback_after(debugger: Debugger, error: &str, windows: bool) -> Option<Debugger> {
-    (windows && debugger == Debugger::Pipe && error.starts_with(PIPE_TIMEOUT)).then_some(Debugger::Port)
+    (windows
+        && debugger == Debugger::Pipe
+        && (error.starts_with(PIPE_TIMEOUT) || error.starts_with(PIPE_CLOSED)))
+        .then_some(Debugger::Port)
+}
+
+fn terminal_launch_error(error: &str) -> bool {
+    error.starts_with(NO_DISPLAY) || debugger_exhausted(error)
+}
+
+const PORT_TIMEOUT: &str = "Timeout waiting for Chrome to name its debugger's port";
+
+/// Both Windows launch modes have been tried. A second launcher would repeat
+/// the same failed startup on the same profile, outside the node's lifetime.
+pub fn debugger_exhausted(error: &str) -> bool {
+    (error.starts_with(PIPE_TIMEOUT) || error.starts_with(PIPE_CLOSED))
+        && error.split_once("; on a port: ").is_some_and(|(_, port)| port.starts_with(PORT_TIMEOUT))
 }
 
 /// The start of the error a launch whose browser never answered on its pipe ends with.
 const PIPE_TIMEOUT: &str = "Timeout waiting for Chrome's debugger to answer";
+
+/// The start of the error a launch whose browser closed its pipe while staying alive ends with.
+const PIPE_CLOSED: &str = "Chrome closed its debugger's pipe before answering";
 
 /// How long a launch waits for the browser's first answer on its pipe. Shorter on Windows, where a silent pipe falls
 /// back to the port rather than failing.
@@ -1328,9 +1351,17 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
     match try_launch_chrome_on(chrome_path, options, first) {
         Err(e) => match fallback_after(first, &e, windows) {
             Some(next) => {
-                PIPE_SILENT.store(true, std::sync::atomic::Ordering::Relaxed);
                 let _ = writeln!(std::io::stderr(), "[chrome] {e}; trying its debugger on a port instead");
-                try_launch_chrome_on(chrome_path, options, next).map_err(|port| format!("{e}; on a port: {port}"))
+                try_launch_chrome_on(chrome_path, options, next)
+                    .inspect(|_| {
+                        // Only remember the fallback after the port launch succeeds, and only for a silent-pipe
+                        // timeout (10 s each); a closed pipe fails immediately and should retry the authenticated
+                        // pipe relay on later launches rather than permanently downgrading them.
+                        if e.starts_with(PIPE_TIMEOUT) {
+                            PIPE_SILENT.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    })
+                    .map_err(|port| format!("{e}; on a port: {port}"))
             }
             None => Err(e),
         },
@@ -1548,7 +1579,7 @@ fn try_launch_chrome_on(chrome_path: &Path, options: &LaunchOptions, debugger: D
                 Ok(ws_url) => (ws_url, None),
                 Err(e) => {
                     terminate_launched_chrome(&mut child);
-                    let e = said_of_lock(&user_data_dir, e.replace(PIPE_TIMEOUT, "Timeout waiting for Chrome to name its debugger's port"));
+                    let e = said_of_lock(&user_data_dir, e.replace(PIPE_TIMEOUT, PORT_TIMEOUT));
                     cleanup_temp_dir(&temp_user_data_dir);
                     return Err(e);
                 }
@@ -1623,7 +1654,7 @@ fn wait_for_debugger(
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            return Err(last_words("Chrome closed its debugger's pipe before answering"));
+            return Err(last_words(PIPE_CLOSED));
         }
     }
     Err(PIPE_TIMEOUT.to_string())
@@ -2983,6 +3014,34 @@ mod reattach_tests {
         assert_eq!(args, ["--remote-debugging-port=0", "--no-first-run"]);
         let args = debugger_args(vec!["--remote-debugging-pipe".into()], Debugger::Pipe);
         assert_eq!(args, ["--remote-debugging-pipe"]);
+    }
+
+    #[test]
+    fn debugger_exhaustion_ends_the_launch() {
+        let exhausted = "Timeout waiting for Chrome's debugger to answer; on a port: Timeout waiting for Chrome to name its debugger's port";
+        assert!(terminal_launch_error(exhausted), "both debugger attempts timed out but launch will retry");
+        assert!(debugger_exhausted(exhausted));
+        assert!(debugger_exhausted(&format!("{PIPE_CLOSED}; on a port: {PORT_TIMEOUT}")));
+        assert!(!debugger_exhausted(&format!("{PIPE_TIMEOUT}; on a port: Chrome exited early")));
+        assert!(!terminal_launch_error(PIPE_TIMEOUT));
+        assert!(!terminal_launch_error("Chrome exited early"));
+    }
+
+    /// Regression for Steve's RC2 Windows report (4 Dec 2026, UNB-379): installed Chrome 158 on Windows that
+    /// closes its debugger pipe while staying alive must fall back to `--remote-debugging-port=0` just like a
+    /// silent pipe, while genuine early exits (e.g. exit code 21) still do not retry.
+    #[test]
+    fn windows_chrome158_closed_pipe_falls_back_to_port() {
+        let closed = "Chrome closed its debugger's pipe before answering";
+        let closed_with_stderr = "Chrome closed its debugger's pipe before answering (stderr: DevTools listening)";
+        assert_eq!(fallback_after(Debugger::Pipe, closed, true), Some(Debugger::Port));
+        assert_eq!(fallback_after(Debugger::Pipe, closed_with_stderr, true), Some(Debugger::Port));
+        assert_eq!(fallback_after(Debugger::Pipe, closed, false), None, "elsewhere the pipe is the only way");
+        assert_eq!(fallback_after(Debugger::Port, closed, true), None, "the port is the last try");
+        assert_eq!(
+            fallback_after(Debugger::Pipe, "Chrome exited early (exit code: 21) before its debugger answered", true),
+            None
+        );
     }
 
     /// A port file is read only once Chrome has written both its lines; a half-written one, or a port of 0, is not yet.

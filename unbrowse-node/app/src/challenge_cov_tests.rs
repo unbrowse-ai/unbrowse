@@ -451,6 +451,74 @@ fn solve_devtools_sending(frame_check: Value, handed: Value, events: Vec<Value>)
     (format!("ws://127.0.0.1:{port}/devtools/browser/fake"), heard)
 }
 
+/// A DevTools line for a page that shows nothing until its own script draws it: `FIND_JS` finds no check before the
+/// page is loaded again with the hook in place, `window.__ub_check` holds what the widget was told after it, and the
+/// check `rendered` describes is found then. Keeps every command it was sent.
+fn solve_devtools_after_a_reload(rendered: Value, handed: Value) -> (String, Heard) {
+    solve_devtools_after_a_reload_at("https://guard.example/verify?x=1", "Please verify you are human to continue.", "", rendered, handed)
+}
+
+/// [`solve_devtools_after_a_reload`] with the page's own address, words and markup passed in, for a challenge redirect
+/// whose DOM is only a logo.
+fn solve_devtools_after_a_reload_at(at: &'static str, text: &'static str, html: &'static str, rendered: Value, handed: Value) -> (String, Heard) {
+    let heard: Heard = Arc::default();
+    let kept = heard.clone();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let (kept, rendered, handed) = (kept.clone(), rendered.clone(), handed.clone());
+            std::thread::spawn(move || {
+                let Ok(mut socket) = tokio_tungstenite::tungstenite::accept(stream) else { return };
+                let mut reloaded = false;
+                let mut hook_polls = 0u32;
+                let send = |socket: &mut tokio_tungstenite::tungstenite::WebSocket<std::net::TcpStream>, v: Value| {
+                    let _ = socket.send(tokio_tungstenite::tungstenite::Message::text(v.to_string()));
+                };
+                while let Ok(msg) = socket.read() {
+                    let Ok(cmd) = serde_json::from_str::<Value>(msg.to_text().unwrap_or_default()) else { continue };
+                    let method = cmd["method"].as_str().unwrap_or_default().to_string();
+                    kept.locked().push((method.clone(), cmd["params"].clone()));
+                    if method == "Runtime.enable" {
+                        let context = json!({ "id": 1, "auxData": { "frameId": "top", "isDefault": true } });
+                        send(&mut socket, json!({ "method": "Runtime.executionContextCreated", "params": { "context": context }, "sessionId": "S1" }));
+                    }
+                    if method == "Page.reload" {
+                        reloaded = true;
+                    }
+                    let result = match method.as_str() {
+                        "Target.attachToTarget" => json!({ "sessionId": "S1" }),
+                        "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "top" } } }),
+                        "Network.getAllCookies" => json!({ "cookies": [] }),
+                        "Runtime.evaluate" => {
+                            let expression = cmd["params"]["expression"].as_str().unwrap_or_default().to_string();
+                            if expression == "!!window.__ub_check" {
+                                if reloaded {
+                                    hook_polls += 1;
+                                }
+                                json!({ "result": { "type": "boolean", "value": reloaded && hook_polls >= 2 } })
+                            } else if expression == crate::solver::find_js() {
+                                let value = if reloaded { rendered.clone() } else { json!({ "url": "https://guard.example/verify?x=1", "key": null, "fields": [] }) };
+                                json!({ "result": { "type": "string", "value": value.to_string() } })
+                            } else if expression.starts_with(crate::solver::HAND_JS) {
+                                json!({ "result": { "type": "string", "value": handed.to_string() } })
+                            } else if expression == LANDED_JS {
+                                json!({ "result": { "type": "string", "value": json!({ "url": "https://guard.example/results", "ready": true }).to_string() } })
+                            } else {
+                                let doc = json!({ "url": at, "title": "Just a moment", "text": text, "html": html, "body": "", "cut": false, "answered": false, "shown": true });
+                                json!({ "result": { "type": "string", "value": doc.to_string() } })
+                            }
+                        }
+                        _ => json!({}),
+                    };
+                    send(&mut socket, json!({ "id": cmd["id"], "result": result }));
+                }
+            });
+        }
+    });
+    (format!("ws://127.0.0.1:{port}/devtools/browser/fake"), heard)
+}
+
 /// A solver that answers one task with `token`, keeping the createTask body it was sent.
 fn token_solver(token: &'static str) -> (String, Arc<Mutex<Option<Value>>>) {
     use std::io::{Read, Write};
@@ -492,6 +560,90 @@ fn a_solve_finds_the_check_in_its_frame_and_hands_the_token_over_where_the_widge
     assert!(hand["expression"].as_str().unwrap().ends_with("(\"0cAFtoken\")"), "with the solver's token");
     let waits = heard.locked().iter().filter(|(m, p)| m == "Runtime.evaluate" && p["expression"] == LANDED_JS).count();
     assert_eq!(waits, 2, "the solve waits for the page to leave the check: asked until it has moved on and loaded, and no more");
+}
+
+/// A page that draws its widget from its own script is read by loading it again with the hook in place: what the page
+/// told the widget (its key, `cData`, `chlPageData`, the action) is the check, the task carries those values, and the
+/// token goes to the widget's own callback rather than into a field the page never had.
+#[test]
+fn a_check_drawn_by_the_pages_own_script_is_read_after_a_reload_with_the_hook_in_place() {
+    let rendered = json!({ "url": "https://guard.example/verify?x=1", "key": "0x4AAAKEY", "action": "managed", "data": "80001aa1", "pagedata": "3gAFo2l", "fields": [], "turnstile": true });
+    let (ws, heard) = solve_devtools_after_a_reload(rendered, json!({ "filled": 0, "called": 1, "submitted": false }));
+    let (url, asked) = token_solver("0cAFtoken");
+    let line = page_on(&ws).solve_with(Some(crate::solver::at(&url, "k"))).unwrap();
+    assert!(line.contains("own callback"), "the widget's callback is the hand-over: {line}");
+    // The page was loaded again with the hook in place, which is the only way its render call is read.
+    let sent = heard.locked();
+    assert!(sent.iter().any(|(m, p)| m == "Page.addScriptToEvaluateOnNewDocument" && p["source"] == crate::solver::hook_js()), "the hook went in before the page's own scripts");
+    assert!(sent.iter().any(|(m, _)| m == "Page.reload"), "the page was loaded again with it");
+    let task = asked.locked().clone().expect("a createTask was sent")["task"].clone();
+    assert_eq!(
+        (task["type"].as_str(), task["websiteKey"].as_str(), task["action"].as_str(), task["data"].as_str(), task["pagedata"].as_str()),
+        (Some("TurnstileTaskProxyless"), Some("0x4AAAKEY"), Some("managed"), Some("80001aa1"), Some("3gAFo2l")),
+        "a challenge page's own values reach the solver: {task}"
+    );
+}
+
+/// A challenge redirect whose DOM is only a logo or an empty shell still asks, so the page is loaded again with the
+/// hook in place and the widget's render call (key, action, callback) is read and handed a token.
+#[test]
+fn a_challenge_address_with_an_empty_shell_still_reloads_with_the_hook_and_solves() {
+    let rendered = json!({ "url": "https://www.instagram.com/auth_platform/recaptcha/?apc=abc", "key": "6LeIG", "action": "login", "fields": [], "recaptcha": true });
+    let (ws, heard) = solve_devtools_after_a_reload_at(
+        "https://www.instagram.com/auth_platform/recaptcha/?apc=abc",
+        "",
+        "<html><body><img alt=\"Meta\"></body></html>",
+        rendered,
+        json!({ "filled": 0, "called": 1, "submitted": false }),
+    );
+    let (url, asked) = token_solver("0cAFtoken");
+    let line = page_on(&ws).solve_with(Some(crate::solver::at(&url, "k"))).unwrap();
+    assert!(line.contains("own callback"), "the widget's callback is the hand-over: {line}");
+    let sent = heard.locked();
+    assert!(sent.iter().any(|(m, p)| m == "Page.addScriptToEvaluateOnNewDocument" && p["source"] == crate::solver::hook_js()), "the hook went in before the page's own scripts");
+    assert!(sent.iter().any(|(m, _)| m == "Page.reload"), "the page was loaded again with it");
+    let task = asked.locked().clone().expect("a createTask was sent")["task"].clone();
+    assert_eq!((task["type"].as_str(), task["websiteURL"].as_str(), task["websiteKey"].as_str()), (Some("RecaptchaV2TaskProxyless"), Some("https://www.instagram.com/auth_platform/recaptcha/?apc=abc"), Some("6LeIG")));
+}
+
+/// The node state reads an explicit challenge address as asking a person even when its DOM says nothing, so the
+/// automatic solve step and the agent's look do not skip it as `asks: false`.
+#[test]
+fn a_challenge_address_reads_as_asking_even_with_an_empty_dom() {
+    let (ws, _) = devtools(Scene {
+        top: doc("https://www.instagram.com/auth_platform/recaptcha/?apc=abc", "Instagram", "", "<html><body><img alt=\"Meta\"></body></html>"),
+        ..Default::default()
+    });
+    let mut page = page_on(&ws);
+    let state = page.state().unwrap();
+    assert!(state.asks_a_person, "an explicit challenge endpoint asks a person even with no checkbox in the DOM");
+}
+
+/// A page that says it asks nobody, at an address that is not a check endpoint, is not loaded again with the hook or
+/// sent to the solver: a reload would lose whatever work the node was doing on an ordinary page.
+#[test]
+fn a_non_challenge_page_with_asks_false_is_never_reloaded_or_solved() {
+    let (ws, heard) = solve_devtools_after_a_reload_at(
+        "https://shop.example/products",
+        "",
+        "<html><body><img alt=\"Shop\"></body></html>",
+        json!({}),
+        json!({ "filled": 1, "called": 0, "submitted": false }),
+    );
+    let (url, asked) = token_solver("0cAFtoken");
+    let mut page = page_on(&ws);
+    assert!(!page.state().unwrap().asks_a_person);
+    let why = page.solve_with(Some(crate::solver::at(&url, "k"))).unwrap_err();
+    assert!(why.contains("no check the solver answers"), "{why}");
+    let sent = heard.locked();
+    assert!(!sent.iter().any(|(m, _)| m == "Page.addScriptToEvaluateOnNewDocument"), "the hook was not installed");
+    assert!(!sent.iter().any(|(m, _)| m == "Page.reload"), "the page was not loaded again");
+    assert!(asked.locked().is_none(), "the solver was not asked");
+    assert!(!reply_needs_solver(&json!({ "url": "https://shop.example/products", "asks": false })), "an ordinary page that says it asks nobody needs no solve");
+    assert!(!reply_needs_solver(&json!({ "url": "https://challenger.example/", "asks": false })), "a host name containing a check word is not a challenge endpoint");
+    assert!(reply_needs_solver(&json!({ "url": "https://www.instagram.com/auth_platform/recaptcha/?apc=abc", "asks": false })), "an explicit challenge endpoint still needs the solver even with an empty DOM");
+    assert!(reply_needs_solver(&json!({ "url": "https://shop.example/products", "asks": true })), "a page that says it asks needs the solver");
+    assert!(reply_needs_solver(&json!({ "url": "https://shop.example/products", "asks": null })), "a page that does not say needs the solver");
 }
 
 /// With no check on the page, or no solver, a solve says which and hands nothing over; a token that reached no field
@@ -547,4 +699,144 @@ fn the_browsers_cookies_for_a_site_are_read_with_their_ends() {
     let mut cookies = page_on(&ws).cookies_of("shop.example");
     cookies.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(cookies, vec![("sid".to_string(), "s".to_string(), None), ("x5sec".to_string(), "the-pass".to_string(), Some(1_900_000_000.0))]);
+}
+
+/// The node's proxy pins are global: the wall tests hold this while they set them.
+static PINS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A DevTools line for a page that shows no widget but a wall: its own markup is Cloudflare's interstitial, and the
+/// page moves on once the pass is set. Keeps every command it was sent.
+fn wall_devtools() -> (String, Heard) {
+    let heard: Heard = Arc::default();
+    let kept = heard.clone();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let kept = kept.clone();
+            std::thread::spawn(move || {
+                let Ok(mut socket) = tokio_tungstenite::tungstenite::accept(stream) else { return };
+                let send = |socket: &mut tokio_tungstenite::tungstenite::WebSocket<std::net::TcpStream>, v: Value| {
+                    let _ = socket.send(tokio_tungstenite::tungstenite::Message::text(v.to_string()));
+                };
+                while let Ok(msg) = socket.read() {
+                    let Ok(cmd) = serde_json::from_str::<Value>(msg.to_text().unwrap_or_default()) else { continue };
+                    let method = cmd["method"].as_str().unwrap_or_default().to_string();
+                    kept.locked().push((method.clone(), cmd["params"].clone()));
+                    if method == "Runtime.enable" {
+                        let context = json!({ "id": 1, "auxData": { "frameId": "top", "isDefault": true } });
+                        send(&mut socket, json!({ "method": "Runtime.executionContextCreated", "params": { "context": context }, "sessionId": "S1" }));
+                    }
+                    let result = match method.as_str() {
+                        "Target.attachToTarget" => json!({ "sessionId": "S1" }),
+                        "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "top" } } }),
+                        "Runtime.evaluate" => {
+                            let expression = cmd["params"]["expression"].as_str().unwrap_or_default();
+                            let value = if expression == READ_JS {
+                                doc("https://shop.example/punish", "Just a moment...", "Shop", "<html><body>Shop</body></html>").to_string()
+                            } else if expression == crate::solver::find_js() {
+                                json!({ "url": "https://shop.example/punish", "key": null, "fields": [] }).to_string()
+                            } else if expression == "document.documentElement.outerHTML" {
+                                r#"<html><head><title>Just a moment...</title></head><body><script>window._cf_chl_opt={cvId:'3'};</script></body></html>"#.to_string()
+                            } else if expression == "location.href" {
+                                "https://shop.example/punish".to_string()
+                            } else if expression == "navigator.userAgent" {
+                                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36".to_string()
+                            } else if expression == LANDED_JS {
+                                json!({ "url": "https://shop.example/after", "ready": true }).to_string()
+                            } else {
+                                json!({ "url": "https://shop.example/punish", "title": "x" }).to_string()
+                            };
+                            json!({ "result": { "type": "string", "value": value } })
+                        }
+                        _ => json!({}),
+                    };
+                    send(&mut socket, json!({ "id": cmd["id"], "result": result }));
+                }
+            });
+        }
+    });
+    (format!("ws://127.0.0.1:{port}/devtools/browser/fake"), heard)
+}
+
+/// A solver that answers a wall with the cookies it earned, keeping the createTask body it was sent.
+fn cookie_solver(cookies: Value) -> (String, Arc<Mutex<Option<Value>>>) {
+    use std::io::{Read, Write};
+    let asked: Arc<Mutex<Option<Value>>> = Arc::default();
+    let kept = asked.clone();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            let mut buf = vec![0u8; 65536];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = if req.contains("POST /createTask") {
+                *kept.locked() = req.split("\r\n\r\n").nth(1).and_then(|b| serde_json::from_str(b).ok());
+                r#"{"errorId":0,"taskId":"cs-2f9a1c4e-7b3d-4a51-9e0c-2b6f1d8a4c33"}"#.to_string()
+            } else {
+                json!({ "errorId": 0, "status": "ready", "solution": { "cookies": cookies } }).to_string()
+            };
+            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+        }
+    });
+    (url, asked)
+}
+
+/// A page with no widget on it is not the end of a solve: Cloudflare's interstitial is met with an `AntiCloudflareTask`
+/// that names the node's own proxy and UA, and the cookie it earns is set on the browser for the site.
+#[test]
+fn a_page_with_no_widget_but_a_cloudflare_wall_is_met_with_the_solvers_cookie() {
+    // The pins are the node's one global: the two wall tests take turns.
+    let _turn = PINS.lock().unwrap_or_else(|e| e.into_inner());
+    let (ws, heard) = wall_devtools();
+    let (url, asked) = cookie_solver(json!([{ "name": "cf_clearance", "value": "the-pass" }, { "name": "__cf_bm", "value": "bm" }]));
+    let mut pins = std::collections::BTreeMap::new();
+    pins.insert("shop.example".to_string(), "http://lewis:secret@us.rapidproxy.io:5001".to_string());
+    unbrowse_learn::proxy::pin_all(pins);
+    let solved = page_on(&ws).solve_with(Some(crate::solver::at(&url, "k")));
+    unbrowse_learn::proxy::pin_all(Default::default());
+    let line = solved.expect("the wall is met, not reported as no check");
+    assert!(line.contains("Cloudflare's interstitial"), "{line}");
+    assert!(line.contains("cf_clearance") && line.contains("__cf_bm"), "the cookies it kept are named: {line}");
+    let task = asked.locked().clone().expect("a createTask was sent")["task"].clone();
+    assert_eq!(task["type"], "AntiCloudflareTask");
+    assert_eq!(task["websiteURL"], "https://shop.example/punish");
+    assert_eq!(task["proxy"], "http:us.rapidproxy.io:5001:lewis:secret", "the pass belongs to the IP that solved it");
+    assert!(task["userAgent"].as_str().unwrap_or_default().starts_with("Mozilla/5.0 "));
+    let sent = heard.locked();
+    let set: Vec<&Value> = sent.iter().filter(|(m, _)| m == "Network.setCookie").map(|(_, p)| p).collect();
+    assert_eq!(set.len(), 2, "each cookie is set on the page's host");
+    assert!(set.iter().any(|p| p["name"] == "cf_clearance" && p["value"] == "the-pass" && p["url"] == "https://shop.example/punish"), "{set:?}");
+    assert!(sent.iter().any(|(m, _)| m == "Page.reload"), "the page is read again with the pass on it");
+}
+
+/// A wall no exit is set for is said plainly: its pass would belong to another IP than the walk's, and a gateway that
+/// has none to hand over is the same as the owner having none.
+#[test]
+fn a_wall_with_no_exit_says_why_it_cannot_be_met() {
+    let _turn = PINS.lock().unwrap_or_else(|e| e.into_inner());
+    let (ws, _) = wall_devtools();
+    let (url, _) = cookie_solver(json!([]));
+    unbrowse_learn::proxy::pin_all(Default::default());
+    crate::gateway::refuse("a test's refusal: no exit to hand over");
+    let why = page_on(&ws).solve_with(Some(crate::solver::at(&url, "k"))).unwrap_err();
+    crate::gateway::unrefuse();
+    assert!(why.contains("Cloudflare's interstitial") && why.contains("no exit is set for shop.example"), "{why}");
+}
+
+/// A node with no pin of its own asks the gateway for its exit, and keeps it, so the walk leaves through the address the
+/// solve did. The owner's own pin is never overridden by it.
+#[test]
+fn a_wall_takes_the_gateways_exit_when_the_owner_has_none_and_keeps_it() {
+    let _turn = PINS.lock().unwrap_or_else(|e| e.into_inner());
+    unbrowse_learn::proxy::pin_all(Default::default());
+    let handed = exit_for("gw.example", || Some("http://u:p@exit.example:5001".into()));
+    assert_eq!(handed.as_deref(), Some("http://u:p@exit.example:5001"));
+    assert_eq!(unbrowse_learn::proxy::pinned("gw.example").as_deref(), Some("http://u:p@exit.example:5001"), "kept for the walk");
+    unbrowse_learn::proxy::pin("own.example", "http://owner:p@own.example:5001");
+    let kept = exit_for("own.example", || panic!("the gateway is asked only when the owner has none"));
+    assert_eq!(kept.as_deref(), Some("http://owner:p@own.example:5001"), "the owner's own exit wins");
+    unbrowse_learn::proxy::pin_all(Default::default());
+    assert_eq!(exit_for("none.example", || None), None, "no exit anywhere is none");
 }

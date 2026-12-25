@@ -1,0 +1,21 @@
+{
+  "claim": "Two nodes linked to the same confirmed owner wallet pull learned routes over /unbrowse/owner/1 for free without overwriting standing routes",
+  "test": [
+    ".contracts/regressions/node_test.sh",
+    "owner_sync::tests::same_owner_pulls_routes_free_over_libp2p"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/owner_sync.rs",
+    "unbrowse-node/crates/net/src/owner.rs"
+  ],
+  "role": "source",
+  "against": "8f2f1670",
+  "verifier_inputs": [
+    ".contracts/regressions/node_test.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-10T07:54:11.024759+00:00",
+    "by": "pre-work",
+    "exit": 124
+  }
+}

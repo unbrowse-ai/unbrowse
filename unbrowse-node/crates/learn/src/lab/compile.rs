@@ -661,7 +661,15 @@ pub fn body_by_example_stored(first: &Trace, page: &str, others: &[&Trace], is_t
     // What each walk's page kept in its storage when it made the call (`storage_when_called`): a value the call
     // sends that the page held there is the storage's, and a cut function that reads the storage is held to it.
     let lab = Lab::new(&walks).reading(at, literals, sha, sender, scripts).with_tables(tables).with_proposer(crate::lab::propose::configured()).stored(stores).with_secrets(secrets);
-    let body = route(&lab, at, &site).ok_or("the lab wrote no step for the call")?;
+    // Writing a body asks the walks many questions about each other — where a value came from, what one call shares
+    // with another — and each answer reads every answer of the walk. Without a memo each question is asked from
+    // scratch: a page of hundreds of calls (etsy.com's 400+, investor.vanguard.com's Coveo) spent minutes here and
+    // never came back, which the node read as a walk that would not settle. The walks do not change while the body is
+    // written, so one memo holds every answer for the whole of it (`provenance::Memo`).
+    let body = {
+        let _memo = crate::provenance::Memo::start();
+        route(&lab, at, &site).ok_or("the lab wrote no step for the call")?
+    };
     // A function cut from the sending script and refused says why, naming the read the node has no source for.
     for (loc, why) in lab.refusals() {
         eprintln!("   [route] {} left open: {why}", place_of(&loc));

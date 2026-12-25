@@ -94,25 +94,59 @@ pub enum Answer {
 
 /// Sends `method` with `params` to `url` and reads its answer, at most `cap` bytes: a body said to be larger, or that
 /// grows past it as it streams in, is refused there, and nothing of it is decoded. A request the RPC turned away for
-/// its rate (`turned_away`) is sent again after a wait, as every provider's request is (`rpc::client`), and only the
-/// last refusal is answered: a public RPC limits each caller, and the reads here (the headers between finalized heads,
-/// a window of logs) come in bursts.
+/// its rate (`turned_away`) is sent again after a wait, as every provider's request is (`rpc::client`), no sooner than
+/// the RPC said (`Retry-After`), and only the last refusal is answered: a public RPC limits each caller, and the reads
+/// here (the headers between finalized heads, a window of logs) come in bursts.
 pub async fn fetch(url: &reqwest_url::Url, method: &str, params: serde_json::Value, cap: usize) -> Result<Answer, String> {
-    let mut wait = std::time::Duration::from_millis(crate::rpc::RATE_LIMIT_BACKOFF_MS);
-    let mut tries = 0;
+    let mut waits = Waits::default();
     loop {
         let (answer, turned) = fetch_once(url, method, &params, cap).await?;
-        if !turned || tries >= crate::rpc::RATE_LIMIT_RETRIES {
-            return Ok(answer);
+        match turned {
+            Some(turned) if waits.again(turned).await => {}
+            _ => return Ok(answer),
         }
-        tries += 1;
+    }
+}
+
+/// An RPC turned a request away for its rate, and how long it said to stay away (`Retry-After`), if it said.
+#[derive(Clone, Copy)]
+struct TurnedAway(Option<std::time::Duration>);
+
+impl TurnedAway {
+    fn of(headers: &alloy::transports::http::reqwest::header::HeaderMap) -> TurnedAway {
+        let secs = headers.get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
+        TurnedAway(secs.map(std::time::Duration::from_secs))
+    }
+}
+
+/// The waits between the sends of one request that is turned away.
+#[derive(Default)]
+struct Waits {
+    sent: u32,
+    waited: std::time::Duration,
+}
+
+impl Waits {
+    /// Waits before another send: doubling from `RATE_LIMIT_BACKOFF_MS`, and at least as long as the RPC said. False,
+    /// without waiting, once it was sent `RATE_LIMIT_RETRIES` times again or the wait would pass `RATE_LIMIT_WAIT_IN_ALL`.
+    async fn again(&mut self, turned: TurnedAway) -> bool {
+        let wait = std::time::Duration::from_millis(crate::rpc::RATE_LIMIT_BACKOFF_MS << self.sent.min(10)).min(RATE_LIMIT_WAIT_MOST);
+        let wait = turned.0.map_or(wait, |said| said.max(wait));
+        if self.sent >= crate::rpc::RATE_LIMIT_RETRIES || self.waited + wait > RATE_LIMIT_WAIT_IN_ALL {
+            return false;
+        }
+        self.sent += 1;
+        self.waited += wait;
         tokio::time::sleep(wait).await;
-        wait = (wait * 2).min(RATE_LIMIT_WAIT_MOST);
+        true
     }
 }
 
 /// The longest wait between two sends of a request the RPC turned away for its rate.
 const RATE_LIMIT_WAIT_MOST: std::time::Duration = std::time::Duration::from_secs(16);
+/// The longest one request waits in all, about what the doubling waits come to by themselves: a head's link and a write
+/// hold their turn while they wait, so an RPC that says to stay away longer is answered as not answering.
+const RATE_LIMIT_WAIT_IN_ALL: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Whether an RPC's refusal is for the caller's rate, read as the provider's retries read it (`ErrorPayload::is_retry_err`:
 /// JSON-RPC -32005, 429, a provider's credit or request limit, a message that says "rate limit").
@@ -120,9 +154,9 @@ pub fn turned_away(error: &serde_json::Value) -> bool {
     serde_json::from_value::<alloy::rpc::json_rpc::ErrorPayload>(error.clone()).is_ok_and(|e| e.is_retry_err())
 }
 
-/// One send of `fetch`: the answer, and whether the RPC turned it away for its rate (an HTTP 429, or a refusal that
-/// says so).
-async fn fetch_once(url: &reqwest_url::Url, method: &str, params: &serde_json::Value, cap: usize) -> Result<(Answer, bool), String> {
+/// One send of `fetch`: the answer, and, when the RPC turned it away for its rate (an HTTP 429, or a refusal that says
+/// so), how long it said to wait.
+async fn fetch_once(url: &reqwest_url::Url, method: &str, params: &serde_json::Value, cap: usize) -> Result<(Answer, Option<TurnedAway>), String> {
     use alloy::transports::http::reqwest;
     static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
         reqwest::Client::builder().timeout(crate::rpc::REQUEST_TIMEOUT).build().unwrap_or_else(|_| reqwest::Client::new())
@@ -130,8 +164,9 @@ async fn fetch_once(url: &reqwest_url::Url, method: &str, params: &serde_json::V
     let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
     let mut resp = CLIENT.post(url.clone()).json(&body).send().await.map_err(|e| format!("{method}: {e}"))?;
     if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return Ok((Answer::Refused(format!("{method}: HTTP 429, too many requests")), true));
+        return Ok((Answer::Refused(format!("{method}: HTTP 429, too many requests")), Some(TurnedAway::of(resp.headers()))));
     }
+    let said = TurnedAway::of(resp.headers());
     if resp.content_length().is_some_and(|n| n > cap as u64) {
         return Err(format!("{method}: the RPC's answer is more than {cap} bytes, so it wasn't read"));
     }
@@ -144,32 +179,61 @@ async fn fetch_once(url: &reqwest_url::Url, method: &str, params: &serde_json::V
     }
     let reply: serde_json::Value = serde_json::from_slice(&got).map_err(|e| format!("{method}: {e}"))?;
     if let Some(e) = reply.get("error") {
-        return Ok((Answer::Refused(e.to_string()), turned_away(e)));
+        return Ok((Answer::Refused(e.to_string()), turned_away(e).then_some(said)));
     }
     Ok((
         match reply.get("result") {
             None | Some(serde_json::Value::Null) => Answer::Null,
             Some(v) => Answer::Value(v.clone()),
         },
-        false,
+        None,
     ))
 }
 
 /// `calls` (each a method and its params) sent as one JSON-RPC batch to `url`, read within `cap` bytes in all as `fetch`
-/// reads one: each call's answer, in the order asked, matched by id. A batch the RPC answers as one refusal (it takes no
-/// batches, or turned this one away for its rate) is an error, and nothing of it is used.
-pub async fn fetch_batch(url: &reqwest_url::Url, calls: &[(&str, serde_json::Value)], cap: usize) -> Result<Vec<Answer>, String> {
+/// reads one: each call's answer, in the order asked, matched by id. The outer error is an RPC that didn't answer; the
+/// inner, one that refused the batch whole (it takes none, or none this large) and may take a smaller one. A batch turned
+/// away for its rate is sent again after a wait, as `fetch` sends one request, and is an outer error past the last.
+pub async fn fetch_batch(url: &reqwest_url::Url, calls: &[(&str, serde_json::Value)], cap: usize) -> Result<Result<Vec<Answer>, String>, String> {
+    let mut waits = Waits::default();
+    loop {
+        match fetch_batch_once(url, calls, cap).await? {
+            BatchSaid::Answers(answers) => return Ok(Ok(answers)),
+            BatchSaid::Refused(why) => return Ok(Err(why)),
+            BatchSaid::Away(why, turned) => {
+                if !waits.again(turned).await {
+                    return Err(why);
+                }
+            }
+        }
+    }
+}
+
+/// What one send of a batch came to.
+enum BatchSaid {
+    Answers(Vec<Answer>),
+    Refused(String),
+    Away(String, TurnedAway),
+}
+
+/// One send of `fetch_batch`.
+async fn fetch_batch_once(url: &reqwest_url::Url, calls: &[(&str, serde_json::Value)], cap: usize) -> Result<BatchSaid, String> {
     use alloy::transports::http::reqwest;
     static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
         reqwest::Client::builder().timeout(crate::rpc::REQUEST_TIMEOUT).build().unwrap_or_else(|_| reqwest::Client::new())
     });
     if calls.is_empty() {
-        return Ok(Vec::new());
+        return Ok(BatchSaid::Answers(Vec::new()));
     }
     let body: Vec<serde_json::Value> =
         calls.iter().enumerate().map(|(i, (method, params))| serde_json::json!({ "jsonrpc": "2.0", "id": i, "method": method, "params": params })).collect();
     let what = format!("a batch of {} {}", calls.len(), calls[0].0);
     let mut resp = CLIENT.post(url.clone()).json(&body).send().await.map_err(|e| format!("{what}: {e}"))?;
+    let said = TurnedAway::of(resp.headers());
+    if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Ok(BatchSaid::Away(format!("{what}: HTTP 429, too many requests"), said));
+    }
+    let status = resp.status();
     if resp.content_length().is_some_and(|n| n > cap as u64) {
         return Err(format!("{what}: the RPC's answer is more than {cap} bytes, so it wasn't read"));
     }
@@ -180,11 +244,21 @@ pub async fn fetch_batch(url: &reqwest_url::Url, calls: &[(&str, serde_json::Val
         }
         got.extend_from_slice(&chunk);
     }
-    let reply: serde_json::Value = serde_json::from_slice(&got).map_err(|e| format!("{what}: {e}"))?;
-    let Some(items) = reply.as_array() else {
-        let why = reply.get("error").map(|e| e.to_string()).unwrap_or_else(|| "not a batch answer".into());
-        return Err(format!("{what}: {why}"));
+    let reply: serde_json::Value = match serde_json::from_slice(&got) {
+        Ok(v) => v,
+        // A server that takes no batches may say so in plain words: a client error is a refusal, whatever its body.
+        Err(e) if status.is_client_error() => return Ok(BatchSaid::Refused(format!("{what}: HTTP {}: {e}", status.as_u16()))),
+        Err(e) => return Err(format!("{what}: {e}")),
     };
+    let Some(items) = reply.as_array() else {
+        let why = format!("{what}: {}", reply.get("error").map(|e| e.to_string()).unwrap_or_else(|| "not a batch answer".into()));
+        return Ok(if reply.get("error").is_some_and(turned_away) { BatchSaid::Away(why, said) } else { BatchSaid::Refused(why) });
+    };
+    // Some RPCs refuse a batch call by call: the same error for every one.
+    if let Some(e) = items.first().and_then(|i| i.get("error")).filter(|_| items.iter().all(|i| i.get("error").is_some())) {
+        let why = format!("{what}: {e}");
+        return Ok(if turned_away(e) { BatchSaid::Away(why, said) } else { BatchSaid::Refused(why) });
+    }
     let mut out: Vec<Option<Answer>> = (0..calls.len()).map(|_| None).collect();
     for item in items {
         let Some(i) = item.get("id").and_then(|v| v.as_u64()).map(|i| i as usize).filter(|i| *i < calls.len()) else { continue };
@@ -194,7 +268,7 @@ pub async fn fetch_batch(url: &reqwest_url::Url, calls: &[(&str, serde_json::Val
             (None, Some(v)) => Answer::Value(v.clone()),
         });
     }
-    out.into_iter().enumerate().map(|(i, a)| a.ok_or_else(|| format!("{what}: no answer for call {i}"))).collect()
+    out.into_iter().enumerate().map(|(i, a)| a.ok_or_else(|| format!("{what}: no answer for call {i}"))).collect::<Result<_, _>>().map(BatchSaid::Answers)
 }
 
 mod reqwest_url {
@@ -363,6 +437,37 @@ mod tests {
         assert!(prove(&forged, forged.hash_slow(), &txs, &said_it_ran, me, None).is_ok(), "only a header of its own hash fits it, which the second RPC and the chain's own hashes then refute");
         assert!(prove(&header, header.hash_slow(), &txs, &receipts, keccak256(b"another"), None).is_err(), "a transaction the block doesn't hold");
         assert!(prove(&header, B256::repeat_byte(1), &txs, &receipts, me, None).is_err(), "a block of another hash");
+    }
+
+    /// `proof::fetch` must honor `Retry-After` on HTTP 429 instead of hammering the RPC after a fixed 1s wait.
+    #[tokio::test]
+    async fn fetch_respects_retry_after_header_on_429() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: reqwest_url::Url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let n = hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let resp = if n == 0 {
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else {
+                    let body = r#"{"jsonrpc":"2.0","id":1,"result":"0x2a"}"#;
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                };
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let started = std::time::Instant::now();
+        let ans = fetch(&url, "eth_blockNumber", serde_json::json!([]), MAX_HEADER_BYTES).await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(matches!(ans, Answer::Value(ref v) if v == "0x2a"), "{ans:?}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(elapsed >= std::time::Duration::from_millis(1_800), "expected Retry-After >= 2s backoff, elapsed={elapsed:?}");
     }
 }
 

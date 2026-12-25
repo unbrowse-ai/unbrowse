@@ -49,10 +49,11 @@ jobs:
       (vars.OPENCODE_STEWARD != 'off' &&
        github.event.workflow_run.event == 'pull_request' &&
        github.event.workflow_run.head_repository.full_name == github.repository &&
+       !startsWith(github.event.workflow_run.head_branch, 'revert/') &&
        github.event.workflow_run.conclusion != 'startup_failure' &&
        ((github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.name != 'Code review') ||
         (github.event.workflow_run.name == 'Code review' && github.event.workflow_run.conclusion == 'success')))
-    runs-on: boat-small
+    runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     timeout-minutes: 5
     permissions:
       actions: read
@@ -71,6 +72,7 @@ jobs:
           RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
           MAC_POOL: ${{ vars.MAC_RUNNER }}
           LINUX_POOL: ${{ vars.LINUX_POOL || '["self-hosted", "linux", "x64"]' }}
+          FALLBACK_LINUX: ${{ github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_MEDIUM || '' }}
         run: python3 -I .github/scripts/place_jobs.py fix=linux
 
   steward:
@@ -81,6 +83,7 @@ jobs:
       (vars.OPENCODE_STEWARD != 'off' &&
        github.event.workflow_run.event == 'pull_request' &&
        github.event.workflow_run.head_repository.full_name == github.repository &&
+       !startsWith(github.event.workflow_run.head_branch, 'revert/') &&
        github.event.workflow_run.conclusion != 'startup_failure' &&
        ((github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.name != 'Code review') ||
         (github.event.workflow_run.name == 'Code review' && github.event.workflow_run.conclusion == 'success')))

@@ -571,11 +571,11 @@ mod tests {
     #[test]
     fn a_walk_starts_with_the_session_where_the_site_set_it() {
         let host = SeedCookie { name: "JSESSIONID".into(), value: "a1".into(), domain: None, ..Default::default() };
-        let site = SeedCookie { name: "pref".into(), value: "b2".into(), domain: Some(".site.example".into()), path: Some("/app".into()), http_only: Some(false) };
+        let site = SeedCookie { name: "pref".into(), value: "b2".into(), domain: Some(".site.example".into()), path: Some("/app".into()), http_only: Some(false), ..Default::default() };
         assert_eq!(
             seed_params(&[host, site], "https://bank.site.example/overview.htm"),
             serde_json::json!({ "cookies": [
-                { "name": "JSESSIONID", "value": "a1", "url": "https://bank.site.example/overview.htm", "path": "/", "httpOnly": true, "secure": true },
+                { "name": "JSESSIONID", "value": "a1", "url": "https://bank.site.example/", "path": "/", "httpOnly": true, "secure": true },
                 { "name": "pref", "value": "b2", "domain": ".site.example", "path": "/app", "httpOnly": false, "secure": true },
             ] })
         );
@@ -596,6 +596,27 @@ mod tests {
         for c in plain["cookies"].as_array().unwrap() {
             assert_ne!(c["secure"], true, "{c}");
         }
+    }
+
+    #[test]
+    fn seed_params_includes_expires_when_present() {
+        let persisted = SeedCookie { name: "sid".into(), value: "v1".into(), expires: Some(1_900_000_000.0), ..Default::default() };
+        let session = SeedCookie { name: "tmp".into(), value: "v2".into(), expires: None, ..Default::default() };
+        let invalid = SeedCookie { name: "bad".into(), value: "v3".into(), expires: Some(f64::NAN), ..Default::default() };
+        let params = seed_params(&[persisted, session, invalid], "https://site.example/");
+        let cookies = params["cookies"].as_array().unwrap();
+        assert_eq!(cookies[0]["expires"], serde_json::json!(1_900_000_000.0));
+        assert!(cookies[1].get("expires").is_none());
+        assert!(cookies[2].get("expires").is_none());
+    }
+
+    #[test]
+    fn seed_params_strips_path_query_and_fragment_for_host_only_cookies() {
+        let osid = SeedCookie { name: "__Secure-OSID".into(), value: "tok".into(), path: Some("/".into()), ..Default::default() };
+        let params = seed_params(&[osid], "https://mail.google.com/mail/u/0/#inbox");
+        let cookies = params["cookies"].as_array().unwrap();
+        assert_eq!(cookies[0]["url"], serde_json::json!("https://mail.google.com/"), "Storage.setCookies rejects #fragment/subpath on host-only url");
+        assert_eq!(cookies[0]["secure"], serde_json::json!(true));
     }
 
     /// Every refusal loses one thing it could be about: first the memory, then
@@ -1110,6 +1131,49 @@ mod tests {
         assert_eq!(walk_page(&dir, "w").map(|(status, _, body)| (status, body)), Some((200, "<html>results</html>".to_string())));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A challenge is pressed once, in the browser that will hold the pass. The check a person meets lives in the one
+    /// widget-sized frame the page cannot see into, so that frame is pressed at its leading edge even when the page
+    /// also drew a box. With no such frame, the page's own single unticked box is pressed. A frame the size of the
+    /// page is the document, and two widgets or two boxes are not one check, so none of those is pressed.
+    #[test]
+    fn a_challenge_is_pressed_at_its_own_box_or_its_one_widget() {
+        let both = serde_json::json!({
+            "boxes": [{ "x": 10.0, "y": 20.0, "w": 16.0, "h": 16.0 }],
+            "frames": [{ "x": 100.0, "y": 200.0, "w": 300.0, "h": 65.0 }],
+        });
+        let (x, y, kind) = where_to_press(&shown_of(&both)).unwrap();
+        assert!((100.0..400.0).contains(&x) && (x - 100.0) <= 36.0, "the widget, not the box beside it: {x}");
+        assert_eq!((y, kind), (232.5, "widget"));
+        let widget = serde_json::json!({ "boxes": [], "frames": [{ "x": 40.0, "y": 80.0, "w": 300.0, "h": 65.0 }] });
+        let (x, y, kind) = where_to_press(&shown_of(&widget)).unwrap();
+        assert!((40.0..340.0).contains(&x) && (x - 40.0) <= 36.0, "the leading edge of the widget, inside it: {x}");
+        assert_eq!((y, kind), (112.5, "widget"));
+        let own = serde_json::json!({ "boxes": [{ "x": 10.0, "y": 20.0, "w": 16.0, "h": 16.0 }], "frames": [] });
+        assert_eq!(where_to_press(&shown_of(&own)), Some((18.0, 28.0, "box")));
+        let page = serde_json::json!({
+            "boxes": [{ "x": 10.0, "y": 20.0, "w": 16.0, "h": 16.0 }],
+            "frames": [{ "x": 0.0, "y": 0.0, "w": 1280.0, "h": 800.0 }],
+        });
+        assert_eq!(where_to_press(&shown_of(&page)), Some((18.0, 28.0, "box")), "a frame the size of the page is the document");
+        let two = serde_json::json!({
+            "boxes": [],
+            "frames": [
+                { "x": 0.0, "y": 0.0, "w": 300.0, "h": 65.0 },
+                { "x": 0.0, "y": 100.0, "w": 300.0, "h": 65.0 },
+            ],
+        });
+        assert_eq!(where_to_press(&shown_of(&two)), None);
+        let two_boxes = serde_json::json!({
+            "boxes": [
+                { "x": 10.0, "y": 20.0, "w": 16.0, "h": 16.0 },
+                { "x": 10.0, "y": 40.0, "w": 16.0, "h": 16.0 },
+            ],
+            "frames": [],
+        });
+        assert_eq!(where_to_press(&shown_of(&two_boxes)), None);
+        assert_eq!(where_to_press(&shown_of(&serde_json::json!({ "boxes": [], "frames": [] }))), None);
+    }
 }
 
 /// The mint's settings: where to walk and where the walk's log lands.
@@ -1234,6 +1298,7 @@ pub struct SeedCookie {
     pub domain: Option<String>,
     pub path: Option<String>,
     pub http_only: Option<bool>,
+    pub expires: Option<f64>,
 }
 
 impl SeedCookie {
@@ -1250,19 +1315,33 @@ impl SeedCookie {
 
 /// The cookies as `Network.setCookies` takes them, for a walk of `url`.
 pub fn seed_params(cookies: &[SeedCookie], url: &str) -> serde_json::Value {
-    let secure = url::Url::parse(url).is_ok_and(|u| u.scheme() == "https");
+    let parsed = url::Url::parse(url).ok();
+    let secure = parsed.as_ref().is_some_and(|u| u.scheme() == "https");
+    // Chrome's Storage.setCookies rejects host-only cookies whose `url` carries a #fragment or subpath
+    // (e.g. `https://mail.google.com/mail/u/0/#inbox`), silently dropping host-only auth cookies like
+    // OSID and __Secure-OSID. Always normalize host-only `url` to origin-only (`scheme://host[:port]/`).
+    let origin_url = parsed
+        .as_ref()
+        .and_then(|u| u.host_str().map(|h| match u.port() {
+            Some(port) => format!("{}://{h}:{port}/", u.scheme()),
+            None => format!("{}://{h}/", u.scheme()),
+        }))
+        .unwrap_or_else(|| url.to_string());
     let list: Vec<serde_json::Value> = cookies
         .iter()
         .map(|c| {
             let http_only = !c.shown_to_script();
             let mut seeded = match &c.domain {
                 Some(domain) => serde_json::json!({ "name": c.name, "value": c.value, "domain": domain, "path": c.path(), "httpOnly": http_only }),
-                None => serde_json::json!({ "name": c.name, "value": c.value, "url": url, "path": c.path(), "httpOnly": http_only }),
+                None => serde_json::json!({ "name": c.name, "value": c.value, "url": origin_url, "path": c.path(), "httpOnly": http_only }),
             };
             // A walk of a secure page sends its cookies only over https, and never sets one without Secure in place of
             // a Secure one of the same name (audit 1118 M9).
             if secure {
                 seeded["secure"] = serde_json::json!(true);
+            }
+            if let Some(expires) = c.expires.filter(|e| e.is_finite() && *e > 0.0) {
+                seeded["expires"] = serde_json::json!(expires);
             }
             seeded
         })
@@ -1371,6 +1450,9 @@ const ASKS: u8 = 4;
 /// its own script and reloads when it passes, and a real browser (headed, with an accepted profile) often needs
 /// 15–20 s. Waiting the settle window instead harvests the challenge.
 const DOOR_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
+/// Maximum time to wait for a single CDP capture read (response body, script source, or child frame tree)
+/// so a terminated worker or unresponsive ad iframe never stalls the walk for the full 30s CDP command timeout.
+const CAPTURE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 const PAGE_STATE: &str = r#"(() => {
   if (document.querySelector('#main-frame-error')) return 'loading';
@@ -1409,6 +1491,114 @@ const PAGE_STATE: &str = r#"(() => {
   if (location.href === 'about:blank' || document.readyState === 'loading' || !document.body) return 'loading';
   return 'ready';
 })()"#;
+
+/// What a challenge page is showing that a person could press: an unticked box in the page, and each frame from
+/// another site big enough to hold a control. The box is the page's own; the frame is read the same way the door is
+/// (`PAGE_STATE`): another site, visible, and large enough to meet.
+const PRESS_SEEN: &str = r#"(() => {
+  const vis = (el, minW, minH) => {
+    const box = el.getBoundingClientRect();
+    const style = getComputedStyle(el);
+    return box.width >= minW && box.height >= minH
+      && style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) > 0;
+  };
+  const hasAppForms = !!document.querySelector('input[type=email], input[type=password], input[type=search], textarea');
+  const challengeBox = (el) => {
+    if (hasAppForms) return false;
+    if (el.closest('#challenge-stage, #challenge-running, [id*="captcha" i], [class*="captcha" i]')) return true;
+    const label = [
+      el.getAttribute('aria-label') || '',
+      el.closest('label')?.innerText || '',
+      (el.id && document.querySelector(`label[for="${CSS.escape(el.id)}"]`)?.innerText) || '',
+      el.parentElement?.innerText || '',
+    ].join(' ').toLowerCase();
+    return /verify|human|robot|captcha|not a bot|security check|confirm you are/.test(label);
+  };
+  const boxes = [...document.querySelectorAll('input[type=checkbox], [role=checkbox]')]
+    .filter(el => vis(el, 8, 8) && el.getAttribute('aria-checked') !== 'true' && !el.checked && challengeBox(el))
+    .map(el => { const b = el.getBoundingClientRect(); return { x: b.x, y: b.y, w: b.width, h: b.height }; });
+  const frames = [...document.querySelectorAll('iframe')].filter(f => {
+    try {
+      const u = new URL(f.src || '', location.href);
+      return (u.protocol === 'http:' || u.protocol === 'https:') && u.origin !== location.origin && vis(f, 100, 40);
+    } catch { return false; }
+  }).map(f => { const b = f.getBoundingClientRect(); return { x: b.x, y: b.y, w: b.width, h: b.height }; });
+  return JSON.stringify({ boxes, frames });
+})()"#;
+
+/// A control the page is showing: a box the page drew, or a frame from another site.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Shown {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    /// A box the page itself drew. A frame from another site is not one.
+    is_box: bool,
+}
+
+fn shown_of(v: &serde_json::Value) -> Vec<Shown> {
+    let mut out = Vec::new();
+    for (key, is_box) in [("boxes", true), ("frames", false)] {
+        for el in v.get(key).and_then(|a| a.as_array()).into_iter().flatten() {
+            let (Some(x), Some(y), Some(w), Some(h)) = (
+                el.get("x").and_then(|n| n.as_f64()),
+                el.get("y").and_then(|n| n.as_f64()),
+                el.get("w").and_then(|n| n.as_f64()),
+                el.get("h").and_then(|n| n.as_f64()),
+            ) else {
+                continue;
+            };
+            if w > 0.0 && h > 0.0 {
+                out.push(Shown { x, y, w, h, is_box });
+            }
+        }
+    }
+    out
+}
+
+/// Where to press once, on a page that is asking. The leading edge of the one frame small enough to be a widget: the
+/// check is drawn inside that frame, where this page cannot see it, and a box the page itself drew is a different
+/// control. With no such frame, the page's own single unticked box. A frame the size of the page is the document.
+/// Two widgets, or two boxes and no widget, are not one check.
+fn where_to_press(shown: &[Shown]) -> Option<(f64, f64, &'static str)> {
+    let widgets: Vec<Shown> = shown.iter().copied().filter(|s| !s.is_box && s.w <= 480.0 && s.h <= 160.0).collect();
+    if let [frame] = widgets.as_slice() {
+        let x = (frame.x + (frame.w * 0.15).clamp(8.0, 36.0)).min(frame.x + frame.w - 1.0);
+        return Some((x, frame.y + frame.h / 2.0, "widget"));
+    }
+    if !widgets.is_empty() {
+        return None;
+    }
+    let boxes: Vec<Shown> = shown.iter().copied().filter(|s| s.is_box).collect();
+    let [b] = boxes.as_slice() else { return None };
+    Some((b.x + b.w / 2.0, b.y + b.h / 2.0, "box"))
+}
+
+/// The point to press on this page, from what it is showing. None when it shows no single control.
+async fn press_point(client: &crate::cdp::client::CdpClient, session: &str) -> Option<(f64, f64, &'static str)> {
+    let said = client
+        .send_command("Runtime.evaluate", Some(serde_json::json!({ "expression": own(PRESS_SEEN), "returnByValue": true })), Some(session))
+        .await
+        .ok()?;
+    let text = said.pointer("/result/value").and_then(|v| v.as_str())?;
+    let seen: serde_json::Value = serde_json::from_str(text).ok()?;
+    where_to_press(&shown_of(&seen))
+}
+
+/// One press at `at`, in this page. A check that wanted a click takes it here, in the browser that will hold the pass.
+async fn press_at(client: &crate::cdp::client::CdpClient, session: &str, at: (f64, f64)) {
+    let (x, y) = at;
+    for (kind, buttons) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 0)] {
+        let _ = client
+            .send_command(
+                "Input.dispatchMouseEvent",
+                Some(serde_json::json!({ "type": kind, "x": x, "y": y, "button": "left", "buttons": buttons, "clickCount": 1 })),
+                Some(session),
+            )
+            .await;
+    }
+}
 
 async fn page_state(client: &crate::cdp::client::CdpClient, session: &str) -> String {
     page_state_asked(client, session, 4).await
@@ -2578,6 +2768,10 @@ async fn walk_tab(
     let settled_at = tokio::time::Instant::now() + settle_of(opts);
     let door_deadline = tokio::time::Instant::now() + opts.waits.door;
     let mut pass_deadline = settled_at;
+    // One press, in this browser. A check that clears on its own has nothing to press and is left to finish. What
+    // the press earns is this browser's cookie, which a later call spends until the cookie's own line says it is done.
+    let mut pressed = false;
+    let mut looked = tokio::time::Instant::now() - std::time::Duration::from_secs(1);
     loop {
         if asked_to_stop(opts) {
             return Err(STOPPED.to_string());
@@ -2588,7 +2782,19 @@ async fn walk_tab(
         match page_state_once(&client, &session_id).await.as_str() {
             "ready" => break,
             "refused" => break,
-            "challenge" => pass_deadline = pass_deadline.max(door_deadline),
+            "challenge" => {
+                pass_deadline = pass_deadline.max(door_deadline);
+                if !pressed && looked.elapsed() >= std::time::Duration::from_secs(1) {
+                    looked = tokio::time::Instant::now();
+                    if let Some((x, y, kind)) = press_point(&client, &session_id).await {
+                        press_at(&client, &session_id, (x, y)).await;
+                        pressed = true;
+                        if let Some(log) = log.as_mut() {
+                            log.write(serde_json::json!({ "type": "check", "t": now_secs(), "press": kind }));
+                        }
+                    }
+                }
+            }
             _ => {}
         }
         match cast.as_mut() {
@@ -2743,7 +2949,7 @@ async fn walk_tab(
                             let info = v.pointer("/params/targetInfo").cloned().unwrap_or_default();
                             let kind = info.get("type").and_then(|t| t.as_str()).unwrap_or_default().to_string();
                             let navigates = matches!(kind.as_str(), "iframe" | "page");
-                            let enabled = if navigates { client.send_command("Page.enable", Some(serde_json::json!({})), Some(child)).await.map(|_| ()).map_err(|e| e.to_string()) } else { Ok(()) };
+                            let enabled = if navigates { match tokio::time::timeout(CAPTURE_READ_TIMEOUT, client.send_command("Page.enable", Some(serde_json::json!({})), Some(child))).await { Ok(Ok(_)) => Ok(()), Ok(Err(e)) => Err(e.to_string()), Err(_) => Err("timed out".to_string()) } } else { Ok(()) };
                             if let Some(log) = log.as_mut() {
                                 log.write(serde_json::json!({ "type": "target", "t": now_secs(), "session": child, "kind": kind, "url": info.get("url").cloned().unwrap_or_default() }));
                                 addresses_written += 1;
@@ -2753,7 +2959,7 @@ async fn walk_tab(
                                     // Where its frames already are once its moves are recorded: a frame that navigated
                                     // between attaching and being asked is at an address no event will report.
                                     Ok(()) if navigates => {
-                                        if let Ok(tree) = client.send_command("Page.getFrameTree", Some(serde_json::json!({})), Some(child)).await {
+                                        if let Ok(Ok(tree)) = tokio::time::timeout(CAPTURE_READ_TIMEOUT, client.send_command("Page.getFrameTree", Some(serde_json::json!({})), Some(child))).await {
                                             for (url, frame) in frames_of_tree(tree.get("frameTree").unwrap_or(&tree)) {
                                                 log.write(serde_json::json!({ "type": "address", "t": now_secs(), "url": url, "session": child, "frame": frame }));
                                                 addresses_written += 1;
@@ -3485,10 +3691,13 @@ async fn script_line(
     use base64::Engine;
     let script_id = params.get("scriptId").and_then(|s| s.as_str())?;
     let wasm = params.get("scriptLanguage").and_then(|l| l.as_str()) == Some("WebAssembly");
-    let got = client
-        .send_command("Debugger.getScriptSource", Some(serde_json::json!({ "scriptId": script_id })), Some(session_id))
-        .await
-        .ok();
+    let got = tokio::time::timeout(
+        CAPTURE_READ_TIMEOUT,
+        client.send_command("Debugger.getScriptSource", Some(serde_json::json!({ "scriptId": script_id })), Some(session_id)),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok);
     let mut line = serde_json::json!({
         "type": "script",
         "t": now_secs(),
@@ -3502,11 +3711,14 @@ async fn script_line(
         let encoded = match got.as_ref().and_then(|g| g.get("bytecode")).and_then(|b| b.as_str()) {
             Some(b) => Some(b.to_string()),
             // An older Chrome hands a module's bytes over by their own command.
-            None => client
-                .send_command("Debugger.getWasmBytecode", Some(serde_json::json!({ "scriptId": script_id })), Some(session_id))
-                .await
-                .ok()
-                .and_then(|g| g.get("bytecode").and_then(|b| b.as_str()).map(String::from)),
+            None => tokio::time::timeout(
+                CAPTURE_READ_TIMEOUT,
+                client.send_command("Debugger.getWasmBytecode", Some(serde_json::json!({ "scriptId": script_id })), Some(session_id)),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|g| g.get("bytecode").and_then(|b| b.as_str()).map(String::from)),
         };
         encoded.and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
     } else {
@@ -3624,7 +3836,7 @@ const BYTES_BODY_CAP: usize = 4_000_000;
 /// `KeptBodies` cuts it. The walk passes the browser no buffer limit (`Network.enable`'s `maxResourceBufferSize`), so a
 /// single answer the browser already holds bounds this read, and the node does not.
 async fn response_body(client: &crate::cdp::client::CdpClient, session_id: &str, request_id: &str, keep_bytes: bool) -> Body {
-    let Some(b) = client.send_command("Network.getResponseBody", Some(serde_json::json!({ "requestId": request_id })), Some(session_id)).await.ok() else { return Body::default() };
+    let Some(b) = tokio::time::timeout(CAPTURE_READ_TIMEOUT, client.send_command("Network.getResponseBody", Some(serde_json::json!({ "requestId": request_id })), Some(session_id))).await.ok().and_then(Result::ok) else { return Body::default() };
     let raw = b.get("body").and_then(|x| x.as_str()).unwrap_or_default();
     let encoded = b.get("base64Encoded").and_then(|x| x.as_bool()).unwrap_or(false);
     if let Some(text) = body_text(raw, encoded) {

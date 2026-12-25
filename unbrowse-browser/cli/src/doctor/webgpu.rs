@@ -194,6 +194,7 @@ pub(super) fn check(checks: &mut Vec<Check>, opts: &DoctorOptions) {
         headed: opts.headed,
         debug: opts.debug,
         executable_path: None,
+        electron: None,
         extensions: &[],
         init_scripts: &[],
         enable: &[],

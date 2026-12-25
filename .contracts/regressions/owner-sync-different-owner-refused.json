@@ -1,0 +1,27 @@
+{
+  "claim": "A node linked to a different owner wallet or unlinked is refused on /unbrowse/owner/1 and receives no routes",
+  "test": [
+    ".contracts/regressions/node_test.sh",
+    "owner_sync::tests::different_owner_or_unlinked_node_is_refused"
+  ],
+  "requires": [
+    "owner-sync-same-owner-free"
+  ],
+  "uses_evidence_from": [
+    "owner-sync-same-owner-free"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/owner_sync.rs",
+    "unbrowse-node/crates/net/src/owner.rs"
+  ],
+  "role": "behavioral",
+  "against": "8f2f1670",
+  "verifier_inputs": [
+    ".contracts/regressions/node_test.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-10T08:31:37.518841+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

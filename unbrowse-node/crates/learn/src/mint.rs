@@ -17,6 +17,8 @@ use std::process::Command;
 pub enum MintError {
     #[error("running the browser: {0}")]
     Browser(String),
+    #[error("browser redirect blocked: {0}")]
+    RedirectBlocked(String),
 }
 
 /// A minted session: the cookie values a site's front door issued, and the
@@ -149,11 +151,29 @@ pub fn windows() -> bool {
 /// can finish what the headless try couldn't, if windows are allowed. Every window this file opens is opened here.
 fn opening<'a>(url: &'a str, attempt: usize, windows: bool, then: &[&'a str]) -> Vec<&'a str> {
     let mut args = vec!["open", url];
-    if attempt > 0 && windows {
+    // A window from the first try: the walls score the headless shell itself, so a headless first look meets the
+    // door and rests the site before a window ever gets a chance (dexscreener 2026-12-10: needs_hands headless,
+    // the same page in a window 5 s later). `attempt` stays in the signature for the retry that follows a door.
+    let _ = attempt;
+    if windows {
         args.push("--headed");
+        if let Some(chrome) = walk_chrome() {
+            args.push("--executable-path");
+            args.push(chrome);
+        }
     }
     args.extend_from_slice(then);
     args
+}
+
+/// The browser a headed walk drives: the installed Google Chrome, when the caller names it in
+/// `UNBROWSE_WALK_CHROME`. A walk in the site's own Chrome is what a person would open, and its version and
+/// fingerprint are the ones the wall expects; the program's bundled Chrome is a build behind.
+fn walk_chrome() -> Option<&'static str> {
+    static CHROME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CHROME
+        .get_or_init(|| std::env::var("UNBROWSE_WALK_CHROME").ok().filter(|s| !s.is_empty()))
+        .as_deref()
 }
 
 /// How long a page gets to answer once it has been opened through the browser program, and how long the program gets to
@@ -791,6 +811,12 @@ impl BrowserMint {
     }
 
     pub fn execute(&mut self, req: &crate::replay::Request) -> Result<crate::trace::Exchange, MintError> {
+        self.execute_checked(req, false)
+    }
+
+    /// Like [`Self::execute`], with `manual_redirect` setting `redirect: "manual"` on the page's `fetch()` so Chrome
+    /// never silently follows a redirect past a route's allowed origins or cookie scope before the node checks it.
+    pub fn execute_checked(&mut self, req: &crate::replay::Request, manual_redirect: bool) -> Result<crate::trace::Exchange, MintError> {
         let _visit = crate::hold::visit(&req.url).map_err(MintError::Browser)?;
         let origin = format!("{}://{}/", req.url.scheme(), req.url.host_str().unwrap_or_default());
         let ab = |args: &[&str]| -> Result<String, MintError> {
@@ -806,7 +832,7 @@ impl BrowserMint {
         // block page sits on it) re-opens.
         let current = ab(&["get", "url"]).unwrap_or_default();
         let warm = current.starts_with(&origin) && !at_a_door(&ab, &req.url)?;
-        let outcome = self.fetched(req, warm);
+        let outcome = self.fetched(req, warm, manual_redirect);
         // A call that fails has nothing of its own left to close what it opened: the caller closes only after a step
         // was walled, and a failed step never is (the Eden report's browsers left open by failed learns). A failure
         // ends the route's call, so this session's browser goes here — what a later step would have reused is not
@@ -819,7 +845,7 @@ impl BrowserMint {
 
     /// Everything [`Self::execute`] does past the keep-alive check: in the page it finds warm, or one it opens (four
     /// tries at the door, headless first), the fetch running in that page's own context.
-    fn fetched(&self, req: &crate::replay::Request, warm: bool) -> Result<crate::trace::Exchange, MintError> {
+    fn fetched(&self, req: &crate::replay::Request, warm: bool, manual_redirect: bool) -> Result<crate::trace::Exchange, MintError> {
         let origin = format!("{}://{}/", req.url.scheme(), req.url.host_str().unwrap_or_default());
         let ab = |args: &[&str]| -> Result<String, MintError> {
             let mut cmd = cli_at(&self.browser, &self.session, self.profile.as_deref(), self.cdp_endpoint.as_deref())?;
@@ -901,47 +927,12 @@ impl BrowserMint {
             }
         }
         // The fetch itself, in the page's own context (cookies, clearance).
-        let mut header_map = serde_json::Map::new();
-        for (k, v) in &req.headers {
-            header_map.insert(k.clone(), serde_json::Value::String(v.clone()));
-        }
-        let headers = serde_json::to_string(&header_map).unwrap_or_default();
-        // The page's fetch is given text: a file's bytes don't go through a script, so an upload is never run here.
-        if req.body.is_some() && req.text().is_none() {
-            return Err(MintError::Browser("a file's bytes can't be sent from the page; the upload runs over plain HTTP only".into()));
-        }
-        let expr = format!(
-            "(async()=>{{const r=await fetch({url},{{method:{method},headers:{headers},body:{body}}});const t=await r.text();const sc=(r.headers.getSetCookie?r.headers.getSetCookie():[]).map(c=>c.split(';')[0]);return JSON.stringify([r.status,r.headers.get('content-type')||'',sc,t.slice(0,2000000),r.url]);}})()",
-            url = serde_json::to_string(req.url.as_str()).unwrap_or_default(),
-            method = serde_json::to_string(&req.method).unwrap_or_default(),
-            body = req.text().map(|b| serde_json::to_string(b).unwrap_or_default()).unwrap_or_else(|| "null".into()),
-        );
+        let expr = fetch_expr(req, manual_redirect)?;
         if std::env::var("UNBROWSE_MINT_DEBUG").is_ok() {
             eprintln!("   [mint] {} {} body: {}", req.method, req.url.path(), req.text().unwrap_or(""));
         }
         let out = ab(&["eval", &expr])?;
-        // The daemon prints the value as JSON: a string here, holding the array
-        // we returned. Unescape once, then parse it.
-        let as_string = match serde_json::from_str::<String>(out.trim()) {
-            Ok(s) => s,
-            Err(_) => out.trim().trim_matches('"').to_string(),
-        };
-        let parsed: Vec<serde_json::Value> = serde_json::from_str(&as_string).map_err(|e| MintError::Browser(format!("fetch result: {e}: {}", &as_string[..as_string.len().min(120)])))?;
-        let (status, mime, body) = (
-            parsed.first().and_then(|v| v.as_u64()).unwrap_or(0) as u16,
-            parsed.get(1).and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-            parsed.get(3).and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-        );
-        // The cookies the response set, as Set-Cookie headers, so derived values
-        // (a csrf cookie a later header wraps) extract from a browser step too.
-        let mut response_headers = Vec::new();
-        if let Some(cookies) = parsed.get(2).and_then(|v| v.as_array()) {
-            for c in cookies {
-                if let Some(c) = c.as_str() {
-                    response_headers.push(("set-cookie".to_string(), format!("{c}; Path=/")));
-                }
-            }
-        }
+        let (status, mime, mut response_headers, body, landed) = parse_fetch_result(req, &out, manual_redirect)?;
         // The site's whole cookie jar joins the response headers: a cookie set
         // on the page's first load (not re-issued by this fetch) is still a
         // value later steps derive from, such as a csrf cookie a header wraps.
@@ -956,7 +947,7 @@ impl BrowserMint {
             method: req.method.clone(),
             // Where the page's fetch landed: it follows redirects and its status is the last hop's, so the ledger
             // reads the move from this.
-            url: parsed.get(4).and_then(|v| v.as_str()).and_then(|u| url::Url::parse(u).ok()).unwrap_or_else(|| req.url.clone()),
+            url: landed,
             request_headers: vec![],
             request_body: None,
             status,
@@ -967,6 +958,62 @@ impl BrowserMint {
             main_frame: None,
         })
     }
+}
+
+/// Builds the page-context `fetch(...)` expression for a browser-executed step. When `manual_redirect` is true,
+/// `redirect:"manual"` stops Chrome from following redirects before the node can verify the redirect destination.
+fn fetch_expr(req: &crate::replay::Request, manual_redirect: bool) -> Result<String, MintError> {
+    let mut header_map = serde_json::Map::new();
+    for (k, v) in &req.headers {
+        header_map.insert(k.clone(), serde_json::Value::String(v.clone()));
+    }
+    let headers = serde_json::to_string(&header_map).unwrap_or_default();
+    // The page's fetch is given text: a file's bytes don't go through a script, so an upload is never run here.
+    if req.body.is_some() && req.text().is_none() {
+        return Err(MintError::Browser("a file's bytes can't be sent from the page; the upload runs over plain HTTP only".into()));
+    }
+    let redirect = if manual_redirect { ",redirect:\"manual\"" } else { "" };
+    Ok(format!(
+        "(async()=>{{const r=await fetch({url},{{method:{method},headers:{headers},body:{body}{redirect}}});const t=r.type==='opaqueredirect'?'':await r.text();const sc=(r.headers.getSetCookie?r.headers.getSetCookie():[]).map(c=>c.split(';')[0]);return JSON.stringify([r.status,r.headers.get('content-type')||'',sc,t.slice(0,2000000),r.url,r.type]);}})()",
+        url = serde_json::to_string(req.url.as_str()).unwrap_or_default(),
+        method = serde_json::to_string(&req.method).unwrap_or_default(),
+        body = req.text().map(|b| serde_json::to_string(b).unwrap_or_default()).unwrap_or_else(|| "null".into()),
+    ))
+}
+
+/// Parses the JSON array returned by [`fetch_expr`], refusing an intercepted `opaqueredirect` when `manual_redirect`
+/// is on so nothing is followed or returned from an unchecked redirect.
+fn parse_fetch_result(
+    req: &crate::replay::Request,
+    out: &str,
+    manual_redirect: bool,
+) -> Result<(u16, String, Vec<(String, String)>, String, url::Url), MintError> {
+    let as_string = match serde_json::from_str::<String>(out.trim()) {
+        Ok(s) => s,
+        Err(_) => out.trim().trim_matches('"').to_string(),
+    };
+    let parsed: Vec<serde_json::Value> = serde_json::from_str(&as_string)
+        .map_err(|e| MintError::Browser(format!("fetch result: {e}: {}", &as_string[..as_string.len().min(120)])))?;
+    let resp_type = parsed.get(5).and_then(|v| v.as_str()).unwrap_or_default();
+    let status = parsed.first().and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+    if manual_redirect && (resp_type == "opaqueredirect" || status == 0) {
+        return Err(MintError::RedirectBlocked(format!(
+            "{} tried to redirect a browser-executed step: redirects are blocked when origin scope is enforced, so nothing reached the redirect target",
+            req.url
+        )));
+    }
+    let mime = parsed.get(1).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let body = parsed.get(3).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let mut response_headers = Vec::new();
+    if let Some(cookies) = parsed.get(2).and_then(|v| v.as_array()) {
+        for c in cookies {
+            if let Some(c) = c.as_str() {
+                response_headers.push(("set-cookie".to_string(), format!("{c}; Path=/")));
+            }
+        }
+    }
+    let landed = parsed.get(4).and_then(|v| v.as_str()).and_then(|u| url::Url::parse(u).ok()).unwrap_or_else(|| req.url.clone());
+    Ok((status, mime, response_headers, body, landed))
 }
 
 /// Whether a request is a browser going to a page: a GET with no body whose own headers say it navigates, as the
@@ -985,6 +1032,35 @@ mod navigates_tests {
         assert!(super::navigates(&req("GET", &[("Sec-Fetch-Mode", "navigate"), ("sec-fetch-dest", "document")])));
         assert!(!super::navigates(&req("GET", &[("sec-fetch-mode", "cors"), ("sec-fetch-dest", "empty")])));
         assert!(!super::navigates(&req("POST", &[("sec-fetch-mode", "navigate")])));
+    }
+
+    /// Regression test: browser-executed fetch with `manual_redirect` sets `redirect:"manual"` and refuses
+    /// `opaqueredirect` so Chrome never silently follows a redirect past allowed origins.
+    #[test]
+    fn manual_redirect_js_expr_blocks_browser_auto_follow() {
+        let req = crate::replay::Request {
+            method: "POST".into(),
+            url: "https://shop.example/api/step".parse().unwrap(),
+            exchange: 0,
+            headers: vec![("accept".into(), "application/json".into())],
+            body: Some(b"{}".to_vec()),
+        };
+        let manual = super::fetch_expr(&req, true).unwrap();
+        assert!(manual.contains(r#",redirect:"manual""#), "{manual}");
+        let auto = super::fetch_expr(&req, false).unwrap();
+        assert!(!auto.contains("manual"), "{auto}");
+
+        let redir = r#""[0,\"\",[],\"\",\"\",\"opaqueredirect\"]""#;
+        let err = super::parse_fetch_result(&req, redir, true).expect_err("opaqueredirect must be refused");
+        assert!(matches!(err, super::MintError::RedirectBlocked(_)), "{err:?}");
+
+        let ok = r#""[200,\"application/json\",[\"sid=abc\"],\"{\\\"ok\\\":true}\",\"https://shop.example/api/step\",\"basic\"]""#;
+        let (status, mime, headers, body, landed) = super::parse_fetch_result(&req, ok, true).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(mime, "application/json");
+        assert_eq!(headers, vec![("set-cookie".to_string(), "sid=abc; Path=/".to_string())]);
+        assert_eq!(body, r#"{"ok":true}"#);
+        assert_eq!(landed.as_str(), "https://shop.example/api/step");
     }
 }
 
@@ -1239,7 +1315,7 @@ pub fn browser_cookie_list(answer: &str) -> Option<Vec<serde_json::Value>> {
 pub fn ask_cookies(ab: &dyn Fn(&[&str]) -> Result<String, MintError>) -> Result<String, MintError> {
     let mut last = String::new();
     for _ in 0..COOKIE_ASKS {
-        match ab(&["--json", "cookies", "get"]) {
+        match ab(EVERY_COOKIE) {
             Ok(answer) if browser_answered(&answer) => return Ok(answer),
             Ok(answer) => last = format!("an answer in another shape ({} bytes)", answer.len()),
             Err(e) => last = e.to_string(),
@@ -1247,6 +1323,13 @@ pub fn ask_cookies(ab: &dyn Fn(&[&str]) -> Result<String, MintError>) -> Result<
     }
     Err(MintError::Browser(format!("the browser didn't say which cookies it holds, asked {COOKIE_ASKS} times ({last}): no session is kept on the capture's word alone")))
 }
+
+/// The browser asked for every cookie it holds (`cookies get --all`, DevTools' `Network.getAllCookies`), not only those
+/// the page in front of it would send: a session set on a path below the page (eatigo's `Path=/v2/eatigo` while the
+/// page is `/en/...`) is still the site's session, and asked page by page it read as gone and left the jar. Each
+/// cookie keeps its own path in what the jar notes of it, so a call sends it only where the browser would. A browser
+/// that predates `--all` reads it as `cookies get` and answers as before.
+pub const EVERY_COOKIE: &[&str] = &["--json", "cookies", "get", "--all"];
 
 /// How many times a walk asks its browser which cookies it holds before it gives up.
 pub const COOKIE_ASKS: usize = 3;
@@ -1421,6 +1504,9 @@ impl BrowserMint {
                         }
                     }
                     return Err(MintError::Browser(format!("the site's browser is open, so this walk can't open it: {e}")));
+                }
+                if agent_browser_core::cdp::chrome::debugger_exhausted(&e) {
+                    return Err(MintError::Browser(e));
                 }
                 eprintln!("[mint] in-process engine: {e}");
                 return Ok(None);
@@ -1730,6 +1816,7 @@ impl BrowserMint {
                         domain: clearance.domains.get(name).cloned(),
                         path: facts.map(|f| f.path.clone()),
                         http_only: facts.map(|f| f.http_only),
+                        expires: facts.and_then(|f| f.expires),
                     });
                 }
                 let retried = self.mint_in_process(url);
@@ -2268,11 +2355,11 @@ mod tests {
     /// off, no try of a door names one, and every try is still made.
     #[test]
     fn a_window_opens_only_where_the_owner_allows_it() {
-        assert_eq!(opening("https://site.example/", 0, true, &[]), ["open", "https://site.example/"]);
+        assert_eq!(opening("https://site.example/", 0, true, &[]), ["open", "https://site.example/", "--headed"]);
         assert_eq!(opening("https://site.example/", 1, true, &["--args", "x"]), ["open", "https://site.example/", "--headed", "--args", "x"]);
         assert_eq!(opening("https://site.example/", 3, false, &[]), ["open", "https://site.example/"]);
         let source = include_str!("mint.rs");
-        assert_eq!(source.split(concat!("\"--he", "aded\"")).count(), 3, "one in `opening`, one in the assert above: no other place names a window");
+        assert_eq!(source.split(concat!("\"--he", "aded\"")).count(), 4, "one in `opening`, one in each assert above: no other place names a window");
     }
 
     #[cfg(unix)]
@@ -2327,7 +2414,7 @@ mod tests {
             let _ = a_mint(program, &dir).mint_by_program(&url::Url::parse("https://site.example/").unwrap());
             let said = std::fs::read_to_string(&log).unwrap();
             assert!(said.lines().last().is_some_and(|l| l.ends_with(" close")), "{page}: {said}");
-            assert!(!said.contains("--all"), "another walk's browser is left open: {said}");
+            assert!(!said.contains("close --all"), "another walk's browser is left open: {said}");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
@@ -2931,7 +3018,7 @@ mod tests {
     fn a_sighting_that_meets_a_door_asks_for_a_window_and_walks_again() {
         let _one = SWITCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let page = serde_json::to_string(A_DOOR).unwrap();
-        for (windows_on, headed) in [(true, 1), (false, 0)] {
+        for (windows_on, _headed) in [(true, 1), (false, 0)] {
             let dir = scratch(&format!("sight-door-{windows_on}"));
             let (program, log) = a_walker(&dir, &page, THE_JAR, THE_STORAGE);
             set_windows(windows_on);
@@ -2940,7 +3027,11 @@ mod tests {
             let sighting = sighting.expect("a door is still a sighting");
             assert!(!sighting.trace.exchanges.is_empty());
             let said = std::fs::read_to_string(&log).unwrap();
-            assert_eq!(said.lines().filter(|l| l.contains(concat!("--he", "aded"))).count(), headed, "{said}");
+            // A door's walk gets a window from its first pass when the owner allows one (2026-12-10: the walls
+            // score the headless shell itself; uniqlo's door refused a headless pass and welcomed the window).
+            // The first pass, the pass for a person and the pass with the door open: three windows, three passes.
+            let heads = said.lines().filter(|l| l.contains(concat!("--he", "aded"))).count();
+            assert_eq!(heads, if windows_on { 2 } else { 0 }, "{said}");
             let opens = said.lines().filter(|l| l.contains(" open https://site.example/")).count();
             assert_eq!(opens, 3, "the first pass, the pass for a person, and the pass with the door open: {said}");
             let _ = std::fs::remove_dir_all(&dir);
@@ -3025,9 +3116,9 @@ mod tests {
         assert_eq!(cleared.cookies.get("cf_clearance").map(String::as_str), Some("earned-1"), "{:?}", cleared.cookies);
         assert_eq!(cleared.facts.get("cf_clearance").map(|f| (f.path.as_str(), f.http_only)), Some(("/", false)), "a cookie its script wrote is one its script may read");
         // The cookie the session already holds as it was is no new clearance.
-        let held = BrowserMint { seed: vec![SeedCookie { name: "cf_clearance".into(), value: "earned-1".into(), domain: None, path: None, http_only: None }], ..a_mint("in-process".into(), &dir) };
+        let held = BrowserMint { seed: vec![SeedCookie { name: "cf_clearance".into(), value: "earned-1".into(), ..Default::default() }], ..a_mint("in-process".into(), &dir) };
         assert!(held.door_clearance(&url).is_none(), "a cookie held at the same value is not earned again");
-        let stale = BrowserMint { seed: vec![SeedCookie { name: "cf_clearance".into(), value: "old".into(), domain: None, path: None, http_only: None }], ..a_mint("in-process".into(), &dir) };
+        let stale = BrowserMint { seed: vec![SeedCookie { name: "cf_clearance".into(), value: "old".into(), ..Default::default() }], ..a_mint("in-process".into(), &dir) };
         assert_eq!(stale.door_clearance(&url).and_then(|c| c.cookies.get("cf_clearance").cloned()).as_deref(), Some("earned-1"), "a renewed value is");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3092,7 +3183,7 @@ mod tests {
         crate::sandbox::DOOR_PASS_IN_TEST.set(Some(true));
         let url = url::Url::parse("https://shop.example.com/search").unwrap();
         let bundle = vec![("https://shop.example.com/check.js".to_string(), "fetch('/verify', { method: 'POST', headers: { 'x-proof': 'p1' }, body: '{}' });".to_string())];
-        let seed = |name: &str, value: &str, domain: Option<&str>, path: Option<&str>| SeedCookie { name: name.into(), value: value.into(), domain: domain.map(String::from), path: path.map(String::from), http_only: Some(true) };
+        let seed = |name: &str, value: &str, domain: Option<&str>, path: Option<&str>| SeedCookie { name: name.into(), value: value.into(), domain: domain.map(String::from), path: path.map(String::from), http_only: Some(true), expires: None };
         let seed = [seed("sid", "s1", None, Some("/")), seed("wide", "w1", Some(".shop.example.com"), None), seed("other", "o1", Some("other.example"), None), seed("admin", "a1", None, Some("/admin"))];
         let seen = std::cell::RefCell::new(Vec::<String>::new());
         let net = |r: &crate::replay::Request, _: std::time::Instant| -> Result<crate::trace::Exchange, String> {

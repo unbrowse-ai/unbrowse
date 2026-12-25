@@ -54,6 +54,9 @@ class Cli(unittest.TestCase):
         self.assertEqual(route(["network", "off"]), ("unbrowse-node", ["network", "off"]))
         self.assertEqual(route(["share", "all"]), ("unbrowse-node", ["share", "all"]))
         self.assertEqual(route(["sign-in"]), ("unbrowse-node", ["sign-in"]))
+        self.assertEqual(route(["sign-up"]), ("unbrowse-node", ["sign-up"]))
+        self.assertEqual(route(["login"]), ("unbrowse-node", ["login"]))
+        self.assertEqual(route(["onboard", "--skip-sign-in"]), ("unbrowse-node", ["onboard", "--skip-sign-in"]))
         # The most the node pays to fetch one route is the owner's setting, shown or set on the node.
         self.assertEqual(route(["max-fetch"]), ("unbrowse-node", ["max-fetch"]))
         self.assertEqual(route(["max-fetch", "0.1"]), ("unbrowse-node", ["max-fetch", "0.1"]))
@@ -155,6 +158,28 @@ class Cli(unittest.TestCase):
             self.assertEqual((kept / "SKILL.md").read_text(), "my checkout's skill", "a relative link still points at it")
             self.assertEqual([p.name for p in mine.iterdir()], ["SKILL.md"])
             self.assertEqual((mine / "SKILL.md").read_text(), "my checkout's skill")
+
+    def test_default_skill_setup_binds_claude_md_and_agents_md_idempotently(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d)
+            (home / ".claude").mkdir(parents=True)
+            (home / ".claude" / "CLAUDE.md").write_text("# Keep me\n", encoding="utf-8")
+            env = dict(os.environ, PYTHONPATH=str(SRC), HOME=str(home))
+            env.pop("CLAUDE_CONFIG_DIR", None)
+            env.pop("CODEX_HOME", None)
+            r1 = subprocess.run([sys.executable, "-m", "unbrowse.cli", "skill"], env=env, capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            claude_md = (home / ".claude" / "CLAUDE.md").read_text(encoding="utf-8")
+            agents_md = (home / ".codex" / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn("# Keep me", claude_md)
+            self.assertIn("<!-- unbrowse:skill:start -->", claude_md)
+            self.assertIn("<!-- unbrowse:skill:end -->", claude_md)
+            self.assertIn("<!-- unbrowse:skill:start -->", agents_md)
+            self.assertIn("unbrowse_do", agents_md)
+            r2 = subprocess.run([sys.executable, "-m", "unbrowse.cli", "skill"], env=env, capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertEqual((home / ".claude" / "CLAUDE.md").read_text(encoding="utf-8"), claude_md)
+            self.assertEqual(claude_md.count("<!-- unbrowse:skill:start -->"), 1)
 
     def test_the_old_skill_hashes_are_the_npm_packages(self):
         from unbrowse._old_skills import OLD_SKILL_FILES
@@ -313,3 +338,81 @@ class NewestApp(unittest.TestCase):
             self.assertEqual(newest_app([none, old]), old)
             self.assertEqual(newest_app([old, Path(d) / "no-such" / "Unbrowse.app"]), old)
             self.assertIsNone(newest_app([]))
+
+    def test_an_app_whose_info_plist_is_not_text_has_no_version_instead_of_crashing(self):
+        from unbrowse.cli import newest_app, app_version
+        with tempfile.TemporaryDirectory() as d:
+            def app(name, plist):
+                a = Path(d) / name / "Unbrowse.app"
+                (a / "Contents" / "MacOS").mkdir(parents=True)
+                (a / "Contents" / "MacOS" / "unbrowse-window").write_text("")
+                (a / "Contents" / "Info.plist").write_bytes(plist)
+                return a
+            # A binary plist, as macOS itself writes: not UTF-8 text.
+            binary = app("binary", b"bplist00\xd0\x01\x02\x03\xff\xfe")
+            cur = app("cur", b"<plist><dict><key>CFBundleShortVersionString</key><string>13.9.0</string></dict></plist>")
+            self.assertEqual(app_version(binary), [])
+            self.assertEqual(newest_app([binary, cur]), cur)
+            self.assertEqual(newest_app([cur, binary]), cur)
+
+    def test_bind_instructions_fails_closed_on_non_utf8_and_orphaned_markers(self):
+        from unbrowse.cli import INSTRUCTION_START, bind_instructions
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d)
+            (home / ".claude").mkdir(parents=True)
+            (home / ".codex").mkdir(parents=True)
+            (home / ".cursor").mkdir(parents=True)
+            bad = home / ".cursor" / "AGENTS.md"
+            bad_bytes = b"\xff\xfe\x00\x80"
+            bad.write_bytes(bad_bytes)
+            orphan = home / ".claude" / "CLAUDE.md"
+            orphan_text = f"{INSTRUCTION_START}\n# Keep my rules\n"
+            orphan.write_text(orphan_text, encoding="utf-8")
+
+            # Two consecutive runs must not crash, must leave bad/orphan untouched, and must bind healthy codex AGENTS.md.
+            for _ in range(2):
+                res = bind_instructions(home)
+                self.assertTrue(any(p == home / ".codex" / "AGENTS.md" for p, _, _ in res))
+                self.assertEqual(bad.read_bytes(), bad_bytes)
+                self.assertEqual(orphan.read_text(encoding="utf-8"), orphan_text)
+                self.assertIn("unbrowse_do", (home / ".codex" / "AGENTS.md").read_text(encoding="utf-8"))
+
+    def test_bind_instruction_file_preserves_crlf_line_endings_and_raw_backup(self):
+        from unbrowse.cli import bind_instruction_file
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "CLAUDE.md"
+            original_crlf = b"# Line One\r\nLine Two\r\n"
+            target.write_bytes(original_crlf)
+            _, changed, kept = bind_instruction_file(target)
+            self.assertTrue(changed)
+            self.assertIsNotNone(kept)
+            assert kept is not None
+            self.assertEqual(kept.read_bytes(), original_crlf, "backup must match original CRLF bytes")
+            after_bytes = target.read_bytes()
+            self.assertTrue(after_bytes.startswith(b"# Line One\r\nLine Two\r\n"), f"CRLF preserved: {after_bytes!r}")
+
+    def test_install_skill_honours_codex_home_and_installs_extra_agent_skills(self):
+        from unbrowse.cli import install_skill
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d) / "home"
+            custom_codex = Path(d) / "custom-codex"
+            (home / ".cursor").mkdir(parents=True)
+            prev_home = os.environ.get("HOME")
+            prev_codex = os.environ.get("CODEX_HOME")
+            try:
+                os.environ["HOME"] = str(home)
+                os.environ["CODEX_HOME"] = str(custom_codex)
+                install_skill(None)
+                self.assertTrue((home / ".claude" / "skills" / "unbrowse" / "SKILL.md").is_file())
+                self.assertTrue((custom_codex / "skills" / "unbrowse" / "SKILL.md").is_file())
+                self.assertTrue((custom_codex / "AGENTS.md").is_file())
+                self.assertTrue((home / ".cursor" / "skills" / "unbrowse" / "SKILL.md").is_file())
+            finally:
+                if prev_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = prev_home
+                if prev_codex is None:
+                    os.environ.pop("CODEX_HOME", None)
+                else:
+                    os.environ["CODEX_HOME"] = prev_codex

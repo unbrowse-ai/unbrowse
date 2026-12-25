@@ -149,7 +149,7 @@ impl Machine {
 /// own installers), then the Applications folders.
 fn program_dirs(home: &Path) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-    for d in [".local/bin", ".bun/bin", ".npm-global/bin", ".volta/bin", ".cargo/bin", ".opencode/bin", ".lmstudio/bin", ".claude/local", "bin"] {
+    for d in [".local/bin", ".bun/bin", ".npm-global/bin", ".volta/bin", ".cargo/bin", ".grok/bin", ".opencode/bin", ".lmstudio/bin", ".claude/local", ".gemini/antigravity/bin", ".gemini/antigravity-cli/bin", "bin"] {
         dirs.push(home.join(d));
     }
     if let Ok(versions) = std::fs::read_dir(home.join(".nvm/versions/node")) {

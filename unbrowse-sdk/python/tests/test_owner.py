@@ -398,6 +398,32 @@ class OwnerTest(unittest.TestCase):
             self.assertEqual(owner_token(home), "abc123")
             self.assertEqual(node_port(home), 7790)
             self.assertEqual(node_address(home), os.environ.get("UNBROWSE_NODE") or "http://127.0.0.1:7790")
+            Path(home, "owner.token").write_bytes(b"\xff\xfe")
+            self.assertIsNone(owner_token(home), "a token file that is not UTF-8 names no usable token")
+            # A port no listener can hold is no port: the settings file is read the way UNBROWSE_PORT is, and
+            # the default stands instead of an address nothing can answer at.
+            for bad_port in (65536, 70000):
+                Path(home, "settings.json").write_text(json.dumps({"api_port": bad_port}))
+                self.assertEqual(node_port(home), 7788)
+
+    def test_a_named_port_that_is_not_a_port_falls_back_instead_of_raising(self):
+        # UNBROWSE_PORT is read the way the TypeScript package reads it: a value that is not a port
+        # (a digit Python's isdigit() accepts but int() does not, digits in another script, or more
+        # digits than int() will read) names no port, so the settings port stands.
+        with tempfile.TemporaryDirectory() as home:
+            Path(home, "settings.json").write_text(json.dumps({"api_port": 7790}))
+            was = os.environ.get("UNBROWSE_PORT")
+            try:
+                for named in ("²", "١٢٣", "9" * 5000):
+                    os.environ["UNBROWSE_PORT"] = named
+                    self.assertEqual(node_port(home), 7790, repr(named[:20]))
+                os.environ["UNBROWSE_PORT"] = "7791"
+                self.assertEqual(node_port(home), 7791)
+            finally:
+                if was is None:
+                    os.environ.pop("UNBROWSE_PORT", None)
+                else:
+                    os.environ["UNBROWSE_PORT"] = was
 
 
 if __name__ == "__main__":

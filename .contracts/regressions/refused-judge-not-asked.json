@@ -1,0 +1,20 @@
+{
+  "claim": "A decision-model gateway that refused the node's key (401/403) is asked once and never again while the node runs",
+  "test": [
+    ".contracts/regressions/learn_test.sh",
+    "judge::tests::a_gateway_that_refused_the_key_is_not_asked_again"
+  ],
+  "inputs": [
+    "unbrowse-node/crates/learn/src/judge.rs"
+  ],
+  "role": "source",
+  "against": "e808c9ee",
+  "verifier_inputs": [
+    ".contracts/regressions/learn_test.sh"
+  ],
+  "qualified": {
+    "at": "2026-12-09T12:19:56.603112+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

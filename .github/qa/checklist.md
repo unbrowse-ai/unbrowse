@@ -84,15 +84,16 @@ is `blocked` too, with the tool's own words. Anything else that doesn't work is 
     setTimeout(r, 40000))"]` answers an error saying the script didn't finish within 30 s, not "Resource temporarily
     unavailable" or a hang; the next `["get", "url"]` works.
     Journeys: long-script-times-out-clearly.
-12. **an agent reports wrong data: scrubbed, and sent nowhere from a node off the network.** `unbrowse_report` with kind `wrong_data`, summary
+12. **an agent reports wrong data: scrubbed, and held for the owner even off the peer network.** `unbrowse_report` with kind `wrong_data`, summary
     `qa: top stories came back for another site`, expected `Hacker News stories`, got
     `stories for qa@example.com from https://news.ycombinator.com/item?id=123&auth=AbCdEf123456GhIjKl`, url
-    `https://news.ycombinator.com/?p=2`, and the route id from check 1 as route_id. This node is off the network, so
-    it shows the agent the report as it would go and files nothing, even with reports turned on (and its relay is an
-    address nothing answers). The reply's `report` is `off` and `why` says the node is off the network and nothing was
-    sent; `scrubbed` names `email` and `query`; `contents` holds the route's shape (`route` with its method, host and
-    path) and no `qa@example.com`, no `auth=`, no `p=2` and no `AbCdEf123456GhIjKl`. Then the same `unbrowse_report`
-    again: `off` again, never `queued` or `already_sent`.
+    `https://news.ycombinator.com/?p=2`, and the route id from check 1 as route_id. Even though this node is off the
+    peer network, reports are on (`UNBROWSE_REPORTS=1`, with the relay pointed at discard port 9 so no QA run ever
+    files a real issue), so the node scrubs the report and holds it for the owner to review before sending. The reply's
+    `report` is `waiting_for_owner` and `why` says an agent's report is sent only once the owner has read it in their
+    window and sent it; `scrubbed` names `email` and `query`; `contents` holds the route's shape (`route` with its
+    method, host and path) and no `qa@example.com`, no `auth=`, no `p=2` and no `AbCdEf123456GhIjKl`. Then the same
+    `unbrowse_report` again: `waiting_for_owner` again, never `sent`.
     Journeys: report-wrong-data-scrubbed.
 13. **a route judged wrong for a page is passed over there.** `unbrowse_judge` the route check 1 used, verdict
     `wrong`, url `https://lobste.rs/`, why `qa: judged wrong to check it is passed over`. The reply's
@@ -115,7 +116,7 @@ is `blocked` too, with the tool's own words. Anything else that doesn't work is 
     `auto`; nothing learned and no page opened.
     Journeys: browser-never.
 16. **many pages in one ask.** `unbrowse_do` with goal `search Hacker News stories` and `pages`
-    `["https://hn.algolia.com/?q=python", "https://hn.algolia.com/?q=go", "https://hn.algolia.com/?q=java"]`: `how` is
+    `[{"url":"https://hn.algolia.com/?q=python"}, {"url":"https://hn.algolia.com/?q=go"}, {"url":"https://hn.algolia.com/?q=java"}]`: `how` is
     `pages`, with each page's `how` (`called`), its data, in the order asked, and a reply you could read whole.
     Journeys: many-pages-one-ask.
 17. **a version number reads as itself.** `unbrowse_do` with goal `latest version of serde` and url
@@ -176,7 +177,7 @@ is `blocked` too, with the tool's own words. Anything else that doesn't work is 
     transition has been saved. If a setup click reports `TextNotFound`, inspect the current picture attached to the
     error, or use `window` `shot` if the reply has no picture. Report the error and record the picture. Continue only
     if the picture shows the next setup step or app screen. If it still shows the same step, report `fail`.
-    A new node then lists Agents, Money, Logins & Cards and Settings. Click More screens to reveal the full sidebar.
+    This scratch node starts in Advanced mode. After setup, verify all ten sidebar entries are visible before the walk.
     A required sidebar click that errors or fails to picture its named screen makes the check `fail`.
     Journeys: window-screens.
 27. **an agent that needs the owner asks in the window.** `window` `open` first if no window is open (this check runs

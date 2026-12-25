@@ -90,6 +90,8 @@ class Key(unittest.TestCase):
         with patch.dict(os.environ, {"AGENT_AUTH": "ChatGPT"}):
             subscription = skill_trigger.inputs_key(repo.root)
             self.assertNotEqual(subscription, console)
+            with patch.dict(os.environ, {"AGENT_AUTH": "surplus"}):
+                self.assertNotIn(skill_trigger.inputs_key(repo.root), (subscription, console))
             repo.write(".github/scripts/agent_cli.py", "changed model or authorization settings")
             self.assertNotEqual(repo.commit(), subscription)
 
@@ -128,11 +130,11 @@ class Workflows(unittest.TestCase):
                 self.assertIn("key: ${{ steps.inputs.outputs.key }}", steps[look])
                 self.assertIn("lookup-only: true", steps[look])
                 self.assertNotIn("restore-keys", steps[look], "only an exact match is a pass")
-                preflight = [s for s in steps[1:key] if "name: Check the subscription OAuth grant" in s]
+                preflight = [s for s in steps[1:key] if "name: Check the Surplus credential" in s]
                 self.assertEqual(len(preflight), 1)
                 self.assertEqual(condition(preflight[0]), "")
                 self.assertEqual(preflight[0].strip().splitlines()[-1].strip(),
-                                 "run: python3 -I .github/scripts/agent_cli.py --check-subscription")
+                                 "run: python3 -I .github/scripts/agent_cli.py --check-surplus")
                 self.assertFalse(any(SPENDS.search(code(s)) for s in steps[1:key] if s not in preflight),
                                  "nothing is spent before the lookup")
                 self.assertEqual(unguarded(steps), [])

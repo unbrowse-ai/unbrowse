@@ -36,7 +36,7 @@ export function parseResultsCost(jsonl) {
       continue;
     }
     for (const c of [row?.meta?.total_cost_usd, row?.judge_meta?.total_cost_usd]) {
-      if (typeof c === "number" && Number.isFinite(c)) {
+      if (typeof c === "number" && Number.isFinite(c) && c >= 0) {
         total += c;
         seen++;
       }
@@ -58,7 +58,7 @@ export function parseQa(verdictText, costText) {
   if (costText) {
     try {
       const c = JSON.parse(costText).total_cost_usd;
-      if (typeof c === "number" && Number.isFinite(c)) out.cost_usd = Math.round(c * 10000) / 10000;
+      if (typeof c === "number" && Number.isFinite(c) && c >= 0) out.cost_usd = Math.round(c * 10000) / 10000;
     } catch {}
   }
   return out;
@@ -67,13 +67,15 @@ export function parseQa(verdictText, costText) {
 // bank.yml's reads.md: "**Read regression: 5 of 13 sites still pass their checks, ..."
 export function parseBankReads(text) {
   const m = text.match(/(\d+) of (\d+) sites? still pass/);
-  return m ? { bank_pass: Number(m[1]), bank_total: Number(m[2]) } : {};
+  return m && Number(m[1]) <= Number(m[2]) ? { bank_pass: Number(m[1]), bank_total: Number(m[2]) } : {};
 }
 
 export function parseCoverage(text) {
   try {
     const all = JSON.parse(text).rust_all;
-    if (Number.isFinite(all?.pct)) return { coverage_pct: all.pct, coverage_covered: all.covered, coverage_total: all.total };
+    // All three numbers or none: a summary with only pct would post undefined covered/total
+    // metrics, which checkRecord refuses, losing the whole Coverage run instead of just its coverage.
+    if (Number.isFinite(all?.pct) && all.pct >= 0 && all.pct <= 100 && Number.isSafeInteger(all?.covered) && Number.isSafeInteger(all?.total) && all.covered >= 0 && all.covered <= all.total) return { coverage_pct: all.pct, coverage_covered: all.covered, coverage_total: all.total };
   } catch {}
   return {};
 }
@@ -84,10 +86,10 @@ export function parseHardSites(text) {
   try {
     const j = JSON.parse(text);
     const metrics = {};
-    for (const [label, key] of Object.entries(HARD_KEY)) if (Number.isFinite(j.counts?.[label])) metrics[key] = j.counts[label];
-    const sites = (j.rows ?? [])
-      .filter((r) => typeof r?.site === "string" && r.label in HARD_KEY)
-      .map((r) => ({ site: r.site, label: r.label, seconds: Number.isFinite(r.seconds) ? r.seconds : null }));
+    for (const [label, key] of Object.entries(HARD_KEY)) if (Number.isSafeInteger(j.counts?.[label]) && j.counts[label] >= 0) metrics[key] = j.counts[label];
+    const sites = (Array.isArray(j.rows) ? j.rows : [])
+      .filter((r) => typeof r?.site === "string" && Object.hasOwn(HARD_KEY, r.label))
+      .map((r) => ({ site: r.site, label: r.label, seconds: Number.isFinite(r.seconds) && r.seconds >= 0 ? r.seconds : null }));
     return { metrics, sites };
   } catch {
     return { metrics: {}, sites: [] };

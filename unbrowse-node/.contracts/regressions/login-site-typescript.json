@@ -1,0 +1,21 @@
+{
+  "claim": "typescript passes scoped and unfiltered login requests",
+  "test": [
+    "sh",
+    ".contracts/regressions/login_clients.sh",
+    "typescript"
+  ],
+  "inputs": [
+    ".contracts/regressions/login_clients.sh"
+  ],
+  "on": [
+    "contract.tick"
+  ],
+  "role": "execution",
+  "against": "9a4a3659",
+  "qualified": {
+    "at": "2026-12-12T07:38:58.473599+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

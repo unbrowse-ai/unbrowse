@@ -15,7 +15,6 @@ pub fn challenge_response(url: &Url, body: &Value) -> bool {
             || s == "challenge"
             || (s.starts_with("__") && s.contains("challenge"))
             || s.starts_with("__cf_chl")
-            || s == "cdn-cgi"
             || s.starts_with("_incapsula_")
     });
 
@@ -116,6 +115,9 @@ mod tests {
 
         let url = Url::parse("https://example.com/api/data").unwrap();
         assert!(!challenge_response(&url, &json!({"results": [1,2,3]})));
+
+        let url = Url::parse("https://example.com/cdn-cgi/l/email-protection").unwrap();
+        assert!(!challenge_response(&url, &json!({})), "an ordinary infrastructure path is not a challenge response");
     }
 
     #[test]

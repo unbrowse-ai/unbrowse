@@ -1,0 +1,22 @@
+{
+  "claim": "Automatic Windows walks prefer managed Chromium with permission and respect owner and caller choices",
+  "test": [
+    "cargo",
+    "test",
+    "--manifest-path",
+    "unbrowse-node/Cargo.toml",
+    "-p",
+    "unbrowse-node-app",
+    "--bin",
+    "unbrowse-node",
+    "windows_managed_browser"
+  ],
+  "inputs": [
+    "unbrowse-node/app/src/browsers.rs"
+  ],
+  "qualified": {
+    "at": "2026-12-12T08:10:23.374049+00:00",
+    "by": "pre-work",
+    "exit": 101
+  }
+}
