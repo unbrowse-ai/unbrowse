@@ -561,12 +561,90 @@ function saySkill({ to, kept }: { to: string; kept?: string }): string {
   return (kept ? `kept what was at ${to} as ${kept}, as it was; ` : "") + `the unbrowse skill is in ${to}`;
 }
 
+const FROM_TAG_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
+
+/** Whether `value` matches the node's attribution tag shape (`^[a-z0-9][a-z0-9-]{0,39}$`). */
+export function isValidFromTag(value: string | undefined): value is string {
+  return typeof value === "string" && FROM_TAG_RE.test(value);
+}
+
+/** Reads `UNBROWSE_FROM` from `env`, matching case-insensitively on Windows. */
+export function readFromEnv(env: NodeJS.ProcessEnv = process.env, caseInsensitive = process.platform === "win32"): string | undefined {
+  if (!caseInsensitive) return env.UNBROWSE_FROM?.trim();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === "unbrowse_from" && typeof v === "string") return v.trim();
+  }
+  return undefined;
+}
+
+/** Clones `baseEnv`, strips inherited `UNBROWSE_FROM` (case-insensitively on Windows), sets a validated `resolvedFrom`
+ *  when present, and applies optional `extraEnv` overrides last. */
+export function sanitizeFromEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  resolvedFrom: string | undefined,
+  extraEnv?: Record<string, string | undefined>,
+  caseInsensitive = process.platform === "win32",
+): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  const isFromKey = (k: string) => (caseInsensitive ? k.toLowerCase() === "unbrowse_from" : k === "UNBROWSE_FROM");
+  for (const [k, v] of Object.entries(baseEnv)) {
+    if (!isFromKey(k)) out[k] = v;
+  }
+  if (isValidFromTag(resolvedFrom)) out.UNBROWSE_FROM = resolvedFrom;
+  if (extraEnv) {
+    for (const [k, v] of Object.entries(extraEnv)) {
+      if (isFromKey(k)) {
+        for (const existing of Object.keys(out)) {
+          if (isFromKey(existing)) delete out[existing];
+        }
+      }
+      if (v === undefined) delete out[k];
+      else out[k] = v;
+    }
+  }
+  return out;
+}
+
+/** Extracts a validated `--from` attribution tag from CLI args (which wins) or `UNBROWSE_FROM`. */
+export function parseFromTag(
+  args: string[],
+  env: NodeJS.ProcessEnv = process.env,
+  caseInsensitive = process.platform === "win32",
+): string | undefined {
+  let explicit: string | undefined;
+  let sawFlag = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--from") {
+      sawFlag = true;
+      explicit = args[i + 1];
+      i++;
+    } else if (a.startsWith("--from=")) {
+      sawFlag = true;
+      explicit = a.slice("--from=".length);
+    }
+  }
+  if (sawFlag) return isValidFromTag(explicit) ? explicit : undefined;
+  const fromEnv = readFromEnv(env, caseInsensitive);
+  return isValidFromTag(fromEnv) ? fromEnv : undefined;
+}
+
+/** Builds the launch argument list for opening the desktop window/app with an optional validated `--from` tag. */
+export function appLaunchArgs(platform: string, target: string, from: string | undefined): string[] {
+  if (platform === "darwin") {
+    return from ? [target, "--args", "--from", from] : [target];
+  }
+  return from ? ["--from", from] : [];
+}
+
 /** Opens the window, which starts the node itself when none is running. */
-function openApp(): number {
+function openApp(args: string[] = []): number {
+  const from = parseFromTag(args);
+  const childEnv = sanitizeFromEnv(process.env, from);
   const app = appBundle();
   if (app) {
     makeRunnable(join(app, "Contents", "MacOS"), [...PROGRAMS, "unbrowse-window"]);
-    const r = spawnSync("open", [app], { stdio: "inherit" });
+    const r = spawnSync("open", appLaunchArgs("darwin", app, from), { stdio: "inherit", env: childEnv });
     if (r.error) {
       console.error(`unbrowse: can't open ${app} (${r.error.message})`);
       return 1;
@@ -581,7 +659,7 @@ function openApp(): number {
   }
   makeRunnable(dir, [...PROGRAMS, "unbrowse-window"]);
   // On its own: the window outlives this command, as an app opened from a launcher would.
-  spawn(window, [], { detached: true, stdio: "ignore" }).unref();
+  spawn(window, appLaunchArgs("window", window, from), { detached: true, stdio: "ignore", env: childEnv }).unref();
   return 0;
 }
 
@@ -660,7 +738,7 @@ function main(args: string[]): number {
       console.log(binDir() ?? "on PATH");
       return 0;
     case "app":
-      return openApp();
+      return openApp(args.slice(1));
     case "skill":
       try {
         console.log(saySkill(installSkill(args[1] ? resolve(args[1]) : undefined)));

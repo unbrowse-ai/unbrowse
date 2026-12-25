@@ -5,7 +5,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { binDir, platformPackage } from "./cli.js";
+import { binDir, isValidFromTag, platformPackage, readFromEnv, sanitizeFromEnv } from "./cli.js";
 import { UnbrowseNode, type Started, type UnbrowseNodeOptions } from "./client.js";
 import { env, errorFor, trimBase } from "./http.js";
 import { nodeHome, nodePort } from "./local.js";
@@ -21,6 +21,8 @@ export type StartOptions = Omit<UnbrowseNodeOptions, "autoStart"> & {
   readyTimeoutMs?: number;
   /** More environment for a node this starts (`UNBROWSE_BROWSER`, `UNBROWSE_SYSTEM_BROWSERS`, ...). */
   env?: Record<string, string | undefined>;
+  /** Attribution source tag (`UNBROWSE_FROM`, e.g. `x-u`) forwarded when this starts the node. */
+  from?: string;
   /** Where a node this starts writes its log: `"ignore"` (the default: its last lines are kept for errors) or `"inherit"`. */
   output?: "ignore" | "inherit";
 };
@@ -158,7 +160,21 @@ export async function bring(opts: StartOptions = {}): Promise<{ baseUrl: string;
   const f = opts.fetch ?? globalThis.fetch.bind(globalThis);
   const deadline = Date.now() + (opts.readyTimeoutMs ?? 60_000);
   const program = nodeProgram(opts.program);
-  const nodeEnv: NodeJS.ProcessEnv = { ...process.env, UNBROWSE_HOME: home, ...(opts.port && { UNBROWSE_PORT: String(opts.port) }), ...opts.env };
+  const resolvedFrom = opts.from !== undefined
+    ? (isValidFromTag(opts.from) ? opts.from : undefined)
+    : (() => {
+        const inherited = readFromEnv(process.env);
+        return isValidFromTag(inherited) ? inherited : undefined;
+      })();
+  const nodeEnv = sanitizeFromEnv(
+    process.env,
+    resolvedFrom,
+    {
+      UNBROWSE_HOME: home,
+      ...(opts.port && { UNBROWSE_PORT: String(opts.port) }),
+      ...opts.env,
+    },
+  );
   let started: Started | null = null;
   if (!(await answers(baseUrl, f))) {
     if (!program) {

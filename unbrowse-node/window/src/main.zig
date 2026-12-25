@@ -89,6 +89,10 @@ pub fn main(init: std.process.Init) !void {
     dockIcon();
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    net.from_tag = api.parseFromArg(args, init.environ_map.get("UNBROWSE_FROM"));
+    const child_env = try init.arena.allocator().create(std.process.Environ.Map);
+    child_env.* = try api.sanitizedEnv(init.arena.allocator(), init.environ_map, net.from_tag);
+    net.child_env = child_env;
 
     state.init(gpa, init.io, &net);
     defer state.deinit();

@@ -441,13 +441,51 @@ def make_runnable(d: Path, programs) -> None:
             pass
 
 
-def open_app() -> int:
+FROM_TAG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+
+
+def is_valid_from_tag(value: Optional[str]) -> bool:
+    """Whether `value` matches the node's attribution tag shape (`^[a-z0-9][a-z0-9-]{0,39}$`)."""
+    return isinstance(value, str) and bool(FROM_TAG_RE.fullmatch(value))
+
+
+def parse_from_tag(args: List[str], env: Optional[Dict[str, str]] = None) -> Optional[str]:
+    """Extracts a validated `--from` attribution tag from CLI args (which wins) or `UNBROWSE_FROM`."""
+    explicit: Optional[str] = None
+    saw_flag = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--from":
+            saw_flag = True
+            explicit = args[i + 1] if i + 1 < len(args) else None
+            i += 2
+            continue
+        if a.startswith("--from="):
+            saw_flag = True
+            explicit = a[len("--from="):]
+        i += 1
+    if saw_flag:
+        return explicit if is_valid_from_tag(explicit) else None
+    env_map = os.environ if env is None else env
+    from_env = (env_map.get("UNBROWSE_FROM") or "").strip()
+    return from_env if is_valid_from_tag(from_env) else None
+
+
+def open_app(args: Optional[List[str]] = None) -> int:
     """Opens the window, which starts the node itself when none is running."""
+    from_tag = parse_from_tag(args or [])
+    child_env = dict(os.environ)
+    if from_tag:
+        child_env["UNBROWSE_FROM"] = from_tag
+    else:
+        child_env.pop("UNBROWSE_FROM", None)
     app = app_bundle()
     if app is not None:
         make_runnable(app / "Contents" / "MacOS", (*PROGRAMS, "unbrowse-window"))
+        cmd = ["open", str(app), "--args", "--from", from_tag] if from_tag else ["open", str(app)]
         try:
-            return subprocess.call(["open", str(app)])
+            return subprocess.call(cmd, env=child_env)
         except OSError as e:
             print(f"unbrowse: can't open {app} ({e.strerror})", file=sys.stderr)
             return 1
@@ -459,8 +497,9 @@ def open_app() -> int:
     make_runnable(d, (*PROGRAMS, "unbrowse-window"))
     # On its own: the window outlives this command, as an app opened from a launcher would.
     flags = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}
+    cmd = [str(window), "--from", from_tag] if from_tag else [str(window)]
     try:
-        subprocess.Popen([str(window)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **flags)
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=child_env, **flags)
     except OSError as e:
         print(f"unbrowse: can't open {window} ({e.strerror})", file=sys.stderr)
         return 1
@@ -535,7 +574,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(d if d else "on PATH")
         return 0
     if args[0] == "app":
-        return open_app()
+        return open_app(args[1:])
     if args[0] == "skill":
         dest, kept = install_skill(args[1] if len(args) > 1 else None)
         print((f"kept what was at {dest} as {kept}, as it was; " if kept else "") + f"the unbrowse skill is in {dest}")

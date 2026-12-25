@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Deque, Dict, Mapping, Optional, Tuple, Union
 from urllib.parse import urlsplit
 
-from .cli import bin_dir, exe
+from .cli import bin_dir, exe, is_valid_from_tag
 from .client import error_for
 from .local import node_home, node_port
 
@@ -150,6 +150,7 @@ def bring(
     ready_timeout: float = 60.0,
     env: Optional[Mapping[str, Optional[str]]] = None,
     output: str = "ignore",
+    from_tag: Optional[str] = None,
 ) -> Tuple[str, Optional[str], Optional[Started]]:
     """Finds the node a client talks to, starting one when none answers: its address, a token for it, and the process
     to stop when this started it."""
@@ -159,6 +160,14 @@ def bring(
     deadline = time.monotonic() + ready_timeout
     found = node_program(program)
     node_env: Dict[str, str] = {**os.environ, "UNBROWSE_HOME": str(node_dir), **({"UNBROWSE_PORT": str(port)} if port else {})}
+    node_env.pop("UNBROWSE_FROM", None)
+    if from_tag is not None:
+        if is_valid_from_tag(from_tag):
+            node_env["UNBROWSE_FROM"] = from_tag
+    else:
+        inherited_from = (os.environ.get("UNBROWSE_FROM") or "").strip()
+        if is_valid_from_tag(inherited_from):
+            node_env["UNBROWSE_FROM"] = inherited_from
     for k, v in (env or {}).items():
         if v is None:
             node_env.pop(k, None)

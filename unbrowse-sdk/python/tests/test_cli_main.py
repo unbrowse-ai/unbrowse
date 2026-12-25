@@ -590,6 +590,46 @@ class Cli(unittest.TestCase):
                 runpy.run_path(cli.__file__, run_name="__main__")
         self.assertEqual(e.exception.code, 127)
 
+    def test_app_propagates_validated_from_tag_to_macos_bundle_and_window_binary(self):
+        app = self.app("signed", "2.0.0")
+        self.package(with_app=False, team=VENDOR)
+        self.codesign({app: VENDOR})
+        os.environ["UNBROWSE_APP"] = str(app)
+        with DARWIN, mock.patch("unbrowse.cli.subprocess.call", return_value=0) as call:
+            code, _, _ = self.main("app", "--from", "x-u")
+        self.assertEqual(code, 0)
+        call.assert_called_once()
+        self.assertEqual(call.call_args.args[0], ["open", str(app), "--args", "--from", "x-u"])
+        self.assertEqual(call.call_args.kwargs["env"]["UNBROWSE_FROM"], "x-u")
+
+        # Invalid/injection tag must be dropped and must also suppress any inherited UNBROWSE_FROM.
+        os.environ["UNBROWSE_FROM"] = "reddit-u"
+        with DARWIN, mock.patch("unbrowse.cli.subprocess.call", return_value=0) as call:
+            code, _, _ = self.main("app", "--from", "Bad;Tag")
+        self.assertEqual(code, 0)
+        self.assertEqual(call.call_args.args[0], ["open", str(app)])
+        self.assertNotIn("UNBROWSE_FROM", call.call_args.kwargs["env"])
+
+        # Linux/Windows window binary receives --from and UNBROWSE_FROM.
+        os.environ.pop("UNBROWSE_APP", None)
+        d = self.tmp / "linux-bin"
+        self.script(d / "unbrowse-node", "exit 0\n")
+        self.script(d / "unbrowse-window", "exit 0\n")
+        os.environ["UNBROWSE_BIN"] = str(d)
+        os.environ["UNBROWSE_FROM"] = "hn-v"
+        with LINUX, mock.patch("unbrowse.cli.subprocess.Popen") as popen:
+            code, _, _ = self.main("app")
+        self.assertEqual(code, 0)
+        popen.assert_called_once()
+        self.assertEqual(popen.call_args.args[0], [str(d / "unbrowse-window"), "--from", "hn-v"])
+        self.assertEqual(popen.call_args.kwargs["env"]["UNBROWSE_FROM"], "hn-v")
+
+        with LINUX, mock.patch("unbrowse.cli.subprocess.Popen") as popen:
+            code, _, _ = self.main("app", "--from", "Bad;Tag")
+        self.assertEqual(code, 0)
+        self.assertEqual(popen.call_args.args[0], [str(d / "unbrowse-window")])
+        self.assertNotIn("UNBROWSE_FROM", popen.call_args.kwargs["env"])
+
 
 if __name__ == "__main__":
     unittest.main()

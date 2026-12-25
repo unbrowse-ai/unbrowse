@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { route, platformPackage } from "../dist/cli.js";
+import { route, platformPackage, appLaunchArgs, parseFromTag, sanitizeFromEnv } from "../dist/cli.js";
 
 test("start and the node's own commands go to the node; the rest to unb", () => {
   assert.deepEqual(route(["start"]), { program: "unbrowse-node", args: [] });
@@ -53,6 +53,33 @@ test("start and the node's own commands go to the node; the rest to unb", () => 
     args: ["do", "search", "--url", "https://x.test"],
   });
   assert.equal(platformPackage("darwin", "arm64"), "@unbrowse/darwin-arm64");
+});
+
+test("app --from and UNBROWSE_FROM validate tags and build macOS/desktop launch arguments", () => {
+  assert.equal(parseFromTag(["--from", "x-u"], {}), "x-u");
+  assert.equal(parseFromTag(["--from=hn-2026-12-launch-v"], {}), "hn-2026-12-launch-v");
+  assert.equal(parseFromTag([], { UNBROWSE_FROM: "reddit-u" }), "reddit-u");
+  assert.equal(parseFromTag(["--from", "hn-v"], { UNBROWSE_FROM: "reddit-u" }), "hn-v");
+  assert.equal(parseFromTag(["--from", "Bad;Tag"], { UNBROWSE_FROM: "reddit-u" }), undefined);
+  assert.equal(parseFromTag([], { UNBROWSE_FROM: "x-u;id" }), undefined);
+  assert.deepEqual(appLaunchArgs("darwin", "/Applications/Unbrowse.app", "x-u"), ["/Applications/Unbrowse.app", "--args", "--from", "x-u"]);
+  assert.deepEqual(appLaunchArgs("darwin", "/Applications/Unbrowse.app", undefined), ["/Applications/Unbrowse.app"]);
+  assert.deepEqual(appLaunchArgs("linux", "/opt/unbrowse-window", "x-u"), ["--from", "x-u"]);
+  assert.deepEqual(appLaunchArgs("win32", "C:\\unbrowse-window.exe", undefined), []);
+
+  // Windows case-insensitive environment handling: mixed-case inherited keys are recognized and stripped cleanly.
+  const winBase = { PATH: "C:\\Windows", unbrowse_from: "reddit-u", Unbrowse_From: "hn-v" };
+  assert.equal(parseFromTag([], { unbrowse_from: "reddit-u" }, true), "reddit-u");
+  assert.equal(parseFromTag(["--from", "Bad;Tag"], winBase, true), undefined);
+  const winStripped = sanitizeFromEnv(winBase, undefined, undefined, true);
+  assert.equal("unbrowse_from" in winStripped, false);
+  assert.equal("Unbrowse_From" in winStripped, false);
+  assert.equal("UNBROWSE_FROM" in winStripped, false);
+  assert.equal(winStripped.PATH, "C:\\Windows");
+  const winOverride = sanitizeFromEnv(winBase, "x-u", { UNBROWSE_FROM: "github-v" }, true);
+  assert.equal("unbrowse_from" in winOverride, false);
+  assert.equal("Unbrowse_From" in winOverride, false);
+  assert.equal(winOverride.UNBROWSE_FROM, "github-v");
 });
 
 // The node's own source, read as the shipped programs are built from it: the first words `unbrowse-node` runs a command

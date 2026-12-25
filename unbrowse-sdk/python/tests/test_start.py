@@ -361,6 +361,46 @@ class StartTest(unittest.TestCase):
             Unbrowse.start(program=broken, home=self.home("broken"), port=free_port(), ready_timeout=10)
         self.assertIn("newer node", c.exception.message)
 
+    def test_start_forwards_validated_from_tag_without_overriding_explicit_env(self):
+        probe = self.dir / "from-probe"
+        probe.write_text(
+            f"#!{sys.executable}\n"
+            "import os, pathlib, sys\n"
+            "h = pathlib.Path(os.environ['UNBROWSE_HOME'])\n"
+            "h.mkdir(parents=True, exist_ok=True)\n"
+            "(h / 'from.env').write_text(os.environ.get('UNBROWSE_FROM', ''))\n"
+            "print('recorded from', file=sys.stderr)\n"
+            "sys.exit(1)\n"
+        )
+        probe.chmod(probe.stat().st_mode | stat.S_IXUSR)
+
+        h1 = self.home("from-tag")
+        with self.assertRaises(NodeConnectionError):
+            Unbrowse.start(program=probe, home=h1, port=free_port(), from_tag="x-u", ready_timeout=5)
+        self.assertEqual((h1 / "from.env").read_text(), "x-u")
+
+        h2 = self.home("from-tag-env-wins")
+        with self.assertRaises(NodeConnectionError):
+            Unbrowse.start(program=probe, home=h2, port=free_port(), from_tag="x-u", env={"UNBROWSE_FROM": "hn-v"}, ready_timeout=5)
+        self.assertEqual((h2 / "from.env").read_text(), "hn-v")
+
+        h3 = self.home("from-tag-invalid")
+        with mock.patch.dict(os.environ, {"UNBROWSE_FROM": "reddit-u"}):
+            with self.assertRaises(NodeConnectionError):
+                Unbrowse.start(program=probe, home=h3, port=free_port(), from_tag="Bad;Tag", ready_timeout=5)
+            self.assertEqual((h3 / "from.env").read_text(), "")
+
+            h4 = self.home("from-tag-inherited-valid")
+            with self.assertRaises(NodeConnectionError):
+                Unbrowse.start(program=probe, home=h4, port=free_port(), ready_timeout=5)
+            self.assertEqual((h4 / "from.env").read_text(), "reddit-u")
+
+        h5 = self.home("from-tag-inherited-invalid")
+        with mock.patch.dict(os.environ, {"UNBROWSE_FROM": "Bad;Env"}):
+            with self.assertRaises(NodeConnectionError):
+                Unbrowse.start(program=probe, home=h5, port=free_port(), ready_timeout=5)
+            self.assertEqual((h5 / "from.env").read_text(), "")
+
 
 if __name__ == "__main__":
     unittest.main()

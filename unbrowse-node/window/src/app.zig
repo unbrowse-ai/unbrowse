@@ -885,16 +885,24 @@ pub const App = struct {
         const io = a.io orelse return;
         const net = a.store.net orelse return;
         const job = a.gpa.create(MoveJob) catch return;
-        job.* = .{ .app = a, .io = io, .from = a.gpa.dupe(u8, from) catch {
-            a.gpa.destroy(job);
-            return;
-        }, .home = a.gpa.dupe(u8, std.fs.path.dirname(net.dir) orelse "") catch "" };
+        job.* = .{
+            .app = a,
+            .io = io,
+            .from = a.gpa.dupe(u8, from) catch {
+                a.gpa.destroy(job);
+                return;
+            },
+            .home = a.gpa.dupe(u8, std.fs.path.dirname(net.dir) orelse "") catch "",
+            .from_tag = if (net.from_tag) |t| a.gpa.dupe(u8, t) catch null else null,
+            .child_env = net.child_env,
+        };
         a.move_busy = true;
         a.move_err.len = 0;
         const t = std.Thread.spawn(.{ .stack_size = 1 << 20 }, MoveJob.run, .{job}) catch {
             a.move_busy = false;
             a.move_err.set("The copy couldn't start. Drag Unbrowse onto Applications yourself, then open it from there.");
             a.gpa.free(job.from);
+            if (job.from_tag) |ft| a.gpa.free(ft);
             a.gpa.destroy(job);
             return;
         };
@@ -906,6 +914,8 @@ pub const App = struct {
         io: std.Io,
         from: []u8,
         home: []u8,
+        from_tag: ?[]u8 = null,
+        child_env: ?*const std.process.Environ.Map = null,
         failed: bool = false,
 
         fn run(job: *MoveJob) void {
@@ -928,13 +938,13 @@ pub const App = struct {
             }
             // `-n`: a new instance of the copy. Without it macOS sees the same bundle id already running (this window,
             // on the disk image) and only brings it forward, and this window then quits with nothing left open.
-            return job.runs(&.{ "/usr/bin/open", "-n", dest });
+            const api = @import("api.zig");
+            const open_args = api.moveOpenArgv(dest, job.from_tag);
+            return api.runWithEnv(job.io, open_args.slice(), job.child_env);
         }
 
         fn runs(job: *MoveJob, argv: []const []const u8) bool {
-            var child = std.process.spawn(job.io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch return false;
-            const term = child.wait(job.io) catch return false;
-            return term == .exited and term.exited == 0;
+            return @import("api.zig").runWithEnv(job.io, argv, null);
         }
 
         fn finish(ctx: ?*anyopaque) callconv(.c) void {
@@ -947,6 +957,7 @@ pub const App = struct {
             } else if (a.window) |w| w.app.quit();
             a.gpa.free(job.from);
             a.gpa.free(job.home);
+            if (job.from_tag) |ft| a.gpa.free(ft);
             a.gpa.destroy(job);
         }
     };

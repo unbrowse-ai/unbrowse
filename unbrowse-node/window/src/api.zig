@@ -53,6 +53,10 @@ pub const Net = struct {
     down_since: std.atomic.Value(i64) = .init(0),
     /// The window runs from a place that doesn't last (a disk image): it starts no node from there.
     hold_node: bool = false,
+    /// Optional validated attribution source tag (`--from` / `UNBROWSE_FROM`) forwarded when starting the node.
+    from_tag: ?[]const u8 = null,
+    /// Optional sanitized child environment (with `UNBROWSE_FROM` set to `from_tag` or removed when rejected/absent).
+    child_env: ?*const std.process.Environ.Map = null,
 
     pub fn init(n: *Net, gpa: std.mem.Allocator, io: std.Io, home: []const u8, exe_dir: []const u8) !void {
         n.* = .{
@@ -267,17 +271,20 @@ pub const Net = struct {
         // A new account has no ~/.unbrowse yet: node.log goes in it, and a shell can't open a file in a folder that
         // isn't there, so the node would never start.
         std.Io.Dir.cwd().createDirPath(n.io, n.dir) catch {};
+        const tag = if (n.from_tag) |t| (if (isValidFrom(t)) t else null) else null;
+        const launch = nodeLaunchArgv(windows, exe, log, tag);
         if (windows) {
             // A child outlives its parent on Windows; it runs without a console window, this run's output in node.log.
             const f = std.Io.Dir.cwd().createFile(n.io, log, .{}) catch return;
             defer f.close(n.io);
-            _ = std.process.spawn(n.io, .{ .argv = &.{exe}, .stdin = .ignore, .stdout = .{ .file = f }, .stderr = .{ .file = f }, .create_no_window = true }) catch return;
+            _ = std.process.spawn(n.io, .{ .argv = launch.slice(), .environ_map = n.child_env, .stdin = .ignore, .stdout = .{ .file = f }, .stderr = .{ .file = f }, .create_no_window = true }) catch return;
             return;
         }
         // The shell starts it in the background and exits at once: the node
         // is the system's child then, not this window's.
         var child = std.process.spawn(n.io, .{
-            .argv = &.{ "/bin/sh", "-c", "nohup \"$0\" >>\"$1\" 2>&1 </dev/null &", exe, log },
+            .argv = launch.slice(),
+            .environ_map = n.child_env,
             .stdin = .ignore,
             .stdout = .ignore,
             .stderr = .ignore,
@@ -707,8 +714,283 @@ fn sendAgain(tries: u32) bool {
     return tries < 2;
 }
 
+/// Whether `tag` matches the node's attribution tag shape (`^[a-z0-9][a-z0-9-]{0,39}$`).
+pub fn isValidFrom(tag: []const u8) bool {
+    if (tag.len == 0 or tag.len > 40) return false;
+    const first = tag[0];
+    if (!((first >= 'a' and first <= 'z') or (first >= '0' and first <= '9'))) return false;
+    for (tag[1..]) |ch| {
+        if (!((ch >= 'a' and ch <= 'z') or (ch >= '0' and ch <= '9') or ch == '-')) return false;
+    }
+    return true;
+}
+
+/// Extracts a validated `--from` attribution tag from window arguments (`--from <tag>` or `--from=<tag>`, which win)
+/// or from `UNBROWSE_FROM`.
+pub fn parseFromArg(args: []const []const u8, env_from: ?[]const u8) ?[]const u8 {
+    var saw_flag = false;
+    var explicit: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--from")) {
+            saw_flag = true;
+            explicit = if (i + 1 < args.len) args[i + 1] else null;
+            i += 1;
+        } else if (std.mem.startsWith(u8, a, "--from=")) {
+            saw_flag = true;
+            explicit = a["--from=".len..];
+        }
+    }
+    if (saw_flag) {
+        return if (explicit) |t| (if (isValidFrom(t)) t else null) else null;
+    }
+    if (env_from) |raw| {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (isValidFrom(trimmed)) return trimmed;
+    }
+    return null;
+}
+
 test "a request that never reached the node is tried again, three times in all" {
     try std.testing.expect(sendAgain(0));
     try std.testing.expect(sendAgain(1));
     try std.testing.expect(!sendAgain(2));
+}
+
+pub const LaunchArgv = struct {
+    items: [6][]const u8 = undefined,
+    len: usize = 0,
+
+    pub fn slice(self: *const LaunchArgv) []const []const u8 {
+        return self.items[0..self.len];
+    }
+};
+
+/// Spawns `argv` with an optional sanitized environment (used by `MoveJob` DMG relaunch so a rejected `--from` flag
+/// cannot be restored from an inherited `UNBROWSE_FROM` environment variable).
+pub fn runWithEnv(io: std.Io, argv: []const []const u8, env: ?*const std.process.Environ.Map) bool {
+    var child = std.process.spawn(io, .{
+        .argv = argv,
+        .environ_map = env,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return false;
+    const term = child.wait(io) catch return false;
+    return term == .exited and term.exited == 0;
+}
+
+/// Builds the `/usr/bin/open -n <dest>` relaunch argv used after copying Unbrowse.app from a disk image to
+/// Applications, appending `--args --from <tag>` when `from_tag` is a validated attribution tag.
+pub fn moveOpenArgv(dest: []const u8, from_tag: ?[]const u8) LaunchArgv {
+    var out: LaunchArgv = .{};
+    if (from_tag) |t| {
+        if (isValidFrom(t)) {
+            out.items[0..6].* = .{ "/usr/bin/open", "-n", dest, "--args", "--from", t };
+            out.len = 6;
+            return out;
+        }
+    }
+    out.items[0..3].* = .{ "/usr/bin/open", "-n", dest };
+    out.len = 3;
+    return out;
+}
+
+/// Production argument vector for spawning `unbrowse-node` from `Net.startNode` on Windows and Unix.
+pub fn nodeLaunchArgv(windows: bool, exe: []const u8, log: []const u8, tag: ?[]const u8) LaunchArgv {
+    const valid = if (tag) |t| (if (isValidFrom(t)) t else null) else null;
+    var out: LaunchArgv = .{};
+    if (windows) {
+        if (valid) |t| {
+            out.items[0..3].* = .{ exe, "--from", t };
+            out.len = 3;
+        } else {
+            out.items[0] = exe;
+            out.len = 1;
+        }
+        return out;
+    }
+    if (valid) |t| {
+        out.items[0..6].* = .{
+            "/bin/sh",
+            "-c",
+            "unset UNBROWSE_FROM; UNBROWSE_FROM=\"$2\" nohup \"$0\" --from \"$2\" >>\"$1\" 2>&1 </dev/null &",
+            exe,
+            log,
+            t,
+        };
+        out.len = 6;
+    } else {
+        out.items[0..5].* = .{
+            "/bin/sh",
+            "-c",
+            "unset UNBROWSE_FROM; nohup \"$0\" >>\"$1\" 2>&1 </dev/null &",
+            exe,
+            log,
+        };
+        out.len = 5;
+    }
+    return out;
+}
+
+/// Clones `parent` and updates `UNBROWSE_FROM` to match the resolved attribution tag: sets it when `from_tag` is
+/// valid, and removes any inherited `UNBROWSE_FROM` otherwise so a rejected `--from` flag never falls back to env.
+pub fn sanitizedEnv(gpa: std.mem.Allocator, parent: *const std.process.Environ.Map, from_tag: ?[]const u8) !std.process.Environ.Map {
+    var env = try parent.clone(gpa);
+    errdefer env.deinit();
+    if (from_tag) |t| {
+        if (isValidFrom(t)) {
+            try env.put("UNBROWSE_FROM", t);
+            return env;
+        }
+    }
+    _ = env.swapRemove("UNBROWSE_FROM");
+    return env;
+}
+
+test "from attribution tag validation and argument parsing match unbrowse-node rules" {
+    try std.testing.expect(isValidFrom("x-u"));
+    try std.testing.expect(isValidFrom("github-2026-12-launch-v"));
+    try std.testing.expect(!isValidFrom(""));
+    try std.testing.expect(!isValidFrom("-lead"));
+    try std.testing.expect(!isValidFrom("Bad;Tag"));
+    try std.testing.expect(!isValidFrom("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+
+    try std.testing.expectEqualStrings("x-u", parseFromArg(&.{ "unbrowse-window", "--from", "x-u" }, null).?);
+    try std.testing.expectEqualStrings("hn-v", parseFromArg(&.{ "unbrowse-window", "--from=hn-v" }, "reddit-u").?);
+    try std.testing.expectEqualStrings("reddit-u", parseFromArg(&.{"unbrowse-window"}, "reddit-u").?);
+    try std.testing.expect(parseFromArg(&.{ "unbrowse-window", "--from", "Bad;Tag" }, "reddit-u") == null);
+    try std.testing.expect(parseFromArg(&.{"unbrowse-window"}, "Bad;Tag") == null);
+
+    // Windows production launch argv builder checks.
+    const win_with = nodeLaunchArgv(true, "unbrowse-node.exe", "node.log", "hn-v");
+    try std.testing.expectEqual(@as(usize, 3), win_with.len);
+    try std.testing.expectEqualStrings("--from", win_with.slice()[1]);
+    try std.testing.expectEqualStrings("hn-v", win_with.slice()[2]);
+    const win_bad = nodeLaunchArgv(true, "unbrowse-node.exe", "node.log", "Bad;Tag");
+    try std.testing.expectEqual(@as(usize, 1), win_bad.len);
+
+    // macOS DMG MoveJob relaunch argv checks.
+    const move_with = moveOpenArgv("/Applications/Unbrowse.app", "x-u");
+    try std.testing.expectEqual(@as(usize, 6), move_with.len);
+    try std.testing.expectEqualStrings("/usr/bin/open", move_with.slice()[0]);
+    try std.testing.expectEqualStrings("-n", move_with.slice()[1]);
+    try std.testing.expectEqualStrings("/Applications/Unbrowse.app", move_with.slice()[2]);
+    try std.testing.expectEqualStrings("--args", move_with.slice()[3]);
+    try std.testing.expectEqualStrings("--from", move_with.slice()[4]);
+    try std.testing.expectEqualStrings("x-u", move_with.slice()[5]);
+
+    const move_without = moveOpenArgv("/Applications/Unbrowse.app", null);
+    try std.testing.expectEqual(@as(usize, 3), move_without.len);
+    const move_invalid = moveOpenArgv("/Applications/Unbrowse.app", "Bad;Tag");
+    try std.testing.expectEqual(@as(usize, 3), move_invalid.len);
+}
+
+test "startNode exercises production launch with valid and rejected attribution without leaking inherited UNBROWSE_FROM" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var parent = std.process.Environ.Map.init(gpa);
+    defer parent.deinit();
+    try parent.put("PATH", "/usr/bin:/bin");
+    try parent.put("UNBROWSE_FROM", "reddit-u");
+
+    const rejected = parseFromArg(&.{ "unbrowse-window", "--from", "Bad;Tag" }, parent.get("UNBROWSE_FROM"));
+    try std.testing.expect(rejected == null);
+    var clean = try sanitizedEnv(gpa, &parent, rejected);
+    defer clean.deinit();
+    try std.testing.expect(clean.get("UNBROWSE_FROM") == null);
+
+    var selected = try sanitizedEnv(gpa, &parent, "hn-v");
+    defer selected.deinit();
+    try std.testing.expectEqualStrings("hn-v", selected.get("UNBROWSE_FROM").?);
+
+    // Exercise the actual production Net.startNode() path against a probe `unbrowse-node` executable.
+    if (@import("builtin").os.tag != .windows) {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "bin");
+        var base_buf: [256]u8 = undefined;
+        const base = try std.fmt.bufPrint(&base_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+        var bin_buf: [280]u8 = undefined;
+        const bin_dir = try std.fmt.bufPrint(&bin_buf, "{s}/bin", .{base});
+        var rec_buf: [280]u8 = undefined;
+        const rec_path = try std.fmt.bufPrint(&rec_buf, "{s}/recorded.txt", .{base});
+        var script_buf: [512]u8 = undefined;
+        const script = try std.fmt.bufPrint(&script_buf, "#!/bin/sh\nprintf 'env=%s|args=%s' \"${{UNBROWSE_FROM:-}}\" \"$*\" > \"{s}\"\n", .{rec_path});
+        const probe_file = try tmp.dir.createFile(io, "bin/unbrowse-node", .{ .permissions = .executable_file });
+        try probe_file.writeStreamingAll(io, script);
+        probe_file.close(io);
+
+        // Case 1: invalid explicit --from overrides inherited UNBROWSE_FROM=reddit-u -> neither argv nor env has attribution.
+        var n1: Net = undefined;
+        try n1.init(gpa, io, base, bin_dir);
+        defer n1.client.deinit();
+        defer gpa.free(n1.dir);
+        n1.from_tag = rejected;
+        n1.child_env = &clean;
+        n1.down_since = .init(std.Io.Clock.real.now(io).toSeconds() - grace_s - 1);
+        n1.startNode();
+        var got1: []u8 = &.{};
+        for (0..40) |_| {
+            if (tmp.dir.readFileAlloc(io, "recorded.txt", gpa, .limited(256))) |bytes| {
+                if (bytes.len > 0) {
+                    got1 = bytes;
+                    break;
+                }
+                gpa.free(bytes);
+            } else |_| {}
+            io.sleep(.fromMilliseconds(25), .awake) catch {};
+        }
+        defer gpa.free(got1);
+        try std.testing.expectEqualStrings("env=|args=", got1);
+
+        // Case 2: valid attribution -> production startNode forwards both --from hn-v and UNBROWSE_FROM=hn-v.
+        tmp.dir.deleteFile(io, "recorded.txt") catch {};
+        var n2: Net = undefined;
+        try n2.init(gpa, io, base, bin_dir);
+        defer n2.client.deinit();
+        defer gpa.free(n2.dir);
+        n2.from_tag = "hn-v";
+        n2.child_env = &selected;
+        n2.down_since = .init(std.Io.Clock.real.now(io).toSeconds() - grace_s - 1);
+        n2.startNode();
+        var got2: []u8 = &.{};
+        for (0..40) |_| {
+            if (tmp.dir.readFileAlloc(io, "recorded.txt", gpa, .limited(256))) |bytes| {
+                if (bytes.len > 0) {
+                    got2 = bytes;
+                    break;
+                }
+                gpa.free(bytes);
+            } else |_| {}
+            io.sleep(.fromMilliseconds(25), .awake) catch {};
+        }
+        defer gpa.free(got2);
+        try std.testing.expectEqualStrings("env=hn-v|args=--from hn-v", got2);
+
+        // Case 3: DMG relaunch with runWithEnv + moveOpenArgv under inherited UNBROWSE_FROM=reddit-u and invalid --from
+        // must neither forward --from nor leak UNBROWSE_FROM into the relaunched app process.
+        tmp.dir.deleteFile(io, "recorded.txt") catch {};
+        const fake_open = try tmp.dir.createFile(io, "bin/fake-open", .{ .permissions = .executable_file });
+        try fake_open.writeStreamingAll(io, script);
+        fake_open.close(io);
+        var open_path_buf: [280]u8 = undefined;
+        const fake_open_path = try std.fmt.bufPrint(&open_path_buf, "{s}/bin/fake-open", .{base});
+
+        var relaunch_rejected = moveOpenArgv("/Applications/Unbrowse.app", rejected);
+        relaunch_rejected.items[0] = fake_open_path;
+        try std.testing.expect(runWithEnv(io, relaunch_rejected.slice(), &clean));
+        const got3 = try tmp.dir.readFileAlloc(io, "recorded.txt", gpa, .limited(256));
+        defer gpa.free(got3);
+        try std.testing.expectEqualStrings("env=|args=-n /Applications/Unbrowse.app", got3);
+
+        tmp.dir.deleteFile(io, "recorded.txt") catch {};
+        var relaunch_valid = moveOpenArgv("/Applications/Unbrowse.app", "hn-v");
+        relaunch_valid.items[0] = fake_open_path;
+        try std.testing.expect(runWithEnv(io, relaunch_valid.slice(), &selected));
+        const got4 = try tmp.dir.readFileAlloc(io, "recorded.txt", gpa, .limited(256));
+        defer gpa.free(got4);
+        try std.testing.expectEqualStrings("env=hn-v|args=-n /Applications/Unbrowse.app --args --from hn-v", got4);
+    }
 }
