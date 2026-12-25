@@ -177,7 +177,9 @@ is `blocked` too, with the tool's own words. Anything else that doesn't work is 
     transition has been saved. If a setup click reports `TextNotFound`, inspect the current picture attached to the
     error, or use `window` `shot` if the reply has no picture. Report the error and record the picture. Continue only
     if the picture shows the next setup step or app screen. If it still shows the same step, report `fail`.
-    This scratch node starts in Advanced mode. After setup, verify all ten sidebar entries are visible before the walk.
+    A new node starts in Simple mode and lists AI Apps, Passwords, Activity, and Settings (with power-user screens
+    hidden). Verify that default sidebar first, then open Settings, expand Advanced (`Advanced  ›`), and turn on
+    Advanced mode to reveal all ten sidebar entries before walking them.
     A required sidebar click that errors or fails to picture its named screen makes the check `fail`.
     Journeys: window-screens.
 27. **an agent that needs the owner asks in the window.** `window` `open` first if no window is open (this check runs
