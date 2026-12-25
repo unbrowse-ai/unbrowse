@@ -1,0 +1,244 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MODEL_DIR="$SKILL_DIR/model"
+SPEC="$MODEL_DIR/CheckoutHold.tla"
+MODE="all"
+
+usage() {
+  cat <<'EOF'
+Usage: verify-checkout-hold [--all | --passing-only | --self-test]
+
+Runs the TLC model checker on the checkout-hold TLA+ specification in a
+temporary working directory (so no TLC state or _TTrace files land in git).
+
+Modes:
+  --all           Run the passing core + isolated barrier configs exhaustively,
+                  then check every safety invariant against the full model
+                  independently so all open findings are reported. Exits 1 if
+                  any invariant or property fails.
+  --passing-only  Check full-model TypeOK + temporal progress + deadlock, AND
+                  the isolated barrier baseline (NoCliReplayFairSpec checking
+                  NoProxyWriteWhileHoldCommitted + TamperOrRollbackNeverClearsKnownHold).
+  --self-test     Run seeded broken variants of progress and barrier safety
+                  properties in a temporary directory to prove each can fail.
+
+Environment:
+  TLA2TOOLS       Path to tla2tools.jar (default: $HOME/.local/share/tla/tla2tools.jar)
+  JAVA            Path to java binary (default: java on PATH)
+EOF
+}
+
+case "${1:-}" in
+  ""|--all) MODE="all" ;;
+  --passing-only) MODE="passing" ;;
+  --self-test) MODE="self-test" ;;
+  -h|--help) usage; exit 0 ;;
+  *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+esac
+
+resolve_abs() {
+  local p="$1"
+  if [[ "$p" == /* ]]; then
+    printf '%s\n' "$p"
+  else
+    printf '%s/%s\n' "$(pwd)" "$p"
+  fi
+}
+
+JAVA_BIN="${JAVA:-$(command -v java || true)}"
+if [[ -z "$JAVA_BIN" ]]; then
+  echo "error: java not found on PATH (set JAVA or install Java 11+)" >&2
+  exit 2
+fi
+if [[ "$JAVA_BIN" == */* ]]; then
+  JAVA_BIN="$(resolve_abs "$JAVA_BIN")"
+else
+  JAVA_BIN="$(command -v "$JAVA_BIN" || true)"
+fi
+if [[ -z "$JAVA_BIN" || ! -x "$JAVA_BIN" ]]; then
+  echo "error: java executable not found or not executable: ${JAVA:-java}" >&2
+  exit 2
+fi
+
+TLA_JAR="$(resolve_abs "${TLA2TOOLS:-$HOME/.local/share/tla/tla2tools.jar}")"
+if [[ ! -f "$TLA_JAR" ]]; then
+  echo "error: tla2tools.jar not found at $TLA_JAR (set TLA2TOOLS or install tla2tools.jar)" >&2
+  exit 2
+fi
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/verify-checkout-hold.XXXXXX")"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+run_tlc() {
+  local cfg="$1"
+  local spec="$2"
+  shift 2
+  local run_dir="$TMP_DIR/run-$(basename "$cfg" .cfg)-$$-$RANDOM"
+  local meta="$run_dir/meta"
+  mkdir -p "$run_dir" "$meta"
+  cp "$spec" "$run_dir/"
+  cp "$cfg" "$run_dir/"
+  (
+    cd "$run_dir"
+    "$JAVA_BIN" -XX:+UseParallelGC -cp "$TLA_JAR" tlc2.TLC \
+      -cleanup -workers auto -metadir "$meta" "$@" \
+      -config "$run_dir/$(basename "$cfg")" "$run_dir/$(basename "$spec")"
+  )
+}
+
+run_passing_baseline() {
+  local rc=0
+  echo "=== Core progress & deadlock (FairSpec) ==="
+  if run_tlc "$MODEL_DIR/CheckoutHold.passing.cfg" "$SPEC" >"$TMP_DIR/passing.out" 2>&1; then
+    grep -E "Model checking completed|distinct states found" "$TMP_DIR/passing.out"
+  else
+    cat "$TMP_DIR/passing.out" >&2
+    rc=1
+  fi
+  echo "=== Isolated proxy barrier & strict rollback baseline (NoCliReplayFairSpec) ==="
+  if run_tlc "$MODEL_DIR/CheckoutHold.barrier.cfg" "$SPEC" >"$TMP_DIR/barrier-base.out" 2>&1; then
+    grep -E "Model checking completed|distinct states found" "$TMP_DIR/barrier-base.out"
+  else
+    cat "$TMP_DIR/barrier-base.out" >&2
+    rc=1
+  fi
+  return "$rc"
+}
+
+if [[ "$MODE" == "passing" ]]; then
+  run_passing_baseline
+  exit $?
+fi
+
+if [[ "$MODE" == "all" ]]; then
+  any_fail=0
+  if ! run_passing_baseline; then
+    any_fail=1
+  fi
+
+  for inv in NoProxyWriteWhileHoldCommitted TamperOrRollbackNeverClearsKnownHold CorruptRecordBlocksBegin CliDismissAllClearsCorruptNode NoCardFillWithoutHold NoCardFillAfterOwnerDismissal; do
+    echo "=== Checking full-model invariant: $inv ==="
+    inv_cfg="$TMP_DIR/check-$inv.cfg"
+    cat >"$inv_cfg" <<EOF
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxSeq = 3
+    MaxGen = 6
+
+INVARIANT TypeOK
+INVARIANT $inv
+EOF
+    if run_tlc "$inv_cfg" "$SPEC" >"$TMP_DIR/$inv.out" 2>&1; then
+      echo "OK: $inv holds."
+    elif grep -q "Error: Invariant $inv is violated." "$TMP_DIR/$inv.out"; then
+      echo "VIOLATED: $inv"
+      grep -E "Error: Invariant|State [0-9]+:" "$TMP_DIR/$inv.out" || true
+      any_fail=1
+    else
+      echo "CHECKER_ERROR: $inv failed without matching invariant violation:" >&2
+      cat "$TMP_DIR/$inv.out" >&2
+      any_fail=1
+    fi
+  done
+  exit "$any_fail"
+fi
+
+# --self-test: verify baseline passes first, then prove each safety & temporal property can fail
+echo "=== Self-test 0: Baseline passing checks ==="
+run_passing_baseline
+
+echo "=== Self-test 1: BrokenProxyRecheck (temporal ProxyRecheckResolves, deadlock check off) ==="
+cp "$SPEC" "$TMP_DIR/BrokenProxyRecheck.tla"
+perl -0777 -i -pe 's/MODULE CheckoutHold/MODULE BrokenProxyRecheck/; s/ProxyRecheck ==\n    \/\\ proxyPhase = "recheck"/ProxyRecheck ==\n    \/\\ FALSE/' "$TMP_DIR/BrokenProxyRecheck.tla"
+cat >"$TMP_DIR/prop-recheck.cfg" <<'EOF'
+SPECIFICATION FairSpec
+CONSTANTS
+    MaxSeq = 3
+    MaxGen = 6
+PROPERTY ProxyRecheckResolves
+EOF
+if run_tlc "$TMP_DIR/prop-recheck.cfg" "$TMP_DIR/BrokenProxyRecheck.tla" -deadlock >"$TMP_DIR/liveness.out" 2>&1; then
+  echo "FAIL: BrokenProxyRecheck unexpectedly succeeded!" >&2
+  exit 1
+fi
+if grep -q "Error: Temporal property ProxyRecheckResolves was violated." "$TMP_DIR/liveness.out"; then
+  echo "OK: BrokenProxyRecheck caught Temporal property ProxyRecheckResolves violation."
+else
+  echo "FAIL: BrokenProxyRecheck failed without ProxyRecheckResolves temporal violation:" >&2
+  cat "$TMP_DIR/liveness.out" >&2
+  exit 1
+fi
+
+echo "=== Self-test 2: BrokenCommitComplete (temporal CommitsComplete, deadlock check off) ==="
+cp "$SPEC" "$TMP_DIR/BrokenCommitComplete.tla"
+perl -0777 -i -pe 's/MODULE CheckoutHold/MODULE BrokenCommitComplete/; s/BeginHoldApply ==\n    \/\\ commitLock = "begin_odd"/BeginHoldApply ==\n    \/\\ FALSE/' "$TMP_DIR/BrokenCommitComplete.tla"
+cat >"$TMP_DIR/prop-commit.cfg" <<'EOF'
+SPECIFICATION FairSpec
+CONSTANTS
+    MaxSeq = 3
+    MaxGen = 6
+PROPERTY CommitsComplete
+EOF
+if run_tlc "$TMP_DIR/prop-commit.cfg" "$TMP_DIR/BrokenCommitComplete.tla" -deadlock >"$TMP_DIR/commit.out" 2>&1; then
+  echo "FAIL: BrokenCommitComplete unexpectedly succeeded!" >&2
+  exit 1
+fi
+if grep -q "Error: Temporal property CommitsComplete was violated." "$TMP_DIR/commit.out"; then
+  echo "OK: BrokenCommitComplete caught Temporal property CommitsComplete violation."
+else
+  echo "FAIL: BrokenCommitComplete failed without CommitsComplete temporal violation:" >&2
+  cat "$TMP_DIR/commit.out" >&2
+  exit 1
+fi
+
+echo "=== Self-test 3: BrokenProxyBarrier (NoProxyWriteWhileHoldCommitted without WRITING drain) ==="
+cp "$SPEC" "$TMP_DIR/BrokenBarrier.tla"
+perl -0777 -i -pe 's/MODULE CheckoutHold/MODULE BrokenBarrier/; s/\/\\ writing = 0\n(\s*\/\\ commitLock'\'' = "free"\n\s*\/\\ generation'\'' = generation \+ 1\n\s*\/\\ IF NodeRead\.ok)/$1/' "$TMP_DIR/BrokenBarrier.tla"
+if run_tlc "$MODEL_DIR/CheckoutHold.barrier.cfg" "$TMP_DIR/BrokenBarrier.tla" >"$TMP_DIR/barrier.out" 2>&1; then
+  echo "FAIL: BrokenBarrier unexpectedly succeeded!" >&2
+  exit 1
+fi
+if grep -q "Error: Invariant NoProxyWriteWhileHoldCommitted is violated." "$TMP_DIR/barrier.out"; then
+  echo "OK: BrokenBarrier caught NoProxyWriteWhileHoldCommitted violation."
+else
+  echo "FAIL: BrokenBarrier failed for an unexpected reason:" >&2
+  cat "$TMP_DIR/barrier.out" >&2
+  exit 1
+fi
+
+echo "=== Self-test 4: BrokenRollbackGuard (TamperOrRollbackNeverClearsKnownHold without KNOWN floor) ==="
+cp "$SPEC" "$TMP_DIR/BrokenRollback.tla"
+perl -0777 -i -pe 's/MODULE CheckoutHold/MODULE BrokenRollback/; s/IF knownValid \/\\ diskSeq < knownSeq THEN\n\s*\[ok \|-> TRUE, held \|-> knownHeld, seq \|-> knownSeq\]\n\s*ELSE\n\s*\[ok \|-> TRUE, held \|-> diskHeld, seq \|-> diskSeq\]/[ok |-> TRUE, held |-> diskHeld, seq |-> diskSeq]/' "$TMP_DIR/BrokenRollback.tla"
+if run_tlc "$MODEL_DIR/CheckoutHold.barrier.cfg" "$TMP_DIR/BrokenRollback.tla" >"$TMP_DIR/rollback.out" 2>&1; then
+  echo "FAIL: BrokenRollback unexpectedly succeeded!" >&2
+  exit 1
+fi
+if grep -q "Error: Invariant TamperOrRollbackNeverClearsKnownHold is violated." "$TMP_DIR/rollback.out"; then
+  echo "OK: BrokenRollback caught TamperOrRollbackNeverClearsKnownHold violation."
+else
+  echo "FAIL: BrokenRollback failed for an unexpected reason:" >&2
+  cat "$TMP_DIR/rollback.out" >&2
+  exit 1
+fi
+
+echo "=== Self-test 5: CliDismissMonotonicSeq (CliDismissAllClearsCorruptNode holds across delete + warn) ==="
+cp "$SPEC" "$TMP_DIR/CliDismissFixed.tla"
+perl -0777 -i -pe 's/MODULE CheckoutHold/MODULE CliDismissFixed/; s/\/\\ diskState = "corrupt"\n    \/\\ diskState'\'' = "valid"\n    \/\\ diskSeq'\'' = 1/\/\\ diskState = "corrupt"\n    \/\\ (IF knownValid THEN knownSeq ELSE 0) < MaxSeq\n    \/\\ diskState'\'' = "valid"\n    \/\\ diskSeq'\'' = (IF knownValid THEN knownSeq ELSE 0) + 1/' "$TMP_DIR/CliDismissFixed.tla"
+cat >"$TMP_DIR/cli-dismiss.cfg" <<'EOF'
+SPECIFICATION Spec
+CONSTANTS
+    MaxSeq = 3
+    MaxGen = 6
+INVARIANT TypeOK
+INVARIANT CliDismissAllClearsCorruptNode
+EOF
+if run_tlc "$TMP_DIR/cli-dismiss.cfg" "$TMP_DIR/CliDismissFixed.tla" >"$TMP_DIR/cli-dismiss.out" 2>&1; then
+  echo "OK: CliDismissFixed holds CliDismissAllClearsCorruptNode exhaustively (no false counterexample after delete/warn)."
+else
+  echo "FAIL: CliDismissFixed unexpectedly violated CliDismissAllClearsCorruptNode:" >&2
+  cat "$TMP_DIR/cli-dismiss.out" >&2
+  exit 1
+fi
