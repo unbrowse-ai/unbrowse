@@ -131,7 +131,6 @@ pub const BrowseReply = struct {
     pub const Owner = enum { done, declined, no_answer };
     site: []const u8 = "",
     output: []const u8 = "",
-    vault_logins: []const []const u8 = &.{},
     learned: []const LearnedRoute = &.{},
     route_for_goal: ?LearnedRoute = null,
     note: []const u8 = "",

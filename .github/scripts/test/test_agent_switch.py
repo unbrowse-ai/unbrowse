@@ -1,4 +1,4 @@
-"""Verify fixed model routing and credential isolation across CI workflows."""
+"""Verify subscription-only model routing across CI workflows."""
 import pathlib
 import unittest
 
@@ -8,7 +8,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[3]
 WORKFLOWS = ROOT / ".github/workflows"
 
 OPENCODE_PIN = "@opencode/cli@2."
-SURPLUS = {"pr-agent-checks.yml", "gate-bank.yml", "gate-1k.yml", "qa.yml"}
+AUTH_MODE = "chatgpt"
 CREDENTIALS = ("OPENCODE_CHATGPT_ACCESS_TOKEN", "OPENCODE_CHATGPT_CREDENTIAL_KEY")
 
 
@@ -31,14 +31,10 @@ def steps_of(doc: dict):
 
 
 class TheSwitchReachesEveryModelStep(unittest.TestCase):
-    def test_ci_model_jobs_cannot_switch_providers(self):
+    def test_ci_model_jobs_cannot_select_api_key_billing(self):
         for path in sorted(WORKFLOWS.glob("*.yml")):
             source = path.read_text()
             with self.subTest(workflow=path.name):
-                if path.name not in SURPLUS:
-                    self.assertNotIn("SURPLUS_API_KEY", source)
-                else:
-                    self.assertNotIn("OPENCODE_CHATGPT_", source)
                 self.assertNotRegex(source, r"vars\.AGENT_(AUTH|CLI|MODEL)\b")
                 self.assertNotRegex(source, r"secrets\.(OPENCODE_API_KEY|OPENAI_API_KEY|ORCAROUTER_API_KEY|ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN\w*)\b")
                 self.assertNotRegex(source, r"(?m)^\s*(?:OPENCODE_API_KEY|OPENAI_API_KEY|ORCAROUTER_API_KEY|ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN\w*):")
@@ -84,15 +80,14 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
         self.assertLess(steps.index(checkout), steps.index(plan))
         self.assertLess(steps.index(plan), steps.index(pull_request))
 
-    def test_all_model_steps_receive_only_step_scoped_credentials(self):
+    def test_all_model_steps_receive_only_a_step_scoped_oauth_grant(self):
         asking = 0
         for path in sorted(WORKFLOWS.glob("*.yml")):
             doc = load(path.name)
-            credentials = ("SURPLUS_API_KEY",) if path.name in SURPLUS else CREDENTIALS
-            for secret in credentials:
+            for secret in CREDENTIALS:
                 self.assertNotIn(secret, doc.get("env") or {}, path.name)
             for job in (doc.get("jobs") or {}).values():
-                for secret in credentials:
+                for secret in CREDENTIALS:
                     self.assertNotIn(secret, job.get("env") or {}, path.name)
             for job, step, env in steps_of(doc):
                 run = str(step.get("run") or "")
@@ -101,12 +96,10 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
                 if "agent_cli.py" not in run.replace("agent_cli.py --which-model", "") and not invokes_bank_cli:
                     continue
                 asking += 1
-                self.assertEqual(env.get("AGENT_AUTH"), "surplus" if path.name in SURPLUS else "chatgpt", (path.name, job))
-                for secret in credentials:
+                self.assertEqual(env.get("AGENT_AUTH"), AUTH_MODE, (path.name, job))
+                for secret in CREDENTIALS:
                     self.assertEqual((step.get("env") or {}).get(secret), f"${{{{ secrets.{secret} }}}}",
                                      (path.name, job, step.get("name")))
-                if path.name in SURPLUS:
-                    continue
                 self.assertEqual(env.get("OPENCODE_CHATGPT_CREDENTIAL_URL"),
                                  "${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}", (path.name, job))
         self.assertGreater(asking, 0)
@@ -147,19 +140,20 @@ class TheSwitchReachesEveryModelStep(unittest.TestCase):
                 self.assertNotIn("2>/dev/null", run,
                                  f"{path.name}: job {job}, step {step.get('name')!r} throws away the model CLI's words")
 
-    def test_callers_forward_the_surplus_key_the_bank_declares(self):
+    def test_callers_forward_the_oauth_inputs_the_bank_declares(self):
         doc = load("gate-bank.yml")
         triggers = doc.get("on") if isinstance(doc.get("on"), dict) else (doc.get(True) or {})
         declared = ((triggers.get("workflow_call") or {}).get("secrets") or {})
-        self.assertIn("SURPLUS_API_KEY", declared)
+        self.assertTrue(set(CREDENTIALS) <= declared.keys(), "gate-bank.yml must declare both OAuth inputs")
         callers = 0
         for path in sorted(WORKFLOWS.glob("*.yml")):
             for job_name, job in (yaml.safe_load(path.read_text()) or {}).get("jobs", {}).items():
                 if not isinstance(job, dict) or "gate-bank.yml" not in str(job.get("uses") or ""):
                     continue
                 callers += 1
-                self.assertEqual((job.get("secrets") or {}).get("SURPLUS_API_KEY"), "${{ secrets.SURPLUS_API_KEY }}",
-                                 f"{path.name}: job {job_name} calls the bank without SURPLUS_API_KEY")
+                for secret in CREDENTIALS:
+                    self.assertEqual((job.get("secrets") or {}).get(secret), f"${{{{ secrets.{secret} }}}}",
+                                     f"{path.name}: job {job_name} calls the bank without {secret}")
         self.assertGreater(callers, 0, "nothing calls the bank any more; if that changed, say why")
 
 

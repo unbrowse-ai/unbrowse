@@ -98,7 +98,6 @@ export type BountyView = {
 export type BrowseReply = {
   site: string;
   output: string;
-  vault_logins?: string[];
   learned?: LearnedRoute[];
   route_for_goal?: LearnedRoute;
   note?: string;
@@ -274,7 +273,6 @@ export type DoResult =
       how: "browse";
       site: string;
       page: string;
-      vault_logins?: string[];
       why: string;
       note?: string;
       outcome?: Outcome;

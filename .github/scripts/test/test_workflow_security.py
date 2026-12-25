@@ -288,7 +288,7 @@ def _opencode_agent_problems(text, kind):
         cond = " ".join(str(job.get("if", "")).split())
         if guard not in cond:
             problems.append(f"job {name}: its `if` doesn't hold it to a pull request from this repository")
-        if any(k in yaml.safe_dump(job) for k in ("secrets.SURPLUS_API_KEY", "secrets.OPENCODE_API_KEY", "secrets.OPENCODE_CHATGPT_ACCESS_TOKEN", "secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY", "secrets.CLAUDE_CODE_OAUTH_TOKEN", "secrets.ANTHROPIC_API_KEY")) \
+        if any(k in yaml.safe_dump(job) for k in ("secrets.OPENCODE_API_KEY", "secrets.OPENCODE_CHATGPT_ACCESS_TOKEN", "secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY", "secrets.CLAUDE_CODE_OAUTH_TOKEN", "secrets.ANTHROPIC_API_KEY")) \
                 and job.get("environment") != env:
             problems.append(f"job {name}: the model key outside the {env} environment")
         steps = [s for s in (job.get("steps") or []) if isinstance(s, dict)]
@@ -340,7 +340,7 @@ def _opencode_agent_problems(text, kind):
                     problems.append(f"job {name}: the reviewer can edit")
                 if kind == "steward" and (not edits or any(not re.fullmatch(r"(Edit|Write)\(pr/\*\*\)", x) for x in edits)):
                     problems.append(f"job {name}: the steward may edit outside pr/")
-            keys = ("secrets.SURPLUS_API_KEY", "secrets.OPENCODE_API_KEY", "secrets.OPENCODE_CHATGPT_ACCESS_TOKEN", "secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY", "secrets.CLAUDE_CODE_OAUTH_TOKEN", "secrets.ANTHROPIC_API_KEY")
+            keys = ("secrets.OPENCODE_API_KEY", "secrets.OPENCODE_CHATGPT_ACCESS_TOKEN", "secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY", "secrets.CLAUDE_CODE_OAUTH_TOKEN", "secrets.ANTHROPIC_API_KEY")
             if any(k in str(st.get("env") or {}) for k in keys) and "opencode run" not in run_text \
                     and not through_switch and str(st.get("id")) not in ("auth", "credential"):
                 problems.append(f"job {name}: step {st.get('name', st.get('id', '?'))} holds the model key")
@@ -457,7 +457,7 @@ class WorkflowSecurityTest(unittest.TestCase):
         workflows = [
             *sorted((ROOT / ".github/workflows").glob("*.y*ml")),
         ]
-        secret_names = ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "SURPLUS_API_KEY", "OPENCODE_API_KEY", "OPENCODE_CHATGPT_ACCESS_TOKEN", "OPENCODE_CHATGPT_CREDENTIAL_KEY")
+        secret_names = ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENCODE_API_KEY", "OPENCODE_CHATGPT_ACCESS_TOKEN", "OPENCODE_CHATGPT_CREDENTIAL_KEY")
         for workflow in workflows:
             for step in workflow.read_text().split("      - ")[1:]:
                 if not any(f"secrets.{name}" in step for name in secret_names):
@@ -467,7 +467,7 @@ class WorkflowSecurityTest(unittest.TestCase):
         qa = (ROOT / ".github/workflows/qa.yml").read_text()
         self.assertIn("name: Run tool choice sessions", qa)
         model_step = qa.split("      - name: Run tool choice sessions\n", 1)[1].split("      - name:", 1)[0]
-        self.assertIn("secrets.SURPLUS_API_KEY", model_step)
+        self.assertIn("secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY", model_step)
         self.assertNotIn("python3", model_step)
         self.assertNotIn("test-banks/", model_step)
 
@@ -478,7 +478,7 @@ class WorkflowSecurityTest(unittest.TestCase):
         installs = re.compile(
             r"\b(?:npm\s+(?:install|i|ci|exec|update)|npx|pnpm\s+(?:install|i|add|dlx)|yarn(?:\s+(?:install|add|dlx))?|bunx?(?:\s+(?:install|add|x))?|pip3?\s+install|python3?\s+-m\s+pip|pipx|uvx?|cargo\s+install|brew\s+install|apt(?:-get)?\s+install|curl|wget)\b"
         )
-        model = re.compile(r"secrets\s*\.\s*(?:ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN\w*|SURPLUS_API_KEY|OPENCODE_API_KEY|OPENCODE_CHATGPT_ACCESS_TOKEN|OPENCODE_CHATGPT_CREDENTIAL_KEY)", re.IGNORECASE)
+        model = re.compile(r"secrets\s*\.\s*(?:ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN\w*|OPENCODE_API_KEY|OPENCODE_CHATGPT_ACCESS_TOKEN|OPENCODE_CHATGPT_CREDENTIAL_KEY)", re.IGNORECASE)
         workflows = [*sorted((ROOT / ".github/workflows").glob("*.y*ml"))]
         for path in workflows:
             doc = yaml.safe_load(path.read_text()) or {}
@@ -896,8 +896,8 @@ class WorkflowSecurityTest(unittest.TestCase):
         jobs = self._pr_doc()["jobs"]
         for name in ("qa", "skills"):
             steps = jobs[name]["steps"]
-            auth = next(step for step in steps if step.get("name") == "Check the Surplus credential")
-            self.assertEqual(auth["run"], "python3 -I .github/scripts/agent_cli.py --check-surplus")
+            auth = next(step for step in steps if step.get("name") == "Check the subscription OAuth grant")
+            self.assertEqual(auth["run"], "python3 -I .github/scripts/agent_cli.py --check-subscription")
             self.assertNotIn("if", auth)
             self.assertFalse(auth.get("continue-on-error"))
             self.assertEqual(steps.index(auth), 1, f"{name}: check the grant immediately after checkout")

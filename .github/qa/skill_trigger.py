@@ -59,8 +59,8 @@ def inputs_key(root=HERE.parents[1]):
         if not any(p == wanted or p.startswith(wanted + "/") for p in paths):
             raise RuntimeError(f"{wanted} is not in the commit: the key would leave an input out")
     auth = os.environ.get("AGENT_AUTH") or ""
-    if auth.casefold() in ("chatgpt", "surplus"):
-        listed += "\nagent-auth=" + auth.casefold()
+    if auth.casefold() == "chatgpt":
+        listed += "\nagent-auth=chatgpt"
     return "passed-skill-triggers-" + hashlib.sha256(listed.encode()).hexdigest()
 
 

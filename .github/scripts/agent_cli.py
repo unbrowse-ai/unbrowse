@@ -74,8 +74,6 @@ BILLED_TOKENS_DEFAULT = 2_000_000
 # 2026 QA ran on a flash model nobody had chosen for it).
 DEFAULT_MODEL = "opencode-go/deepseek-v4-pro"
 SUBSCRIPTION_MODEL = "openai/gpt-6.2-sol#ultrafast-high"
-SURPLUS_MODEL = "surplus/gpt-6.3-astra"
-SURPLUS_BASE_URL = "https://api.surplusintelligence.ai/v1"
 MODEL_KEYS = ("OPENAI_API_KEY", "OPENCODE_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
 # A gated model is not in the public registry opencode resolves a name against: OrcaRouter gives a key 229 models and the
 # world 213, and its security models (OrcaCyber Zero 1.5) are among the gated ones, so opencode says "Model unavailable"
@@ -292,13 +290,6 @@ def opencode_config(args: dict, servers: dict, model: str, discovered: list[str]
     45328727914)."""
     name_each_server_tool(args, servers, discovered=discovered)
     cfg: dict = {"update": "disable", "snapshots": False, "formatter": False}
-    if model == SURPLUS_MODEL:
-        cfg["providers"] = {"surplus": {
-            "package": "@opencode/ai/providers/openai-compatible",
-            "settings": {"baseURL": surplus_base_url(), "apiKey": "{env:SURPLUS_API_KEY}"},
-            "models": {"gpt-6.3-astra": {"modelID": "gpt-6.3-astra"}},
-        }}
-        cfg["agents"] = {"title": {"disabled": True}, "compaction": {"model": model}}
     if model == SUBSCRIPTION_MODEL:
         cfg["providers"] = {"openai": {"models": {"gpt-6.2-sol": {"variants": [{
             "id": "ultrafast-high",
@@ -320,8 +311,6 @@ def opencode_config(args: dict, servers: dict, model: str, discovered: list[str]
     for name, server in servers.items():
         environment = server.get("env", {})
         command = [server["command"], *server.get("args", [])]
-        if model == SURPLUS_MODEL:
-            command = ["/usr/bin/env", "-u", "SURPLUS_API_KEY", *command]
         if model == SUBSCRIPTION_MODEL and "OPENAI_API_KEY" not in environment:
             # OpenCode's local MCP launcher inherits the model process's environment.
             command = ["/usr/bin/env", "-u", "OPENAI_API_KEY", *command]
@@ -417,8 +406,6 @@ def is_claude(model: str) -> bool:
 
 def pick_model(asked: str | None, env: dict) -> tuple[str, list[str]]:
     """The model opencode runs, and a line for each way it differs from what was asked. Refuses a Claude model."""
-    if (env.get("AGENT_AUTH") or "").casefold() == "surplus":
-        return SURPLUS_MODEL, []
     if (env.get("AGENT_AUTH") or "").casefold() == "chatgpt":
         return SUBSCRIPTION_MODEL, []
     notes: list[str] = []
@@ -446,65 +433,6 @@ def pick_model(asked: str | None, env: dict) -> tuple[str, list[str]]:
 
 class Refused(Exception):
     pass
-
-
-def surplus_base_url() -> str:
-    override = (os.environ.get("SURPLUS_BASE_URL") or "").strip().rstrip("/")
-    if not override or override == SURPLUS_BASE_URL:
-        return SURPLUS_BASE_URL
-    parsed = urlsplit(override)
-    if (
-        os.environ.get("AGENT_CLI_TEST_LOOPBACK") == "1"
-        and parsed.scheme == "http"
-        and parsed.hostname in ("127.0.0.1", "::1")
-        and parsed.username is None
-        and parsed.password is None
-    ):
-        return override
-    raise Refused("SURPLUS_BASE_URL override is restricted to loopback with AGENT_CLI_TEST_LOOPBACK=1")
-
-
-def check_surplus() -> None:
-    """Verify SURPLUS_API_KEY against the configured Surplus endpoint with a minimal authenticated request."""
-    key = (os.environ.get("SURPLUS_API_KEY") or "").strip()
-    if not key:
-        raise Refused("missing SURPLUS_API_KEY")
-    base = surplus_base_url()
-    parsed = urlsplit(base)
-    model_id = SURPLUS_MODEL.split("/", 1)[1]
-    path = f"{parsed.path.rstrip('/')}/chat/completions"
-    payload = json.dumps({
-        "model": model_id,
-        "max_tokens": 1,
-        "messages": [{"role": "user", "content": "ping"}],
-    }).encode("utf-8")
-    conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-    conn = conn_cls(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), timeout=15)
-    try:
-        conn.request("POST", path, body=payload, headers={
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        })
-        resp = conn.getresponse()
-        raw = resp.read(8192).decode("utf-8", errors="replace")
-    except OSError as error:
-        msg = str(error).replace(key, "[redacted]")
-        raise Refused(f"Surplus preflight request failed: {msg}") from error
-    finally:
-        conn.close()
-    if resp.status != 200:
-        detail = raw.strip().replace(key, "[redacted]")[:200]
-        raise Refused(f"Surplus preflight failed (HTTP {resp.status}): {detail or 'no body'}")
-    try:
-        body = json.loads(raw)
-    except ValueError as error:
-        raise Refused("Surplus preflight returned non-JSON response") from error
-    if not isinstance(body, dict) or body.get("error"):
-        raise Refused("Surplus preflight returned an error payload")
-    choices = body.get("choices")
-    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict) or not isinstance(choices[0].get("message"), dict):
-        raise Refused("Surplus preflight returned no valid completion choices")
 
 
 def announce(lines: list[str]) -> None:
@@ -588,7 +516,6 @@ def run_opencode(args: dict, workspace: str, access: str | None = None) -> int:
         )
         if servers and (args["stream"] or needs_prefix_expansion):
             discovery_env = dict(env)
-            discovery_env.pop("SURPLUS_API_KEY", None)
             if model == SUBSCRIPTION_MODEL:
                 # Match opencode_config's MCP launcher, which unsets OPENAI_API_KEY unless the server sets it explicitly.
                 discovery_env.pop("OPENAI_API_KEY", None)
@@ -919,26 +846,10 @@ def main(argv: list[str]) -> int:
         announce(notes)
         print(model)
         return 0
-    auth = (os.environ.get("AGENT_AUTH") or "").casefold()
-    use_subscription = auth == "chatgpt"
-    if auth != "surplus":
-        os.environ.pop("SURPLUS_API_KEY", None)
-    if use_subscription or auth == "surplus":
+    use_subscription = (os.environ.get("AGENT_AUTH") or "").casefold() == "chatgpt"
+    if use_subscription:
         for key in MODEL_KEYS:
             os.environ.pop(key, None)
-        if auth == "surplus":
-            for key in ("OPENCODE_CHATGPT_ACCESS_TOKEN", "OPENCODE_CHATGPT_CREDENTIAL_KEY", "ORCAROUTER_API_KEY"):
-                os.environ.pop(key, None)
-            if not os.environ.get("SURPLUS_API_KEY", "").strip():
-                print("::error::agent_cli: missing SURPLUS_API_KEY", file=sys.stderr)
-                return 2
-            if argv == ["--check-surplus"]:
-                try:
-                    check_surplus()
-                except Refused as error:
-                    print(f"::error::agent_cli: {error}", file=sys.stderr)
-                    return 2
-                return 0
     elif (os.environ.get("AGENT_CLI") or "claude") == "claude":
         return run_claude(argv)
     if use_subscription and argv == ["--check-subscription"]:

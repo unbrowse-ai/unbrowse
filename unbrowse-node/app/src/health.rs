@@ -695,7 +695,6 @@ mod tests {
     /// `"Public callers"` key presence.
     #[test]
     fn public_peer_health_enforces_mainnet_and_local_key() {
-        let _one = testchain::one_at_a_time_blocking();
         let _home = store::scratch_home("health-public-peer-guard");
         testchain::keep_local();
         chain::pick("arc-testnet").unwrap();
@@ -782,7 +781,6 @@ mod tests {
     /// `r.arrival()` fails later, never leaving stale healthy readiness cached.
     #[tokio::test]
     async fn refresh_public_settlement_overwrites_stale_healthy_cache_on_error() {
-        let _one = testchain::one_at_a_time().await;
         let _home = store::scratch_home("health-public-settlement-stale-overwrite");
         testchain::keep_local();
         chain::pick("arc-mainnet").unwrap();

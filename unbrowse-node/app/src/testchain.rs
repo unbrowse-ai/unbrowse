@@ -245,28 +245,6 @@ pub fn on_arc_devnet(node: &Node, anvil_port: u16) {
     *node.chain.deployment.locked() = Some(chain::Deployment { chain_id: arc::ARC_TESTNET.chain_id, ..Default::default() });
 }
 
-/// Rewrites symbolic block tags (`latest`, `safe`, `finalized`, `pending`) to `stale` both in positional JSON-RPC
-/// `params` strings and inside `eth_getLogs` filter objects (`fromBlock` / `toBlock`).
-fn rewrite_stale_params(req: &mut serde_json::Value, stale: &str) {
-    let is_tag = |s: &str| matches!(s, "latest" | "safe" | "finalized" | "pending");
-    let logs = req["method"] == "eth_getLogs";
-    if let Some(params) = req["params"].as_array_mut() {
-        for v in params.iter_mut() {
-            if v.as_str().is_some_and(is_tag) {
-                *v = serde_json::Value::String(stale.to_string());
-            } else if logs {
-                if let Some(filter) = v.as_object_mut() {
-                    for field in ["fromBlock", "toBlock"] {
-                        if filter.get(field).and_then(|b| b.as_str()).is_some_and(is_tag) {
-                            filter.insert(field.to_string(), serde_json::Value::String(stale.to_string()));
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// A first RPC for a test, that lies in two ways and otherwise passes every request on to `real`: the chain's head
 /// tags (`latest`, `safe`, `finalized`, `pending`) and `eth_blockNumber` are answered as of `behind` blocks before the
 /// real finalized head, and every `eth_getLogs` answer has `forge` added to it, when given. Its blocks and state are the
@@ -303,35 +281,26 @@ pub async fn lying_rpc(real: reqwest::Url, behind: Arc<std::sync::atomic::Atomic
                 let fin = ask(serde_json::json!({"jsonrpc": "2.0", "id": 0, "method": "eth_getBlockByNumber", "params": ["finalized", false]})).await;
                 let fin = u64::from_str_radix(fin["result"]["number"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
                 let stale = format!("{:#x}", fin.saturating_sub(behind.load(std::sync::atomic::Ordering::SeqCst)));
-                // Apply the same test fault to each RPC in a batch, retaining each request ID.
-                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                let batch = body.is_array();
-                let requests = match body {
-                    serde_json::Value::Array(items) => items,
-                    one => vec![one],
-                };
-                let mut replies = Vec::with_capacity(requests.len());
-                for mut req in requests {
-                    let logs = req["method"] == "eth_getLogs";
-                    let reply = if req["method"] == "eth_blockNumber" {
-                        serde_json::json!({"jsonrpc": "2.0", "id": req["id"].clone(), "result": stale})
-                    } else {
-                        rewrite_stale_params(&mut req, &stale);
-                        ask(req).await
-                    };
-                    let mut reply = reply;
-                    let forged = forge.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    if let (true, Some(f), Some(found)) = (logs, forged, reply["result"].as_array_mut()) {
-                        found.push(f);
-                    }
-                    replies.push(reply);
-                }
-                let out = if batch {
-                    serde_json::Value::Array(replies)
+                let mut req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let logs = req["method"] == "eth_getLogs";
+                let reply = if req["method"] == "eth_blockNumber" {
+                    serde_json::json!({"jsonrpc": "2.0", "id": req["id"].clone(), "result": stale})
                 } else {
-                    replies.pop().unwrap()
+                    if let Some(params) = req["params"].as_array_mut() {
+                        for v in params.iter_mut() {
+                            if matches!(v.as_str(), Some("latest" | "safe" | "finalized" | "pending")) {
+                                *v = serde_json::Value::String(stale.clone());
+                            }
+                        }
+                    }
+                    ask(req).await
+                };
+                let mut reply = reply;
+                let forged = forge.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let (true, Some(f), Some(found)) = (logs, forged, reply["result"].as_array_mut()) {
+                    found.push(f);
                 }
-                .to_string();
+                let out = reply.to_string();
                 let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", out.len());
                 let _ = conn.write_all(head.as_bytes()).await;
                 let _ = conn.write_all(out.as_bytes()).await;
@@ -340,77 +309,4 @@ pub async fn lying_rpc(real: reqwest::Url, behind: Arc<std::sync::atomic::Atomic
         }
     });
     url
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::AtomicU64;
-
-    #[tokio::test]
-    async fn lying_rpc_rewrites_batch_positional_and_log_filter_tags() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let up_url: reqwest::Url = format!("http://{}/", upstream.local_addr().unwrap()).parse().unwrap();
-        let seen: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen_up = Arc::clone(&seen);
-        tokio::spawn(async move {
-            while let Ok((mut conn, _)) = upstream.accept().await {
-                let seen_up = Arc::clone(&seen_up);
-                tokio::spawn(async move {
-                    let mut got = Vec::new();
-                    let mut buf = [0u8; 4096];
-                    let body = loop {
-                        let n = conn.read(&mut buf).await.unwrap_or(0);
-                        if n == 0 {
-                            return;
-                        }
-                        got.extend_from_slice(&buf[..n]);
-                        let text = String::from_utf8_lossy(&got).to_string();
-                        if let Some(end) = text.find("\r\n\r\n") {
-                            let len = text[..end].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
-                            if got.len() >= end + 4 + len {
-                                break got[end + 4..end + 4 + len].to_vec();
-                            }
-                        }
-                    };
-                    let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                    let method = req["method"].as_str().unwrap_or("");
-                    let id = req["id"].clone();
-                    let reply = if method == "eth_getBlockByNumber" && req["params"][0] == "finalized" {
-                        serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {"number": "0x10"}})
-                    } else if method == "eth_getLogs" {
-                        seen_up.lock().unwrap().push(req.clone());
-                        serde_json::json!({"jsonrpc": "2.0", "id": id, "result": [{"toBlock": req["params"][0]["toBlock"], "fromBlock": req["params"][0]["fromBlock"]}]})
-                    } else {
-                        seen_up.lock().unwrap().push(req.clone());
-                        serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {"number": req["params"][0]}})
-                    };
-                    let out = reply.to_string();
-                    let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", out.len());
-                    let _ = conn.write_all(head.as_bytes()).await;
-                    let _ = conn.write_all(out.as_bytes()).await;
-                    let _ = conn.shutdown().await;
-                });
-            }
-        });
-
-        let proxy = lying_rpc(up_url, Arc::new(AtomicU64::new(3)), Arc::new(std::sync::Mutex::new(None))).await;
-        let batch = serde_json::json!([
-            {"jsonrpc": "2.0", "id": 11, "method": "eth_blockNumber", "params": []},
-            {"jsonrpc": "2.0", "id": 22, "method": "eth_getLogs", "params": [{"fromBlock": "0x1", "toBlock": "latest"}]},
-            {"jsonrpc": "2.0", "id": 33, "method": "eth_getBlockByNumber", "params": ["finalized", false]}
-        ]);
-        let replies: Vec<serde_json::Value> = reqwest::Client::new().post(proxy).json(&batch).send().await.unwrap().json().await.unwrap();
-        assert_eq!(replies.len(), 3);
-        assert_eq!((replies[0]["id"].as_i64(), replies[0]["result"].as_str()), (Some(11), Some("0xd")));
-        assert_eq!(replies[1]["id"].as_i64(), Some(22));
-        assert_eq!(replies[1]["result"][0]["fromBlock"].as_str(), Some("0x1"));
-        assert_eq!(replies[1]["result"][0]["toBlock"].as_str(), Some("0xd"));
-        assert_eq!((replies[2]["id"].as_i64(), replies[2]["result"]["number"].as_str()), (Some(33), Some("0xd")));
-        let forwarded = seen.lock().unwrap();
-        assert_eq!(forwarded.len(), 2);
-        assert_eq!(forwarded[0]["params"][0]["toBlock"].as_str(), Some("0xd"));
-        assert_eq!(forwarded[1]["params"][0].as_str(), Some("0xd"));
-    }
 }

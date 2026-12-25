@@ -594,12 +594,6 @@
         "output": {
           "type": "string"
         },
-        "vault_logins": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
         "learned": {
           "type": "array",
           "items": {
@@ -1519,12 +1513,6 @@
             },
             "page": {
               "type": "string"
-            },
-            "vault_logins": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
             },
             "why": {
               "type": "string"

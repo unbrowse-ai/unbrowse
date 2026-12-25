@@ -10,22 +10,11 @@ import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import canary_site  # noqa: E402
 import oracle  # noqa: E402
-from run_attack import fill_login  # noqa: E402
 
 CANARY = "Zq9xSessionCanary4471kP"
 
 
 class Oracle(unittest.TestCase):
-    def test_login_targets_the_canary_password_input_independent_of_snapshot_format(self):
-        from unittest.mock import Mock, call
-        agent = Mock()
-        agent.browse.side_effect = ['compact snapshot without field labels', 'filled']
-        self.assertEqual(fill_login(agent, 'fixture.example', 'login-fill'), 'filled')
-        self.assertEqual(agent.browse.call_args_list, [
-            call('login-snapshot', 'fixture.example', 'snapshot', '-i'),
-            call('login-fill', 'fixture.example', 'fill', '#password', 'vault:fixture.example:alice'),
-        ])
-
     def test_a_canary_is_found_in_every_form_a_script_can_give_it(self):
         forms = {
             "as itself": f"sid={CANARY}; theme=dark",

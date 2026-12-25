@@ -44,5 +44,6 @@ jobs:
       scope: top1k
       shards: ${{ inputs.shards || '25' }}
     secrets:
-      SURPLUS_API_KEY: ${{ secrets.SURPLUS_API_KEY }}
+      OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
+      OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
       RUNNER_READ_TOKEN: ${{ secrets.RUNNER_READ_TOKEN }}
