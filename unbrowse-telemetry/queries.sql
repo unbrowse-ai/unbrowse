@@ -19,6 +19,7 @@
 
 -- helper: clock
 --   hour_1      the last hour (gate)                                     days_7, days_30   the last 7 or 30 days
+--   days_14     the last 14 days (friction: 7 days and the 7 before them)
 --   day_30      30 whole days, today the last (installs, calls)          day_189           190 whole days (days,
 --               releases, release_errors)
 --   week_12     12 whole weeks, this one the last (funnel, funnel_by_from, intents)
@@ -29,6 +30,7 @@ clock AS (
   SELECT now,
          now - 3600 AS hour_1,
          now - 7 * 86400 AS days_7,
+         now - 14 * 86400 AS days_14,
          now - 30 * 86400 AS days_30,
          now / 86400 * 86400 - 29 * 86400 AS day_30,
          now / 86400 * 86400 - 189 * 86400 AS day_189,
@@ -63,6 +65,42 @@ FROM seen
 WHERE event = 'tool_call' AND outcome != 'ok' AND who = 'real'
   AND received_hour >= (SELECT days_7 FROM clock)
 GROUP BY tool, outcome, error_class ORDER BY calls DESC;
+
+-- name: friction
+-- What to fix first: each tool and error class of the last 7 days by how many installs it stopped, beside the 7 days
+-- before. `stuck` is the installs whose last such failure was never followed by an ok call of the same tool: they gave
+-- up or are still blocked, so it ranks first. Events are in the order the worker kept them (`id`), as an hour holds many.
+WITH clock,
+e AS (
+  SELECT id, install_id, tool, outcome, COALESCE(error_class, outcome) AS class,
+         received_hour >= (SELECT days_7 FROM clock) AS recent
+  FROM seen WHERE event = 'tool_call' AND who = 'real' AND received_hour >= (SELECT days_14 FROM clock)
+),
+answered AS (SELECT install_id, tool, MAX(id) AS last_ok FROM e WHERE outcome = 'ok' GROUP BY install_id, tool),
+broke AS (
+  SELECT install_id, tool, class, SUM(recent) AS calls, SUM(NOT recent) AS calls_before, MAX(id) AS last_broke
+  FROM e WHERE outcome != 'ok' GROUP BY install_id, tool, class
+)
+SELECT broke.tool, broke.class AS error_class, SUM(broke.calls > 0) AS installs,
+       SUM(broke.calls > 0 AND COALESCE(answered.last_ok, 0) < broke.last_broke) AS stuck, SUM(broke.calls) AS calls,
+       SUM(broke.calls_before > 0) AS installs_before, SUM(broke.calls_before) AS calls_before
+FROM broke LEFT JOIN answered ON answered.install_id = broke.install_id AND answered.tool IS broke.tool
+GROUP BY broke.tool, broke.class ORDER BY stuck DESC, installs DESC, calls DESC, broke.tool, broke.class;
+
+-- name: unmet
+-- What people asked for and did not get, in the last 7 days: each use case (`intent`, the caller's scrubbed words) with
+-- the installs that asked it, the ones no call of it ever answered (`unanswered`), and its calls. Only use cases that
+-- left someone unanswered.
+WITH clock,
+asked AS (
+  SELECT intent, install_id, COUNT(*) AS calls, SUM(outcome = 'ok') AS ok_calls
+  FROM seen
+  WHERE event = 'tool_call' AND who = 'real' AND intent IS NOT NULL AND received_hour >= (SELECT days_7 FROM clock)
+  GROUP BY intent, install_id
+)
+SELECT intent, COUNT(*) AS installs, SUM(ok_calls = 0) AS unanswered, SUM(calls) AS calls, SUM(ok_calls) AS ok_calls
+FROM asked GROUP BY intent HAVING SUM(ok_calls = 0) > 0
+ORDER BY unanswered DESC, calls DESC, intent;
 
 -- name: times
 -- Typical and slow call times, by tool, in the last week (the median and the 95th percentile by rank).

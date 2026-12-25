@@ -69,7 +69,7 @@ test("a batch the store can't take is refused whole, and nothing is half kept", 
 
 test("queries.sql names its questions, and every one runs on the schema", async () => {
   const q = namedQueries(QUERIES);
-  assert.deepEqual(Object.keys(q), ["installs", "calls", "breaks", "times", "versions", "gate", "funnel", "activation", "funnel_by_from", "intents", "intents_by_week", "routes", "choices", "arms", "ours",
+  assert.deepEqual(Object.keys(q), ["installs", "calls", "breaks", "friction", "unmet", "times", "versions", "gate", "funnel", "activation", "funnel_by_from", "intents", "intents_by_week", "routes", "choices", "arms", "ours",
     "days", "weeks", "cohorts", "releases", "release_errors", "tool_weeks", "error_weeks", "arm_weeks", "period", "install"]);
   const { env } = store();
   await handle(post([event(), event({ outcome: "failed", error_class: "site" })]), env);
@@ -224,6 +224,65 @@ clocked("funnel_by_from splits the funnel by each install's first tag, and an in
   assert.deepEqual(by.direct, { installs: 1, called: 1, good_call: 1, good_call_7d: 1, back_after_7d: 0 });
   assert.deepEqual(by.reddit, { installs: 1, called: 0, good_call: 0, good_call_7d: 0, back_after_7d: 0 });
   assert.equal(new Set(rows.map((r) => r.week)).size, 1);
+});
+
+clocked("friction ranks what breaks by the installs it left stuck, beside the week before", async () => {
+  const { env } = store();
+  const now = Math.floor(NOW_MS / 1000 / H) * H, t0 = now - 2 * D, before = now - 10 * D;
+  const [a, b, c] = ["a", "b", "c"].map((x) => x.repeat(32));
+  const site = { outcome: "failed", error_class: "site" }, refused = { outcome: "error", error_class: "bad_request" };
+  await postAt(env, [
+    ...at(c, before, [[0, site], [1, {}]]),
+    // Loud but recovered: five refusals, then an answer in the same hour.
+    ...at(a, t0, [[0, refused], [0, refused], [0, refused], [0, refused], [0, refused], [0, {}]]),
+    // Quiet and stopped: one failure each; an ok of another tool is no recovery.
+    ...at(b, t0, [[0, site], [1, { tool: "unbrowse_search" }]]),
+    ...at(c, t0, [[0, {}], [1, site]]),
+    ...at(GATE, t0, [[0, site]]),
+  ]);
+  const { rows } = await (await handle(get("friction"), env)).json();
+  assert.deepEqual(rows.map((r) => ({ ...r })), [
+    { tool: "unbrowse_do", error_class: "site", installs: 2, stuck: 2, calls: 2, installs_before: 1, calls_before: 1 },
+    { tool: "unbrowse_do", error_class: "bad_request", installs: 1, stuck: 0, calls: 5, installs_before: 0, calls_before: 0 },
+  ]);
+});
+
+clocked("friction matches null-tool recovery without crossing named tools", async () => {
+  // PR #39 review: USING (install_id, tool) failed to match NULL tools, counting recovered null-tool installs as stuck.
+  const { env } = store();
+  const now = Math.floor(NOW_MS / 1000 / H) * H, t0 = now - 2 * D;
+  const [a, b, c, d] = ["a", "b", "c", "d"].map((x) => x.repeat(32));
+  const fail = { outcome: "failed", error_class: "site" };
+  await postAt(env, [
+    // Recovered: null-tool failure followed by null-tool ok.
+    ...at(a, t0, [[0, { tool: undefined, ...fail }], [1, { tool: undefined }]]),
+    // Still stuck: null-tool failure followed only by a named-tool ok.
+    ...at(b, t0, [[0, { tool: undefined, ...fail }], [1, { tool: "unbrowse_do" }]]),
+    // Still stuck: null-tool ok came before the null-tool failure.
+    ...at(c, t0, [[0, { tool: undefined }], [1, { tool: undefined, ...fail }]]),
+    // Still stuck: named-tool failure followed only by a null-tool ok.
+    ...at(d, t0, [[0, { tool: "unbrowse_do", ...fail }], [1, { tool: undefined }]]),
+  ]);
+  const { rows } = await (await handle(get("friction"), env)).json();
+  assert.deepEqual(rows.map((r) => ({ ...r })), [
+    { tool: null, error_class: "site", installs: 3, stuck: 2, calls: 3, installs_before: 0, calls_before: 0 },
+    { tool: "unbrowse_do", error_class: "site", installs: 1, stuck: 1, calls: 1, installs_before: 0, calls_before: 0 },
+  ]);
+});
+
+clocked("unmet lists the use cases that left someone with no answer, and no other", async () => {
+  const { env } = store();
+  const t0 = Math.floor(NOW_MS / 1000 / H) * H - 2 * D;
+  const [a, b] = ["a", "b"].map((x) => x.repeat(32));
+  const no = { outcome: "failed", error_class: "site" };
+  await postAt(env, [
+    ...at(a, t0, [[0, { intent: "book a hotel", ...no }], [1, { intent: "find flights", ...no }], [2, { intent: "find flights" }]]),
+    ...at(b, t0, [[0, { intent: "book a hotel" }], [1, no]]),
+    ...at(a, t0 - 8 * D, [[0, { intent: "an old ask", ...no }]]),
+    ...at(GATE, t0, [[0, { intent: "our own ask", ...no }]]),
+  ]);
+  const { rows } = await (await handle(get("unmet"), env)).json();
+  assert.deepEqual(rows.map((r) => ({ ...r })), [{ intent: "book a hotel", installs: 2, unanswered: 1, calls: 2, ok_calls: 1 }]);
 });
 
 clocked("intents reads the use cases people asked for, per source tag and tool, and intents_by_week counts them", async () => {
