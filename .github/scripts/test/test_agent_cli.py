@@ -40,6 +40,17 @@ def run(env: dict, argv: list, cwd: pathlib.Path | None = None) -> subprocess.Co
                           cwd=str(cwd) if cwd else None)
 
 
+def opencode_v2(binary: str | None) -> str | None:
+    """Return binary only when it is OpenCode 2.x (accepts --standalone), not an unpinned 1.x CLI on runner PATH."""
+    if not binary:
+        return None
+    try:
+        probe = subprocess.run([binary, "--help"], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return binary if probe.returncode == 0 and "--standalone" in (probe.stdout + probe.stderr) else None
+
+
 class ClaudeIsTheDefault(unittest.TestCase):
     def test_the_argv_is_handed_to_claude_untouched(self):
         """No AGENT_CLI: the pinned CLI is run with exactly what CI passed, so nothing changes until it is flipped."""
@@ -638,7 +649,7 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
                 self.assertEqual(cfg["providers"]["surplus"]["models"]["gpt-6.3-astra"]["modelID"], "gpt-6.3-astra")
                 self.assertEqual(cfg["mcp"]["servers"]["node"]["command"], ["/usr/bin/env", "-u", "SURPLUS_API_KEY", "unb"])
 
-            real_opencode = shutil.which("opencode")
+            real_opencode = opencode_v2(shutil.which("opencode"))
             if real_opencode:
                 with tempfile.TemporaryDirectory() as directory:
                     d = pathlib.Path(directory)
@@ -665,6 +676,14 @@ class OpencodeTwoIsTheCliCIInstalls(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_surplus_live_check_skips_legacy_opencode_without_standalone(self):
+        """Regression test (CI run 51700426553): a runner VM with legacy opencode 1.x on PATH (no --standalone) must not fail the Surplus unit test."""
+        with tempfile.TemporaryDirectory() as directory:
+            d = pathlib.Path(directory)
+            fake(d, "opencode", 'if [ "$1" = "--help" ]; then echo "Options:\n  --mini\n  --replay-limit"; exit 0; fi\necho "Commands:\n  opencode run" >&2\nexit 1\n')
+            with patch.dict(os.environ, {"PATH": f"{d}:{os.environ['PATH']}"}):
+                self.test_surplus_requires_its_own_key_and_isolates_mcp()
 
     def test_chatgpt_uses_only_a_current_plan_oauth_access_grant(self):
         def token(**overrides):
