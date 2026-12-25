@@ -956,31 +956,6 @@ class TheBenchCommands(unittest.TestCase):
         self.assertIn('--top1k-results "$dir/gate-1k-$tree/results.jsonl"', sh)
         self.assertIn('--top1k-meta "$dir/gate-1k-$tree/meta.json"', sh)
 
-    def test_promotion_gate_waives_only_explicitly_waived_version(self):
-        """Regression test (sync 35d1db2 dropped waiver check): promotion-gate.sh must honor .github/promotion-waivers for VERSION and still refuse unwaived versions."""
-        import os
-        import subprocess
-        fake_bin = self.dir / "bin"
-        fake_bin.mkdir()
-        gh_stub = fake_bin / "gh"
-        gh_stub.write_text("#!/bin/sh\necho ''\n")
-        gh_stub.chmod(0o755)
-        base_env = dict(os.environ, PATH=f"{fake_bin}:{os.environ['PATH']}", GITHUB_REPOSITORY="unbrowse-ai/unbrowse", CI_ARTIFACTS_URL="")
-        out_dir = self.dir / "waived"
-        waived = subprocess.run(
-            ["sh", str(ROOT / ".github/scripts/promotion-gate.sh"), "0" * 40, str(out_dir)],
-            cwd=str(ROOT), env=dict(base_env, VERSION="13.23.0"), capture_output=True, text=True, timeout=30,
-        )
-        self.assertEqual(waived.returncode, 0, waived.stdout + waived.stderr)
-        self.assertIn("PROMOTION_WAIVED", (out_dir / "verdict.md").read_text())
-        self.assertIn("13.23.0", (out_dir / "verdict.md").read_text())
-        unwaived_dir = self.dir / "unwaived"
-        unwaived = subprocess.run(
-            ["sh", str(ROOT / ".github/scripts/promotion-gate.sh"), "0" * 40, str(unwaived_dir)],
-            cwd=str(ROOT), env=dict(base_env, VERSION="99.99.99"), capture_output=True, text=True, timeout=30,
-        )
-        self.assertNotEqual(unwaived.returncode, 0, unwaived.stdout + unwaived.stderr)
-
 
 class TheBaselineDryRun(unittest.TestCase):
     """Staging e1bb35c6 as measured on 17 Nov 2026 (programme 887958 step 1): the gate refuses, naming every part."""

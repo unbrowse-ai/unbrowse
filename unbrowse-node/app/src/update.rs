@@ -51,16 +51,25 @@ use crate::sync::Locked;
 /// exist. Never use it as a successor root key.
 const RELEASE_KEY: &str = "45e1a25e4ea96bb07b65176cb2d4a2eb754ce8b8eeb4b1b2164ceaf5fce4b0c6";
 
-/// Offline root public keys. Replace this empty placeholder with the owner's generated public keys before producing
-/// a release; private keys are never stored in the repository. See docs/OPERATIONS.md §2 for the ceremony.
-const OFFLINE_ROOT_KEYS: &[&str] = &[];
-/// Generate distinct offline target and timestamp role keys in the same owner ceremony before the transition.
-const OFFLINE_TARGETS_KEYS: &[&str] = &[];
-const OFFLINE_TIMESTAMP_KEYS: &[&str] = &[];
+/// Offline root public keys configured from the owner's offline ceremony; private keys are never stored in the
+/// repository. See docs/OPERATIONS.md §2 for rotation and co-signing procedures.
+const OFFLINE_ROOT_KEYS: &[&str] = &[
+    "69cb899126adb8074f4763525d09b92d87996cafa3299809989ffb1a45917324",
+    "693437794062b1b22e09e9d6c982e4b1e8c802bc69e03f0d14ed5a0b8d747695",
+    "83f558cbb59a6d55b817af6134cc383bb962edecf06826e790ec104c9a0b4782",
+];
+/// Distinct offline targets (2-of-2) and timestamp role public keys matching unbrowse-node/updates/root/2.root.json.
+const OFFLINE_TARGETS_KEYS: &[&str] = &[
+    "a7c2741afd848d3f043d31293f1ea390cf08b32083011364b84f2152e3562c5f",
+    "c30cd493b31177585183fc6372a6c4a90a42d4164e3c951d465e41dfa64e65a0",
+];
+const OFFLINE_TIMESTAMP_KEYS: &[&str] = &[
+    "5c710728905dffefc4cbf2412b854595477dd146522d878521e7fdbaa36ab8c6",
+];
 #[cfg(test)]
 const POST_TRANSITION_TEST_KEY_SEEDS: [u8; 6] = [41, 42, 48, 49, 50, 43];
-/// Until the owner completes the offline ceremony, release builds accept the online root only through this UTC date.
-const ONLINE_ROOT_ACCEPTED_UNTIL: Option<&str> = Some("2027-03-31");
+/// Offline root transition is complete; release builds never accept the temporary single online root.
+const ONLINE_ROOT_ACCEPTED_UNTIL: Option<&str> = None;
 
 /// The package on npm the metadata comes in.
 pub const METADATA_PACKAGE: &str = "@unbrowse/updates";
@@ -2415,11 +2424,8 @@ mod tests {
     }
 
     #[test]
-    fn status_names_the_temporary_single_online_update_root() {
-        assert_eq!(
-            status().update_root_warning.as_deref(),
-            Some("update root is a single online key")
-        );
+    fn status_clears_online_root_warning_when_offline_root_keys_are_configured() {
+        assert_eq!(status().update_root_warning, None);
     }
 
     #[test]
@@ -3447,21 +3453,13 @@ mod tests {
         assert!(!roles_disjoint(&["a", "b"], &["c", "b"]));
     }
 
-    /// This build holds no offline keys yet, so a release build of it is allowed only by the dated online-root exception:
-    /// the keys are empty, not partial, and not valid.
+    /// This build carries the complete offline Root 2 key set (root 2-of-3, targets 2-of-2, timestamp 1-of-1) with no
+    /// temporary online-root exception.
     #[test]
-    fn the_build_holds_no_offline_keys_and_says_so() {
-        assert!(offline_roles_empty());
-        assert!(!release_offline_keys_valid());
-    }
-
-    /// Regression test (v13.23.0 release on 2026-12-25): online-root exception must accept builds through 2027-03-31
-    /// and refuse on/after the expiry date.
-    #[test]
-    fn online_root_exception_covers_release_window_and_refuses_after_expiry() {
-        let deadline = ONLINE_ROOT_ACCEPTED_UNTIL.expect("online-root exception deadline configured");
-        assert!(date_before("2026-12-25", deadline), "deadline {deadline} already expired on 2026-12-25");
-        assert!(!date_before(deadline, deadline), "deadline {deadline} must not accept on expiry day");
+    fn the_build_holds_valid_offline_root_keys() {
+        assert!(!offline_roles_empty());
+        assert!(release_offline_keys_valid());
+        assert_eq!(ONLINE_ROOT_ACCEPTED_UNTIL, None);
     }
 
     /// A build that isn't a release has no package to fetch for the browser or for itself, and says why; it never asks a

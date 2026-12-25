@@ -20,8 +20,8 @@ fn main() {
     println!("cargo:rustc-env=UNBROWSE_BUILD_DATE_UTC={date}");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
     println!("cargo:warning=release build date (UTC): {date}");
-    if date.as_str() < "2027-03-31" {
-        println!("cargo:warning=UPDATE ROOT TRANSITION DEADLINE: the empty-key online-root exception expires 2027-03-31 UTC");
+    if date.as_str() < "2026-12-15" {
+        println!("cargo:warning=UPDATE ROOT TRANSITION DEADLINE: the empty-key online-root exception expires 2026-12-15 UTC");
     }
 }
 

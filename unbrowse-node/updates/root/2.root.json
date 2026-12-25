@@ -1,0 +1,44 @@
+{
+  "signed": {
+    "_type": "root",
+    "version": 2,
+    "expires": 1825992885,
+    "roles": {
+      "root": {
+        "keys": [
+          "69cb899126adb8074f4763525d09b92d87996cafa3299809989ffb1a45917324",
+          "693437794062b1b22e09e9d6c982e4b1e8c802bc69e03f0d14ed5a0b8d747695",
+          "83f558cbb59a6d55b817af6134cc383bb962edecf06826e790ec104c9a0b4782"
+        ],
+        "threshold": 2
+      },
+      "targets": {
+        "keys": [
+          "a7c2741afd848d3f043d31293f1ea390cf08b32083011364b84f2152e3562c5f",
+          "c30cd493b31177585183fc6372a6c4a90a42d4164e3c951d465e41dfa64e65a0"
+        ],
+        "threshold": 2
+      },
+      "timestamp": {
+        "keys": [
+          "5c710728905dffefc4cbf2412b854595477dd146522d878521e7fdbaa36ab8c6"
+        ],
+        "threshold": 1
+      }
+    }
+  },
+  "signatures": [
+    {
+      "keyid": "69cb899126adb8074f4763525d09b92d87996cafa3299809989ffb1a45917324",
+      "sig": "92cf5708a439995a1175ab021b34bc31dc53879fccca5fd3046fb136575d427325307c27670ec8b6deb3bc671f287764abd840a155c03423e20c623d5c74b307"
+    },
+    {
+      "keyid": "693437794062b1b22e09e9d6c982e4b1e8c802bc69e03f0d14ed5a0b8d747695",
+      "sig": "b5bb9eaeb05839999bb98722df386f4dd8bef9d1e44fd8ce87b6e450894766fac30e32432c328bd297b134ca58a11a03d72b1b11dfba233bd485ef593d987b01"
+    },
+    {
+      "keyid": "45e1a25e4ea96bb07b65176cb2d4a2eb754ce8b8eeb4b1b2164ceaf5fce4b0c6",
+      "sig": "82274790c1df9a0adc10b12c32d0428894b3f7809226041f18daa9ab1f64347715214d1a4e4ad3daa54a7cca2d34399d2228f1a937664c46fbe58e7c38808303"
+    }
+  ]
+}

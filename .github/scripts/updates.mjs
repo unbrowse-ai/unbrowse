@@ -517,7 +517,14 @@ export async function main(argv) {
   const inventoryDir = option(args, "--inventory-dir");
   const mainUpdates = option(args, "--main-updates");
   const roots = option(args, "--roots") ?? join(repo, "unbrowse-node", "updates", "root");
-  const releaseKey = option(args, "--release-key") ?? releaseKeyIn(join(repo, "unbrowse-node", "app", "src", "update.rs"));
+  const repoReleaseKey = releaseKeyIn(join(repo, "unbrowse-node", "app", "src", "update.rs"));
+  const customReleaseKey = option(args, "--release-key");
+  const releaseKey = customReleaseKey ?? repoReleaseKey;
+  const repoOffline = offlineRoleKeys(join(repo, "unbrowse-node", "app", "src", "update.rs"));
+  const isSyntheticReleaseKey = Boolean(
+    customReleaseKey && customReleaseKey.toLowerCase() !== repoReleaseKey.toLowerCase()
+  );
+  const effectiveOffline = isSyntheticReleaseKey ? { root: [], targets: [], timestamp: [] } : repoOffline;
   const now = Number(option(args, "--now") ?? Math.floor(Date.now() / 1000));
   const [command, ...rest] = args;
 
@@ -525,8 +532,7 @@ export async function main(argv) {
     const [file] = rest;
     const days = Number(option(rest, "--days") ?? 365);
     const roles = { root: role(option(rest, "--root")), targets: role(option(rest, "--targets")), timestamp: role(option(rest, "--timestamp")) };
-    const offline = offlineRoleKeys(join(repo, "unbrowse-node", "app", "src", "update.rs"));
-    const was = trustedRoot(releaseKey, roots, 0, offline);
+    const was = trustedRoot(releaseKey, roots, 0, effectiveOffline);
     if (roles.root.threshold < 2) throw new Error("a rotated root needs at least two offline root keys");
     const roleSets = [roles.root.keys, roles.targets.keys, roles.timestamp.keys];
     if (roleSets.some((set) => set.includes(releaseKey))) throw new Error("root 2 and its online roles must exclude the built-in release key");
@@ -551,9 +557,16 @@ export async function main(argv) {
 
   if (command === "root-check") {
     // From 0, so a root already expired reaches the notice rather than trustedRoot's refusal.
-    const offline = offlineRoleKeys(join(repo, "unbrowse-node", "app", "src", "update.rs"));
-    checkPublishedRoot2(roots, releaseKey, offline);
-    const root = trustedRoot(releaseKey, roots, 0, offline);
+    const hasPublishedRoot2 = checkPublishedRoot2(roots, releaseKey, effectiveOffline);
+    if (hasPublishedRoot2) {
+      const legacy = trustedRoot(releaseKey, roots, 0, {});
+      const legacyNotice = rootNotice(legacy, now);
+      if (legacyNotice) {
+        console.log(`::error::${legacyNotice}`);
+        throw new Error(legacyNotice);
+      }
+    }
+    const root = trustedRoot(releaseKey, roots, 0, effectiveOffline);
     requireCoSignerOnMain(root, mainUpdates);
     const notice = rootNotice(root, now);
     if (notice) {
@@ -566,9 +579,8 @@ export async function main(argv) {
 
   if (command === "co-sign") {
     const [input] = rest;
-    const offline = offlineRoleKeys(join(repo, "unbrowse-node", "app", "src", "update.rs"));
-    checkPublishedRoot2(join(repo, "unbrowse-node", "updates", "root"), releaseKey, offline);
-    const root = trustedRoot(releaseKey, roots, now, offline);
+    checkPublishedRoot2(join(repo, "unbrowse-node", "updates", "root"), releaseKey, repoOffline);
+    const root = trustedRoot(releaseKey, roots, now, effectiveOffline);
     if (!input || !out || !action) throw new Error("usage: updates.mjs co-sign <partial-package> --action <command> --out <dir>");
     const targetsFile = JSON.parse(readFileSync(join(input, "targets.json"), "utf8"));
     const signer = [key("UNBROWSE_TARGETS_KEY_2", root)];
@@ -622,9 +634,8 @@ export async function main(argv) {
   }
 
   if (!out) throw new Error("--out <dir> says where the package goes");
-  const offline = offlineRoleKeys(join(repo, "unbrowse-node", "app", "src", "update.rs"));
-  checkPublishedRoot2(join(repo, "unbrowse-node", "updates", "root"), releaseKey, offline);
-  const root = trustedRoot(releaseKey, roots, now, offline);
+  checkPublishedRoot2(join(repo, "unbrowse-node", "updates", "root"), releaseKey, repoOffline);
+  const root = trustedRoot(releaseKey, roots, now, effectiveOffline);
   const was = await current(from);
   if (was) {
     if (!signedBy(was.targets, root.roles.targets) || !signedBy(was.timestamp, root.roles.timestamp) ||

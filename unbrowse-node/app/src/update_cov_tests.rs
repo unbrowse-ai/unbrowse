@@ -192,8 +192,8 @@ fn metadata_of_another_role_is_not_read_as_the_one_asked_for() {
 }
 
 #[test]
-fn no_release_is_made_while_the_offline_keys_are_unset_and_key_lists_are_judged_one_by_one() {
-    assert!(!release_offline_keys_valid());
+fn release_offline_keys_are_valid_and_key_lists_are_judged_one_by_one() {
+    assert!(release_offline_keys_valid());
     let (a, b, c) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
     assert!(role_keys_valid(&[&a, &b], 2));
     assert!(!role_keys_valid(&[&a], 2), "too few keys");

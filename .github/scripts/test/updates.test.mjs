@@ -10,7 +10,7 @@ import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { PROMOTE_AFTER, ROOT_WARN, builtinRoot, canonical, changedTargets, checkPublishedRoot2, main, newer, requireCoSignerOnMain, rootNotice, signWith, signedBy, testKey } from "../updates.mjs";
+import { PROMOTE_AFTER, ROOT_WARN, builtinRoot, canonical, changedTargets, checkPublishedRoot2, main, newer, requireCoSignerOnMain, rootNotice, signWith, signedBy, testKey, trustedRoot } from "../updates.mjs";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const fixture = join(repo, "unbrowse-node", "app", "tests", "fixtures", "updates");
@@ -619,4 +619,126 @@ test("stable's first release is never a candidate: a candidate before it publish
   assert.equal(targets.channels.stable, "13.19.0", "the first release still seeds stable");
   assert.match(readFileSync(output, "utf8"), /^published=true$/m);
   assert.throws(() => changedTargets("release", ["13.19.0-rc.1"], null, NOW, { version: "13.19.0-rc.1", platforms: {} }), /release candidate/);
+});
+
+test("published root 2 verifies cleanly from legacy root 1 and matches update.rs offline role keys", () => {
+  const updateRs = readFileSync(join(repo, "unbrowse-node", "app", "src", "update.rs"), "utf8");
+  const releaseKey = /^const RELEASE_KEY: &str = "([0-9a-f]{64})";$/m.exec(updateRs)?.[1];
+  assert.ok(releaseKey, "update.rs names RELEASE_KEY");
+  const parseRole = (name) => {
+    const m = new RegExp(`const ${name}: &\\[&str\\] = &\\[([^\\]]*)\\];`).exec(updateRs);
+    return m ? [...m[1].matchAll(/"([0-9a-f]{64})"/g)].map((x) => x[1]) : [];
+  };
+  const offline = {
+    root: parseRole("OFFLINE_ROOT_KEYS"),
+    targets: parseRole("OFFLINE_TARGETS_KEYS"),
+    timestamp: parseRole("OFFLINE_TIMESTAMP_KEYS"),
+  };
+  assert.equal(offline.root.length >= 2, true);
+  assert.equal(offline.targets.length >= 2, true);
+  assert.equal(offline.timestamp.length >= 1, true);
+  const repoRoots = join(repo, "unbrowse-node", "updates", "root");
+  assert.equal(checkPublishedRoot2(repoRoots, releaseKey, offline), true);
+  // Scope exact Root 2 version/threshold assertions to an isolated directory containing only 2.root.json
+  // so future legitimate rotations (3.root.json+) are never rejected by this test.
+  const isolatedRoot2 = mkdtempSync(join(tmpdir(), "isolated-root2-"));
+  try {
+    writeFileSync(join(isolatedRoot2, "2.root.json"), readFileSync(join(repoRoots, "2.root.json")));
+    const transitioned = trustedRoot(releaseKey, isolatedRoot2, 0, {});
+    assert.equal(transitioned.version, 2);
+    assert.equal(transitioned.roles.root.threshold, 2);
+    assert.equal(transitioned.roles.targets.threshold, 2);
+  } finally {
+    rmSync(isolatedRoot2, { recursive: true, force: true });
+  }
+});
+
+test("passing the production RELEASE_KEY explicitly cannot downgrade trust when root 2 is missing", async () => {
+  const updateRs = readFileSync(join(repo, "unbrowse-node", "app", "src", "update.rs"), "utf8");
+  const prodReleaseKey = /^const RELEASE_KEY: &str = "([0-9a-f]{64})";$/m.exec(updateRs)?.[1];
+  assert.ok(prodReleaseKey, "update.rs names RELEASE_KEY");
+  const emptyRoots = mkdtempSync(join(tmpdir(), "prod-key-no-downgrade-"));
+  try {
+    await assert.rejects(
+      main(["root-check", "--roots", emptyRoots, "--release-key", prodReleaseKey, "--now", String(NOW)]),
+      /must be filled together/,
+    );
+    await assert.rejects(
+      main(["root-check", "--roots", emptyRoots, "--release-key", prodReleaseKey.toUpperCase(), "--now", String(NOW)]),
+      /must be filled together/,
+    );
+  } finally {
+    rmSync(emptyRoots, { recursive: true, force: true });
+  }
+});
+
+test("production root-check rejects published Root 2 if the legacy Root 1 signature is missing or corrupted", async () => {
+  const updateRs = readFileSync(join(repo, "unbrowse-node", "app", "src", "update.rs"), "utf8");
+  const prodReleaseKey = /^const RELEASE_KEY: &str = "([0-9a-f]{64})";$/m.exec(updateRs)?.[1];
+  assert.ok(prodReleaseKey, "update.rs names RELEASE_KEY");
+  const realRoot2Path = join(repo, "unbrowse-node", "updates", "root", "2.root.json");
+  const realRoot2 = JSON.parse(readFileSync(realRoot2Path, "utf8"));
+  const mainUpdates = join(repo, ".github", "scripts", "updates.mjs");
+
+  const workDir = mkdtempSync(join(tmpdir(), "root2-legacy-sig-"));
+  try {
+    // Control: valid published 2.root.json passes production root-check.
+    const validRoots = join(workDir, "valid");
+    mkdirSync(validRoots);
+    writeFileSync(join(validRoots, "2.root.json"), JSON.stringify(realRoot2, null, 2));
+    await main(["root-check", "--roots", validRoots, "--main-updates", mainUpdates, "--now", String(NOW)]);
+
+    // Negative 1: strip legacy Root 1 signature while keeping both offline Root 2 signatures.
+    const missingLegacyRoots = join(workDir, "missing-legacy");
+    mkdirSync(missingLegacyRoots);
+    const stripped = structuredClone(realRoot2);
+    stripped.signatures = stripped.signatures.filter((s) => s.keyid.toLowerCase() !== prodReleaseKey.toLowerCase());
+    assert.equal(stripped.signatures.length, 2, "both offline Root 2 signatures remain");
+    writeFileSync(join(missingLegacyRoots, "2.root.json"), JSON.stringify(stripped, null, 2));
+    await assert.rejects(
+      main(["root-check", "--roots", missingLegacyRoots, "--main-updates", mainUpdates, "--now", String(NOW)]),
+      /isn't signed by enough of root 1's keys/,
+    );
+
+    // Negative 2: corrupt legacy Root 1 signature while keeping both offline Root 2 signatures intact.
+    const corruptLegacyRoots = join(workDir, "corrupt-legacy");
+    mkdirSync(corruptLegacyRoots);
+    const corrupted = structuredClone(realRoot2);
+    const legacySig = corrupted.signatures.find((s) => s.keyid.toLowerCase() === prodReleaseKey.toLowerCase());
+    assert.ok(legacySig, "legacy Root 1 signature exists in published 2.root.json");
+    legacySig.sig = (legacySig.sig[0] === "0" ? "1" : "0") + legacySig.sig.slice(1);
+    writeFileSync(join(corruptLegacyRoots, "2.root.json"), JSON.stringify(corrupted, null, 2));
+    await assert.rejects(
+      main(["root-check", "--roots", corruptLegacyRoots, "--main-updates", mainUpdates, "--now", String(NOW)]),
+      /isn't signed by enough of root 1's keys/,
+    );
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("production root-check rejects published Root 2 when expired and passes before warning window", async () => {
+  const realRoot2Path = join(repo, "unbrowse-node", "updates", "root", "2.root.json");
+  const realRoot2Raw = readFileSync(realRoot2Path, "utf8");
+  const realRoot2 = JSON.parse(realRoot2Raw);
+  const expires = realRoot2.signed.expires;
+  assert.equal(typeof expires, "number");
+  const mainUpdates = join(repo, ".github", "scripts", "updates.mjs");
+
+  const isolatedRoots = mkdtempSync(join(tmpdir(), "root2-expiry-"));
+  try {
+    writeFileSync(join(isolatedRoots, "2.root.json"), realRoot2Raw);
+    // Passing control well before the warning window.
+    const beforeWarn = expires - 180 * 86400;
+    await main(["root-check", "--roots", isolatedRoots, "--main-updates", mainUpdates, "--now", String(beforeWarn)]);
+
+    // Negative: past signed expiration timestamp must be rejected even though built-in offline root has no expiry.
+    const afterExpiry = expires + 1;
+    await assert.rejects(
+      main(["root-check", "--roots", isolatedRoots, "--main-updates", mainUpdates, "--now", String(afterExpiry)]),
+      /root 2 has expired, and every node refuses the update metadata/,
+    );
+  } finally {
+    rmSync(isolatedRoots, { recursive: true, force: true });
+  }
 });
