@@ -25,3 +25,6 @@ docs/PERFORMANCE.md
 # The sync itself runs only here, and the names it keeps out are private too.
 .github/workflows/public-sync.yml
 .github/public-tree-forbidden
+
+# Keep draft positioning and its research in the private review workflow.
+gtm/positioning/
