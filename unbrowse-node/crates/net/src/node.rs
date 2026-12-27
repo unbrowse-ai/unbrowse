@@ -57,7 +57,7 @@ use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
 use libp2p::identity::PublicKey;
 use libp2p::gossipsub::{self, MessageAcceptance, MessageAuthenticity, MessageId};
-use libp2p::{autonat, dcutr, identify, noise, ping, relay, tcp, yamux, Multiaddr, PeerId, StreamProtocol, Swarm};
+use libp2p::{autonat, dcutr, identify, noise, ping, relay, yamux, Multiaddr, PeerId, StreamProtocol, Swarm};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
@@ -175,6 +175,9 @@ pub enum Serve {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub listen: Vec<Multiaddr>,
+    /// Explicitly requested listeners (such as a WebSocket backend for an announced TLS proxy) where at least one must
+    /// bind before startup succeeds, independent of `listen`.
+    pub required_listen: Vec<Multiaddr>,
     /// Treat every address the node listens on as reachable (a devnet or a test on one machine). Such a node also
     /// takes a peer's loopback addresses, since its peers share its machine.
     pub announce_listen: bool,
@@ -238,6 +241,11 @@ pub struct Config {
     pub mcp: McpDoor,
     /// What answers the owner asks this node's sibling nodes send it (`owner`): none, the default, refuses every one.
     pub owner: OwnerDoor,
+    /// Optional custom DNS resolver config and options for outbound DNS resolution (used in controlled tests).
+    /// When `None`, the OS resolver configuration is used.
+    pub dns_resolver: Option<(libp2p::dns::ResolverConfig, libp2p::dns::ResolverOpts)>,
+    /// Additional DER-encoded X.509 trust anchors for outbound WSS TLS verification (used in controlled tests).
+    pub ws_tls_trust_anchors: Vec<Vec<u8>>,
 }
 
 impl Config {
@@ -248,6 +256,7 @@ impl Config {
         let minute = Duration::from_secs(60);
         Config {
             listen: vec!["/ip4/0.0.0.0/udp/0/quic-v1".parse().expect("static"), "/ip4/0.0.0.0/tcp/0".parse().expect("static")],
+            required_listen: vec![],
             announce_listen: false,
             announce: vec![],
             probe: Duration::from_secs(15),
@@ -276,6 +285,8 @@ impl Config {
             speaks: Speaks::default(),
             mcp: McpDoor::default(),
             owner: OwnerDoor::default(),
+            dns_resolver: None,
+            ws_tls_trust_anchors: vec![],
         }
     }
 }
@@ -620,11 +631,17 @@ impl Net {
         gossip.with_peer_score(params, thresholds)?;
         let gate = KadGate::new();
         let kad_gate = gate.clone();
-        let builder = libp2p::SwarmBuilder::with_existing_identity(key)
+        let transport = reach::build_transport(
+            &key,
+            !cfg.announce_listen,
+            cfg.dns_resolver.clone(),
+            &cfg.ws_tls_trust_anchors,
+        )?;
+
+        let Ok(builder) = libp2p::SwarmBuilder::with_existing_identity(key)
             .with_tokio()
-            .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default)
-            .map_err(|e| e.to_string())?
-            .with_quic()
+            .with_other_transport(move |_| transport);
+        let builder = builder
             .with_relay_client(noise::Config::new, yamux::Config::default)
             .map_err(|e| e.to_string())?;
         // The closure returns a `Behaviour`, not a `Result`, so `with_behaviour` cannot fail (its error type is
@@ -669,6 +686,57 @@ impl Net {
                 dcutr: dcutr::Behaviour::new(peer_id),
         });
         let mut swarm = builder.with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(120))).build();
+        // Explicitly requested listeners (e.g. a WS proxy backend) must actually bind before the node announces
+        // dependent addresses or enables relay service.
+        let mut bound_required = 0usize;
+        if !cfg.required_listen.is_empty() {
+            let mut pending: HashMap<ListenerId, Multiaddr> = HashMap::new();
+            let mut req_failed = Vec::new();
+            for a in &cfg.required_listen {
+                match swarm.listen_on(a.clone()) {
+                    Ok(id) => {
+                        pending.insert(id, a.clone());
+                    }
+                    Err(e) => req_failed.push(format!("{a}: {e}")),
+                }
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                while !pending.is_empty() {
+                    match swarm.select_next_some().await {
+                        SwarmEvent::NewListenAddr { listener_id, address } => {
+                            if cfg.announce_listen {
+                                swarm.add_external_address(address);
+                            }
+                            if pending.remove(&listener_id).is_some() {
+                                bound_required += 1;
+                            }
+                        }
+                        SwarmEvent::ListenerError { listener_id, error } => {
+                            if let Some(a) = pending.remove(&listener_id) {
+                                req_failed.push(format!("{a}: {error}"));
+                            }
+                        }
+                        SwarmEvent::ListenerClosed { listener_id, reason, .. } => {
+                            if let Some(a) = pending.remove(&listener_id) {
+                                let why = match reason {
+                                    Ok(()) => "closed".into(),
+                                    Err(e) => e.to_string(),
+                                };
+                                req_failed.push(format!("{a}: {why}"));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await;
+            if bound_required == 0 {
+                for (_, a) in pending {
+                    req_failed.push(format!("{a}: timed out waiting for listener to bind"));
+                }
+                return Err(format!("the node couldn't bind any requested listener: {}", req_failed.join("; ")));
+            }
+        }
         // A machine without IPv6, say, can't listen on every address asked for; the node needs one.
         let mut failed = Vec::new();
         for a in &cfg.listen {
@@ -1831,8 +1899,9 @@ fn serve_as(swarm: &mut Swarm<Behaviour>, st: &State) {
     };
     let b = swarm.behaviour_mut();
     b.kad.set_mode(Some(if serves { Mode::Server } else { Mode::Client }));
-    // A node in light mode relays for nobody, and one found unreachable from outside can't.
-    let relays = st.nat == Nat::Public && st.serve != Serve::Client;
+    // A node in light mode relays for nobody, and one unreachable from outside can't; any reachable non-client node
+    // (AutoNAT public, explicit `announce`, or `announce_listen`) enables Circuit Relay v2.
+    let relays = st.reachable() && st.serve != Serve::Client;
     b.relay.set_status(Some(if relays { relay::Status::Enable } else { relay::Status::Disable }));
 }
 
@@ -1842,6 +1911,26 @@ fn serve_as(swarm: &mut Swarm<Behaviour>, st: &State) {
 /// nobody can dial with no address at all until the next verdict.
 fn needs_relay(nat: Nat, reachable: bool, holding: bool) -> bool {
     !reachable && (nat == Nat::Private || (nat == Nat::Unknown && holding))
+}
+
+/// Picks the direct dialable address of a relay peer to build a `/p2p/<relay>/p2p-circuit` reservation address from:
+/// prefers globally reachable addresses (public DNS or public IP) over private LAN/tailnet addresses, strips any
+/// trailing `/p2p/<peer>`, and breaks ties deterministically so Identify's unordered address set never picks a LAN IP
+/// over an announced public DNS/WSS address.
+fn relay_addr_of(addrs: &[Multiaddr]) -> Option<Multiaddr> {
+    let mut direct: Vec<Multiaddr> = addrs
+        .iter()
+        .filter(|a| reach::dialable(a) && !a.iter().any(|p| p == Protocol::P2pCircuit))
+        .map(|a| {
+            let mut a = a.clone();
+            if matches!(a.iter().last(), Some(Protocol::P2p(_))) {
+                a.pop();
+            }
+            a
+        })
+        .collect();
+    direct.sort_by_key(|a| (!reach::is_global(a), a.to_string()));
+    direct.into_iter().next()
 }
 
 /// Takes reservations on admitted peers that relay, up to `MAX_RELAYS`, while the node needs them; drops them once it
@@ -1863,8 +1952,7 @@ fn relay_through(swarm: &mut Swarm<Behaviour>, st: &mut State) {
         if st.relays.len() >= MAX_RELAYS {
             break;
         }
-        let direct = |a: &&Multiaddr| reach::dialable(a) && !a.iter().any(|p| p == Protocol::P2pCircuit);
-        let Some(addr) = st.routable.get(&peer).and_then(|addrs| addrs.iter().find(direct)).cloned() else { continue };
+        let Some(addr) = st.routable.get(&peer).and_then(|addrs| relay_addr_of(addrs)) else { continue };
         if let Ok(l) = swarm.listen_on(addr.with(Protocol::P2p(peer)).with(Protocol::P2pCircuit)) {
             st.relays.insert(peer, l);
         }
@@ -3282,6 +3370,33 @@ mod tests {
         assert!(!needs_relay(Nat::Unknown, false, false), "no answer yet and nothing held: none is taken");
         assert!(!needs_relay(Nat::Public, true, true), "reachable by itself");
         assert!(!needs_relay(Nat::Private, true, true), "an address the owner named");
+    }
+
+    /// Picking a relay's address prefers a globally reachable DNS/WSS or public IP address over LAN/tailnet IPs,
+    /// strips any trailing peer ID, and falls back to a private dialable IP when no global address is present.
+    #[test]
+    fn relay_address_prefers_global_dns_over_private_ips() {
+        let relay = PeerId::random();
+        let addrs: Vec<Multiaddr> = [
+            "/ip4/127.0.0.1/tcp/4002/ws",
+            "/ip4/192.168.1.20/tcp/4001",
+            "/ip4/100.101.102.103/tcp/4001",
+            &format!("/dns4/seed.example.com/tcp/443/tls/ws/p2p/{relay}/p2p-circuit"),
+            &format!("/dns4/seed.example.com/tcp/443/tls/ws/p2p/{relay}"),
+        ]
+        .into_iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+        let chosen = relay_addr_of(&addrs).expect("picks DNS/WSS");
+        assert_eq!(chosen.to_string(), "/dns4/seed.example.com/tcp/443/tls/ws");
+        let circuit = chosen.with(Protocol::P2p(relay)).with(Protocol::P2pCircuit);
+        assert!(reach::dialable(&circuit));
+
+        let lan_only: Vec<Multiaddr> = ["/ip4/127.0.0.1/tcp/4001", "/ip4/192.168.1.20/tcp/4001"]
+            .into_iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(relay_addr_of(&lan_only).unwrap().to_string(), "/ip4/192.168.1.20/tcp/4001");
     }
 
     /// A node meets peers for as long as it runs: what it counts of each ends with the refusal or the connection.

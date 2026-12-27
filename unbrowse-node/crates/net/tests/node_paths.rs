@@ -121,14 +121,14 @@ fn scratch(name: &str) -> PathBuf {
 async fn a_node_that_can_listen_on_no_address_says_so_instead_of_starting() {
     let reg = Arc::new(Reg::default());
     let mut cfg = config("0xa");
-    // No websocket transport here: the address can't be listened on.
-    cfg.listen = vec!["/ip4/127.0.0.1/tcp/0/ws".parse().unwrap()];
+    // No memory transport here: the address can't be listened on.
+    cfg.listen = vec!["/memory/0".parse().unwrap()];
     let key = grind("0xa", &anchor("0xa"), 0, RULES.position_bits);
     let said = match Net::start(key, cfg, reg, Arc::new(NoListings)).await {
         Ok(_) => panic!("a node that listens nowhere started"),
         Err(e) => e,
     };
-    assert!(said.contains("can't listen on any address") && said.contains("/ws"), "{said}");
+    assert!(said.contains("can't listen on any address") && said.contains("/memory/0"), "{said}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

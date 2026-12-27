@@ -2084,7 +2084,17 @@ mod tests {
         let profile = std::env::temp_dir().join(format!("live-view-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&profile);
         let mut chrome = std::process::Command::new(path)
-            .args(["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--disable-gpu", "--site-per-process", "--no-sandbox"])
+            .args([
+                "--headless=new",
+                "--remote-debugging-port=0",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-gpu",
+                "--site-per-process",
+                "--no-sandbox",
+                "--password-store=basic",
+                "--use-mock-keychain",
+            ])
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg(format!("http://127.0.0.1:{port}/first"))
             .stdout(std::process::Stdio::null())

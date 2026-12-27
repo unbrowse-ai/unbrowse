@@ -33,7 +33,8 @@ page.
 ## 1. The swarm and its protocols
 
 `Net::start_with` (`crates/net/src/node.rs`) builds one libp2p 0.57 swarm under the node's Ed25519 key. The
-transports are TCP with Noise and Yamux, and QUIC. Connections idle for 120 s are closed.
+transports are TCP with Noise and Yamux, QUIC, DNS resolution, and WebSocket (`ws`/`wss`) with Noise and Yamux.
+Connections idle for 120 s are closed.
 
 | Protocol | Name | What it carries | Bounds |
 |---|---|---|---|
@@ -512,18 +513,26 @@ IPv4 and IPv6, TCP and QUIC, on one port (`reach::listen_all`).
   again only after six probes' time. A private address counts once a peer dials it, since on a LAN or a tailnet the
   nodes that reach it are on that network too (`only_global_ips: false`). It dials back for others at most 30 a minute,
   3 per peer.
+- **WebSocket listener for reverse proxies and tunnels.** On a live chain, setting `UNBROWSE_PEER_WS_PORT` to a
+  non-zero port also listens on `/ip4/127.0.0.1/tcp/<port>/ws` (or `UNBROWSE_PEER_WS_LISTEN` takes comma-separated
+  listen multiaddrs), so a local reverse proxy or tunnel can terminate TLS at `:443` and forward plain WebSocket while
+  the node announces `UNBROWSE_ANNOUNCE=/dns4/<host>/tcp/443/tls/ws`. Loopback listen addresses are never published.
 - **Serving the table.** Under `Serve::Auto` (the default) a node serves the table while it is reachable (AutoNAT says
   public, or the owner named an address) and only asks it while it isn't (`serve_as`).
-- **Circuit relay v2.** A reachable node relays for others: 32 reservations, 2 a peer, 16 circuits, 2 a peer, each
+- **Circuit relay v2.** Any reachable non-client node (AutoNAT public, explicit `UNBROWSE_ANNOUNCE`, or
+  `announce_listen`) relays for others: 32 reservations, 2 a peer, 16 circuits, 2 a peer, each
   circuit at most 120 s and 512 KiB, enough to set up a hole punch or carry one listings answer (`relay_config`). A node
   AutoNAT finds unreachable takes reservations on up to two admitted peers that relay (`MAX_RELAYS`, `relay_through`),
+  preferring a relay's globally reachable address (public DNS/WSS or public IP) over private LAN/tailnet addresses,
   and drops them once it is reachable.
 - **DCUtR** turns a relayed connection into a direct one by punching through both routers.
 
 **Announced addresses.** What the node publishes (`reach::published`) is what another machine could dial, in this
-order: the addresses the owner names in `UNBROWSE_ANNOUNCE` (comma-separated multiaddrs, such as a forwarded port; one
-that doesn't parse is skipped and said), then those peers confirmed (AutoNAT, a relay's reservation), then its interface
-addresses. Never loopback, unspecified, multicast or link-local. A peer's own loopback addresses are dropped too, outside
+order: the addresses the owner names in `UNBROWSE_ANNOUNCE` (comma-separated multiaddrs, such as a forwarded port or
+`/dns4/<host>/tcp/443/tls/ws`; one that doesn't parse is skipped and said), then those peers confirmed (AutoNAT, a
+relay's reservation), then its interface addresses. Public DNS multiaddrs (`/dns`, `/dns4`, `/dns6`) and
+relayed circuits over them are dialable; loopback, local/internal DNS names (`localhost`, `*.local`, `*.internal`),
+unspecified, multicast, and link-local addresses are dropped (including after DNS resolution on a live network). A peer's own loopback addresses are dropped too, outside
 a devnet. An address once confirmed that nobody reaches any more is taken out when AutoNAT says so.
 
 **Publishing them** (`peers::start_serving`): the node waits for its interfaces to settle, writes its addresses to its

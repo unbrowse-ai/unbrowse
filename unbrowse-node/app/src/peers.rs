@@ -397,6 +397,55 @@ fn announced(named: &str) -> Vec<Multiaddr> {
         .collect()
 }
 
+/// Whether `addr` is a supported plain WebSocket listen multiaddr (`/ip4/<ip>/tcp/<nonzero-port>/ws` or
+/// `/ip6/<ip>/tcp/<nonzero-port>/ws`) behind a TLS-terminating reverse proxy or tunnel. Plain TCP, QUIC, ephemeral
+/// port `0`, and `/tls/ws` (server TLS is not configured on the WS listener) are rejected here so a misconfigured
+/// `UNBROWSE_PEER_WS_LISTEN` never lets startup succeed without a reachable WebSocket backend.
+fn is_ws_listen_addr(addr: &Multiaddr) -> bool {
+    use unbrowse_net::Protocol;
+    let protos: Vec<_> = addr.iter().collect();
+    let has_ip = matches!(protos.first(), Some(Protocol::Ip4(_) | Protocol::Ip6(_)));
+    let has_nonzero_tcp = matches!(protos.get(1), Some(Protocol::Tcp(port)) if *port != 0);
+    let tail_is_ws = matches!(protos.get(2..), Some([Protocol::Ws(_)]));
+    has_ip && has_nonzero_tcp && tail_is_ws
+}
+
+/// Optional WebSocket listen addresses on a live chain for a local reverse proxy or tunnel terminating TLS at `:443`:
+/// `UNBROWSE_PEER_WS_LISTEN` (comma-separated WebSocket multiaddrs) if set and non-empty, else
+/// `/ip4/127.0.0.1/tcp/<port>/ws` when `UNBROWSE_PEER_WS_PORT` is a valid non-zero port. Explicitly configured but
+/// invalid values fail startup instead of silently dropping the backend behind an announced WSS endpoint. Loopback
+/// listen addresses are filtered out of `reach::published`, so only `UNBROWSE_ANNOUNCE` is published.
+fn ws_listen(ws_port: Option<&str>, ws_listen: Option<&str>) -> Result<Vec<Multiaddr>, String> {
+    if let Some(named) = ws_listen.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut out = Vec::new();
+        let mut invalid = Vec::new();
+        for raw in named.split(',').map(str::trim).filter(|a| !a.is_empty()) {
+            match raw.parse::<Multiaddr>() {
+                Ok(addr) if is_ws_listen_addr(&addr) => out.push(addr),
+                Ok(_) => invalid.push(format!("{raw} (must be /ip4|ip6/.../tcp/<port>/ws)")),
+                Err(e) => invalid.push(format!("{raw} ({e})")),
+            }
+        }
+        if !invalid.is_empty() {
+            return Err(format!("UNBROWSE_PEER_WS_LISTEN has invalid WebSocket listen address(es): {}", invalid.join(", ")));
+        }
+        if out.is_empty() {
+            return Err("UNBROWSE_PEER_WS_LISTEN yielded no valid WebSocket listen address".into());
+        }
+        return Ok(out);
+    }
+    if let Some(named) = ws_port.map(str::trim).filter(|s| !s.is_empty()) {
+        let port = named
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p != 0)
+            .ok_or_else(|| format!("UNBROWSE_PEER_WS_PORT: {named} isn't a valid non-zero port"))?;
+        let addr = format!("/ip4/127.0.0.1/tcp/{port}/ws").parse().map_err(|e| format!("{e}"))?;
+        return Ok(vec![addr]);
+    }
+    Ok(vec![])
+}
+
 /// What the node published last, and for which identity and peer.
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Published {
@@ -489,6 +538,10 @@ pub async fn start_serving<B: unbrowse_net::Bodies>(node: Arc<Node>, bodies: Arc
         // On a live chain a node listens on every interface, and serves the table once a peer has dialled it back;
         // until then, or if none can, it only asks, and is reached through a relay.
         cfg.listen = unbrowse_net::listen_all(tokio::task::spawn_blocking(peer_port).await.map_err(|e| e.to_string())??);
+        cfg.required_listen = ws_listen(
+            std::env::var("UNBROWSE_PEER_WS_PORT").ok().as_deref(),
+            std::env::var("UNBROWSE_PEER_WS_LISTEN").ok().as_deref(),
+        )?;
         cfg.announce = announced(&std::env::var("UNBROWSE_ANNOUNCE").unwrap_or_default());
     } else {
         // The devnet's nodes share one machine: they listen on loopback and every address they listen on is reachable.
@@ -898,6 +951,56 @@ mod tests {
             "/ip6/2001:db8::7/udp/4001/quic-v1".parse().unwrap()
         ]);
         assert!(announced("").is_empty());
+    }
+
+    #[test]
+    fn optional_websocket_listen_parses_port_or_multiaddrs_and_never_publishes_loopback() {
+        let port_addrs = ws_listen(Some("20443"), None).unwrap();
+        assert_eq!(port_addrs, ["/ip4/127.0.0.1/tcp/20443/ws".parse::<Multiaddr>().unwrap()]);
+        assert!(ws_listen(None, None).unwrap().is_empty());
+        assert!(ws_listen(Some(""), Some("  ")).unwrap().is_empty());
+        assert!(ws_listen(Some("0"), None).is_err(), "port 0 must be rejected");
+        assert!(ws_listen(Some("not-a-port"), None).is_err(), "non-numeric port must be rejected");
+        assert!(
+            ws_listen(None, Some("/ip4/127.0.0.1/tcp/20443")).is_err(),
+            "plain TCP multiaddr without /ws must be rejected"
+        );
+        assert!(
+            ws_listen(None, Some("/ip4/127.0.0.1/tcp/0/ws")).is_err(),
+            "ephemeral port 0 in explicit WS multiaddr must be rejected"
+        );
+        assert!(
+            ws_listen(None, Some("/ip4/127.0.0.1/tcp/20443/tls/ws")).is_err(),
+            "TLS-only WS listen address must be rejected when server TLS is not configured"
+        );
+        assert!(
+            ws_listen(None, Some("/ip4/127.0.0.1/tcp/20443/ws, /ip4/127.0.0.1/tcp/20444/tls/ws")).is_err(),
+            "mixed plain WS and /tls/ws list must fail explicitly"
+        );
+        assert!(
+            ws_listen(None, Some("nonsense, also-bad")).is_err(),
+            "entirely invalid WS listen list must be rejected instead of becoming empty"
+        );
+        assert!(
+            ws_listen(Some("20443"), Some(" /ip4/127.0.0.1/tcp/20444/ws, nonsense ")).is_err(),
+            "mixed valid and invalid WS listen list must fail explicitly"
+        );
+
+        let list_addrs = ws_listen(Some("20443"), Some(" /ip4/127.0.0.1/tcp/20444/ws, /ip6/::1/tcp/20444/ws ")).unwrap();
+        assert_eq!(
+            list_addrs,
+            [
+                "/ip4/127.0.0.1/tcp/20444/ws".parse::<Multiaddr>().unwrap(),
+                "/ip6/::1/tcp/20444/ws".parse::<Multiaddr>().unwrap(),
+            ]
+        );
+
+        let ann = announced("/dns4/seed.example.com/tcp/443/tls/ws");
+        assert_eq!(
+            unbrowse_net::published(&ann, &[], &port_addrs),
+            ["/dns4/seed.example.com/tcp/443/tls/ws".parse::<Multiaddr>().unwrap()],
+            "loopback WS listen address is never published; only UNBROWSE_ANNOUNCE is"
+        );
     }
 
     #[test]

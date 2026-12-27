@@ -554,7 +554,7 @@ class TheOverviewIsLight(unittest.TestCase):
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             key = sorted(os.listdir(os.path.join(h.dir, 'routes')))[0]
             url = 'http://127.0.0.1:%d/#view=one&route=%s' % (srv.server_address[1], os.path.join(h.dir, 'routes', key))
-            subprocess.run([CHROME, '--headless=new', '--disable-gpu', '--user-data-dir=' + prof, '--virtual-time-budget=9000', '--dump-dom', url], capture_output=True, timeout=120)
+            subprocess.run([CHROME, '--headless=new', '--disable-gpu', '--password-store=basic', '--use-mock-keychain', '--user-data-dir=' + prof, '--virtual-time-budget=9000', '--dump-dom', url], capture_output=True, timeout=120)
             srv.shutdown()
             hits = W.Handler.hits
             self.assertEqual(hits.get('/overview'), 1, hits)

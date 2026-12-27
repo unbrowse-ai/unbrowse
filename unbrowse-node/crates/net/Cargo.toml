@@ -26,7 +26,11 @@ antithesis = ["dep:antithesis_sdk"]
 # A provider that ignores the bounds, built from the same libp2p, in the body tests.
 libp2p = { version = "0.57.1", features = ["tokio", "tcp", "noise", "yamux", "request-response", "macros", "ed25519"] }
 futures = "0.3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "test-util"] }
+hickory-resolver = "0.26"
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "test-util", "net", "io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [lints]
 workspace = true

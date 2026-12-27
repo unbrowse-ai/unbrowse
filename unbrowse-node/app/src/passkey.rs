@@ -2133,7 +2133,15 @@ const signin = (n = 5) => tries(n, async (signal) => {
             let no_sandbox: &[&str] = if std::env::var_os("AGENT_BROWSER_NO_SANDBOX").is_some() { &["--no-sandbox"] } else { &[] };
             let child = std::process::Command::new(path)
                 .args(no_sandbox)
-                .args(["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--disable-gpu"])
+                .args([
+                    "--headless=new",
+                    "--remote-debugging-port=0",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--disable-gpu",
+                    "--password-store=basic",
+                    "--use-mock-keychain",
+                ])
                 .arg(format!("--user-data-dir={}", profile.display()))
                 .arg("about:blank")
                 .stdout(std::process::Stdio::null())

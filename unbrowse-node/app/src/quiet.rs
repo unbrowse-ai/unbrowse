@@ -132,7 +132,15 @@ mod tests {
         let profile = std::env::temp_dir().join(format!("quiet-live-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&profile);
         let mut child = std::process::Command::new(path)
-            .args(["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--disable-gpu"])
+            .args([
+                "--headless=new",
+                "--remote-debugging-port=0",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-gpu",
+                "--password-store=basic",
+                "--use-mock-keychain",
+            ])
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg(format!("http://127.0.0.1:{port}/"))
             .stdout(std::process::Stdio::null())

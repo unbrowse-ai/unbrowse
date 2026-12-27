@@ -320,16 +320,26 @@ mod client {
 }
 
 impl McpClient {
-    /// Starts the client's swarm with a key of its own.
+    /// Starts the client's swarm with a key of its own, speaking the same TCP, QUIC, DNS, WebSocket (WS/WSS), and
+    /// relay transports as [`crate::Net`].
     pub fn start() -> Result<McpClient, String> {
-        use libp2p::{dcutr, identify, noise, ping, tcp, yamux};
+        Self::start_with(None, vec![])
+    }
+
+    /// Starts the client's swarm with optional custom DNS resolver configuration and additional WSS TLS trust anchors
+    /// (for controlled tests).
+    pub fn start_with(
+        dns_resolver: Option<(libp2p::dns::ResolverConfig, libp2p::dns::ResolverOpts)>,
+        ws_tls_trust_anchors: Vec<Vec<u8>>,
+    ) -> Result<McpClient, String> {
+        use libp2p::{dcutr, identify, noise, ping, yamux};
         let key = libp2p::identity::Keypair::generate_ed25519();
         let peer_id = key.public().to_peer_id();
-        let builder = libp2p::SwarmBuilder::with_existing_identity(key)
+        let transport = crate::reach::build_transport(&key, false, dns_resolver, &ws_tls_trust_anchors)?;
+        let Ok(builder) = libp2p::SwarmBuilder::with_existing_identity(key)
             .with_tokio()
-            .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default)
-            .map_err(|e| e.to_string())?
-            .with_quic()
+            .with_other_transport(move |_| transport);
+        let builder = builder
             .with_relay_client(noise::Config::new, yamux::Config::default)
             .map_err(|e| e.to_string())?;
         let Ok(builder) = builder.with_behaviour(|k, relay_client| client::Behaviour {

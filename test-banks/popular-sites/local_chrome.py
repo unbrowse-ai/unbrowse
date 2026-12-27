@@ -174,7 +174,7 @@ class ChromeCDP:
     def __enter__(self):
         try:
             self.profile = tempfile.TemporaryDirectory(prefix="unbrowse-local-chrome-")
-            args = [str(self.chrome_path), "--disable-extensions", "--disable-background-networking", "--no-first-run", "--no-default-browser-check", "--remote-debugging-port=0", f"--user-data-dir={self.profile.name}", "about:blank"]
+            args = [str(self.chrome_path), "--disable-extensions", "--disable-background-networking", "--no-first-run", "--no-default-browser-check", "--password-store=basic", "--use-mock-keychain", "--remote-debugging-port=0", f"--user-data-dir={self.profile.name}", "about:blank"]
             if not self.headed:
                 args.append("--headless=new")
             self.process = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
