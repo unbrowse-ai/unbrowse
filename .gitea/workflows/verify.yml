@@ -1,0 +1,32 @@
+name: Tier 1 Verification
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: structural-and-tests
+    runs-on: access-linux
+    timeout-minutes: 20
+    steps:
+      - name: Check out exact revision from Gitea
+        shell: bash
+        env:
+          READ_TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$READ_TOKEN"
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init -q
+          git -c credential.helper= -c 'credential.helper=!f() { if [ "$1" = get ]; then printf "username=oauth2\npassword=%s\n" "$READ_TOKEN"; fi; }; f' \
+            fetch --no-tags --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          unset READ_TOKEN
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Run identical local-to-CI verification
+        shell: bash
+        run: bash scripts/verify.sh
